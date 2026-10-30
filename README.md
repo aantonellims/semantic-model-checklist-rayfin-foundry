@@ -10,7 +10,7 @@ Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs a **re
 
 One command builds the app, deploys it to Fabric with Rayfin, and starts the agent that runs the checks.
 
-**Prerequisites:** Node 20+, Git, a GitHub Copilot plan, and either a Fabric workspace you can create items in (its GUID, from the workspace URL) or a capacity GUID.
+**Prerequisites:** Node 24 LTS (supported by the bundled Rayfin CLI), Git, a GitHub Copilot plan, and either a Fabric workspace you can create items in (its GUID, from the workspace URL) or a capacity GUID.
 
 ```bash
 git clone https://github.com/aantonellims/semantic-model-checklist-agent.git

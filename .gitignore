@@ -6,3 +6,6 @@ rayfin-app/rayfin/.deployments.json
 rayfin-app/packages/frontend/.env.local
 *.log
 report*.md
+*.tsbuildinfo
+.tsbuildinfo
+dist/
