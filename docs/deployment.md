@@ -1,4 +1,24 @@
-# Deploying the app (Azure Web App, container, Rayfin) - Copilot, MCP, skills and models
+# Deployment modes
+
+## Fabric Apps / Rayfin (primary deployment)
+
+Follow [the README](../README.md#deploy-to-rayfin-fabric-app). The React interface,
+database, and Copilot runtime are hosted in Fabric; no local agent or separate
+Azure server is required. `npm run deploy -- --workspace-id <workspace-guid>`
+packages the native Linux runtime as well as deploying the app.
+
+The Fabric app uses per-user encrypted GitHub profiles and owner-scoped persisted
+review records. External Fabric calls use the **app owner's permissions**, not
+automatically the visiting user's permissions. Share the app only with people
+authorized to use that access. See [the hosted architecture](rayfin.md) for the
+identity boundary, bounded execution, and current validation limits.
+
+## Optional legacy Express / container deployment
+
+**The remaining sections describe the separate, single-user Express application
+started by `npm start`, not the hosted Fabric application.** Its environment
+variables, in-memory state, and shared-session limitations do not apply to the
+Rayfin implementation. No container deployment is required for Fabric.
 
 ## Short answer: which GitHub/Copilot profile does a deployed app use?
 
@@ -85,11 +105,6 @@ Other variables: `COPILOT_MODEL` (default model), `COPILOT_APP_HOME` (Copilot da
 - Startup: `npm ci && npm start` with `HOST=0.0.0.0` (App Service provides `PORT`).
 - Long requests: agent runs take minutes; the app returns immediately and streams progress (SSE). Disable proxy buffering / keep idle timeout above 4 minutes.
 - State: runs live in memory. Use a single instance (or sticky sessions) and expect runs to disappear on restart; persist them (Cosmos/Blob) before scaling out.
-
-## Rayfin / Fabric Apps
-
-- Rayfin **functions cannot host this agent** (the Copilot SDK needs a Node runtime plus the CLI process). Use Rayfin for the static UI and data entities, and keep the agent API on Azure Web App / Container Apps.
-- The UI and report pages are plain HTML/JS and portable; the API contract is documented in `docs/ux-and-fix-preview.md`.
 
 ## Known limitations before a multi-user deployment (important)
 

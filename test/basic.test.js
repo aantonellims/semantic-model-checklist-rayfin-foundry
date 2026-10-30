@@ -22,10 +22,12 @@ test('every checklist item has item-specific guidance', async () => {
 
 test('permission guard allows read-only MCP operations and blocks mutations', async () => {
   const { permissionHandler } = await import('../src/agent.js');
-  const mcp = (operation, readOnly = false, serverName = 'powerbi-modeling') => ({ kind: 'mcp', readOnly, serverName, args: { request: { operation } } });
+  const mcp = (operation, readOnly = false, serverName = 'powerbi-modeling') => ({ kind: 'mcp', readOnly, serverName, toolName: 'dax_query_operations', args: { request: { operation } } });
   assert.equal(permissionHandler(mcp('List', false, 'msxi-snap')).kind, 'reject');
   for (const op of ['Help', 'List', 'Get', 'Execute', 'ConnectFabric', 'ExportTMDL']) assert.equal(permissionHandler(mcp(op)).kind, 'approve-once', op);
   for (const op of ['Create', 'Update', 'Delete', 'Refresh', 'Rename', 'RefreshWithAPI']) assert.equal(permissionHandler(mcp(op)).kind, 'reject', op);
+  assert.equal(permissionHandler({ ...mcp('Execute'), toolName: 'database_operations' }).kind, 'reject');
+  assert.equal(permissionHandler(mcp('ExecuteXmla')).kind, 'reject');
   assert.equal(permissionHandler({ kind: 'mcp', serverName: 'powerbi-modeling', readOnly: false, args: { request: JSON.stringify({ operation: 'Delete' }) } }).kind, 'reject');
   assert.equal(permissionHandler({ kind: 'shell' }).kind, 'reject');
 });
@@ -37,6 +39,15 @@ test('html report renders markdown and neutralizes raw HTML', async () => {
   const html = renderReportHtml({ sections, results, info: { displayName: 'M' }, summary: '### Sum' });
   assert.ok(!html.includes('<script>alert'));
   assert.ok(html.includes('<strong>a</strong>') && html.includes('<pre>') && html.includes('<h3>Sum</h3>'));
+});
+
+test('finding markdown rejects executable links and remote image loads', async () => {
+  const { md } = await import('../src/reportHtml.js');
+  const rendered = md('[bad](javascript:alert%281%29) [also bad](data:text/html,hi) ![tracking](https://example.com/image) [Learn](https://learn.microsoft.com/)');
+  assert.ok(!rendered.includes('href="javascript:'));
+  assert.ok(!rendered.includes('href="data:'));
+  assert.ok(!rendered.includes('<img'));
+  assert.ok(rendered.includes('href="https://learn.microsoft.com/"'));
 });
 
 test('ModelCopy edits a copy, rejects ambiguous edits and produces a diff/patch/zip', async () => {

@@ -1,7 +1,9 @@
 # UX and "Preview fix" diff: brief for re-implementing in another app
 
 Context: a tool where a customer pastes a semantic model URL and a GitHub Copilot agent runs a checklist, then reports findings and recommendations.
-This brief covers only the **user experience** and the **diff / fix preview**, so they can be applied in another app. Reference implementation: `public/index.html`, `src/reportHtml.js`, `src/fixes.js`, `src/agent.js`, `src/server.js`.
+This brief covers the **user experience** and the **diff / fix preview**, so they can be applied in another app. The hosted UI is `rayfin-app/packages/frontend/src/HostedChecklist.tsx`, backed by typed Fabric functions in `rayfin-app/packages/functions/src/`. Shared rendering and fix logic lives in `src/reportHtml.js`, `src/fixes.js`, and `src/agent.js`.
+
+The HTTP endpoints, SSE events, and Microsoft device-code login below describe the **legacy local Express interface** (`public/index.html`, `src/server.js`), not the Fabric deployment. The hosted app uses Fabric SSO, per-user GitHub sign-in, persisted findings, and sequential bounded function calls instead of SSE. It does not automatically retry missing verdicts within the same invocation; the user can rerun them. See [the hosted architecture](rayfin.md).
 
 ## 1. What the product owner asked for (requirements)
 
@@ -57,7 +59,7 @@ This brief covers only the **user experience** and the **diff / fix preview**, s
   - `delete_model_file(path)`: refuses `.platform`, `definition.pbism`, `database.tmdl`
   - `finish_fix({ summary, warnings[] })` and `no_fix({ reason })`
 - Prompt rules for the fix session: minimal edits; respect TMDL syntax (tab indentation, `///` description lines above objects, `summarizeBy`, `isHidden`, `formatString`); when deleting a table also remove relationship entries and `ref table` lines; when renaming, update every DAX reference found with search; if more than ~30 objects, do the most important and say so in warnings; if not expressible as an edit, call `no_fix`.
-- Read-only guard on the Power BI MCP: allow only operations matching `help|get*|list*|execute*|validate*|exportTmdl|connectFabric|disconnect|clearCache`; reject any other operation, any other MCP server, shell, file write and URL permissions.
+- Read-only guard on the Power BI MCP: allow the explicitly permitted metadata/read operations and exact `Execute` on `dax_query_operations` only. Reject `ExecuteXmla`, other execute operations, mutations, other MCP servers, shell, file writes, and URL permissions. The authoritative allow-list is in `src/agent.js`.
 
 **Server endpoints** (run-scoped, results kept in memory)
 ```

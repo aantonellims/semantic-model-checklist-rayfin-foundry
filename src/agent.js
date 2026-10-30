@@ -140,7 +140,7 @@ export function buildTools({ model, results, emit, dataAgent, validIds }) {
 
 const TOOL_NAMES = ['list_model_files', 'read_model_file', 'search_model', 'record_item_result', 'read_data_agent_definition', 'mcp:*', 'skill', 'tool_search_tool'];
 const MCP_SERVER = 'powerbi-modeling';
-const READ_ONLY_OPS = /^(help|get\w*|list\w*|execute\w*|validate\w*|exporttmdl|connectfabric|connect|disconnect|clearcache|checkstatus)$/i;
+const READ_ONLY_OPS = /^(help|get\w*|list\w*|execute|validate\w*|exporttmdl|connectfabric|connect|disconnect|clearcache|checkstatus)$/i;
 
 // Allows read-only MCP operations and benign built-ins; rejects any mutating MCP operation, shell, file writes and URLs.
 export function permissionHandler(request) {
@@ -153,6 +153,9 @@ export function permissionHandler(request) {
       op = String(body?.operation ?? body?.Operation ?? '');
     } catch {
       /* fall through: unknown shape handled below */
+    }
+    if (/^execute$/i.test(op) && !/dax_query_operations$/i.test(String(request.toolName ?? ''))) {
+      return { kind: 'reject', feedback: 'Only read-only DAX query execution is permitted.' };
     }
     if (op ? READ_ONLY_OPS.test(op) : request.readOnly) return { kind: 'approve-once' };
     return { kind: 'reject', feedback: `Operation "${op || 'unknown'}" is not allowed: this review is read-only.` };
@@ -176,7 +179,7 @@ ${lines.join('\n')}
 When all items are recorded, reply with the single word DONE.`;
 }
 
-export async function runChecklist({ sections, model, emit, copilotModel = process.env.COPILOT_MODEL, signal, itemIds, existing, dataAgent }) {
+export async function runChecklist({ sections, model, emit, copilotModel = process.env.COPILOT_MODEL, signal, itemIds, existing, dataAgent, runtime = {} }) {
   const info = await model.getInfo();
   emit({ type: 'model', name: info.displayName, id: info.id });
   emit({ type: 'status', message: 'Downloading semantic model definition (TMDL)...' });
@@ -188,7 +191,7 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
   const targets = (itemIds
     ? sections.map((s) => ({ ...s, items: s.items.filter((i) => itemIds.includes(i.id)) })).filter((s) => s.items.length)
     : sections);
-  const client = createCopilotClient();
+  const client = (runtime.createClient ?? createCopilotClient)();
   await client.start?.();
   try {
     const fresh = new Set();
@@ -201,9 +204,9 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
       emit({ type: 'section', id: section.id, title: section.title, items: section.items.length });
       const token = await model.getToken('https://api.fabric.microsoft.com');
       const session = await client.createSession({
-        ...modelSessionOptions(copilotModel),
+        ...(runtime.modelOptions ?? modelSessionOptions)(copilotModel),
         tools: buildTools({ model, results, emit: track, dataAgent, validIds: new Set(section.items.map((i) => i.id)) }),
-        skillDirectories: [SKILLS_DIR],
+        skillDirectories: [runtime.skillsDir ?? SKILLS_DIR],
         mcpServers: { 'powerbi-modeling': { type: 'http', url: MCP_URL, headers: { Authorization: `Bearer ${token}` }, tools: ['*'] } },
         availableTools: TOOL_NAMES,
         systemMessage: { mode: 'append', content: SYSTEM },
@@ -216,7 +219,7 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
         }
       });
       try {
-        await session.sendAndWait({ prompt: sectionPrompt(section, info, ctx) }, 25 * 60 * 1000);
+        await session.sendAndWait({ prompt: sectionPrompt(section, info, ctx) }, runtime.sectionTimeoutMs ?? 25 * 60 * 1000);
       } catch (e) {
         lastError.message = e.message;
         emit({ type: 'status', message: `Section "${section.title}" failed: ${e.message}` });
@@ -230,7 +233,7 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
       await runSection(section, err);
       // One automatic retry for items that got no verdict in this run (e.g. transient session failure).
       let missing = section.items.filter((i) => !fresh.has(i.id));
-      if (missing.length) {
+      if (missing.length && runtime.retryMissing !== false) {
         emit({ type: 'status', message: `Retrying ${missing.length} item(s) without a verdict...` });
         await runSection({ ...section, items: missing }, err);
         missing = section.items.filter((i) => !fresh.has(i.id));
@@ -240,7 +243,7 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
           itemId: item.id,
           status: 'manual',
           headline: 'The agent could not complete this check.',
-          evidence: `- **Error:** ${err.message || 'no verdict returned after a retry'}`,
+          evidence: `- **Error:** ${err.message || (runtime.retryMissing === false ? 'no verdict returned within the bounded invocation' : 'no verdict returned after a retry')}`,
           recommendation: '- **Re-run this item** with the ↻ button; if it keeps failing, review it manually.',
         };
         results.set(item.id, r);
@@ -249,9 +252,9 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
     }
     const complete = sections.every((s) => s.items.every((i) => results.has(i.id)));
     let summary = '';
-    if (complete) {
+    if (complete && runtime.includeSummary !== false) {
       emit({ type: 'status', message: 'Writing recommendations...' });
-      summary = await summarize({ client, sections, results, info, copilotModel });
+      summary = await summarize({ client, sections, results, info, copilotModel, runtime });
     }
     return { info, results: Object.fromEntries(results), summary };
   } finally {
@@ -259,7 +262,7 @@ export async function runChecklist({ sections, model, emit, copilotModel = proce
   }
 }
 
-async function summarize({ client, sections, results, info, copilotModel }) {
+export async function summarize({ client, sections, results, info, copilotModel, runtime = {} }) {
   const rows = sections.flatMap((s) =>
     s.items.map((i) => {
       const r = results.get(i.id);
@@ -267,7 +270,7 @@ async function summarize({ client, sections, results, info, copilotModel }) {
     }),
   );
   const session = await client.createSession({
-    ...modelSessionOptions(copilotModel),
+    ...(runtime.modelOptions ?? modelSessionOptions)(copilotModel),
     availableTools: [],
     systemMessage: { mode: 'append', content: 'You write concise, prioritized remediation reports for semantic model owners. Use only the findings provided.' },
     onPermissionRequest: approveAll,
@@ -277,7 +280,7 @@ async function summarize({ client, sections, results, info, copilotModel }) {
       {
         prompt: `Model: ${info.displayName}. Findings (id | section | [critical] | status | item | evidence | recommendation):\n${rows.join('\n')}\n\nWrite a SHORT, plain-language report for business end users (no jargon), using only ### headings (never # or ##): 1) "### Verdict" (2-3 sentences: is the model ready for a Fabric Data Agent, and why), 2) "### Top 5 actions" (a numbered list, most important first; each one line: what to do and where, e.g. "Turn off auto date/time in Options > Data Load"), 3) "### Quick wins" (max 4 bullets, under 30 minutes each), 4) "### Needs a person" (max 4 bullets: things to verify in the Power BI / Data Agent UI). Keep every bullet under 25 words. Do not repeat the item table.`,
       },
-      5 * 60 * 1000,
+      runtime.summaryTimeoutMs ?? 5 * 60 * 1000,
     );
     return res?.data?.content ?? '';
   } finally {
@@ -295,7 +298,7 @@ Rules:
 - If the recommendation cannot be expressed as a TMDL edit (UI/process/source/Power Query), call no_fix with a one-sentence reason and stop.
 - Always end by calling finish_fix with: summary (one plain-language sentence, e.g. "Adds descriptions to 8 tables and hides 3 helper columns") and warnings (0-4 short plain-language impact notes such as "Renaming Total commits may break existing reports that use the old name"). No questions to the user.`;
 
-export async function runFix({ model, item, result, info, copilotModel = process.env.COPILOT_MODEL }) {
+export async function runFix({ model, item, result, info, copilotModel = process.env.COPILOT_MODEL, runtime = {} }) {
   const files = await model.loadDefinition();
   const copy = new ModelCopy(files);
   const state = { summary: '', warnings: [], noFix: '' };
@@ -384,14 +387,14 @@ export async function runFix({ model, item, result, info, copilotModel = process
     }),
   ];
 
-  const client = createCopilotClient();
+  const client = (runtime.createClient ?? createCopilotClient)();
   await client.start?.();
   try {
     const token = await model.getToken('https://api.fabric.microsoft.com');
     const session = await client.createSession({
-      ...modelSessionOptions(copilotModel),
+      ...(runtime.modelOptions ?? modelSessionOptions)(copilotModel),
       tools,
-      skillDirectories: [SKILLS_DIR],
+      skillDirectories: [runtime.skillsDir ?? SKILLS_DIR],
       mcpServers: { 'powerbi-modeling': { type: 'http', url: MCP_URL, headers: { Authorization: `Bearer ${token}` }, tools: ['*'] } },
       availableTools: [...tools.map((t) => t.name), 'mcp:*', 'skill', 'tool_search_tool'],
       systemMessage: { mode: 'append', content: FIX_SYSTEM },
@@ -402,7 +405,7 @@ export async function runFix({ model, item, result, info, copilotModel = process
         {
           prompt: `Model "${info.displayName}". Checklist item: ${item.text}\nFinding: ${result.headline}\nRecommended actions:\n${result.recommendation}\n\nTechnical details:\n${result.evidence}\n\nPrepare the proposed TMDL fix now.`,
         },
-        15 * 60 * 1000,
+        runtime.fixTimeoutMs ?? 15 * 60 * 1000,
       );
     } finally {
       await session.disconnect();

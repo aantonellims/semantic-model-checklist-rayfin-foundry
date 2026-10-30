@@ -5,9 +5,17 @@ import path from 'node:path';
 const DEFAULT_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'checklist.md');
 const EXTRA_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'checklist-extra.md');
 
+/**
+ * @typedef {{id: string, text: string, raw: string, critical: boolean, links: string[]}} ChecklistItem
+ * @typedef {{id: string, title: string, scope: string, notes: string[], items: ChecklistItem[]}} ChecklistSection
+ */
+
 // Parses the upstream markdown checklist into sections of items.
+/** @returns {ChecklistSection[]} */
 export function parseChecklist(markdown) {
+  /** @type {ChecklistSection[]} */
   const sections = [];
+  /** @type {ChecklistSection | null} */
   let current = null;
   let n = 0;
   for (const line of markdown.split(/\r?\n/)) {
@@ -41,6 +49,7 @@ export function parseChecklist(markdown) {
 // Upstream checklist plus this tool's extra sections, shown right after "Semantic Model Optimization".
 const EXTRA_ORDER = [/^DAX Best Practices/i, /^Question-to-DAX/i];
 
+/** @returns {ChecklistSection[]} */
 export function loadChecklist(file = DEFAULT_FILE, extra = EXTRA_FILE) {
   let text = readFileSync(file, 'utf8');
   if (extra && existsSync(extra)) text += `\n${readFileSync(extra, 'utf8')}`;

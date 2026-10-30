@@ -1,10 +1,30 @@
-import { marked } from 'marked';
+import { Marked } from 'marked';
 
 const ICON = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖' };
 const LABEL = { pass: 'Pass', warn: 'Warning', fail: 'Fail', manual: 'Manual', not_applicable: 'N/A' };
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-// Model output is untrusted: render markdown, then strip raw HTML.
-export const md = (s) => marked.parse(String(s ?? '').replace(/</g, '&lt;'), { gfm: true, breaks: true });
+const markdown = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: {
+    link({ href, tokens }) {
+      const label = this.parser.parseInline(tokens);
+      if (href.startsWith('#')) return `<a href="${esc(href)}">${label}</a>`;
+      try {
+        const url = new URL(href);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return label;
+        return `<a href="${esc(url.href)}" rel="noopener noreferrer">${label}</a>`;
+      } catch {
+        return label;
+      }
+    },
+    image({ text }) {
+      return esc(text);
+    },
+  },
+});
+// Findings are untrusted: prohibit raw HTML, executable links, and remote image requests.
+export const md = (s) => markdown.parse(String(s ?? '').replace(/</g, '&lt;'));
 
 export function renderItemHtml(item, r) {
   if (!r) return '<p><i>Not run yet. Use the ▶ button to run this item.</i></p>';
@@ -18,7 +38,7 @@ export function renderReportHtml({ sections, results, info, summary }) {
   const body = sections.map((s) => `<section id="${s.id}"><h2>${esc(s.title)}</h2>` + s.items.map((i) => {
     const r = results[i.id];
     if (!r) return `<div class="item pending"><b>⏳ ${esc(i.text)}</b><div class="head">Not run yet</div></div>`;
-    return `<details class="item ${r.status}" id="${i.id}" ${r.status === 'fail' ? 'open' : ''}>
+    return `<details class="item ${esc(r.status)}" id="${i.id}" ${r.status === 'fail' ? 'open' : ''}>
 <summary><span class="st">${ICON[r.status]}</span> <b>${i.critical ? '⚠ ' : ''}${esc(i.text)}</b><div class="head">${esc(r.headline)}</div></summary>
 ${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}</details>`;
   }).join('') + '</section>').join('');

@@ -191,3 +191,31 @@ body,
 #root {
   height: 100%;
 }
+
+.finding-details h4 {
+  margin: 1rem 0 0.5rem;
+  font-weight: 600;
+}
+.finding-details ul,
+.finding-details ol {
+  padding-left: 1.5rem;
+  list-style: revert;
+}
+.finding-details li {
+  margin: 0.5rem 0;
+}
+.finding-details summary {
+  margin-top: 1rem;
+  cursor: pointer;
+  color: #0f6cbd;
+}
+.finding-details td,
+.finding-details th {
+  border: 1px solid #ddd;
+  padding: 0.4rem;
+}
+.finding-details pre {
+  overflow: auto;
+  padding: 0.75rem;
+  background: #f3f3f3;
+}

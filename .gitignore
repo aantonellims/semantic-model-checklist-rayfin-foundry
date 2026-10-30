@@ -3,9 +3,17 @@ node_modules/
 .copilot-home/
 .hosting-url
 rayfin-app/rayfin/.deployments.json
+rayfin-app/rayfin/.temp/
 rayfin-app/packages/frontend/.env.local
 *.log
 report*.md
 *.tsbuildinfo
 .tsbuildinfo
 dist/
+local.settings.json
+deploymetadata.json
+runtimemetadata.json
+.vscode/
+.native-functions/
+rayfin-app/packages/functions/src/core/
+rayfin-app/packages/functions/resources/

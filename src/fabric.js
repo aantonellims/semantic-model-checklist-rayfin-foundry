@@ -125,7 +125,7 @@ export class SemanticModelClient {
     const token = await this.getToken('https://api.fabric.microsoft.com');
     const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}/semanticModels/${this.modelId}`, token);
     if (!res.ok) {
-      const hint = res.status === 404 || res.status === 403 ? ' The signed-in az account cannot see this workspace/model: check you are logged into the right tenant (az login --tenant <id>) and have access.' : '';
+      const hint = res.status === 404 || res.status === 403 ? ' The Fabric connection cannot see this workspace/model. Check the tenant and model permissions; hosted reviews use the Fabric app owner identity.' : '';
       throw new Error(`Fabric get semantic model failed (${res.status}).${hint}`);
     }
     this.info = await res.json();

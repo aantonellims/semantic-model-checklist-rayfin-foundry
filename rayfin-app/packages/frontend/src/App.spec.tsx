@@ -1,25 +1,110 @@
-import { render } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { checklistSrc } from '@/lib/checklist-src';
 
-describe('checklistSrc', () => {
-  it('points the bundled checklist page at the agent API', () => {
-    const src = checklistSrc('https://agent.example.com/', 'https://app.example.com/');
-    expect(src).toBe('https://app.example.com/checklist/index.html?api=https%3A%2F%2Fagent.example.com');
-  });
+const api = vi.hoisted(() => ({
+  getHostedState: { invoke: vi.fn() },
+  prepareReview: { invoke: vi.fn() },
+  reviewState: { invoke: vi.fn() },
+  copilotModels: { invoke: vi.fn() },
+  runReviewItems: { invoke: vi.fn() },
+  summarizeReview: { invoke: vi.fn() },
+  itemDetails: { invoke: vi.fn() },
+  reviewReport: { invoke: vi.fn() },
+  signOutGithub: { invoke: vi.fn() },
+}));
+vi.mock('@/lib/rayfin-client', () => ({
+  getRayfinClient: async () => ({ functions: api }),
+}));
 
-  it('omits the api parameter when none is configured', () => {
-    expect(checklistSrc('', 'https://app.example.com/x/')).toBe('https://app.example.com/x/checklist/index.html');
-  });
+const modelUrl = 'https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-000000000002';
+const sections = [{
+  id: 's1', title: 'Semantic Model Optimization', scope: 'model',
+  items: [{ id: 'i01', text: 'Use a star schema', critical: true }],
+}];
+const run = { id: 'run-id', displayName: 'Sample model', modelUrl, dataAgentUrl: '', copilotModel: '', status: 'ready' };
+const session = { id: 'session-id', status: 'authenticated', login: 'sample-user' };
+const finding = { itemId: 'i01', status: 'warn', headline: 'Review one relationship', evidence: '- Evidence', recommendation: '- Fix relationship', fixable: true };
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  api.getHostedState.invoke.mockResolvedValue(JSON.stringify({ sections, run: null, session: null }));
+  api.prepareReview.invoke.mockResolvedValue(JSON.stringify({ sections, run, results: [] }));
+  api.reviewState.invoke.mockResolvedValue(JSON.stringify({ sections, run, results: [] }));
+  api.copilotModels.invoke.mockResolvedValue(JSON.stringify([{ id: 'example-model', name: 'Example model' }]));
+  api.runReviewItems.invoke.mockResolvedValue(JSON.stringify({ results: [finding], tools: [] }));
+  api.summarizeReview.invoke.mockResolvedValue('### Verdict\nOne improvement needed.');
+  api.signOutGithub.invoke.mockResolvedValue(undefined);
 });
 
-describe('App', () => {
-  it('renders the checklist page in a same-origin frame', () => {
+describe('hosted checklist app', () => {
+  it('uses the native Fabric functions UI instead of a localhost iframe', async () => {
     const { container } = render(<App />);
-    const frame = container.querySelector('iframe');
-    expect(frame).not.toBeNull();
-    expect(frame?.getAttribute('src')).toContain('checklist/index.html');
+    expect(await screen.findByRole('heading', { name: 'Semantic Model Checklist Agent' })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(screen.getByText(/Hosted entirely in Fabric/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+  });
+
+  it('surfaces initialization failures rather than rendering a blank page', async () => {
+    api.getHostedState.invoke.mockRejectedValue(new Error('Data service unavailable'));
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
+  });
+
+  it('loads the exact supplied model using the typed function contract', async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    fireEvent.change(screen.getByRole('textbox', { name: 'Semantic model URL' }), { target: { value: modelUrl } });
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await waitFor(() => expect(api.prepareReview.invoke).toHaveBeenCalledWith(
+      { modelUrl, dataAgentUrl: '', copilotModel: '' }, { timeoutMs: 240_000 },
+    ));
+    expect(await screen.findByText('Sample model')).toBeVisible();
+  });
+
+  it('resumes saved results and populates the Copilot model picker', async () => {
+    api.getHostedState.invoke.mockResolvedValue(JSON.stringify({ sections, run, session }));
+    api.reviewState.invoke.mockResolvedValue(JSON.stringify({ sections, run, results: [finding] }));
+    render(<App />);
+    expect(await screen.findByText('Review one relationship')).toBeVisible();
+    expect(await screen.findByRole('option', { name: 'Example model' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+  });
+
+  it('executes bounded function calls and requests a summary after all checks have results', async () => {
+    api.getHostedState.invoke.mockResolvedValue(JSON.stringify({ sections, run, session }));
+    api.reviewState.invoke
+      .mockResolvedValueOnce(JSON.stringify({ sections, run, results: [] }))
+      .mockResolvedValueOnce(JSON.stringify({ sections, run: { ...run, status: 'complete' }, results: [finding] }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith(
+      { runId: 'run-id', sessionId: 'session-id', itemIds: ['i01'] }, { timeoutMs: 240_000 },
+    ));
+    await waitFor(() => expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('Done. Open a finding or the full report.')).toBeVisible();
+  });
+
+  it('does not execute an old review after its model URL or LLM selection changes', async () => {
+    api.getHostedState.invoke.mockResolvedValue(JSON.stringify({ sections, run, session }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    fireEvent.change(screen.getByRole('textbox', { name: 'Semantic model URL' }), { target: { value: `${modelUrl}?changed=1` } });
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    expect(screen.getByText(/Inputs changed/)).toBeVisible();
+  });
+
+  it('removes the stored GitHub session and disables execution on sign-out', async () => {
+    api.getHostedState.invoke.mockResolvedValue(JSON.stringify({ sections, run, session }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign out of GitHub' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out of GitHub' }));
+    await waitFor(() => expect(api.signOutGithub.invoke).toHaveBeenCalledWith({ sessionId: 'session-id' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    expect(screen.queryByRole('option', { name: 'Example model' })).not.toBeInTheDocument();
   });
 });

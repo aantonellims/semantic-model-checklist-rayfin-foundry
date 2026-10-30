@@ -77,10 +77,19 @@ export function AuthGate({ children }: AuthGateProps) {
           </h2>
           <p className="mb-4 text-sm text-muted-foreground">
             The app stopped rather than fall back to the values it was built
-            with, which in a promoted environment point at the wrong backend.
-            Redeploy this stage, then reload.
+            with, which in a promoted environment could point at the wrong backend.
+            Reopen the app from its Fabric workspace and sign in again if your
+            session expired. If configuration still cannot be loaded, redeploy
+            this stage.
           </p>
           <p className="text-xs text-muted-foreground">{config.message}</p>
+          <button
+            type="button"
+            className="mt-4 rounded border border-border px-4 py-2 text-sm"
+            onClick={() => window.location.reload()}
+          >
+            Reload app
+          </button>
         </div>
       </div>
     );

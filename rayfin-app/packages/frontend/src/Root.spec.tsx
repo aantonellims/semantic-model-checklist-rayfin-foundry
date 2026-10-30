@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Root } from './Root';
 import type { AuthConfig, IAuthService } from './services/rayfin-auth.service';
 
-// The protected content of this app is the checklist frame rendered by App.
+vi.mock('./App.tsx', () => ({
+  default: () => <h1 title="Semantic Model Checklist Agent">Protected checklist content</h1>,
+}));
+
+// Keep authentication boundary tests independent of the hosted functions client.
 const APP_FRAME = 'Semantic Model Checklist Agent';
 
 const authenticated: OpaqueSession = {
