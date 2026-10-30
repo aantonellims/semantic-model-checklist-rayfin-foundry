@@ -21,11 +21,11 @@ npm run deploy -- --workspace-id <workspace-guid>
 
 No workspace yet? Use `--capacity-id <capacity-guid>` instead and one is created.
 
-`npm run deploy` signs you in to Fabric if needed (a browser opens), builds and deploys the app, prints the app's URL, then **starts the agent in the same window**. Keep that window open while you use the app, then open the app from the Fabric portal (or the printed URL) and follow *Getting started* below. If GitHub Copilot isn't available on this computer, the page offers a **Sign in with GitHub** button (code flow, shown below).
+`npm run deploy` signs you in to Fabric if needed (a browser opens), builds and deploys the app, prints a **Fabric portal link**, then **starts the agent in the same window**. Keep that window open while you use the app. Open the Fabric portal link, complete Fabric sign-in, and follow *Getting started* below. The protected hosting URL (`*.fabricapps.net`) alone may show "Sign in required"; use the Fabric portal link instead. If GitHub Copilot isn't available on this computer, use **Sign in with a different GitHub account** in the checklist page.
 
-Next time, just run `npm start` to start the agent again (the app URL is remembered). To update the app after changing the UI, run `npm run deploy` again.
+Next time, just run `npm start` to start the agent again (the app URL is remembered). To update the app after changing the UI, run `npm run deploy -- --workspace-id <workspace-guid>` again.
 
-Why is the agent started on your computer? Rayfin only hosts the web page; the part that runs the checks needs the GitHub Copilot runtime, which Rayfin can't host. More: [`docs/rayfin.md`](docs/rayfin.md), [`docs/deployment.md`](docs/deployment.md) (hosting the agent on a server).
+Why is the agent started on your computer? This deployment puts the web page in Rayfin and runs the GitHub Copilot runtime separately on your computer. An entirely Rayfin-hosted agent has not been validated. More: [`docs/rayfin.md`](docs/rayfin.md), [`docs/deployment.md`](docs/deployment.md) (hosting the agent on a server).
 
 ## Getting started (screenshots)
 
@@ -34,7 +34,7 @@ Once deployed, open the app and follow these steps.
 > Screenshots use sample data (no customer model). Codes shown are examples; yours will differ.
 
 ### 1. Sign in with Microsoft
-Click **Sign in with Microsoft** (optionally type your tenant ID, domain or email). The app shows a one-time code: open <https://login.microsoft.com/device>, enter it and sign in with the account that has access to the model. This only grants read access to your Fabric items.
+Click **Sign in with Microsoft** (optionally type your tenant ID, domain or email). The app shows a one-time code: open <https://login.microsoft.com/device>, enter it and sign in with the account that has access to the model. Review the permissions shown by Microsoft; the app's read-only guard does not limit the permissions granted by the sign-in itself.
 
 ![Microsoft sign-in](docs/img/01-sign-in-microsoft.png)
 
@@ -83,7 +83,8 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 - **Single user per instance**: the Microsoft and GitHub sign-ins are one server-side session each, and runs live in memory. Do not share one instance between people (see `docs/deployment.md` for the multi-user path).
 - Reading the definition needs **Read + Write** permission on the model; system-generated "Usage Metrics" models are not supported.
 - Prep for AI settings (AI schema, verified answers, instructions) may not be exposed by the definition or MCP; those items are then reported as `manual` rather than `fail`.
-- The Rayfin deployment was verified at the HTTP level (status, protected hosting, CORS); a signed-in browser check needs an interactive Fabric sign-in.
+- Fresh-clone build and deployment to a temporary Fabric workspace were verified. CUA browser validation stopped at a blank Microsoft sign-in page; the full signed-in checklist/report flow on ManufacturingOps is not yet validated by this README test. CLI sign-in reused an existing account, so first-time Fabric and GitHub sign-in remain unverified.
+- The test machine used Node 26 and produced a Rayfin engine warning; the bundled CLI supports Node 20, 22 and 24. Node 24 LTS is recommended; it was not exercised in this test.
 - The Docker image has not been built here.
 
 ## Run locally (optional)

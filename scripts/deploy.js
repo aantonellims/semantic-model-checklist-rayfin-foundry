@@ -42,8 +42,10 @@ const m = /https:\/\/[A-Za-z0-9.-]+\.fabricapps\.net/.exec(up.stdout || '');
 if (!m) { console.error('\nDeployed, but the hosting URL was not found in the output. Start the agent with ALLOWED_ORIGINS=<hosting url> npm start.'); process.exit(1); }
 fs.writeFileSync(urlFile, m[0] + '\n');
 console.log(`\nDeployed: ${m[0]}`);
+const portal = /"fabricPortalUrl"\s*:\s*"([^"]+)"/.exec(up.stdout || '');
 
 console.log('\nStep 4/4: starting the agent (keep this window open; Ctrl+C to stop)');
-console.log(`Open the app from the Fabric portal or ${m[0]}\n`);
+console.log(`Open the app in Fabric: ${portal ? portal[1] : 'open the deployed item in your Fabric workspace'}\n`);
+console.log('The protected hosting URL alone may show "Sign in required". Use the Fabric link above.');
 const child = spawn(process.execPath, ['src/server.js'], { cwd: root, stdio: 'inherit', env: { ...process.env, ALLOWED_ORIGINS: [process.env.ALLOWED_ORIGINS, m[0]].filter(Boolean).join(',') } });
 child.on('exit', (code) => process.exit(code || 0));
