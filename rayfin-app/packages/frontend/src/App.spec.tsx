@@ -13,6 +13,9 @@ const api = vi.hoisted(() => ({
   reviewReport: { invoke: vi.fn() },
   signOutGithub: { invoke: vi.fn() },
   previewReviewFix: { invoke: vi.fn() },
+  beginGithubSignIn: { invoke: vi.fn() },
+  completeGithubSignIn: { invoke: vi.fn() },
+  githubSignInStatus: { invoke: vi.fn() },
 }));
 vi.mock('@/lib/rayfin-client', () => ({
   getRayfinClient: async () => ({ functions: api }),
@@ -36,6 +39,9 @@ beforeEach(() => {
   api.runReviewItems.invoke.mockResolvedValue({ results: [finding], tools: [] });
   api.summarizeReview.invoke.mockResolvedValue('### Verdict\nOne improvement needed.');
   api.signOutGithub.invoke.mockResolvedValue(undefined);
+  api.beginGithubSignIn.invoke.mockResolvedValue('session-id');
+  api.completeGithubSignIn.invoke.mockResolvedValue(session);
+  api.githubSignInStatus.invoke.mockResolvedValue(session);
 });
 
 describe('hosted checklist app', () => {
@@ -134,5 +140,25 @@ describe('hosted checklist app', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Preview fix' }));
     expect(await screen.findByRole('heading', { name: 'Proposed relationship edit' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Download .patch' })).toBeEnabled();
+  });
+
+  it('starts GitHub authorization, reads its structured status, and loads models', async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' }));
+    await waitFor(() => expect(api.completeGithubSignIn.invoke).toHaveBeenCalledWith(
+      { sessionId: 'session-id' }, { timeoutMs: 245_000 },
+    ));
+    expect(api.githubSignInStatus.invoke).toHaveBeenCalledWith({ sessionId: 'session-id' });
+    expect(await screen.findByText('GitHub Copilot: sample-user')).toBeVisible();
+    expect(await screen.findByRole('option', { name: 'Example model' })).toBeInTheDocument();
+  });
+
+  it('identifies session-creation failures instead of showing an unqualified internal error', async () => {
+    api.beginGithubSignIn.invoke.mockRejectedValue(new Error('InternalError: execution failed'));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Create GitHub sign-in session: InternalError: execution failed');
   });
 });

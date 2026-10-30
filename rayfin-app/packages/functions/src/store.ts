@@ -4,6 +4,14 @@ import type { UniversalAppSchema } from '@rayfin-app/shared';
 
 export type StoreContext = Pick<RayfinContext<UniversalAppSchema>, 'getDataClient' | 'accessToken' | 'Secrets'>;
 
+export async function readSession(ctx: StoreContext, id: string) {
+  // Rayfin 1.36.2 findById() selects only the primary key.
+  const rows = await ctx.getDataClient().AgentSession.select([
+    'id', 'status', 'login', 'userCode', 'verificationUri', 'message', 'updatedAt',
+  ]).where({ id: { eq: id } }).first(1).execute();
+  return rows[0];
+}
+
 export function ownerId(ctx: StoreContext): string {
   const claims: unknown = JSON.parse(Buffer.from(ctx.accessToken.split('.')[1] ?? '', 'base64url').toString('utf8'));
   if (!claims || typeof claims !== 'object' || !('sub' in claims) || typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 200) {

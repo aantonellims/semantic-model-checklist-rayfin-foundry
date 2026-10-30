@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
-import { openProfile, readArtifact, type StoreContext } from './store.js';
+import { UserThrownError } from '@microsoft/fabric-user-data-functions';
+import { openProfile, readArtifact, readSession, type StoreContext } from './store.js';
 
 const require = createRequire(import.meta.url);
 const cached = new Map<'sdk' | 'cli', Promise<string>>();
@@ -93,9 +94,9 @@ export async function restoreProfile(home: string, bytes: Uint8Array): Promise<v
 }
 
 export async function withCopilot<T>(ctx: StoreContext, sessionId: string, action: (client: CopilotClient) => Promise<T>): Promise<T> {
-  const session = await ctx.getDataClient().AgentSession.findById(sessionId);
+  const session = await readSession(ctx, sessionId);
   if (!session || session.status !== 'authenticated' || Date.now() - new Date(session.updatedAt).getTime() > 8 * 60 * 60 * 1000) {
-    throw new Error('Sign in with GitHub before running checks. Hosted sign-ins expire after eight hours.');
+    throw new UserThrownError('Sign in with GitHub before running checks. Hosted sign-ins expire after eight hours.');
   }
   const home = await mkdtemp(join(tmpdir(), 'checklist-user-'));
   let client: CopilotClient | undefined;

@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { UserThrownError } from '@microsoft/fabric-user-data-functions';
 import { clientForProfile, packProfile, profileEnvironment, runtimeExecutable, withCopilot } from './runtime.js';
-import { ownerId, sealProfile, writeArtifact, type StoreContext } from './store.js';
+import { ownerId, readSession, sealProfile, writeArtifact, type StoreContext } from './store.js';
 
 export async function beginGithubSignIn(ctx: StoreContext): Promise<string> {
   const id = randomUUID();
@@ -16,8 +17,8 @@ export async function beginGithubSignIn(ctx: StoreContext): Promise<string> {
 }
 
 export async function githubSignInStatus(ctx: StoreContext, id: string): Promise<string> {
-  const session = await ctx.getDataClient().AgentSession.findById(id);
-  if (!session) throw new Error('This sign-in session is not available to the signed-in user.');
+  const session = await readSession(ctx, id);
+  if (!session) throw new UserThrownError('This sign-in session is not available to the signed-in user.');
   return JSON.stringify({
     id: session.id, status: session.status, userCode: session.userCode,
     verificationUri: session.verificationUri, login: session.login, message: session.message,
@@ -26,8 +27,8 @@ export async function githubSignInStatus(ctx: StoreContext, id: string): Promise
 
 export async function completeGithubSignIn(ctx: StoreContext, id: string): Promise<string> {
   const data = ctx.getDataClient();
-  const session = await data.AgentSession.findById(id);
-  if (!session || session.status !== 'created') throw new Error('This sign-in is unavailable or has already started.');
+  const session = await readSession(ctx, id);
+  if (!session || session.status !== 'created') throw new UserThrownError('This sign-in is unavailable or has already started.');
   await data.AgentSession.update({ id }, { status: 'starting', updatedAt: new Date() });
   const home = await mkdtemp(join(tmpdir(), 'checklist-login-'));
   const profile = join(home, 'profile');
@@ -97,7 +98,7 @@ export async function completeGithubSignIn(ctx: StoreContext, id: string): Promi
       status: 'error', userCode: '', updatedAt: new Date(),
       message: failure,
     });
-    throw new Error(failure);
+    throw new UserThrownError(failure);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

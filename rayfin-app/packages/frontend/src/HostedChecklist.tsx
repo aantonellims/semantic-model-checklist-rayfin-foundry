@@ -151,10 +151,12 @@ export default function HostedChecklist() {
     setError('');
     setBusy('Signing in with GitHub...');
     let completionFailure = '';
+    let stage = 'Create GitHub sign-in session';
     try {
       const sessionId = await client.functions.beginGithubSignIn.invoke();
       const completion = client.functions.completeGithubSignIn.invoke({ sessionId }, { timeoutMs: 245_000 })
-        .catch((failure: unknown) => { completionFailure = message(failure); });
+        .catch((failure: unknown) => { completionFailure = `Complete GitHub authorization: ${message(failure)}`; });
+      stage = 'Read GitHub authorization status';
       const deadline = Date.now() + 245_000;
       let authenticated = false;
       while (Date.now() < deadline) {
@@ -167,9 +169,10 @@ export default function HostedChecklist() {
       }
       await completion;
       if (!authenticated) throw new Error(completionFailure || 'GitHub authorization expired. Start sign-in again.');
+      stage = 'Load Copilot models';
       await loadModels(client, sessionId);
     } catch (failure) {
-      setError(message(failure));
+      setError(`${stage}: ${message(failure)}`);
     } finally {
       setBusy('');
     }

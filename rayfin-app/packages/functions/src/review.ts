@@ -89,7 +89,10 @@ export async function prepareReview(ctx: FabricContext, modelUrl: string, dataAg
 }
 
 async function loadRun(ctx: StoreContext, id: string) {
-  const run = await ctx.getDataClient().ReviewRun.findById(id);
+  const rows = await ctx.getDataClient().ReviewRun.select([
+    'id', 'modelUrl', 'dataAgentUrl', 'copilotModel', 'displayName', 'status', 'createdAt',
+  ]).where({ id: { eq: id } }).first(1).execute();
+  const run = rows[0];
   if (!run || ['preparing', 'error'].includes(run.status)) throw new Error('Load the semantic model successfully before running checks.');
   return run;
 }
