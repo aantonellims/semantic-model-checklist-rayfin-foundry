@@ -14,10 +14,16 @@ export async function readSession(ctx: StoreContext, id: string) {
 
 export function ownerId(ctx: StoreContext): string {
   const claims: unknown = JSON.parse(Buffer.from(ctx.accessToken.split('.')[1] ?? '', 'base64url').toString('utf8'));
-  if (!claims || typeof claims !== 'object' || !('sub' in claims) || typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 200) {
+  if (!claims || typeof claims !== 'object' || !('sub' in claims) || typeof claims.sub !== 'string' || !claims.sub) {
     throw new Error('The authenticated invocation has no valid user subject.');
   }
-  return claims.sub;
+  // Match Rayfin Auth's managed-hosting user.id, not the hierarchical FMI subject.
+  const managed = ('idtyp' in claims && claims.idtyp === 'fmi') || claims.sub.includes('/users/');
+  const id = managed ? claims.sub.split('/').filter(Boolean).at(-1) : claims.sub;
+  if (!id || id.length > 200 || (managed && id === 'users')) {
+    throw new Error('The authenticated invocation has no valid user subject.');
+  }
+  return id;
 }
 
 export async function readArtifact(ctx: StoreContext, referenceId: string, name: string): Promise<string> {

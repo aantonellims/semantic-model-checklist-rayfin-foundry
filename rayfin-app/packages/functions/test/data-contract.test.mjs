@@ -13,7 +13,7 @@ const record = {
   updatedAt: new Date().toISOString(),
 };
 
-async function usingTransport(respond, action) {
+async function usingTransport(respond, action, claims = { sub: 'test-owner' }) {
   const previous = globalThis.fetch;
   const queries = [];
   globalThis.fetch = async (url, options) => {
@@ -29,7 +29,7 @@ async function usingTransport(respond, action) {
   try {
     const ctx = new RayfinContext({
       rayFinEndpoint: 'https://example.invalid',
-      rayfinToken: `header.${Buffer.from(JSON.stringify({ sub: 'test-owner' })).toString('base64url')}.signature`,
+      rayfinToken: `header.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`,
       publishableKey: 'pk-test',
     });
     await action(ctx, queries);
@@ -44,6 +44,24 @@ test('sign-in creation serializes the caller and timestamp through the real SDK'
     assert.equal(queries.length, 1);
     assert.match(queries[0], /owner_id:\s*"test-owner"/);
     assert.match(queries[0], /updatedAt:\s*"\d{4}-\d\d-\d\dT/);
+  });
+});
+
+test('managed-hosting inserts use the canonical owner expected by the row policy', async () => {
+  await usingTransport((query) => {
+    if (!/owner_id:\s*"test-owner"/.test(query)) {
+      return new Response(JSON.stringify({
+        errors: [{ message: 'Could not insert row with given values.' }],
+      }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+    }
+    return { createAgentSession: { id: sessionId } };
+  }, async (ctx, queries) => {
+    assert.match(await beginGithubSignIn(ctx), /^[a-f0-9-]{36}$/);
+    assert.match(queries[0], /owner_id:\s*"test-owner"/);
+    assert.ok(!queries[0].includes('/workspaces/'));
+  }, {
+    idtyp: 'fmi',
+    sub: '/tenants/tenant-one/workspaces/workspace-one/appbackends/app-one/users/test-owner',
   });
 });
 

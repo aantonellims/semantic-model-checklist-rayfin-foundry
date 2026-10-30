@@ -11,8 +11,8 @@ import { runReviewItems } from '../dist/review.js';
 import { signOutGithub } from '../dist/auth.js';
 
 const key = randomBytes(32).toString('base64');
-const context = (owner) => ({
-  accessToken: `header.${Buffer.from(JSON.stringify({ sub: owner })).toString('base64url')}.signature`,
+const context = (owner, extra = {}) => ({
+  accessToken: `header.${Buffer.from(JSON.stringify({ ...extra, sub: owner })).toString('base64url')}.signature`,
   Secrets: { PROFILE_ENCRYPTION_KEY: key },
   getDataClient() { throw new Error('No database should be used in this test'); },
 });
@@ -34,6 +34,23 @@ test('missing caller identity is rejected instead of assigning a shared owner', 
   assert.equal(ownerId(context('user-one')), 'user-one');
   assert.throws(() => ownerId({ ...context('unused'), accessToken: 'invalid' }));
   assert.throws(() => ownerId(context('')));
+});
+
+test('managed Fabric subjects use the same normalized user ID as Rayfin Auth', () => {
+  const subject = '/tenants/tenant-one/workspaces/workspace-one/appbackends/app-one/users/user-one';
+  assert.equal(ownerId(context(subject, { idtyp: 'fmi' })), 'user-one');
+  assert.equal(ownerId(context(subject)), 'user-one');
+  assert.equal(ownerId(context('opaque-user-id')), 'opaque-user-id');
+  assert.equal(ownerId(context(`/tenants/${'x'.repeat(250)}/users/user-one`, { idtyp: 'fmi' })), 'user-one');
+  assert.throws(() => ownerId(context('/tenants/tenant-one/users/', { idtyp: 'fmi' })));
+});
+
+test('encrypted profiles stay bound to the normalized managed identity and session', () => {
+  const managed = context('/workspaces/workspace-one/appbackends/app-one/users/user-one', { idtyp: 'fmi' });
+  const encrypted = sealProfile(managed, 'session-one', strToU8('sample managed profile'));
+  assert.deepEqual(Buffer.from(openProfile(context('user-one'), 'session-one', encrypted)), Buffer.from('sample managed profile'));
+  assert.throws(() => openProfile(context('user-two'), 'session-one', encrypted));
+  assert.throws(() => openProfile(managed, 'session-two', encrypted));
 });
 
 test('sign-in profile archives round trip and reject paths outside their private directory', async () => {
