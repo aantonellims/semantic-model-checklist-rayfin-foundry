@@ -20,7 +20,9 @@ async function usingTransport(respond, action) {
     assert.equal(new URL(url).hostname, 'example.invalid');
     const body = JSON.parse(options.body);
     queries.push(body.query);
-    return new Response(JSON.stringify({ data: respond(body.query) }), {
+    const result = respond(body.query);
+    if (result instanceof Response) return result;
+    return new Response(JSON.stringify({ data: result }), {
       status: 200, headers: { 'Content-Type': 'application/json' },
     });
   };
@@ -42,6 +44,23 @@ test('sign-in creation serializes the caller and timestamp through the real SDK'
     assert.equal(queries.length, 1);
     assert.match(queries[0], /owner_id:\s*"test-owner"/);
     assert.match(queries[0], /updatedAt:\s*"\d{4}-\d\d-\d\dT/);
+  });
+});
+
+test('session insert failures expose the data-service cause without returning credentials', async () => {
+  const token = `header.${Buffer.from(JSON.stringify({ sub: 'test-owner' })).toString('base64url')}.signature`;
+  await usingTransport(() => new Response(JSON.stringify({
+    errors: [{ message: `Cannot insert NULL into AgentSessions.userCode. Bearer ${token} ghu_fakeCredential` }],
+  }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+  async (ctx) => {
+    await assert.rejects(() => beginGithubSignIn(ctx), (error) => {
+      assert.equal(error.errorCode, 'UserThrown');
+      assert.equal(error.properties.stage, 'create-session');
+      assert.match(error.message, /Cannot insert NULL into AgentSessions.userCode/);
+      assert.ok(!error.message.includes(token));
+      assert.ok(!error.message.includes('ghu_fakeCredential'));
+      return true;
+    });
   });
 });
 

@@ -9,10 +9,24 @@ import { ownerId, readSession, sealProfile, writeArtifact, type StoreContext } f
 
 export async function beginGithubSignIn(ctx: StoreContext): Promise<string> {
   const id = randomUUID();
-  await ctx.getDataClient().AgentSession.create({
-    id, owner_id: ownerId(ctx), status: 'created', userCode: '',
-    verificationUri: '', login: '', message: '', updatedAt: new Date(),
-  });
+  try {
+    await ctx.getDataClient().AgentSession.create({
+      id, owner_id: ownerId(ctx), status: 'created', userCode: '',
+      verificationUri: '', login: '', message: '', updatedAt: new Date(),
+    });
+  } catch (error) {
+    let detail = error instanceof Error ? error.message : 'Unknown app-data error';
+    if (ctx.accessToken) detail = detail.split(ctx.accessToken).join('[redacted]');
+    detail = detail
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+      .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, '[redacted]')
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[redacted]')
+      .slice(0, 1200);
+    console.error(`GitHub sign-in session insert failed (${id}): ${detail}`);
+    throw new UserThrownError(`The app could not save the sign-in session: ${detail}`, {
+      stage: 'create-session', diagnosticId: id,
+    });
+  }
   return id;
 }
 
