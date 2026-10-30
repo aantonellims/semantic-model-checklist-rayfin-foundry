@@ -4,12 +4,14 @@ Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs Micros
 
 ## Deploy to Rayfin (Fabric App)
 
+**Preview branch:** the native Fabric implementation is on `feat/fabric-hosted-copilot` while signed-in end-to-end validation is pending. The commands below select that branch; `main` still contains the earlier deployment.
+
 The web interface **and the Copilot runtime run in Fabric**. You do not need a local agent server, an Azure Web App, an API URL, or `ALLOWED_ORIGINS`.
 
 **Prerequisites:** Node 24 LTS, Git, access to this private repository, and permission to create items in a Fabric workspace on an active supported capacity. The app owner needs access to the models being reviewed. Each reviewer needs a GitHub account with GitHub Copilot.
 
 ```powershell
-git clone https://github.com/aantonellims/semantic-model-checklist-agent.git
+git clone --branch feat/fabric-hosted-copilot https://github.com/aantonellims/semantic-model-checklist-agent.git
 cd semantic-model-checklist-agent
 npm install
 npm run deploy -- --workspace-id <workspace-guid>
@@ -69,8 +71,8 @@ These sample-data screenshots illustrate the earlier local interface's finding/r
 
 ## Validation status and limits
 
-- Copilot runtime startup was verified inside a deployed Fabric function on Linux x64 / Node 24. A basic server-side child process also succeeded.
-- The hosted UI, authentication persistence, and checklist functions are implemented; the full Microsoft/GitHub sign-in and ManufacturingOps review test is **still in progress**. Do not treat this as a completed end-to-end validation.
+- The deploy wrapper successfully deployed the app and native functions to a temporary Fabric workspace and verified both Copilot runtime startup and CLI device-login command availability on Linux x64 / Node 24. This does **not** prove GitHub authorization.
+- The hosted UI, authentication persistence, and checklist functions are implemented. The full Microsoft/GitHub sign-in and ManufacturingOps review test is **blocked pending interactive Microsoft sign-in**. No real hosted model review, report, or fix-preview test has completed. Do not treat this as a completed end-to-end validation.
 - Reading the model definition requires **Read + Write** permission even though the review does not modify it. System-generated Usage Metrics models are not supported.
 - Fabric functions have a 250-second invocation ceiling. Individual slow checks can time out and must be rerun; the UI preserves completed findings.
 - The hosted definition snapshot is limited to eight million characters. Review records remain in the app's database until removed with the deployment.
