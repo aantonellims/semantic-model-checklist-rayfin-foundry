@@ -10,6 +10,11 @@ type Session = { id: string; status: string; login: string; userCode: string; ve
 type Model = { id: string; name: string };
 type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
 
+function functionOutput(value: unknown): unknown {
+  // Rayfin 1.36.2 decodes JSON-string outputs on the deployed transport.
+  return typeof value === 'string' ? JSON.parse(value) : value;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -94,8 +99,8 @@ export default function HostedChecklist() {
   const signedIn = session?.status === 'authenticated';
   const staleInputs = !!run && (modelUrl.trim() !== run.modelUrl || dataAgentUrl.trim() !== run.dataAgentUrl || model !== run.copilotModel);
 
-  function applyReview(text: string) {
-    const state = object(JSON.parse(text));
+  function applyReview(value: unknown) {
+    const state = object(functionOutput(value));
     const next = runFrom(state.run);
     setRun(next);
     setModelUrl(next.modelUrl);
@@ -105,7 +110,7 @@ export default function HostedChecklist() {
     setResults(findingsFrom(state.results));
   }
   async function loadModels(api: Client, sessionId: string) {
-    const values: unknown = JSON.parse(await api.functions.copilotModels.invoke({ sessionId }, { timeoutMs: 90_000 }));
+    const values = functionOutput(await api.functions.copilotModels.invoke({ sessionId }, { timeoutMs: 90_000 }));
     setModels(array(values).map((entry) => {
       const value = object(entry);
       return { id: string(value.id), name: string(value.name) };
@@ -117,7 +122,7 @@ export default function HostedChecklist() {
     void (async () => {
       try {
         const api = await getRayfinClient();
-        const state = object(JSON.parse(await api.functions.getHostedState.invoke()));
+        const state = object(functionOutput(await api.functions.getHostedState.invoke()));
         if (!active) return;
         setClient(api);
         setSections(sectionsFrom(state.sections).filter((section) => section.scope !== 'dataagent'));
@@ -153,7 +158,7 @@ export default function HostedChecklist() {
       const deadline = Date.now() + 245_000;
       let authenticated = false;
       while (Date.now() < deadline) {
-        const current = sessionFrom(JSON.parse(await client.functions.githubSignInStatus.invoke({ sessionId })));
+        const current = sessionFrom(functionOutput(await client.functions.githubSignInStatus.invoke({ sessionId })));
         setSession(current);
         if (current.status === 'authenticated') { authenticated = true; break; }
         if (current.status === 'error') throw new Error(current.message || 'GitHub authorization failed.');
@@ -212,7 +217,7 @@ export default function HostedChecklist() {
         for (let offset = 0; offset < items.length; offset += 3) {
           const batch = items.slice(offset, offset + 3);
           setBusy(`Checking ${section.title}: ${batch.map((item) => item.id).join(', ')}...`);
-          const response = object(JSON.parse(await client.functions.runReviewItems.invoke({
+          const response = object(functionOutput(await client.functions.runReviewItems.invoke({
             runId: run.id, sessionId: session.id, itemIds: batch.map((item) => item.id),
           }, { timeoutMs: 240_000 })));
           latest = findingsFrom(response.results);
@@ -251,7 +256,7 @@ export default function HostedChecklist() {
     setError('');
     setBusy('Preparing proposed TMDL edits on a copy. The semantic model will not be modified...');
     try {
-      const value = object(JSON.parse(await client.functions.previewReviewFix.invoke({
+      const value = object(functionOutput(await client.functions.previewReviewFix.invoke({
         runId: run.id, sessionId: session.id, itemId: detail.item.id,
       }, { timeoutMs: 240_000 })));
       setFix({
@@ -270,7 +275,7 @@ export default function HostedChecklist() {
     setBusy('Loading report...');
     setError('');
     try {
-      const value = object(JSON.parse(await client.functions.reviewReport.invoke({ runId: run.id })));
+      const value = object(functionOutput(await client.functions.reviewReport.invoke({ runId: run.id })));
       setReport({ html: string(value.html), markdown: string(value.markdown) });
     } catch (failure) {
       setError(message(failure));
