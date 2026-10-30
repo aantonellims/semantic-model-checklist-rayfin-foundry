@@ -72,6 +72,7 @@ These sample-data screenshots illustrate the earlier local interface's finding/r
 ## Validation status and limits
 
 - The deploy wrapper successfully deployed the app and native functions to a temporary Fabric workspace and verified both Copilot runtime startup and CLI device-login command availability on Linux x64 / Node 24. This does **not** prove GitHub authorization.
+- A fresh clone passed the build, all 76 automated tests on Node 24, and deployment. Deployment reused an existing authoring access token; first-time Rayfin login has **not** been validated.
 - The hosted UI, authentication persistence, and checklist functions are implemented. The full Microsoft/GitHub sign-in and ManufacturingOps review test is **blocked pending interactive Microsoft sign-in**. No real hosted model review, report, or fix-preview test has completed. Do not treat this as a completed end-to-end validation.
 - Reading the model definition requires **Read + Write** permission even though the review does not modify it. System-generated Usage Metrics models are not supported.
 - Fabric functions have a 250-second invocation ceiling. Individual slow checks can time out and must be rerun; the UI preserves completed findings.
