@@ -17,8 +17,11 @@ const api = vi.hoisted(() => ({
   completeGithubSignIn: { invoke: vi.fn() },
   githubSignInStatus: { invoke: vi.fn() },
 }));
+const statusQuery = vi.hoisted(() => ({
+  select: vi.fn(), where: vi.fn(), first: vi.fn(), execute: vi.fn(),
+}));
 vi.mock('@/lib/rayfin-client', () => ({
-  getRayfinClient: async () => ({ functions: api }),
+  getRayfinClient: async () => ({ functions: api, data: { AgentSession: statusQuery } }),
 }));
 
 const modelUrl = 'https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-000000000002';
@@ -42,6 +45,10 @@ beforeEach(() => {
   api.beginGithubSignIn.invoke.mockResolvedValue('session-id');
   api.completeGithubSignIn.invoke.mockResolvedValue(session);
   api.githubSignInStatus.invoke.mockResolvedValue(session);
+  statusQuery.select.mockReturnValue(statusQuery);
+  statusQuery.where.mockReturnValue(statusQuery);
+  statusQuery.first.mockReturnValue(statusQuery);
+  statusQuery.execute.mockResolvedValue([session]);
 });
 
 describe('hosted checklist app', () => {
@@ -149,7 +156,9 @@ describe('hosted checklist app', () => {
     await waitFor(() => expect(api.completeGithubSignIn.invoke).toHaveBeenCalledWith(
       { sessionId: 'session-id' }, { timeoutMs: 245_000 },
     ));
-    expect(api.githubSignInStatus.invoke).toHaveBeenCalledWith({ sessionId: 'session-id' });
+    expect(statusQuery.where).toHaveBeenCalledWith({ id: { eq: 'session-id' } });
+    expect(statusQuery.first).toHaveBeenCalledWith(1);
+    expect(api.githubSignInStatus.invoke).not.toHaveBeenCalled();
     expect(await screen.findByText('GitHub Copilot: sample-user')).toBeVisible();
     expect(await screen.findByRole('option', { name: 'Example model' })).toBeInTheDocument();
   });
@@ -160,5 +169,31 @@ describe('hosted checklist app', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Create GitHub sign-in session: InternalError: execution failed');
+  });
+
+  it('displays the device code while the authorization function is still running', async () => {
+    let finish: () => void = () => { throw new Error('Authorization has not started'); };
+    const completion = new Promise((resolve) => { finish = () => resolve(session); });
+    api.completeGithubSignIn.invoke.mockReturnValue(completion);
+    statusQuery.execute
+      .mockResolvedValueOnce([{ ...session, status: 'pending', userCode: 'TEST-CODE', message: 'Authorize this code' }])
+      .mockResolvedValue([session]);
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' }));
+    expect(await screen.findByText('TEST-CODE')).toBeVisible();
+    expect(screen.getByRole('link', { name: "GitHub's device sign-in page" })).toHaveAttribute('href', 'https://github.com/login/device');
+    expect(api.githubSignInStatus.invoke).not.toHaveBeenCalled();
+    expect(api.copilotModels.invoke).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign out of GitHub' })).toBeEnabled(), { timeout: 5000 });
+  });
+
+  it('surfaces a missing owner-scoped sign-in record instead of waiting indefinitely', async () => {
+    statusQuery.execute.mockResolvedValue([]);
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in with GitHub' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with GitHub' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Read GitHub authorization status: This sign-in session is not available');
   });
 });

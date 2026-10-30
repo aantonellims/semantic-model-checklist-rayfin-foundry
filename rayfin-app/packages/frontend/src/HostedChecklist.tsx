@@ -160,7 +160,11 @@ export default function HostedChecklist() {
       const deadline = Date.now() + 245_000;
       let authenticated = false;
       while (Date.now() < deadline) {
-        const current = sessionFrom(functionOutput(await client.functions.githubSignInStatus.invoke({ sessionId })));
+        const rows = await client.data.AgentSession.select([
+          'id', 'status', 'login', 'userCode', 'verificationUri', 'message',
+        ]).where({ id: { eq: sessionId } }).first(1).execute();
+        if (!rows[0]) throw new Error('This sign-in session is not available to the signed-in user.');
+        const current = sessionFrom(rows[0]);
         setSession(current);
         if (current.status === 'authenticated') { authenticated = true; break; }
         if (current.status === 'error') throw new Error(current.message || 'GitHub authorization failed.');
