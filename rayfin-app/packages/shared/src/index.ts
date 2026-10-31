@@ -1,20 +1,10 @@
-export interface AgentSessionRecord {
-  id: string;
-  owner_id: string;
-  status: string;
-  userCode: string;
-  verificationUri: string;
-  login: string;
-  message: string;
-  updatedAt: Date;
-}
 export interface ReviewRunRecord {
   id: string;
   owner_id: string;
   modelUrl: string;
   dataAgentUrl: string;
   displayName: string;
-  copilotModel: string;
+  agentModel: string;
   status: string;
   createdAt: Date;
 }
@@ -39,7 +29,6 @@ export interface AgentArtifactRecord {
   content: string;
 }
 export type UniversalAppSchema = {
-  AgentSession: AgentSessionRecord;
   ReviewRun: ReviewRunRecord;
   ReviewFinding: ReviewFindingRecord;
   AgentArtifact: AgentArtifactRecord;

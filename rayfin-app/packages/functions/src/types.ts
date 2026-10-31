@@ -21,28 +21,12 @@ export type AppFunctionsSchema = {
     input: Record<string, never>;
     output: string;
   };
-  beginGithubSignIn: {
+  foundryStatus: {
     input: Record<string, never>;
     output: string;
   };
-  completeGithubSignIn: {
-    input: { sessionId: string };
-    output: string;
-  };
-  githubSignInStatus: {
-    input: { sessionId: string };
-    output: string;
-  };
-  copilotModels: {
-    input: { sessionId: string };
-    output: string;
-  };
-  signOutGithub: {
-    input: { sessionId: string };
-    output: void;
-  };
   prepareReview: {
-    input: { modelUrl: string; dataAgentUrl: string; copilotModel: string };
+    input: { modelUrl: string; dataAgentUrl: string };
     output: string;
   };
   reviewState: {
@@ -50,7 +34,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   runReviewItems: {
-    input: { runId: string; sessionId: string; itemIds: string[] };
+    input: { runId: string; itemIds: string[] };
     output: string;
   };
   itemDetails: {
@@ -58,7 +42,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   summarizeReview: {
-    input: { runId: string; sessionId: string };
+    input: { runId: string };
     output: string;
   };
   reviewReport: {
@@ -66,19 +50,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   previewReviewFix: {
-    input: { runId: string; sessionId: string; itemId: string };
-    output: string;
-  };
-  serverHealth: {
-    input: Record<string, never>;
-    output: string;
-  };
-  checkServerProcess: {
-    input: Record<string, never>;
-    output: string;
-  };
-  checkCopilotRuntime: {
-    input: Record<string, never>;
+    input: { runId: string; itemId: string };
     output: string;
   };
 };

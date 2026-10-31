@@ -1,16 +1,8 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
 
 export type StoreContext = Pick<RayfinContext<UniversalAppSchema>, 'getDataClient' | 'accessToken' | 'Secrets'>;
-
-export async function readSession(ctx: StoreContext, id: string) {
-  // Rayfin 1.36.2 findById() selects only the primary key.
-  const rows = await ctx.getDataClient().AgentSession.select([
-    'id', 'status', 'login', 'userCode', 'verificationUri', 'message', 'updatedAt',
-  ]).where({ id: { eq: id } }).first(1).execute();
-  return rows[0];
-}
 
 export function ownerId(ctx: StoreContext): string {
   const claims: unknown = JSON.parse(Buffer.from(ctx.accessToken.split('.')[1] ?? '', 'base64url').toString('utf8'));
@@ -61,27 +53,4 @@ export async function writeArtifact(ctx: StoreContext, referenceId: string, name
       part: offset / 4000, content: content.slice(offset, offset + 4000),
     });
   }
-}
-
-export function sealProfile(ctx: StoreContext, sessionId: string, bytes: Uint8Array): string {
-  const key = Buffer.from(ctx.Secrets.PROFILE_ENCRYPTION_KEY, 'base64');
-  if (key.length !== 32) throw new Error('The app profile encryption key is not configured correctly.');
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(`${ownerId(ctx)}:${sessionId}`));
-  const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
-  return JSON.stringify({ iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: ciphertext.toString('base64') });
-}
-
-export function openProfile(ctx: StoreContext, sessionId: string, envelope: string): Uint8Array {
-  const sealed: unknown = JSON.parse(envelope);
-  if (!sealed || typeof sealed !== 'object' || !('iv' in sealed) || !('tag' in sealed) || !('data' in sealed)
-    || typeof sealed.iv !== 'string' || typeof sealed.tag !== 'string' || typeof sealed.data !== 'string') {
-    throw new Error('Stored GitHub sign-in is invalid. Sign in again.');
-  }
-  const key = Buffer.from(ctx.Secrets.PROFILE_ENCRYPTION_KEY, 'base64');
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'));
-  decipher.setAAD(Buffer.from(`${ownerId(ctx)}:${sessionId}`));
-  decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
-  return Buffer.concat([decipher.update(Buffer.from(sealed.data, 'base64')), decipher.final()]);
 }

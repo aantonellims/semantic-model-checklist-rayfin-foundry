@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const functions = path.join(root, 'rayfin-app', 'packages', 'functions');
 await mkdir(path.join(functions, 'src', 'core'), { recursive: true });
-for (const name of ['agent', 'prompts', 'fixes', 'copilotEnv', 'githubAuth', 'fabric', 'checklist', 'reportHtml']) {
+for (const name of ['prompts', 'fixes', 'fabric', 'checklist', 'reportHtml', 'reportMarkdown']) {
   await cp(path.join(root, 'src', `${name}.js`), path.join(functions, 'src', 'core', `${name}.js`));
 }
 await mkdir(path.join(functions, 'resources'), { recursive: true });

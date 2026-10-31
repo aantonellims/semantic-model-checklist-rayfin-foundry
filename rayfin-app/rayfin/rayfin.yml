@@ -35,5 +35,13 @@ services:
     auth:
       type: application
 secrets:
-  - name: PROFILE_ENCRYPTION_KEY
-    description: "App-owned 32-byte key for encrypted per-user GitHub sign-in profiles"
+  - name: FOUNDRY_PROJECT_ENDPOINT
+    description: "Microsoft Foundry project endpoint hosting the checklist agents"
+  - name: FOUNDRY_MODEL_DEPLOYMENT
+    description: "Foundry model deployment name shown in the app"
+  - name: FOUNDRY_TENANT_ID
+    description: "Entra tenant of the Foundry service principal"
+  - name: FOUNDRY_CLIENT_ID
+    description: "Client ID of the Foundry service principal"
+  - name: FOUNDRY_CLIENT_SECRET
+    description: "Client secret of the Foundry service principal"

@@ -1,0 +1,110 @@
+{
+  "skills": [
+    {
+      "type": "function",
+      "name": "load_skill",
+      "description": "Load the full instructions of a bundled skill (semantic-model-review or powerbi-modeling). Also lists its reference files.",
+      "parameters": { "type": "object", "properties": { "name": { "type": "string", "description": "Skill name, for example semantic-model-review" } }, "required": ["name"], "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "read_skill_reference",
+      "description": "Read a Markdown reference file inside a skill, for example references/dax-best-practices.md.",
+      "parameters": { "type": "object", "properties": { "skill": { "type": "string" }, "path": { "type": "string", "description": "Relative path inside the skill, for example references/question-to-dax.md" } }, "required": ["skill", "path"], "additionalProperties": false },
+      "strict": false
+    }
+  ],
+  "model": [
+    {
+      "type": "function",
+      "name": "list_model_files",
+      "description": "List all files of the semantic model definition (TMDL) with their size in characters.",
+      "parameters": { "type": "object", "properties": {}, "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "read_model_file",
+      "description": "Read a file of the semantic model definition by exact path (see list_model_files). Large files are paged with offset.",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 } }, "required": ["path"], "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "search_model",
+      "description": "Case-insensitive regex search over all model definition files. Returns path:line: text (max 80 hits).",
+      "parameters": { "type": "object", "properties": { "pattern": { "type": "string" } }, "required": ["pattern"], "additionalProperties": false },
+      "strict": false
+    }
+  ],
+  "dax": [
+    {
+      "type": "function",
+      "name": "run_dax",
+      "description": "Run a read-only DAX query (must start with EVALUATE or DEFINE) against the live semantic model. INFO.* functions are supported. Returns up to 100 rows as JSON.",
+      "parameters": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"], "additionalProperties": false },
+      "strict": false
+    }
+  ],
+  "dataAgent": [
+    {
+      "type": "function",
+      "name": "read_data_agent_definition",
+      "description": "Read the definition files of the customer's existing Fabric Data Agent (instructions, data source selection, example queries). Without a path it lists files with sizes; with a path it returns that file.",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "additionalProperties": false },
+      "strict": false
+    }
+  ],
+  "record": [
+    {
+      "type": "function",
+      "name": "record_item_result",
+      "description": "Record the verdict for one checklist item. Call exactly once per item.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "item_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["pass", "warn", "fail", "manual", "not_applicable"] },
+          "headline": { "type": "string", "description": "One-line finding in plain language, max 120 chars, no markdown" },
+          "fixable": { "type": "boolean", "description": "true ONLY if the recommendation can be implemented by editing the model definition (TMDL). false for process/UI/Power Query/source/service-setting actions." },
+          "evidence": { "type": "string", "description": "Technical details as structured markdown: short bullets with bold labels, and a table when listing more than 4 objects. No paragraphs." },
+          "recommendation": { "type": "string", "description": "Prioritized list of 2-6 actions, each '- **Verb + object** (where/how): short reason'. Plain language; empty if pass." }
+        },
+        "required": ["item_id", "status", "headline", "fixable", "evidence"],
+        "additionalProperties": false
+      },
+      "strict": false
+    }
+  ],
+  "fix": [
+    {
+      "type": "function",
+      "name": "replace_in_model_file",
+      "description": "Replace an exact string in a file of the working copy. old_str must match exactly once (unless replace_all).",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_str": { "type": "string" }, "new_str": { "type": "string" }, "replace_all": { "type": "boolean" } }, "required": ["path", "old_str", "new_str"], "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "delete_model_file",
+      "description": "Delete a file (for example a whole table definition) from the working copy.",
+      "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"], "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "finish_fix",
+      "description": "Call once when all edits are done.",
+      "parameters": { "type": "object", "properties": { "summary": { "type": "string" }, "warnings": { "type": "array", "items": { "type": "string" } } }, "required": ["summary"], "additionalProperties": false },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "no_fix",
+      "description": "Call when the recommendation cannot be implemented as a model definition edit.",
+      "parameters": { "type": "object", "properties": { "reason": { "type": "string" } }, "required": ["reason"], "additionalProperties": false },
+      "strict": false
+    }
+  ]
+}

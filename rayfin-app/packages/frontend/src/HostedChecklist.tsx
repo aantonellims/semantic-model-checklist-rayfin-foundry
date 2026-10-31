@@ -5,9 +5,8 @@ type Client = Awaited<ReturnType<typeof getRayfinClient>>;
 type Item = { id: string; text: string; critical: boolean };
 type Section = { id: string; title: string; scope: string; items: Item[] };
 type Finding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean };
-type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; copilotModel: string; status: string };
-type Session = { id: string; status: string; login: string; userCode: string; verificationUri: string; message: string };
-type Model = { id: string; name: string };
+type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string };
+type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
 type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
 
 function functionOutput(value: unknown): unknown {
@@ -55,16 +54,15 @@ function runFrom(value: unknown): Run {
   const run = object(value);
   return {
     id: string(run.id), displayName: string(run.displayName), modelUrl: string(run.modelUrl),
-    dataAgentUrl: string(run.dataAgentUrl), copilotModel: string(run.copilotModel), status: string(run.status),
+    dataAgentUrl: string(run.dataAgentUrl), agentModel: typeof run.agentModel === 'string' ? run.agentModel : '', status: string(run.status),
   };
 }
-function sessionFrom(value: unknown): Session {
-  const session = object(value);
+function healthFrom(value: unknown): FoundryHealth {
+  const health = object(value);
   return {
-    id: string(session.id), status: string(session.status), login: string(session.login),
-    userCode: typeof session.userCode === 'string' ? session.userCode : '',
-    verificationUri: typeof session.verificationUri === 'string' ? session.verificationUri : '',
-    message: typeof session.message === 'string' ? session.message : '',
+    ready: health.ready === true, model: typeof health.model === 'string' ? health.model : '',
+    agents: array(health.agents).map(string), missing: array(health.missing).map(string),
+    message: typeof health.message === 'string' ? health.message : '',
   };
 }
 const message = (error: unknown) => error instanceof Error ? error.message : 'Unexpected operation failure.';
@@ -85,19 +83,17 @@ export default function HostedChecklist() {
   const [sections, setSections] = useState<Section[]>([]);
   const [run, setRun] = useState<Run>();
   const [results, setResults] = useState<Finding[]>([]);
-  const [session, setSession] = useState<Session>();
-  const [models, setModels] = useState<Model[]>([]);
+  const [health, setHealth] = useState<FoundryHealth>();
   const [modelUrl, setModelUrl] = useState('');
   const [dataAgentUrl, setDataAgentUrl] = useState('');
-  const [model, setModel] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState('Loading app...');
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<{ item: Item; html: string }>();
   const [fix, setFix] = useState<Fix>();
   const [report, setReport] = useState<{ html: string; markdown: string }>();
-  const signedIn = session?.status === 'authenticated';
-  const staleInputs = !!run && (modelUrl.trim() !== run.modelUrl || dataAgentUrl.trim() !== run.dataAgentUrl || model !== run.copilotModel);
+  const foundryReady = health?.ready === true;
+  const staleInputs = !!run && (modelUrl.trim() !== run.modelUrl || dataAgentUrl.trim() !== run.dataAgentUrl);
 
   function applyReview(value: unknown) {
     const state = object(functionOutput(value));
@@ -105,16 +101,8 @@ export default function HostedChecklist() {
     setRun(next);
     setModelUrl(next.modelUrl);
     setDataAgentUrl(next.dataAgentUrl);
-    setModel(next.copilotModel);
     setSections(sectionsFrom(state.sections));
     setResults(findingsFrom(state.results));
-  }
-  async function loadModels(api: Client, sessionId: string) {
-    const values = functionOutput(await api.functions.copilotModels.invoke({ sessionId }, { timeoutMs: 90_000 }));
-    setModels(array(values).map((entry) => {
-      const value = object(entry);
-      return { id: string(value.id), name: string(value.name) };
-    }));
   }
 
   useEffect(() => {
@@ -123,19 +111,16 @@ export default function HostedChecklist() {
       try {
         const api = await getRayfinClient();
         const state = object(functionOutput(await api.functions.getHostedState.invoke()));
+        const status = healthFrom(functionOutput(await api.functions.foundryStatus.invoke()));
         if (!active) return;
         setClient(api);
+        setHealth(status);
         setSections(sectionsFrom(state.sections).filter((section) => section.scope !== 'dataagent'));
         if (state.run) {
           const previous = runFrom(state.run);
           if (!['preparing', 'error'].includes(previous.status)) {
             applyReview(await api.functions.reviewState.invoke({ runId: previous.id }));
           }
-        }
-        if (state.session) {
-          const previous = sessionFrom(state.session);
-          setSession(previous);
-          if (previous.status === 'authenticated') await loadModels(api, previous.id);
         }
       } catch (failure) {
         if (active) setError(`Could not initialize the hosted app: ${message(failure)}`);
@@ -146,49 +131,13 @@ export default function HostedChecklist() {
     return () => { active = false; };
   }, []);
 
-  async function signIn() {
-    if (!client || busy) return;
-    setError('');
-    setBusy('Signing in with GitHub...');
-    let completionFailure = '';
-    let stage = 'Create GitHub sign-in session';
-    try {
-      const sessionId = await client.functions.beginGithubSignIn.invoke();
-      const completion = client.functions.completeGithubSignIn.invoke({ sessionId }, { timeoutMs: 245_000 })
-        .catch((failure: unknown) => { completionFailure = `Complete GitHub authorization: ${message(failure)}`; });
-      stage = 'Read GitHub authorization status';
-      const deadline = Date.now() + 245_000;
-      let authenticated = false;
-      while (Date.now() < deadline) {
-        const rows = await client.data.AgentSession.select([
-          'id', 'status', 'login', 'userCode', 'verificationUri', 'message',
-        ]).where({ id: { eq: sessionId } }).first(1).execute();
-        if (!rows[0]) throw new Error('This sign-in session is not available to the signed-in user.');
-        const current = sessionFrom(rows[0]);
-        setSession(current);
-        if (current.status === 'authenticated') { authenticated = true; break; }
-        if (current.status === 'error') throw new Error(current.message || 'GitHub authorization failed.');
-        if (completionFailure) throw new Error(completionFailure);
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-      }
-      await completion;
-      if (!authenticated) throw new Error(completionFailure || 'GitHub authorization expired. Start sign-in again.');
-      stage = 'Load Copilot models';
-      await loadModels(client, sessionId);
-    } catch (failure) {
-      setError(`${stage}: ${message(failure)}`);
-    } finally {
-      setBusy('');
-    }
-  }
-
   async function loadModel() {
     if (!client || busy) return;
     setError('');
     setBusy('Reading the model definition with the Fabric app owner identity...');
     try {
       applyReview(await client.functions.prepareReview.invoke({
-        modelUrl: modelUrl.trim(), dataAgentUrl: dataAgentUrl.trim(), copilotModel: model,
+        modelUrl: modelUrl.trim(), dataAgentUrl: dataAgentUrl.trim(),
       }, { timeoutMs: 240_000 }));
       setSelected(new Set());
     } catch (failure) {
@@ -198,23 +147,8 @@ export default function HostedChecklist() {
     }
   }
 
-  async function signOut() {
-    if (!client || !session || busy) return;
-    setError('');
-    setBusy('Removing the stored GitHub sign-in...');
-    try {
-      await client.functions.signOutGithub.invoke({ sessionId: session.id });
-      setSession(undefined);
-      setModels([]);
-    } catch (failure) {
-      setError(message(failure));
-    } finally {
-      setBusy('');
-    }
-  }
-
   async function runItems(ids: string[]) {
-    if (!client || !run || !session || !signedIn || busy) return;
+    if (!client || !run || !foundryReady || busy) return;
     setError('');
     const targets = new Set(ids);
     try {
@@ -223,10 +157,10 @@ export default function HostedChecklist() {
         const items = section.items.filter((item) => targets.has(item.id));
         for (let offset = 0; offset < items.length; offset += 3) {
           const batch = items.slice(offset, offset + 3);
-          setBusy(`Checking ${section.title}: ${batch.map((item) => item.id).join(', ')}...`);
+          setBusy(`Foundry agent checking ${section.title}: ${batch.map((item) => item.id).join(', ')}...`);
           const response = object(functionOutput(await client.functions.runReviewItems.invoke({
-            runId: run.id, sessionId: session.id, itemIds: batch.map((item) => item.id),
-          }, { timeoutMs: 240_000 })));
+            runId: run.id, itemIds: batch.map((item) => item.id),
+          }, { timeoutMs: 245_000 })));
           latest = findingsFrom(response.results);
           setResults(latest);
         }
@@ -234,7 +168,7 @@ export default function HostedChecklist() {
       const complete = sections.every((section) => section.items.every((item) => latest.some((result) => result.itemId === item.id)));
       if (complete) {
         setBusy('Writing the executive summary...');
-        await client.functions.summarizeReview.invoke({ runId: run.id, sessionId: session.id }, { timeoutMs: 180_000 });
+        await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
       applyReview(await client.functions.reviewState.invoke({ runId: run.id }));
     } catch (failure) {
@@ -259,13 +193,13 @@ export default function HostedChecklist() {
   }
 
   async function previewFix() {
-    if (!client || !run || !session || !detail || busy) return;
+    if (!client || !run || !foundryReady || !detail || busy) return;
     setError('');
-    setBusy('Preparing proposed TMDL edits on a copy. The semantic model will not be modified...');
+    setBusy('Foundry agent is preparing proposed TMDL edits on a copy. The semantic model will not be modified...');
     try {
       const value = object(functionOutput(await client.functions.previewReviewFix.invoke({
-        runId: run.id, sessionId: session.id, itemId: detail.item.id,
-      }, { timeoutMs: 240_000 })));
+        runId: run.id, itemId: detail.item.id,
+      }, { timeoutMs: 245_000 })));
       setFix({
         summary: string(value.summary), warnings: array(value.warnings).map(string),
         noFix: string(value.noFix), html: string(value.html), patch: string(value.patch), zip: string(value.zip),
@@ -298,32 +232,14 @@ export default function HostedChecklist() {
         <h1 className="text-xl font-semibold">Semantic Model Checklist Agent</h1>
       </header>
       <div className="mx-auto max-w-7xl space-y-5 p-6">
-        <p className="text-sm text-slate-600">Hosted entirely in Fabric. Semantic model access uses the Fabric app owner&apos;s permissions. Checks are read-only.</p>
-        <section aria-label="GitHub Copilot sign-in" className="rounded border bg-white p-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <p>{signedIn ? `GitHub Copilot: ${session.login || 'signed in'}` : 'Sign in with a GitHub account that has GitHub Copilot.'}</p>
-            <button type="button" className={button} disabled={!client || !!busy} onClick={() => void signIn()}>
-              {signedIn ? 'Sign in with a different GitHub account' : 'Sign in with GitHub'}
-            </button>
-            {signedIn && <button type="button" className={button} disabled={!!busy} onClick={() => void signOut()}>Sign out of GitHub</button>}
-          </div>
-          <p className="mt-2 text-xs text-slate-600">Your sign-in is stored encrypted for this app and expires after eight hours. No token or GitHub app configuration is required.</p>
-          {session?.userCode && (
-            <div className="mt-3 rounded bg-blue-50 p-3" role="status">
-              Open <a className="underline" href="https://github.com/login/device" target="_blank" rel="noreferrer">GitHub&apos;s device sign-in page</a> and enter <strong className="font-mono text-lg">{session.userCode}</strong>.
-              <p>{session.message}</p>
-            </div>
-          )}
+        <p className="text-sm text-slate-600">Hosted entirely in Fabric. The checks run on Microsoft Foundry agents. Semantic model access uses the Fabric app owner&apos;s permissions. Checks are read-only.</p>
+        <section aria-label="Microsoft Foundry agents" className="rounded border bg-white p-4">
+          {foundryReady
+            ? <p>Microsoft Foundry agents ready{health?.model ? ` · model ${health.model}` : ''} · {health?.agents.length} agents.</p>
+            : <p role="alert" className="text-red-700">{health ? `Microsoft Foundry agents are not ready. ${health.message}` : 'Checking Microsoft Foundry agents...'}</p>}
+          <p className="mt-2 text-xs text-slate-600">No GitHub account or Copilot subscription is needed. The agents, model, and skills are provisioned by the deployment.</p>
         </section>
         <section className="space-y-3 rounded border bg-white p-4" aria-label="Semantic model">
-          <label className="flex flex-wrap items-center gap-3">
-            Model used by the agent
-            <select aria-label="Copilot model" className="rounded border p-2" value={model} disabled={!!busy} onChange={(event) => setModel(event.target.value)}>
-              <option value="">Default chosen by Copilot</option>
-              {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            </select>
-            <span className="text-xs text-slate-600">Select before loading a model.</span>
-          </label>
           <label className="block">
             Semantic model URL
             <input aria-label="Semantic model URL" className="mt-1 w-full rounded border p-2" value={modelUrl} onChange={(event) => setModelUrl(event.target.value)} placeholder="https://app.powerbi.com/groups/.../modeling/..." />
@@ -339,8 +255,8 @@ export default function HostedChecklist() {
         {error && <div role="alert" className="rounded border border-red-500 bg-red-50 p-4 whitespace-pre-wrap">{error}</div>}
         <div role="status" aria-live="polite" className="text-sm">{busy || (run?.status === 'complete' ? 'Done. Open a finding or the full report.' : 'Ready.')}</div>
         <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className={primary} disabled={!run || !signedIn || !!busy || staleInputs} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}>Run full checklist</button>
-          <button type="button" className={button} disabled={!run || !signedIn || !!busy || staleInputs || !selected.size} onClick={() => void runItems([...selected])}>Run selected</button>
+          <button type="button" className={primary} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}>Run full checklist</button>
+                    <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs || !selected.size} onClick={() => void runItems([...selected])}>Run selected</button>
           <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}>Open full report</button>
           <span>{results.length} / {total} checks recorded</span>
           {['pass', 'warn', 'fail', 'manual', 'not_applicable'].map((status) => <span className="rounded border bg-white px-2 py-1 text-xs" key={status}>{status}: {results.filter((result) => result.status === status).length}</span>)}
@@ -350,7 +266,7 @@ export default function HostedChecklist() {
           <section key={section.id} className="overflow-hidden rounded border bg-white">
             <div className="flex items-center justify-between bg-slate-100 p-3">
               <h2 className="font-semibold">{section.title}</h2>
-              <button type="button" className={button} disabled={!run || !signedIn || !!busy || staleInputs} onClick={() => void runItems(section.items.map((item) => item.id))}>Run section</button>
+              <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(section.items.map((item) => item.id))}>Run section</button>
             </div>
             <table className="w-full text-sm">
               <thead><tr className="border-b text-left"><th className="p-3">Select</th><th className="p-3">Check</th><th className="p-3">Finding</th><th className="p-3">Action</th></tr></thead>
@@ -366,7 +282,7 @@ export default function HostedChecklist() {
                       })} /></td>
                       <td className="w-1/2 p-3"><button type="button" className="text-left hover:underline disabled:no-underline" disabled={!finding || !!busy} onClick={() => void openDetails(item)}>{item.critical && <strong>Critical: </strong>}{item.text}</button></td>
                       <td className="p-3">{finding ? <><strong>{finding.status}</strong><p>{finding.headline}</p></> : 'Not run'}</td>
-                      <td className="p-3"><button type="button" className={button} disabled={!run || !signedIn || !!busy || staleInputs} onClick={() => void runItems([item.id])}>{finding ? 'Re-run' : 'Run'}</button></td>
+                      <td className="p-3"><button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems([item.id])}>{finding ? 'Re-run' : 'Run'}</button></td>
                     </tr>
                   );
                 })}

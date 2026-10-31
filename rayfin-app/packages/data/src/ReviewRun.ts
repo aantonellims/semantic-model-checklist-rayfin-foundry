@@ -8,7 +8,7 @@ export class ReviewRun {
   @text({ max: 2048 }) modelUrl!: string;
   @text({ max: 2048 }) dataAgentUrl!: string;
   @text({ max: 300 }) displayName!: string;
-  @text({ max: 128 }) copilotModel!: string;
+  @text({ max: 128 }) agentModel!: string;
   @text({ max: 32 }) status!: string;
   @date() createdAt!: Date;
 }
