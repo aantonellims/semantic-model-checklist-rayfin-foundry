@@ -22,11 +22,11 @@
 
 declare module '@microsoft/fabric-user-data-functions' {
   interface RayfinSecretRegistry {
-    FOUNDRY_PROJECT_ENDPOINT: string;
-    FOUNDRY_MODEL_DEPLOYMENT: string;
-    FOUNDRY_TENANT_ID: string;
     FOUNDRY_CLIENT_ID: string;
     FOUNDRY_CLIENT_SECRET: string;
+    FOUNDRY_MODEL_DEPLOYMENT: string;
+    FOUNDRY_PROJECT_ENDPOINT: string;
+    FOUNDRY_TENANT_ID: string;
   }
 }
 

@@ -89,8 +89,11 @@ test('ModelCopy edits a copy, rejects ambiguous edits and produces a diff/patch/
   const d = fileDiff(changes[0]);
   assert.deepEqual([d.added, d.removed], [1, 1]);
   assert.ok(toPatch(changes).includes('+\t\tsummarizeBy: none'));
+  assert.ok(toPatch(changes).includes('+++ /dev/null'));
   assert.ok(renderDiffHtml(changes).includes('class="add"') && renderDiffHtml(changes).includes('file deleted'));
   assert.ok(toZip(copy.files).length > 20);
+  assert.throws(() => toZip(new Map([['../outside.tmdl', 'table A']])), /unsafe file path/);
+  assert.throws(() => new ModelCopy(new Map([['C:\\outside.tmdl', 'table A']])), /unsafe file path/);
 });
 
 test('data agent sections are scoped out unless a Data Agent URL is given', async () => {
@@ -111,6 +114,8 @@ test('data agent sections are scoped out unless a Data Agent URL is given', asyn
   assert.deepEqual(parseDataAgentUrl(`https://app.fabric.microsoft.com/groups/${ws}/aiskills/${id}?experience=fabric-developer`), { workspaceId: ws, itemId: id, url: `https://app.fabric.microsoft.com/groups/${ws}/aiskills/${id}?experience=fabric-developer` });
   assert.throws(() => parseDataAgentUrl('https://example.com/x'));
   assert.throws(() => parseDataAgentUrl('https://app.fabric.microsoft.com/home'));
+  assert.throws(() => parseDataAgentUrl(`https://app.fabric.microsoft.com/groups/${ws}/reports/${id}`));
+  assert.throws(() => parseDataAgentUrl(`http://app.fabric.microsoft.com/groups/${ws}/aiskills/${id}`));
 });
 
 test('copilot config: local, github-token and BYOK modes with isolation', async () => {

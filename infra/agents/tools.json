@@ -47,6 +47,28 @@
       "strict": false
     }
   ],
+  "questions": [
+    {
+      "type": "function",
+      "name": "record_validation_questions",
+      "description": "For i70 only: save the exact 8 to 10 business questions and DAX queries that the subsequent validation checks must reuse.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cases": {
+            "type": "array", "minItems": 8, "maxItems": 10,
+            "items": {
+              "type": "object",
+              "properties": { "id": { "type": "string" }, "question": { "type": "string" }, "query": { "type": "string" } },
+              "required": ["id", "question", "query"], "additionalProperties": false
+            }
+          }
+        },
+        "required": ["cases"], "additionalProperties": false
+      },
+      "strict": false
+    }
+  ],
   "dataAgent": [
     {
       "type": "function",

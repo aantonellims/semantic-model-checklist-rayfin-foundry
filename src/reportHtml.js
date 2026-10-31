@@ -1,7 +1,7 @@
 import { Marked } from 'marked';
 
-const ICON = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖' };
-const LABEL = { pass: 'Pass', warn: 'Warning', fail: 'Fail', manual: 'Manual', not_applicable: 'N/A' };
+const ICON = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖', error: '❗' };
+const LABEL = { pass: 'Pass', warn: 'Warning', fail: 'Fail', manual: 'Manual', not_applicable: 'N/A', error: 'Execution error' };
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const markdown = new Marked({
   gfm: true,
@@ -52,7 +52,7 @@ nav{position:sticky;top:1rem;align-self:flex-start;min-width:230px;display:flex;
 nav a{color:#0f6cbd;text-decoration:none}main{flex:1;min-width:0}
 .chip{display:inline-block;margin:.2rem .4rem .2rem 0;padding:.2rem .7rem;border-radius:99px;background:#fff;border:1px solid #ddd}
 .summary,.item{background:#fff;border:1px solid #e1e1e1;border-radius:8px;padding:.8rem 1.1rem;margin:.7rem 0}
-.item.fail{border-left:5px solid #c4314b}.item.warn{border-left:5px solid #e0a800}.item.pass{border-left:5px solid #2e8b57}.item.manual{border-left:5px solid #8a8a8a}
+.item.fail,.item.error{border-left:5px solid #c4314b}.item.warn{border-left:5px solid #e0a800}.item.pass{border-left:5px solid #2e8b57}.item.manual{border-left:5px solid #8a8a8a}
 summary{cursor:pointer}.head{color:#555;margin-top:.2rem}h2{margin-top:2rem}h4{margin:1rem 0 .2rem;color:#0f2b46}
 pre{background:#f3f3f3;padding:.8rem;overflow:auto;border-radius:6px}code{background:#f3f3f3;padding:0 .25rem;border-radius:4px}
 table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:.3rem .6rem}

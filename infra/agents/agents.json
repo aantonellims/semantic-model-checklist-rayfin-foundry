@@ -12,7 +12,7 @@
       "name": "smc-dax-reviewer",
       "description": "Reviews DAX best practices and validates question-to-DAX answers against the live model.",
       "instructions": ["common.md", "dax-reviewer.md"],
-      "toolSets": ["skills", "model", "dax", "record"]
+      "toolSets": ["skills", "model", "dax", "questions", "record"]
     },
     {
       "name": "smc-prepai-reviewer",

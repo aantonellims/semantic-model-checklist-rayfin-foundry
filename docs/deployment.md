@@ -1,6 +1,6 @@
 # Deploying the app (Azure Web App, container, Rayfin) - Copilot, MCP, skills and models
 
-**Current recommendation:** use the restored single-user local version on `main` (`npm ci`, then `npm start`). Deployment alternatives below are legacy architecture notes. The hosted-Copilot experiment remains on `feat/fabric-hosted-copilot`; the separate Microsoft Foundry/Rayfin version has not yet been implemented. This rollback does not change or delete existing cloud deployments.
+For the **local Copilot edition**, use `main` (`npm ci`, then `npm start`). The implemented **Foundry-backed Fabric App** lives on `feat/rayfin-foundry`; use its [deployment and usage guide](foundry-rayfin.md). The hosted-Copilot experiment remains on `feat/fabric-hosted-copilot`. The alternatives below describe the local/legacy Copilot architecture, not the Foundry edition.
 
 ## Short answer: which GitHub/Copilot profile does a deployed app use?
 
@@ -93,7 +93,7 @@ Other variables: `COPILOT_MODEL` (default model), `COPILOT_APP_HOME` (Copilot da
 ## Rayfin / Fabric Apps
 
 - This branch's Rayfin deployment hosts the static UI and uses a separately running Express/Copilot API. The archived native experiment demonstrated runtime startup in Fabric functions using a compiled native package, but full GitHub sign-in and end-to-end review were not validated; do not treat it as production-ready.
-- A future separate Rayfin version will use Microsoft Foundry agents with explicit MCP and skills configuration. No Foundry resources are created by the current local version.
+- The separate `feat/rayfin-foundry` version uses provisioned Microsoft Foundry agents, bundled skills and a constrained hosted-MCP bridge. See [the Foundry guide](foundry-rayfin.md). `npm start` does not create Foundry resources.
 - The UI and report pages are plain HTML/JS and portable; the API contract is documented in `docs/ux-and-fix-preview.md`.
 
 ## Known limitations before a multi-user deployment (important)

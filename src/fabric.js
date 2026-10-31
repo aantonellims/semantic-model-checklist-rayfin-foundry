@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const FABRIC_API = 'https://api.fabric.microsoft.com/v1';
 const PBI_API = 'https://api.powerbi.com/v1.0/myorg';
@@ -12,10 +13,10 @@ export function parseModelUrl(url) {
   } catch {
     throw new Error('Invalid URL.');
   }
-  if (!/(^|\.)(powerbi\.com|fabric\.microsoft\.com)$/i.test(u.hostname)) {
+  if (u.protocol !== 'https:' || !/(^|\.)(powerbi\.com|fabric\.microsoft\.com)$/i.test(u.hostname)) {
     throw new Error('URL must be a Power BI or Fabric portal URL.');
   }
-  const m = new RegExp(`/groups/(${GUID})/(?:datasets|semanticmodels|modeling|models)/(${GUID})`, 'i').exec(u.pathname);
+  const m = new RegExp(`/groups/(${GUID})/(?:datasets|semanticmodels|modeling|models)/(${GUID})(?:/|$)`, 'i').exec(u.pathname);
   if (!m) {
     throw new Error('Could not find /groups/<workspaceId>/(datasets|semanticmodels|modeling)/<modelId> in the URL.');
   }
@@ -52,12 +53,11 @@ export function azCliTokenProvider() {
 async function http(url, token, init = {}) {
   const res = await fetch(url, {
     ...init,
+    signal: init.signal ?? AbortSignal.timeout(45_000),
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
   });
   return res;
 }
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Extracts workspace and item ids from a Fabric Data Agent URL (e.g. .../groups/<ws>/aiskills/<id> or /dataagents/<id>).
 export function parseDataAgentUrl(url) {
@@ -67,26 +67,26 @@ export function parseDataAgentUrl(url) {
   } catch {
     throw new Error('Invalid Data Agent URL.');
   }
-  if (!/(^|\.)(fabric\.microsoft\.com|powerbi\.com)$/i.test(u.hostname)) throw new Error('Data Agent URL must be a Fabric portal URL.');
-  const m = new RegExp(`/groups/(${GUID})/[^/]+/(${GUID})`, 'i').exec(u.pathname);
+  if (u.protocol !== 'https:' || !/(^|\.)(fabric\.microsoft\.com|powerbi\.com)$/i.test(u.hostname)) throw new Error('Data Agent URL must be a Fabric portal URL.');
+  const m = new RegExp(`/groups/(${GUID})/(?:aiskills|dataagents)/(${GUID})(?:/|$)`, 'i').exec(u.pathname);
   if (!m) throw new Error('Could not find /groups/<workspaceId>/<type>/<dataAgentId> in the Data Agent URL.');
   return { workspaceId: m[1], itemId: m[2], url: u.toString() };
 }
 
 // Downloads any Fabric item definition (long-running operation) and returns decoded text parts.
-export async function fetchItemDefinition({ workspaceId, itemId, getToken }) {
+export async function fetchItemDefinition({ workspaceId, itemId, getToken, signal = AbortSignal.timeout(180_000) }) {
   const token = await getToken('https://api.fabric.microsoft.com');
-  let res = await http(`${FABRIC_API}/workspaces/${workspaceId}/items/${itemId}/getDefinition`, token, { method: 'POST' });
+  let res = await http(`${FABRIC_API}/workspaces/${workspaceId}/items/${itemId}/getDefinition`, token, { method: 'POST', signal });
   if (res.status === 202) {
     const location = res.headers.get('location');
     for (let i = 0; i < 60; i++) {
-      await sleep(Math.max(1, Number(res.headers.get('retry-after') || 2)) * 1000);
-      res = await http(location, token);
+      await delay(Math.max(1, Number(res.headers.get('retry-after') || 2)) * 1000, undefined, { signal });
+      res = await http(location, token, { signal });
       if (res.status === 200) {
         const state = await res.clone().json().catch(() => ({}));
         if (state.definition) break;
         if (state.status === 'Succeeded') {
-          res = await http(`${location}/result`, token);
+          res = await http(`${location}/result`, token, { signal });
           break;
         }
         if (state.status === 'Failed') throw new Error(`getDefinition failed: ${JSON.stringify(state.error)}`);
@@ -102,10 +102,12 @@ export async function fetchItemDefinition({ workspaceId, itemId, getToken }) {
 }
 
 export class SemanticModelClient {
-  constructor({ workspaceId, modelId, getToken = azCliTokenProvider() }) {
+  /** @param {{ workspaceId: string, modelId: string, getToken?: (resource: string) => Promise<string>, signal?: AbortSignal }} options */
+  constructor({ workspaceId, modelId, getToken = azCliTokenProvider(), signal = undefined }) {
     this.workspaceId = workspaceId;
     this.modelId = modelId;
     this.getToken = getToken;
+    this.signal = signal;
     this.files = null;
     this.info = null;
   }
@@ -113,7 +115,7 @@ export class SemanticModelClient {
   async getWorkspaceName() {
     try {
       const token = await this.getToken('https://api.fabric.microsoft.com');
-      const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}`, token);
+      const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}`, token, { signal: this.signal });
       return res.ok ? (await res.json()).displayName : this.workspaceId;
     } catch {
       return this.workspaceId;
@@ -123,7 +125,7 @@ export class SemanticModelClient {
   async getInfo() {
     if (this.info) return this.info;
     const token = await this.getToken('https://api.fabric.microsoft.com');
-    const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}/semanticModels/${this.modelId}`, token);
+    const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}/semanticModels/${this.modelId}`, token, { signal: this.signal });
     if (!res.ok) {
       const hint = res.status === 404 || res.status === 403 ? ' The Fabric connection cannot see this workspace/model. Check the tenant and model permissions; hosted reviews use the Fabric app owner identity.' : '';
       throw new Error(`Fabric get semantic model failed (${res.status}).${hint}`);
@@ -136,17 +138,18 @@ export class SemanticModelClient {
   async loadDefinition() {
     if (this.files) return this.files;
     const token = await this.getToken('https://api.fabric.microsoft.com');
+    const signal = this.signal ?? AbortSignal.timeout(180_000);
     const start = `${FABRIC_API}/workspaces/${this.workspaceId}/semanticModels/${this.modelId}/getDefinition?format=TMDL`;
-    let res = await http(start, token, { method: 'POST' });
+    let res = await http(start, token, { method: 'POST', signal });
     if (res.status === 202) {
       const location = res.headers.get('location');
       for (let i = 0; i < 90; i++) {
-        await sleep(Math.max(1, Number(res.headers.get('retry-after') || 2)) * 1000);
-        res = await http(location, token);
+        await delay(Math.max(1, Number(res.headers.get('retry-after') || 2)) * 1000, undefined, { signal });
+        res = await http(location, token, { signal });
         if (res.status === 200) {
           const state = await res.clone().json().catch(() => ({}));
           if (state.status === 'Succeeded' || state.definition) {
-            if (!state.definition) res = await http(`${location}/result`, token);
+            if (!state.definition) res = await http(`${location}/result`, token, { signal });
             break;
           }
           if (state.status === 'Failed') throw new Error(`getDefinition failed: ${JSON.stringify(state.error)}`);

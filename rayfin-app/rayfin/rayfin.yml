@@ -36,12 +36,12 @@ services:
       type: application
 secrets:
   - name: FOUNDRY_PROJECT_ENDPOINT
-    description: "Microsoft Foundry project endpoint hosting the checklist agents"
+    description: Microsoft Foundry project endpoint hosting the checklist agents
   - name: FOUNDRY_MODEL_DEPLOYMENT
-    description: "Foundry model deployment name shown in the app"
+    description: Foundry model deployment name shown in the app
   - name: FOUNDRY_TENANT_ID
-    description: "Entra tenant of the Foundry service principal"
+    description: Entra tenant of the Foundry service principal
   - name: FOUNDRY_CLIENT_ID
-    description: "Client ID of the Foundry service principal"
+    description: Client ID of the Foundry service principal
   - name: FOUNDRY_CLIENT_SECRET
-    description: "Client secret of the Foundry service principal"
+    description: Client secret of the Foundry service principal

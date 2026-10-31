@@ -1,5 +1,14 @@
 # Semantic Model Checklist Agent
 
+**Two editions, the same checklist workflow:**
+
+| Edition | Agent backend | Where it runs | Guide |
+|---|---|---|---|
+| `main` | Your own GitHub Copilot account | Your computer | [Run locally](#run-locally-with-github-copilot) |
+| `feat/rayfin-foundry` | Five Microsoft Foundry agents; no Copilot subscription for app users | Fabric Apps / Rayfin | [Deploy and use the Foundry edition](docs/foundry-rayfin.md) |
+
+This branch contains the Foundry edition and its Azure/Rayfin deployment automation. It keeps the local app available; `npm start` still starts the local Copilot edition, not the hosted Foundry backend.
+
 Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs a **readiness checklist** against the live model, executes the checks itself (Best Practice Analyzer rules, memory analysis, DAX best practices, DAX it writes and runs), and gives end-user-friendly findings with **"What to do"** steps and a **diff preview** of the fix.
 
 - Checklist = Microsoft's [Semantic Model Data Agent Checklist](https://github.com/microsoft/fabric-toolbox/blob/main/samples/data_agent_checklist_notebooks/Semantic%20Model%20Data%20Agent%20Checklist.md) (`checklist.md`) + two sections added here (`checklist-extra.md`): **DAX Best Practices** and **Question-to-DAX Validation**.
@@ -61,7 +70,11 @@ Expect `ready: true`, authenticated Copilot, both skills marked `found: true`, a
 
 The hosted GitHub Copilot experiment is preserved on **`feat/fabric-hosted-copilot`**, not deleted or promoted to `main`. Its runtime and model loading worked in Fabric, but the complete GitHub authorization/checklist/report flow was not validated. It is **not the recommended version**.
 
-The next version will host the **same checklist UI and workflow in Rayfin**, with **Microsoft Foundry agents replacing the entire Copilot agent backend**. Its deployment will provision the Foundry resource/project, model, agents, skills, MCP configuration, and supporting backend; app users will need neither GitHub Copilot nor a local server. This separate version has not yet been built or deployed. Existing Fabric deployments are unchanged. The legacy `npm run deploy` command deploys a Rayfin UI shell and starts a local API; it does not deploy Foundry agents. Use `npm start` for the current local app.
+The **Foundry edition is implemented on `feat/rayfin-foundry`**. Rayfin hosts the UI, authentication, caller-scoped review records and functions; five provisioned Foundry agents perform the checks, write summaries and prepare copy-only fixes. The backend bridges read-only DAX to the hosted Power BI Authoring MCP, verifies that its connection matches the supplied model GUID, and supplies the bundled skills automatically.
+
+See the **[complete Foundry/Rayfin guide](docs/foundry-rayfin.md)** for prerequisites, one-command deployment, identities, usage, recovery, costs and validation boundaries. No GitHub Copilot runtime or local API is used by that deployed edition. The legacy `npm run deploy` command is **not** its deployment command.
+
+The latest Foundry fixes passed **117 automated tests** and a real **57-check** engine review with HTML/Markdown output and a verified copy-only patch/ZIP. See [validation evidence and the remaining signed-in UI test boundary](docs/foundry-rayfin.md#validation-evidence-2026-10-31); these results are not a claim that the post-fix Rayfin browser flow is already end-to-end certified.
 
 ## Getting started (screenshots)
 
@@ -112,7 +125,8 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 - `src/agent.js`: one Copilot session per checklist section with (1) the Power BI authoring MCP, (2) read-only TMDL tools, (3) the `semantic-model-review` and `powerbi-modeling` skills in `skills/`, (4) a specific prompt per item (`src/prompts.js`). Each item gets a verdict (`pass | warn | fail | manual | not_applicable`), a one-line finding, "What to do" bullets and collapsed technical details. A final session writes the executive summary.
 - `src/fixes.js`: the **Preview fix** agent edits an in-memory copy of the model files; the app renders the diff, the `.patch` and the ZIP.
 - `src/copilotEnv.js`, `src/githubAuth.js`, `src/auth.js`: Copilot identity and model selection, GitHub sign-in, Microsoft sign-in.
-- `src/server.js` + `public/index.html`: Express API with live progress (SSE), CORS allow-list, and the single-page UI. `rayfin-app/`: the Rayfin (Fabric App) shell that hosts the UI.
+- `src/server.js` + `public/index.html`: the local Express/Copilot edition with live progress (SSE), CORS allow-list, and the single-page UI.
+- `rayfin-app/`: the independent Foundry-backed Fabric App. [`infra/`](infra/) and [`scripts/deploy-foundry.mjs`](scripts/deploy-foundry.mjs) provision and configure its backend. The local release on `main` remains separate.
 
 ## Local validation (2026-10-31)
 

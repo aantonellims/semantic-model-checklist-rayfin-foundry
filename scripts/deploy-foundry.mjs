@@ -33,9 +33,10 @@ Options
   --what-if                  Preview the Azure deployment only.
 `;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const options = { environment: 'smchecklist', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'use-azure-cli-token', 'what-if', 'help']);
+  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -43,6 +44,7 @@ function parseArgs(argv) {
     const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
     if (flags.has(key)) options[camel] = true;
     else {
+      if (!values.has(key)) throw new Error(`Unknown option: ${arg}`);
       const value = argv[++i];
       if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${arg}`);
       options[camel] = value;
@@ -122,16 +124,20 @@ function ensureServicePrincipal(options, state) {
 
 function deployAzure(options, state) {
   const principal = currentPrincipal();
-  state.servicePrincipal = ensureServicePrincipal(options, state);
-  saveState(options.environment, state);
+  if (!options.whatIf) {
+    state.servicePrincipal = ensureServicePrincipal(options, state);
+    saveState(options.environment, state);
+  }
   const parameters = [
     `environmentName=${options.environment}`, `location=${options.location}`, `modelName=${options.model}`,
     `modelVersion=${options.modelVersion}`, `modelCapacity=${options.modelCapacity}`,
-    `deployerPrincipalId=${principal.id}`, `deployerPrincipalType=${principal.type}`, `appPrincipalId=${state.servicePrincipal.objectId}`,
+    `deployerPrincipalId=${principal.id}`, `deployerPrincipalType=${principal.type}`, `appPrincipalId=${state.servicePrincipal?.objectId ?? ''}`,
   ];
   const base = ['--subscription', options.subscription, '--location', options.location, '--template-file', path.join(root, 'infra', 'main.bicep'), '--parameters', ...parameters];
   if (options.whatIf) {
     step('Azure what-if');
+    log('Read-only preview: no Entra application, credentials, role assignments or Fabric items are created.');
+    if (!state.servicePrincipal) log('The app role assignment will be included after its service principal is created during an actual deployment.');
     log(az(['deployment', 'sub', 'what-if', '--name', `${options.environment}-foundry`, ...base, '--no-pretty-print', '--query', 'changes[].{change:changeType,resource:resourceId}', '-o', 'table']).stdout);
     return undefined;
   }
@@ -153,7 +159,7 @@ function skillCatalog() {
   });
 }
 
-function buildAgentDefinitions(modelDeployment) {
+export function buildAgentDefinitions(modelDeployment) {
   const dir = path.join(root, 'infra', 'agents');
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'agents.json'), 'utf8'));
   const tools = JSON.parse(fs.readFileSync(path.join(dir, 'tools.json'), 'utf8'));
@@ -194,7 +200,7 @@ async function deployAgents(endpoint, modelDeployment) {
       continue;
     }
     const deadline = Date.now() + 6 * 60_000;
-    for (;;) {
+    for (; ;) {
       const created = await foundryRequest('POST', endpoint, `/agents/${agent.name}/versions?api-version=v1`, {
         description: agent.description, metadata: { definition_hash: agent.hash, source: 'semantic-model-checklist' }, definition: agent.definition,
       });
@@ -224,8 +230,16 @@ async function fabric(method, route, body) {
 async function ensureWorkspace(options) {
   if (options.workspaceId) return options.workspaceId;
   if (!options.capacityId) throw new Error('Provide --capacity-id (to create a workspace) or --workspace-id.');
-  const list = await fabric('GET', '/workspaces');
-  const found = list.json?.value?.find((w) => w.displayName === options.workspaceName);
+  const matches = [];
+  let continuation;
+  do {
+    const list = await fabric('GET', `/workspaces${continuation ? `?continuationToken=${encodeURIComponent(continuation)}` : ''}`);
+    if (list.status !== 200 || !Array.isArray(list.json?.value)) throw new Error(`Could not list Fabric workspaces (HTTP ${list.status}).`);
+    matches.push(...list.json.value.filter((workspace) => workspace.displayName === options.workspaceName));
+    continuation = list.json.continuationToken;
+  } while (continuation);
+  if (matches.length > 1) throw new Error('More than one workspace has this name. Select the intended target with --workspace-id.');
+  const found = matches[0];
   if (found) { log(`Using the existing Fabric workspace "${found.displayName}" (${found.id}).`); return found.id; }
   const created = await fabric('POST', '/workspaces', { displayName: options.workspaceName, capacityId: options.capacityId });
   if (created.status >= 300) throw new Error(`Creating the Fabric workspace failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 400)}`);
@@ -247,10 +261,12 @@ function rayfinEnv(options) {
 }
 
 async function deployRayfin(options, state) {
+  if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
   const workspaceId = await ensureWorkspace(options);
   const cli = rayfinCli();
   const env = rayfinEnv(options);
   step('Deploying the Rayfin app (UI, database, authentication, functions)');
+  exec(process.execPath, [cli, 'up', '--dry-run', '--json', '--workspace-id', workspaceId, '--item-name', 'semantic-model-checklist-foundry'], { cwd: appDir, env });
   const out = exec(process.execPath, [cli, 'up', '--yes', '--json', '--workspace-id', workspaceId, '--item-name', 'semantic-model-checklist-foundry'], { cwd: appDir, env }).stdout;
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
@@ -270,23 +286,33 @@ async function deployRayfin(options, state) {
 }
 
 // ---------- main ----------
-const options = parseArgs(process.argv.slice(2));
-if (options.help || !options.subscription) { console.log(HELP); process.exit(options.help ? 0 : 1); }
-if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
-const state = loadState(options.environment);
-azTsv(['account', 'show', '--query', 'id']);
-exec('az', ['account', 'set', '--subscription', options.subscription]);
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.help || !options.subscription) { console.log(HELP); process.exitCode = options.help ? 0 : 1; return; }
+  if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
+  if (options.whatIf && options.skipAzure) throw new Error('--what-if cannot be combined with --skip-azure; it previews Azure only and never deploys Rayfin.');
+  const state = loadState(options.environment);
+  if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
+    throw new Error('This environment belongs to a different subscription. Choose another --environment rather than overwriting its deployment state.');
+  }
+  azTsv(['account', 'show', '--query', 'id']);
+  exec('az', ['account', 'set', '--subscription', options.subscription]);
 
-if (!options.skipAzure) {
-  const outputs = deployAzure(options, state);
-  if (options.whatIf) process.exit(0);
-  if (!outputs) process.exit(1);
+  if (!options.skipAzure) {
+    const outputs = deployAzure(options, state);
+    if (options.whatIf) process.exit(0);
+    if (!outputs) process.exit(1);
+  }
+  if (!state.azure) throw new Error('No Azure deployment recorded for this environment. Run without --skip-azure first.');
+  if (!options.skipAgents) await deployAgents(state.azure.projectEndpoint, state.azure.modelDeploymentName);
+  if (!options.skipRayfin) {
+    const result = await deployRayfin(options, state);
+    log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
+  } else {
+    log('\nDone (Rayfin deployment skipped).');
+  }
 }
-if (!state.azure) throw new Error('No Azure deployment recorded for this environment. Run without --skip-azure first.');
-if (!options.skipAgents) await deployAgents(state.azure.projectEndpoint, state.azure.modelDeploymentName);
-if (!options.skipRayfin) {
-  const result = await deployRayfin(options, state);
-  log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
-} else {
-  log('\nDone (Rayfin deployment skipped).');
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => { console.error(error instanceof Error ? error.message : 'Deployment failed.'); process.exitCode = 1; });
 }

@@ -6,6 +6,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 // Mutable in-memory copy of the model definition. The real model is never touched.
 export class ModelCopy {
   constructor(files) {
+    for (const [file] of files) validateDefinitionPath(file);
     this.original = files;
     this.files = new Map(files);
   }
@@ -47,12 +48,21 @@ export function fileDiff({ path, before, after }) {
 }
 
 export function toPatch(changes) {
-  return changes.map((c) => createTwoFilesPatch(`a/${c.path}`, `b/${c.path}`, c.before, c.after ?? '', '', '', { context: 3 })).join('\n');
+  return changes.map((c) => createTwoFilesPatch(`a/${c.path}`, c.after === null ? '/dev/null' : `b/${c.path}`, c.before, c.after ?? '', '', '', { context: 3 })).join('\n');
+}
+
+function validateDefinitionPath(file) {
+  if (typeof file !== 'string' || !file || /[\\:\0]/.test(file) || file.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('The model definition contains an unsafe file path and cannot be exported.');
+  }
 }
 
 export function toZip(files) {
-  const data = {};
-  for (const [p, c] of files) data[p] = strToU8(c);
+  const data = Object.create(null);
+  for (const [p, c] of files) {
+    validateDefinitionPath(p);
+    data[p] = strToU8(c);
+  }
   return Buffer.from(zipSync(data));
 }
 

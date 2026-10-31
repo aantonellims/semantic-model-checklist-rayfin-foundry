@@ -1,5 +1,6 @@
 import { AudienceType, UserDataFunctions, UserThrownError, type RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
+import { publicError } from './errors.js';
 import {
   foundryStatus, hostedState, itemDetails, prepareReview, previewReviewFix, reviewReport, reviewState,
   runReviewItems, summarizeReview,
@@ -13,8 +14,9 @@ async function guard(work: () => Promise<string>): Promise<string> {
     return await work();
   } catch (error) {
     if (error instanceof UserThrownError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new UserThrownError(message.slice(0, 600));
+    const message = publicError(error);
+    console.error(`Checklist operation failed: ${error instanceof Error ? error.name : 'UnknownError'}`);
+    throw new UserThrownError(message);
   }
 }
 
@@ -24,6 +26,6 @@ udf.func('prepareReview', async (modelUrl: string, dataAgentUrl: string, ctx: Ra
 udf.func('reviewState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewState(ctx, runId)), []);
 udf.func('runReviewItems', async (runId: string, itemIds: string[], ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => runReviewItems(ctx, runId, itemIds)), []);
 udf.func('itemDetails', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => itemDetails(ctx, runId, itemId)), []);
-udf.func('summarizeReview', async (runId: string, ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => summarizeReview(ctx, runId)), []);
+udf.func('summarizeReview', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => summarizeReview(ctx, runId)), []);
 udf.func('reviewReport', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewReport(ctx, runId)), []);
-udf.func('previewReviewFix', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => previewReviewFix(ctx, runId, itemId)), []);
+udf.func('previewReviewFix', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => previewReviewFix(ctx, runId, itemId)), []);
