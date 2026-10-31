@@ -12,8 +12,8 @@ const REQUIRED_SKILLS = ['semantic-model-review', 'powerbi-modeling'];
 
 // How the app talks to a model. Chosen with environment variables (and the in-app GitHub sign-in) so the same code runs locally and when deployed:
 //   local (default)     : the machine's Copilot / gh login (useLoggedInUser)
-//   github-user         : the user signed in through "Connect GitHub Copilot" (GitHub OAuth device flow, needs GITHUB_CLIENT_ID): the user's OWN Copilot plan
-//   github-token        : COPILOT_GITHUB_TOKEN (a token of a user or service account that has Copilot)
+//   github-user         : the user authorizes the CLI in the app's isolated home (or an optional OAuth App): the user's own Copilot plan
+//   github-token        : an explicitly user-supplied COPILOT_GITHUB_TOKEN for their licensed account
 //   byok                : COPILOT_PROVIDER_TYPE=azure|openai|anthropic + COPILOT_PROVIDER_BASE_URL
 //                         + COPILOT_PROVIDER_API_KEY, or COPILOT_PROVIDER_AUTH=managed-identity (Azure AI Foundry / Azure OpenAI, no Copilot seat)
 //                         + COPILOT_BYOK_MODELS=deployment1,deployment2 (the models users can pick)
@@ -89,7 +89,7 @@ export async function copilotStatus() {
       out.problems.push(
         config.mode === 'local'
           ? `Copilot is not signed in on this machine.${out.github.available ? ' Click "Connect GitHub Copilot" below to use your own GitHub account,' : ' Run "copilot" (or "gh auth login") once,'} or set COPILOT_GITHUB_TOKEN.`
-          : 'Copilot authentication failed. Check the GitHub account / COPILOT_GITHUB_TOKEN (the owner needs a Copilot license) or the BYOK settings.',
+          : 'Copilot authentication failed. Check your GitHub account / COPILOT_GITHUB_TOKEN (the account needs a Copilot license) or the BYOK settings.',
       );
     }
   } catch (e) {

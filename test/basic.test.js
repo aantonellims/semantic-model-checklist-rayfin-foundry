@@ -20,6 +20,26 @@ test('every checklist item has item-specific guidance', async () => {
   assert.deepEqual(Object.keys(ITEM_GUIDANCE).filter((id) => !ids.includes(id)), []);
 });
 
+test('bundled skills include every local Markdown reference', async () => {
+  const { existsSync, readFileSync, readdirSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const path = await import('node:path');
+  const root = fileURLToPath(new URL('../skills/', import.meta.url));
+  function check(directory) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) check(file);
+      else if (entry.name.endsWith('.md')) {
+        for (const [, link] of readFileSync(file, 'utf8').matchAll(/\[[^\]]*\]\(([^)\s]+\.md)(?:#[^)]*)?\)/g)) {
+          if (/^https?:\/\//i.test(link)) continue;
+          assert.ok(existsSync(path.resolve(directory, decodeURIComponent(link))), `Missing reference ${link} in ${file}`);
+        }
+      }
+    }
+  }
+  check(root);
+});
+
 test('permission guard allows read-only MCP operations and blocks mutations', async () => {
   const { permissionHandler } = await import('../src/agent.js');
   const mcp = (operation, readOnly = false, serverName = 'powerbi-modeling') => ({ kind: 'mcp', readOnly, serverName, args: { request: { operation } } });
@@ -86,6 +106,7 @@ test('copilot config: local, github-token and BYOK modes with isolation', async 
   const { copilotConfig } = await import('../src/copilotEnv.js');
   const local = copilotConfig({});
   assert.equal(local.mode, 'local');
+  assert.deepEqual(local.clientOptions, {});
   assert.equal(local.baseDirectory, undefined);
   assert.equal(local.provider('x'), undefined);
 
@@ -114,6 +135,9 @@ test('github-user mode uses the signed-in GitHub token and isolates the runtime'
   assert.ok(c.baseDirectory?.endsWith('.copilot-home'));
   // an explicit service token still wins over the interactive sign-in
   assert.equal(copilotConfig({ COPILOT_GITHUB_TOKEN: 'svc' }, 'gho_user').mode, 'github-token');
+  const other = copilotConfig({}, 'gho_other_user');
+  assert.equal(other.clientOptions.gitHubToken, 'gho_other_user');
+  assert.notEqual(other.clientOptions.gitHubToken, c.clientOptions.gitHubToken);
 });
 
 test('GitHub device flow signs in with a mocked GitHub', async () => {

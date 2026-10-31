@@ -13,15 +13,17 @@ Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs a **re
 **Prerequisites:** Node 24 LTS, Git, a GitHub account with Copilot, and access to the semantic model. Reading its definition requires **Read + Write** permission, although this app does not modify it.
 
 ```powershell
-git clone https://github.com/aantonellims/semantic-model-checklist-agent.git
+git clone <repository-url> semantic-model-checklist-agent
 cd semantic-model-checklist-agent
 npm ci
 npm start
 ```
 
+Replace `<repository-url>` with this repository's HTTPS clone URL from **Code**, or your fork's URL. Repository access and Copilot authentication are separate: every user runs their own local instance with **their own GitHub Copilot account**. No account, token, tenant, workspace, or semantic model is preconfigured by the repository.
+
 Open **http://localhost:3000** and keep the terminal running. Complete Microsoft sign-in in the app, select the Copilot model, and paste your semantic model URL. Runs and findings are held in memory and disappear when the server restarts.
 
-The default Copilot mode reuses your existing local Copilot login. If no usable login exists, authenticate the project-local CLI first:
+The default Copilot mode reuses the launching user's existing local Copilot login. No developer or repository-owner account is selected in code. If no usable login exists, authenticate the project-local CLI with **your own Copilot-enabled account** first:
 
 ```powershell
 npx --no-install copilot login --web-flow
@@ -29,6 +31,8 @@ npm start
 ```
 
 Alternatively, **Sign in with a different GitHub account** in the local UI uses the CLI's browser flow with a localhost callback. GitHub authorization is handled on GitHub's own site, never by entering your password in this app.
+
+The current account is shown dynamically next to the model picker. If you explicitly supply `GH_TOKEN`, `GITHUB_TOKEN`, or `COPILOT_GITHUB_TOKEN`, it must belong to the user running the app; the runtime may prefer it over cached CLI credentials. No tokens are bundled or committed. Do not share a running single-user instance or its `.copilot-home` credentials between users.
 
 ## MCP and skills: configured automatically for this app
 
@@ -112,9 +116,10 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 
 ## Local validation (2026-10-31)
 
-- **Node 24.22.1:** all **64 automated tests** passed (13 local engine/auth tests and 51 legacy frontend tests). Frontend build, typecheck, and lint passed.
-- The real local Copilot runtime authenticated with the existing `aantonellims` login, listed **17 models**, found both bundled skills, and reached the Power BI MCP. The normal Microsoft signed-out gate returned HTTP 401; invalid model URLs and unavailable model selections returned HTTP 400.
-- A separate SDK check removed `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_GITHUB_TOKEN` from its own process environment and confirmed the cached CLI login as `aantonellims` (`authType: user`). The running server may prefer an inherited token when one is present; no token value was printed or copied into the repository.
+- **Node 24.22.1:** all **65 automated tests** passed (14 local engine/auth/skill-reference tests and 51 legacy frontend tests). Frontend build, typecheck, and lint passed.
+- The missing upstream RLS skill reference was restored. A regression test now checks all bundled local Markdown references; identity tests verify that the default configuration contains no fixed token and that explicit user credentials select that user's token.
+- The real local Copilot runtime authenticated with the test operator's existing login, listed **17 models**, found both bundled skills, and reached the Power BI MCP. This account is test evidence, not application configuration. The normal Microsoft signed-out gate returned HTTP 401; invalid model URLs and unavailable model selections returned HTTP 400.
+- A separate SDK check removed `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_GITHUB_TOKEN` from its own process environment and confirmed the test operator's cached CLI login (`authType: user`). The running server may prefer an inherited token when one is present; no token value was printed or copied into the repository.
 - The supplied **ManufacturingOps** model completed all **57 applicable checks** through the local API, including live MCP/DAX execution, and generated an executive summary plus HTML and Markdown reports. Results: **15 pass, 16 warning, 5 fail, 19 manual, 2 not applicable**. Failures describe model issues; manual findings require unavailable UI settings or team input. There were no missing-verdict or infrastructure-error fallback findings.
 - Browser testing covered model entry/loading, a single-item run, a selected-item run, finding details, and copy-only fix preview. The downloaded ZIP contained 26 model files; its unified patch changed six summarization settings across four files. The live source-definition fingerprint was unchanged. The completed report displayed ManufacturingOps with no unrun placeholders.
 - Live Fabric tests used a separate localhost instance with **`AUTH_MODE=az`** and an existing Azure CLI account. They do **not** prove first-time Microsoft or GitHub sign-in. No patch was applied to the source, and no cloud deployment was changed.

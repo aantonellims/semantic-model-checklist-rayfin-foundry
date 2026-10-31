@@ -12,7 +12,6 @@ services:
     allowedRedirectUris:
       - http://localhost:5173
       - http://127.0.0.1:5173
-      - https://ultra-cove-89fc104e52-westus3.webapp.fabricapps.net
   data:
     enabled: false
     path: packages/data

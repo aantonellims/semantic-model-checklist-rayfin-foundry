@@ -110,10 +110,10 @@ async function loadCopilot(force) {
   sel.innerHTML = `<option value="">${s.defaultModel ? `Default (${esc(s.defaultModel)})` : 'Default (chosen by Copilot)'}</option>` +
     models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}${m.premium != null ? ` · x${m.premium}` : ''}${m.reasoning ? ' · reasoning' : ''}</option>`).join('');
   sel.value = models.some((m) => m.id === saved) ? saved : '';
-  $('modelinfo').textContent = `(${{ byok: 'your own model provider', 'github-token': 'GitHub Copilot via service token', 'github-user': `GitHub Copilot as ${s.github?.user?.login || s.auth?.login || 'you'}`, local: 'GitHub Copilot on this machine' }[s.mode] || s.mode}${s.auth?.login && s.mode !== 'github-user' ? `, ${s.auth.login}` : ''})`;
+  $('modelinfo').textContent = `(${{ byok: 'your own model provider', 'github-token': 'GitHub Copilot via your supplied token', 'github-user': `GitHub Copilot as ${s.github?.user?.login || s.auth?.login || 'you'}`, local: 'GitHub Copilot on this machine' }[s.mode] || s.mode}${s.auth?.login && s.mode !== 'github-user' ? `, ${s.auth.login}` : ''})`;
   const gh = s.github || {};
-  const ghBtn = gh.available ? (gh.signedIn ? ' <a href="#" id="ghout">switch back to the app\'s GitHub profile</a>' : ' <button id="ghconnect" class="mini sec">Sign in with a different GitHub account</button> <span id="ghcode"></span>') : '';
-  $('copilotbanner').innerHTML = (s.ready ? '' : `<div class="warnbox"><b>The Copilot agent is not ready</b><ul>${(s.problems || []).map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`) + (gh.available ? `<p class="sub">${gh.signedIn ? 'Using your GitHub account.' : s.ready ? 'Using the app\'s GitHub Copilot profile (no GitHub sign-in needed).' : 'The app\'s GitHub Copilot profile is not available.'}${ghBtn}</p>` : '');
+  const ghBtn = gh.available ? (gh.signedIn ? ' <a href="#" id="ghout">return to this computer\'s Copilot sign-in</a>' : ' <button id="ghconnect" class="mini sec">Sign in with a different GitHub account</button> <span id="ghcode"></span>') : '';
+  $('copilotbanner').innerHTML = (s.ready ? '' : `<div class="warnbox"><b>The Copilot agent is not ready</b><ul>${(s.problems || []).map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`) + (gh.available ? `<p class="sub">${gh.signedIn ? 'Using the GitHub account selected in this app.' : s.ready ? 'Using your current GitHub Copilot sign-in on this computer.' : 'No usable GitHub Copilot sign-in is available on this computer.'}${ghBtn}</p>` : '');
   if ($('ghconnect')) $('ghconnect').onclick = connectGithub;
   if ($('ghout')) $('ghout').onclick = async (e) => { e.preventDefault(); await fetch('/api/github/logout', { method: 'POST' }); loadCopilot(true); };
 }
