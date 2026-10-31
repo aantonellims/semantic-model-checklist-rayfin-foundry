@@ -1,0 +1,176 @@
+import { configure, fireEvent, screen } from '@testing-library/react';
+import { vi } from 'vitest';
+import type { AuthSettings, UserAccount } from '@/auth';
+import type { Approval, Choice, Finding, Run, Section, SettingKey, Signoffs } from '@/review-data';
+
+// Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
+configure({ asyncUtilTimeout: 5_000 });
+
+/** Shared doubles for the app specs: the Rayfin functions, the Microsoft sign-in wrapper and a stateful fake backend. */
+export const api = {
+  getHostedState: { invoke: vi.fn() },
+  foundryStatus: { invoke: vi.fn() },
+  listWorkspaces: { invoke: vi.fn() },
+  listSemanticModels: { invoke: vi.fn() },
+  listDataAgents: { invoke: vi.fn() },
+  prepareReview: { invoke: vi.fn() },
+  reviewState: { invoke: vi.fn() },
+  runReviewItems: { invoke: vi.fn() },
+  summarizeReview: { invoke: vi.fn() },
+  itemDetails: { invoke: vi.fn() },
+  reviewReport: { invoke: vi.fn() },
+  previewReviewFix: { invoke: vi.fn() },
+  setItemSignoff: { invoke: vi.fn() },
+  approvalState: { invoke: vi.fn() },
+  applyCopilotApproval: { invoke: vi.fn() },
+};
+export const getClient = vi.fn();
+export const createUserAuth = vi.fn();
+
+export const guid = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
+export const portal = (workspaceId: string, kind: 'semanticmodels' | 'dataagents', itemId: string) =>
+  `https://app.fabric.microsoft.com/groups/${workspaceId}/${kind}/${itemId}`;
+
+export const SCOPE = 'https://analysis.windows.net/powerbi/api/';
+export const authSettings: AuthSettings = {
+  clientId: guid(900), tenantId: guid(901), authority: `https://login.microsoftonline.com/${guid(901)}`,
+  scopes: [`${SCOPE}Workspace.Read.All`, `${SCOPE}Item.Read.All`, `${SCOPE}SemanticModel.ReadWrite.All`],
+  dataAgentScopes: [`${SCOPE}Item.ReadWrite.All`],
+  approvalScopes: [`${SCOPE}Dataset.ReadWrite.All`],
+};
+export const account: UserAccount = { id: 'home-account', name: 'Test User', username: 'test.user@example.com' };
+
+export const workspaces: Choice[] = [
+  { id: guid(1), name: 'Finance' }, { id: guid(2), name: 'Marketing' }, { id: guid(3), name: 'Operations' },
+];
+export const models: Record<string, Choice[]> = {
+  [guid(1)]: [{ id: guid(11), name: 'Sales model' }, { id: guid(12), name: 'Budget model' }],
+  [guid(2)]: [{ id: guid(13), name: 'Campaign model' }],
+  [guid(3)]: [],
+};
+export const agents: Record<string, Choice[]> = {
+  [guid(1)]: [{ id: guid(21), name: 'Sales agent' }],
+  [guid(2)]: [],
+  [guid(3)]: [{ id: guid(23), name: 'Operations agent' }],
+};
+
+// A run restored from an earlier session still carries the portal URL style used before the pickers existed.
+export const legacyModelUrl = `https://app.powerbi.com/groups/${guid(1)}/modeling/${guid(2)}`;
+export const sections: Section[] = [{
+  id: 's1', title: 'Semantic Model Optimization', scope: 'model',
+  items: [{ id: 'i01', text: 'Use a star schema', critical: true }],
+}];
+export const run: Run = { id: 'run-id', displayName: 'Sample model', modelUrl: legacyModelUrl, dataAgentUrl: '', agentModel: 'test-deployment', status: 'ready' };
+export const health = { ready: true, model: 'test-deployment', agents: ['model', 'dax', 'prepai', 'summary', 'fix'], missing: [], message: '' };
+export const finding = (itemId: string, status = 'warn'): Finding => ({
+  itemId, status, headline: `Finding for ${itemId}`, evidence: '- Evidence',
+  recommendation: '- Review this object.', fixable: true,
+});
+
+export type Saved = {
+  sections: Section[]; run: Run; results: Finding[]; questionsReady: boolean; signoffs: Signoffs; settings: Approval['settings'];
+};
+const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
+export const store: { saved: Saved; tokens: number; user?: UserAccount } = {
+  saved: { sections, run, results: [], questionsReady: false, signoffs: {}, settings: freshSettings() }, tokens: 0, user: account,
+};
+
+/** The same gate the backend computes, so sign-off and approval behaviour in the specs follows the real rules. */
+export function gate(saved: Saved): Approval {
+  const ids = saved.sections.flatMap((section) => section.items.map((item) => item.id));
+  const status = new Map(saved.results.map((result) => [result.itemId, result.status]));
+  const done = new Set(Object.entries(saved.signoffs).filter(([, signoff]) => signoff.done).map(([itemId]) => itemId));
+  const actionable = ids.filter((id) => ['warn', 'fail', 'manual'].includes(status.get(id) ?? ''));
+  const pending = actionable.filter((id) => !done.has(id));
+  const unverified = actionable.filter((id) => done.has(id) && ['warn', 'fail'].includes(status.get(id) ?? ''))
+    .map((itemId) => ({ itemId, status: status.get(itemId) ?? '' }));
+  const notRun = ids.filter((id) => !status.has(id));
+  const errors = ids.filter((id) => status.get(id) === 'error');
+  const reasons: string[] = [];
+  if (notRun.length) reasons.push(`${notRun.length} check${notRun.length === 1 ? ' has' : 's have'} not been run yet.`);
+  if (errors.length) reasons.push(`${errors.length} check${errors.length === 1 ? ' could' : 's could'} not finish and must be re-run.`);
+  if (pending.length) reasons.push(`${pending.length} item${pending.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
+  return {
+    ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, pendingItems: pending, unverified,
+    settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`, settings: saved.settings,
+  };
+}
+export const reviewJson = (saved: Saved) => ({
+  sections: saved.sections, run: saved.run, results: saved.results, questionsReady: saved.questionsReady, signoffs: saved.signoffs, approval: gate(saved),
+});
+/** Sets what the fake backend returns, replacing `saved` so each test starts from its own copy. */
+export function seed(update: Partial<Saved> = {}) {
+  store.saved = { sections, run: { ...run }, results: [], questionsReady: false, signoffs: {}, settings: freshSettings(), ...update };
+}
+
+export const userAuth = {
+  restore: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), account: vi.fn(), getToken: vi.fn(),
+};
+
+/** Picks a workspace and a semantic model in the pickers, waiting for each list to load. */
+export async function chooseModel(workspaceId = guid(1), modelId = guid(11)) {
+  fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: workspaceId } });
+  fireEvent.change(await screen.findByRole('listbox', { name: 'Semantic model' }), { target: { value: modelId } });
+}
+
+export async function loadChosenModel(workspaceId = guid(1), modelId = guid(11)) {
+  await chooseModel(workspaceId, modelId);
+  fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+  await screen.findByText('Loaded model');
+}
+
+/** Resets every double to its default behaviour: a signed-in user, a configured deployment and a saved, unrun review. */
+export function resetHarness() {
+  vi.resetAllMocks();
+  store.tokens = 0;
+  store.user = account;
+  seed();
+  getClient.mockResolvedValue({ functions: api });
+  createUserAuth.mockReturnValue(userAuth);
+  userAuth.restore.mockImplementation(async () => store.user);
+  userAuth.signIn.mockImplementation(async () => { store.user = account; return account; });
+  userAuth.signOut.mockImplementation(async () => { store.user = undefined; });
+  userAuth.account.mockImplementation(() => store.user);
+  userAuth.getToken.mockImplementation(async () => `test-token-${++store.tokens}`);
+
+  api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+  api.foundryStatus.invoke.mockResolvedValue(health);
+  api.listWorkspaces.invoke.mockImplementation(async () => ({ items: workspaces, truncated: false }));
+  api.listSemanticModels.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: models[workspaceId] ?? [], truncated: false }));
+  api.listDataAgents.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: agents[workspaceId] ?? [], truncated: false }));
+  api.prepareReview.invoke.mockImplementation(async ({ modelUrl, dataAgentUrl }: { modelUrl: string; dataAgentUrl: string }) => {
+    seed({ run: { ...run, modelUrl, dataAgentUrl, displayName: 'Loaded model' } });
+    return reviewJson(store.saved);
+  });
+  api.reviewState.invoke.mockImplementation(async () => reviewJson(store.saved));
+  api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => {
+    const updated = new Map(store.saved.results.map((result) => [result.itemId, result]));
+    for (const id of itemIds) updated.set(id, finding(id));
+    store.saved = {
+      ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: [...updated.values()],
+      questionsReady: store.saved.questionsReady || itemIds.includes('i70'),
+    };
+    return reviewJson(store.saved);
+  });
+  api.summarizeReview.invoke.mockImplementation(async () => {
+    store.saved = { ...store.saved, run: { ...store.saved.run, status: 'complete' } };
+    return '### Verdict\nOne improvement needed.';
+  });
+  api.itemDetails.invoke.mockResolvedValue('<p>Finding evidence</p>');
+  api.reviewReport.invoke.mockResolvedValue({ html: '<h1>Report</h1>', markdown: '# Report\nEvidence' });
+  api.setItemSignoff.invoke.mockImplementation(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+    store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+    return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
+  });
+  api.applyCopilotApproval.invoke.mockImplementation(async ({ setting, method }: { setting: SettingKey; method: string }) => {
+    const viaApi = method === 'api';
+    store.saved = {
+      ...store.saved,
+      settings: {
+        ...store.saved.settings,
+        [setting]: { state: viaApi ? 'requested' : 'attested', method: viaApi ? 'api' : 'manual', at: '2026-10-31T12:30:00.000Z' },
+      },
+    };
+    return { approval: gate(store.saved) };
+  });
+}

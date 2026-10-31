@@ -1,0 +1,192 @@
+import { after, afterEach, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { resourceDir } from '../dist/resources.js';
+import { scoped } from '../dist/runs.js';
+import { applyCopilotApproval, approvalState, invalidateStaleSignoff, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
+import { reviewReport, reviewState } from '../dist/review.js';
+import { validateUserToken } from '../dist/userAuth.js';
+import { TENANT, SIGN_IN_CLIENT, testStore, userToken } from './helpers/store.mjs';
+
+const originalFetch = globalThis.fetch;
+let modelAccess;
+let calls;
+beforeEach(() => {
+  modelAccess = 200;
+  calls = [];
+  // Every approval first asks Power BI whether the token is genuine and may still read the model.
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return String(url).includes('api.powerbi.com') ? new Response(modelAccess === 200 ? '{}' : null, { status: modelAccess }) : new Response('{}', { status: 500 });
+  };
+});
+afterEach(() => { globalThis.fetch = originalFetch; });
+after(() => rmSync(resourceDir(), { recursive: true, force: true }));
+
+const WS = '00000000-0000-4000-8000-000000000001';
+const MODEL = '00000000-0000-4000-8000-000000000002';
+const modelUrl = `https://app.fabric.microsoft.com/groups/${WS}/semanticmodels/${MODEL}`;
+const token = userToken();
+const items = scoped('').flatMap((section) => section.items);
+
+/** A loaded run whose findings are all "pass" except the given overrides. */
+async function seed(statuses = {}) {
+  const store = testStore();
+  const runId = '10000000-0000-4000-8000-000000000001';
+  store.rows.ReviewRun.push({
+    id: runId, owner_id: store.owner, modelUrl, dataAgentUrl: '', agentModel: 'test', displayName: 'Test model', status: 'partial', createdAt: new Date(),
+  });
+  for (const item of items) {
+    store.rows.ReviewFinding.push({
+      id: `f-${item.id}`, owner_id: store.owner, runId, itemId: item.id, status: statuses[item.id] ?? 'pass',
+      headline: `Finding ${item.id}`, evidence: '- **Fact:** evidence', recommendation: statuses[item.id] ? '- Fix it.' : '', fixable: false, updatedAt: new Date('2026-02-01T00:00:00Z'),
+    });
+  }
+  await saveRunIdentity(store.ctx, runId, validateUserToken(token, { clientId: SIGN_IN_CLIENT, tenantId: TENANT }), 'a'.repeat(64));
+  return { ...store, runId };
+}
+
+test('only actionable findings can be marked done, and marking is idempotent per item', async () => {
+  const { ctx, rows, runId } = await seed({ i01: 'warn', i02: 'manual', i03: 'fail', i04: 'error' });
+  await assert.rejects(setItemSignoff(ctx, runId, 'i05', true), /Only warnings, failures and manual checks/);
+  await assert.rejects(setItemSignoff(ctx, runId, 'i04', true), /Re-run checks that could not finish/);
+  await assert.rejects(setItemSignoff(ctx, runId, 'i999', true), /Unknown or out-of-scope/);
+  await assert.rejects(setItemSignoff(ctx, runId, 'i01', 'yes'), /whether it is done/);
+  await assert.rejects(setItemSignoff(ctx, '99999999-9999-4999-8999-999999999999', 'i01', true), /Load the semantic model/);
+
+  const first = JSON.parse(await setItemSignoff(ctx, runId, 'i01', true));
+  assert.equal(first.signoffs.i01.done, true);
+  assert.equal(first.approval.done, 1);
+  assert.equal(first.approval.actionable, 3);
+  assert.deepEqual(first.approval.pendingItems, ['i02', 'i03']);
+  assert.deepEqual(first.approval.unverified, [{ itemId: 'i01', status: 'warn' }]);
+  assert.equal(rows.ReviewSignoff.length, 1);
+  assert.equal(rows.ReviewSignoff[0].owner_id, 'test-owner');
+  assert.equal(rows.ReviewSignoff[0].statusAtSignoff, 'warn');
+
+  const undone = JSON.parse(await setItemSignoff(ctx, runId, 'i01', false));
+  assert.equal(undone.signoffs.i01.done, false);
+  assert.equal(undone.approval.done, 0);
+  await setItemSignoff(ctx, runId, 'i01', true);
+  assert.equal(rows.ReviewSignoff.length, 1);
+});
+
+test('review state carries the sign-offs and the approval gate so a reload restores them', async () => {
+  const { ctx, runId } = await seed({ i01: 'warn' });
+  const before = JSON.parse(await reviewState(ctx, runId));
+  assert.deepEqual(before.signoffs, {});
+  assert.equal(before.approval.ready, false);
+  assert.deepEqual(before.approval.settings, { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
+  assert.equal(before.approval.settingsUrl, `https://app.fabric.microsoft.com/groups/${WS}/datasets/${MODEL}/details?experience=power-bi`);
+  await setItemSignoff(ctx, runId, 'i01', true);
+  const after = JSON.parse(await reviewState(ctx, runId));
+  assert.equal(after.signoffs.i01.done, true);
+  assert.equal(after.approval.ready, true);
+  assert.deepEqual(JSON.parse(await approvalState(ctx, runId)), after.approval);
+});
+
+test('a Done tick is withdrawn when a re-run changes the verdict and does not come back if the verdict changes back', async () => {
+  const { ctx, rows, runId } = await seed({ i01: 'warn' });
+  await setItemSignoff(ctx, runId, 'i01', true);
+  assert.equal(JSON.parse(await approvalState(ctx, runId)).ready, true);
+
+  const finding = rows.ReviewFinding.find((row) => row.itemId === 'i01');
+  finding.status = 'fail';
+  finding.updatedAt = new Date();
+  const stale = (await remediationState(ctx, runId));
+  assert.equal(stale.approval.ready, false, 'a tick made against the old verdict no longer satisfies the gate');
+  assert.deepEqual(stale.approval.pendingItems, ['i01']);
+  assert.equal(stale.signoffs.i01.done, false, 'and it is no longer shown as ticked');
+
+  await invalidateStaleSignoff(ctx, runId, 'i01', 'fail');
+  assert.equal(rows.ReviewSignoff[0].done, false, 'the stored confirmation is withdrawn, not only hidden');
+  finding.status = 'warn';
+  assert.equal(JSON.parse(await approvalState(ctx, runId)).ready, false, 'reverting the verdict does not resurrect the old confirmation');
+
+  await setItemSignoff(ctx, runId, 'i01', true);
+  await invalidateStaleSignoff(ctx, runId, 'i01', 'warn');
+  assert.equal(rows.ReviewSignoff[0].done, true, 'a re-run that reaches the same verdict keeps a fresh confirmation');
+  await invalidateStaleSignoff(ctx, runId, 'i02', 'warn');
+  assert.equal(rows.ReviewSignoff.length, 1, 'an item that was never ticked is left alone');
+});
+
+test('final approval is refused until the gate is satisfied and the identity matches the review', async () => {
+  const { ctx, rows, runId } = await seed({ i01: 'warn' });
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /not available yet.*still needs to be marked done/);
+  await setItemSignoff(ctx, runId, 'i01', true);
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', userToken({ oid: '44444444-4444-4444-8444-444444444444' })), /different Microsoft account/);
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', ''), /Sign in again/);
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'somethingElse', 'attest', token), /supported setting/);
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'delete', token), /supported setting/);
+  assert.equal(rows.ReviewApproval.length, 0);
+});
+
+test('manual confirmation is recorded as attested with the signed-in identity, never as verified', async () => {
+  const { ctx, rows, runId } = await seed();
+  const result = JSON.parse(await applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token));
+  assert.equal(result.approval.settings.approvedForCopilot.state, 'attested');
+  assert.equal(result.approval.settings.approvedForCopilot.method, 'manual');
+  assert.match(result.approval.settings.approvedForCopilot.message, /Confirmed manually by Test User/);
+  assert.equal(result.approval.settings.copilotMcpAccess.state, 'not_requested');
+  assert.equal(rows.ReviewApproval.length, 1);
+  assert.equal(rows.ReviewApproval[0].actor, 'Test User');
+  assert.equal(rows.ReviewApproval[0].modelFingerprint, 'a'.repeat(64));
+  assert.equal(rows.ReviewApproval[0].owner_id, 'test-owner');
+  assert.equal(JSON.stringify(rows).includes(token), false);
+  assert.ok(calls.some((call) => call.includes(`/datasets/${MODEL}`)), 'the token was proven genuine before anything was recorded');
+});
+
+test('a token that passes the claim checks but is not genuine, or has lost access, never records an attestation', async () => {
+  const { ctx, rows, runId } = await seed();
+  modelAccess = 401;
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', userToken({ name: 'Forged Approver' })), /Sign in again/);
+  modelAccess = 403;
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'copilotMcpAccess', 'api', token), /does not have access to this semantic model/);
+  modelAccess = 404;
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /does not have access/);
+  modelAccess = 500;
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /could not confirm your access/);
+  assert.equal(rows.ReviewApproval.length, 0);
+});
+
+test('Approved for Copilot has no API route, refused before any network call, and the MCP setting records what Power BI actually answered', async () => {
+  const { ctx, rows, runId } = await seed();
+  calls.length = 0;
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'api', token), /no setting API for Approved for Copilot/);
+  assert.equal(rows.ReviewApproval.length, 0);
+  assert.equal(calls.length, 0);
+  const answers = [{ status: 204 }, { status: 403 }];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('api.powerbi.com')) return new Response(JSON.stringify({ '@odata.context': 'https://wabi-test-a-primary-redirect.analysis.windows.net/v1.0/myorg/$metadata' }));
+    if (init.method === 'POST') { const answer = answers.shift(); return new Response(null, { status: answer.status }); }
+    return new Response(JSON.stringify({ model: { id: 7 } }));
+  };
+  const accepted = JSON.parse(await applyCopilotApproval(ctx, runId, 'copilotMcpAccess', 'api', token));
+  assert.equal(accepted.approval.settings.copilotMcpAccess.state, 'requested');
+  assert.equal(accepted.approval.settings.copilotMcpAccess.method, 'api');
+  assert.match(accepted.approval.settings.copilotMcpAccess.message, /cannot confirm the value/);
+
+  const refused = JSON.parse(await applyCopilotApproval(ctx, runId, 'copilotMcpAccess', 'api', token));
+  assert.equal(refused.approval.settings.copilotMcpAccess.state, 'failed');
+  assert.match(refused.approval.settings.copilotMcpAccess.message, /manual steps/);
+  assert.equal(rows.ReviewApproval.length, 2);
+  assert.equal(JSON.stringify(rows).includes(token), false);
+});
+
+test('the exported report lists what was remediated, what is pending and the approval trail', async () => {
+  const { ctx, runId } = await seed({ i01: 'warn', i02: 'manual' });
+  await setItemSignoff(ctx, runId, 'i01', true);
+  const report = JSON.parse(await reviewReport(ctx, runId));
+  assert.match(report.markdown, /## Remediation sign-off/);
+  assert.match(report.markdown, /1 of 2 actionable items marked done/);
+  assert.match(report.markdown, /\| i01 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
+  assert.match(report.markdown, /\| i02 .* \| manual \| Pending \|/);
+  assert.match(report.markdown, /Approved for Copilot: not requested/);
+  assert.match(report.html, /Remediation sign-off/);
+  assert.match(report.html, /<\/section>/);
+  const { signoffs, approval } = await remediationState(ctx, runId);
+  const unsafe = remediationReport([{ items: [{ id: 'i01', text: '<img src=x onerror=alert(1)> | pipe' }] }], { i01: { status: 'warn' } }, { signoffs, approval });
+  assert.equal(unsafe.html.includes('<img'), false);
+  assert.match(unsafe.html, /&lt;img/);
+  assert.match(unsafe.markdown, /\\\|/);
+});

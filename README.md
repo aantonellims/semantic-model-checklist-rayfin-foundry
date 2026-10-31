@@ -5,9 +5,11 @@
 | Edition | Agent backend | Where it runs | Guide |
 |---|---|---|---|
 | `main` | Your own GitHub Copilot account | Your computer | [Run locally](#run-locally-with-github-copilot) |
-| `feat/rayfin-foundry` | Five Microsoft Foundry agents; no Copilot subscription for app users | Fabric Apps / Rayfin | [Deploy and use the Foundry edition](docs/foundry-rayfin.md) |
+| `feat/rayfin-foundry` | Five Foundry Copilot-harness agents with nine native Skills; no GitHub Copilot subscription for app users | Fabric Apps / Rayfin | [Deploy and use the Foundry edition](docs/foundry-rayfin.md) |
 
 This branch contains the Foundry edition and its Azure/Rayfin deployment automation. It keeps the local app available; `npm start` still starts the local Copilot edition, not the hosted Foundry backend.
+
+**Status of the Foundry edition.** The hosted Rayfin app runs on the five native Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP), with per-user Microsoft sign-in, workspace/model pickers scoped to what each user can see, a **Done** sign-off per remediation and a final "Copilot approval" step. A full live 57-check review of a sample model recorded 56 verdicts in about 50 minutes (the 57th check stalled on the preview harness and can be retried), and the source model was left unchanged. What was **not** verified is listed in the [validation evidence](docs/foundry-rayfin.md#validation-evidence-2026-10-31): above all the interactive Microsoft sign-in/consent pop-up and a signed-in end-to-end run inside Fabric, which need a person.
 
 Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs a **readiness checklist** against the live model, executes the checks itself (Best Practice Analyzer rules, memory analysis, DAX best practices, DAX it writes and runs), and gives end-user-friendly findings with **"What to do"** steps and a **diff preview** of the fix.
 
@@ -70,11 +72,19 @@ Expect `ready: true`, authenticated Copilot, both skills marked `found: true`, a
 
 The hosted GitHub Copilot experiment is preserved on **`feat/fabric-hosted-copilot`**, not deleted or promoted to `main`. Its runtime and model loading worked in Fabric, but the complete GitHub authorization/checklist/report flow was not validated. It is **not the recommended version**.
 
-The **Foundry edition is implemented on `feat/rayfin-foundry`**. Rayfin hosts the UI, authentication, caller-scoped review records and functions; five provisioned Foundry agents perform the checks, write summaries and prepare copy-only fixes. The backend bridges read-only DAX to the hosted Power BI Authoring MCP, verifies that its connection matches the supplied model GUID, and supplies the bundled skills automatically.
+The **Foundry edition is implemented on `feat/rayfin-foundry`**. Rayfin hosts the same UI, authentication, caller-scoped review records and functions. Five `smc-native-*` agents use **Foundry's Microsoft Copilot harness and real versioned Power BI/Fabric Skills**, including explicit BPA, model-storage/memory and performance procedures. These are native Skill resources, not `load_skill` function declarations.
+
+Reviewer agents also have an authenticated, approval-gated native Power BI MCP connection. Its separate Foundry identity is not silently granted customer-model access: Help is allowed, and actual read-only model queries use the app's authenticated, GUID-pinned MCP bridge. Analyzer procedures do not pretend to be canonical notebook/VertiPaq/Desktop executors. The harness preview does not support Foundry Memory stores; durable review state stays isolated by caller in Rayfin.
+
+The model, DAX and Prep for AI reviewers additionally have a real `microsoft-learn-semantic-models` Skill and the public **Microsoft Learn MCP**. They retrieve first-party semantic-model/Data Agent best practices, Prep for AI and DAX guidance, with approved generic queries, canonical article URLs and citations. No customer model content is permitted in public searches. Prompt/reasoning optimization remains gated: the portal's full Agent Optimizer currently excludes Copilot-harness agents.
+
+**Per-user access.** Users sign in with their own Microsoft account (an Entra sign-in app registration created by the deployment script). They pick a **workspace → semantic model → optional Data Agent** from lists that Fabric filters to what *that user* can see, and every model read and DAX query runs with that user's own token, never the app owner's. Each flagged finding gets a **Done** checkbox for remediation sign-off, and a gated **final approval** step records the *Approved for Copilot* and *Copilot and Microsoft's MCP tools* decisions (the first is a manual attestation; the second can be requested through an undocumented Power BI endpoint that has no read-back, so the app never calls it verified). See [what is and is not verified](docs/foundry-rayfin.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval).
+
+**Orchestration.** Foundry Workflows are not used: Microsoft is retiring them on 1 December 2026, and the review needs client-executed tools that run with the user's token. See [Orchestration: why not a Foundry workflow](docs/foundry-rayfin.md#orchestration-why-not-a-foundry-workflow).
 
 See the **[complete Foundry/Rayfin guide](docs/foundry-rayfin.md)** for prerequisites, one-command deployment, identities, usage, recovery, costs and validation boundaries. No GitHub Copilot runtime or local API is used by that deployed edition. The legacy `npm run deploy` command is **not** its deployment command.
 
-The latest Foundry fixes passed **117 automated tests** and a real **57-check** engine review with HTML/Markdown output and a verified copy-only patch/ZIP. See [validation evidence and the remaining signed-in UI test boundary](docs/foundry-rayfin.md#validation-evidence-2026-10-31); these results are not a claim that the post-fix Rayfin browser flow is already end-to-end certified.
+Validation results, including the parts that could not be exercised (the interactive browser sign-in/consent flow), are recorded in [validation evidence](docs/foundry-rayfin.md#validation-evidence-2026-10-31).
 
 ## Getting started (screenshots)
 

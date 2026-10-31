@@ -1,5 +1,21 @@
+export const TENANT = '11111111-1111-4111-8111-111111111111';
+export const SIGN_IN_CLIENT = '22222222-2222-4222-8222-222222222222';
+export const USER_OID = '33333333-3333-4333-8333-333333333333';
+
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+
+/** A claims-only delegated token shaped like the one the sign-in app receives (the signature is never checked by the app). */
+export function userToken(overrides = {}, secondsFromNow = 3600) {
+  const claims = {
+    aud: 'https://analysis.windows.net/powerbi/api', iss: `https://sts.windows.net/${TENANT}/`, tid: TENANT,
+    appid: SIGN_IN_CLIENT, oid: USER_OID, name: 'Test User', scp: 'Workspace.Read.All SemanticModel.ReadWrite.All Dataset.Read.All',
+    exp: Math.floor(Date.now() / 1000) + secondsFromNow, ...overrides,
+  };
+  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(Object.fromEntries(Object.entries(claims).filter(([, value]) => value !== undefined)))}.${'s'.repeat(32)}`;
+}
+
 export function testStore() {
-  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [] };
+  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [], ReviewSignoff: [], ReviewApproval: [] };
   class Query {
     constructor(table, fields) { this.table = table; this.fields = fields; this.limit = 100; this.offset = 0; this.filter = {}; }
     select(fields) { this.fields = fields; return this; }
@@ -48,9 +64,9 @@ export function testStore() {
       Secrets: {
         FOUNDRY_PROJECT_ENDPOINT: 'https://test.services.ai.azure.com/api/projects/test',
         FOUNDRY_MODEL_DEPLOYMENT: 'test-deployment',
-        FOUNDRY_TENANT_ID: 'test-tenant', FOUNDRY_CLIENT_ID: 'test-client', FOUNDRY_CLIENT_SECRET: 'test-secret',
+        FOUNDRY_TENANT_ID: TENANT, FOUNDRY_CLIENT_ID: 'test-client', FOUNDRY_CLIENT_SECRET: 'test-secret',
+        USER_AUTH_CLIENT_ID: SIGN_IN_CLIENT,
       },
-      Tokens: { Fabric: 'test-fabric-token' },
     },
     owner: subject,
   };

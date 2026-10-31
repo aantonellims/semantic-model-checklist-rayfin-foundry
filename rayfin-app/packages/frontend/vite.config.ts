@@ -70,6 +70,11 @@ export default defineConfig({
       include: [/node_modules/],
     },
     rollupOptions: {
+      // redirect.html is the Microsoft sign-in redirect URI; it must ship next to index.html.
+      input: {
+        main: resolve(projectRoot, 'index.html'),
+        redirect: resolve(projectRoot, 'redirect.html'),
+      },
       plugins: [
         license({
           thirdParty: {

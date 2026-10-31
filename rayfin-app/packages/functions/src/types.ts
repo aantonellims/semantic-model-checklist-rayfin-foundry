@@ -25,8 +25,20 @@ export type AppFunctionsSchema = {
     input: Record<string, never>;
     output: string;
   };
+  listWorkspaces: {
+    input: { userToken: string };
+    output: string;
+  };
+  listSemanticModels: {
+    input: { workspaceId: string; userToken: string };
+    output: string;
+  };
+  listDataAgents: {
+    input: { workspaceId: string; userToken: string };
+    output: string;
+  };
   prepareReview: {
-    input: { modelUrl: string; dataAgentUrl: string };
+    input: { modelUrl: string; dataAgentUrl: string; userToken: string };
     output: string;
   };
   reviewState: {
@@ -34,7 +46,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   runReviewItems: {
-    input: { runId: string; itemIds: string[] };
+    input: { runId: string; itemIds: string[]; userToken: string };
     output: string;
   };
   itemDetails: {
@@ -51,6 +63,18 @@ export type AppFunctionsSchema = {
   };
   previewReviewFix: {
     input: { runId: string; itemId: string };
+    output: string;
+  };
+  setItemSignoff: {
+    input: { runId: string; itemId: string; done: boolean };
+    output: string;
+  };
+  approvalState: {
+    input: { runId: string };
+    output: string;
+  };
+  applyCopilotApproval: {
+    input: { runId: string; setting: string; method: string; userToken: string };
     output: string;
   };
 };

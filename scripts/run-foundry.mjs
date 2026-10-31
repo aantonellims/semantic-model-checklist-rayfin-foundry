@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
 if (!url || !itemList) {
-  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--environment <name>] [--summary] [--report-dir <path>]');
+  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>]');
   process.exit(1);
 }
 const environment = rest.includes('--environment') ? rest[rest.indexOf('--environment') + 1] : 'smchecklist';
@@ -31,7 +31,13 @@ const az = (resource) => {
   tokens.set(resource, { value, until: Date.now() + 10 * 60_000 });
   return value;
 };
-const client = { endpoint: state.azure.projectEndpoint, getToken: async () => az('https://ai.azure.com') };
+const { foundryClient, AGENT_NAMES } = await load('foundry.js');
+const client = rest.includes('--foundry-service-principal') ? foundryClient({ Secrets: {
+  FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
+  FOUNDRY_TENANT_ID: state.servicePrincipal.tenantId,
+  FOUNDRY_CLIENT_ID: state.servicePrincipal.clientId,
+  FOUNDRY_CLIENT_SECRET: state.servicePrincipal.clientSecret,
+} }) : { endpoint: state.azure.projectEndpoint, runtime: 'copilot', getToken: async () => az('https://ai.azure.com') };
 const model = new SemanticModelClient({ ...parseModelUrl(url), getToken: async (resource) => az(resource) });
 const info = await model.getInfo();
 const queries = new PowerBiQueries({
@@ -47,6 +53,9 @@ const fingerprint = (files) => createHash('sha256').update(JSON.stringify([...fi
 const before = fingerprint(await model.loadDefinition());
 const startedAt = new Date();
 const findings = new Map();
+const failures = new Map();
+const conversations = {};
+const toolCalls = [];
 let questions;
 try {
   for (const section of sections) {
@@ -55,20 +64,41 @@ try {
     const pending = ids.filter((id) => id !== 'i70');
     const batches = ids.includes('i70') ? [['i70']] : [];
     for (let offset = 0; offset < pending.length; offset += 3) batches.push(pending.slice(offset, offset + 3));
-    for (const batch of batches) {
-      if (batch.some((id) => /^i7[1-5]$/.test(id)) && !questions) throw new Error('Include i70 to prepare a shared question set before validating i71-i75.');
+    const runBatch = async (batch) => {
       const started = Date.now();
       const result = await engine.reviewSection(client, { section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: 190_000, questions });
       if (result.questions) questions = result.questions;
+      Object.assign(conversations, result.conversations);
+      toolCalls.push(...result.toolCalls);
       console.log(`${section.title} [${engine.agentForSection(section.id)}] ${((Date.now() - started) / 1000).toFixed(0)}s, tools: ${result.toolCalls.length}`);
       for (const [id, finding] of result.findings) {
         findings.set(id, finding);
+        failures.delete(id);
         console.log(`  ${id} ${finding.status}${finding.fixable ? ' (fixable)' : ''}: ${finding.headline}`);
       }
       const missing = batch.filter((id) => !result.findings.has(id));
+      for (const id of missing) failures.set(id, result.failures.get(id) || 'No verdict was recorded.');
+      return missing;
+    };
+    for (const batch of batches) {
+      if (batch.some((id) => /^i7[1-5]$/.test(id)) && !questions) {
+        process.exitCode = 1;
+        for (const id of batch) {
+          failures.set(id, 'Question preparation did not produce a saved set; run i70 successfully before this dependent check.');
+          console.error(`  ${id} ERROR: ${failures.get(id)}`);
+        }
+        continue;
+      }
+      let missing = await runBatch(batch);
+      // Mirrors the app: a heavy check can need the whole step budget on its own, so each unfinished item gets one solo retry.
+      if (batch.length > 1) {
+        const solo = [];
+        for (const id of missing) solo.push(...await runBatch([id]));
+        missing = solo;
+      }
       if (missing.length) {
         process.exitCode = 1;
-        for (const id of missing) console.error(`  ${id} ERROR: ${result.failures.get(id)}`);
+        for (const id of missing) console.error(`  ${id} ERROR: ${failures.get(id)}`);
       }
     }
   }
@@ -96,6 +126,8 @@ if (reportDir) {
   fs.writeFileSync(path.join(reportDir, 'validation.json'), JSON.stringify({
     model: info.displayName, startedAt, finishedAt: new Date(), expected: wanted.length, recorded: findings.size,
     sourceBefore: before, sourceAfter: after, results: [...findings.values()], questions,
+    runtime: 'microsoft_copilot_preview', agents: AGENT_NAMES, conversations, toolCalls,
+    executionErrors: Object.fromEntries(failures),
   }, null, 2));
   console.log(`Reports written to ${path.resolve(reportDir)}`);
 }

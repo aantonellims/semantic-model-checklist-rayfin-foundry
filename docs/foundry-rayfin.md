@@ -1,41 +1,148 @@
 # Foundry edition: deploy and use in Fabric Apps / Rayfin
 
-The `feat/rayfin-foundry` branch hosts the checklist app entirely in Fabric, with **Microsoft Foundry agents instead of GitHub Copilot**. App users need a Microsoft Fabric sign-in and permission to execute the app, not a local server or Copilot subscription.
+The `feat/rayfin-foundry` branch hosts the checklist app entirely in Fabric, with **Microsoft Foundry agents running on the Microsoft Copilot harness**. This is Foundry's managed harness, not a GitHub Copilot login or SDK process hosted in Rayfin. App users need a Microsoft Fabric sign-in and permission to execute the app, not a local server or GitHub Copilot subscription.
 
 The local Copilot edition remains on `main`. The local screenshots in the repository README illustrate the shared checklist, details, diff and report workflow; they are not screenshots proving this Foundry deployment.
+
+**Status:** the Rayfin app runs on the native Copilot-harness agents. Sign-in is per user: the workspace and model pickers, model reads, read-only DAX and the optional approval write all use the signed-in user's own Microsoft Entra token, never the app owner's. See [Validation evidence](#validation-evidence-2026-10-31) for exactly what was and was not exercised live; the interactive browser sign-in and consent flow could not be driven in the authoring session and is listed as unverified.
 
 ## Architecture and identity boundary
 
 ```text
-Authenticated browser
-  -> Rayfin functions
-       -> caller-scoped review records in the Rayfin database
-       -> Foundry prompt agents (dedicated Entra service principal)
-            -> function tools, executed by the Rayfin backend
-                 -> bundled TMDL snapshot and skills
-                 -> hosted Power BI Authoring MCP (Fabric app OWNER identity)
+Authenticated browser (Rayfin session + MSAL.js sign-in with the user's Microsoft account)
+  -> Rayfin functions  (the user's Power BI-audience token is passed per call, validated, never stored or logged)
+       -> caller-scoped review, sign-off and approval records in the Rayfin database
+       -> Fabric / Power BI with the USER's token: workspace and model pickers, model definition, read-only DAX
+       -> Foundry Copilot-harness agents (dedicated Entra service principal)
+            -> versioned native Foundry Skills
+            -> native Power BI MCP connection (separate Foundry identity; Help only)
+            -> public Microsoft Learn MCP (curated documentation search/fetch only)
+            -> bounded application functions, executed by Rayfin
+                 -> saved TMDL snapshot / copy-only edits
+                 -> authenticated Power BI MCP queries (the signed-in USER's identity)
 ```
 
 | Identity | Used for | Important boundary |
 |---|---|---|
-| Signed-in app user | Calling functions and reading/writing that user's review records | Database row-level policies isolate review records by user. |
-| Fabric app item owner | Reading semantic model definitions, optional Data Agent definitions and executing read-only model queries | External model access is **not** on behalf of the invoking app user. Share the app only with trusted reviewers who may use the owner's model access. |
-| Dedicated Foundry service principal | Running the five Foundry agents | Receives Azure AI User on the Foundry account; it is not granted access to the Fabric model workspace. |
+| Signed-in app user (Rayfin session) | Calling functions and reading/writing that user's review records | Database row-level policies isolate review, sign-off and approval records by user. |
+| Signed-in user's Microsoft Entra token (sign-in app registration) | Listing workspaces/models/Data Agents, reading the model definition, running read-only DAX, and the optional approval request | Delegated, least-privilege Power BI scopes. Fabric and Power BI apply the user's own permissions, including RLS/OLS and workspace roles. A review is bound to the Microsoft account that loaded it. **There is no fallback to the app owner or a shared principal.** |
+| Dedicated Foundry service principal | Running the five Foundry agents | Receives Azure AI User on the Foundry account; it is not granted access to any Fabric workspace. |
+| Foundry-managed identity | Authenticating the native project MCP connection | Registration is not a source-access grant. The application approves only MCP Help/schema inspection; customer-model operations are denied. |
 
-The five agents are `smc-model-reviewer`, `smc-dax-reviewer`, `smc-prepai-reviewer`, `smc-summarizer` and `smc-fix-author`. Agent definitions, instructions, skill catalog and function schemas are under [`infra/agents`](../infra/agents/).
+### Native agents and real Skills
 
-Both `semantic-model-review` and `powerbi-modeling` ship with the app. Reviewer instructions embed the former; `load_skill` and `read_skill_reference` provide progressive access to the remaining guidance. The build embeds resources into the function bundle, so deployment does not depend on files on the builder's machine.
+These are **new** agents, not in-place conversions of the previous ordinary prompt agents. Each published definition has `harness.type: microsoft_copilot_preview` and top-level immutable `skills` references. In Foundry, inspect the `smc-native-*` agents and the project's Skill resources, not just the function-tools list.
 
-**MCP is deliberately behind the backend's constrained `run_dax` tool**, not an unrestricted authoring toolbox exposed to the language model. The adapter only connects to the selected model, lists databases to verify its GUID, and calls the DAX tool's exact `Execute` operation. It never exposes refresh, cache clearing, model changes, XMLA writes, impersonation, or another data source. This also avoids the legacy `executeQueries` REST endpoint, which does not support `INFO.*` queries.
+| Agent | Native Skills | Source tools |
+|---|---|---|
+| `smc-native-model-reviewer` | 8: checklist, Power BI modeling, Fabric authoring/consumption, BPA, storage/memory, performance, Microsoft Learn | Snapshot, read-only DAX bridge, approval-gated native MCP and Learn grounding |
+| `smc-native-dax-reviewer` | 7: checklist, modeling, authoring, consumption, FabricIQ, performance, Microsoft Learn | Same read-only boundary, plus saved question preparation |
+| `smc-native-prepai-reviewer` | 6: checklist, modeling, authoring, consumption, FabricIQ, Microsoft Learn | Read-only model tools; optional existing Data Agent snapshot; Learn grounding |
+| `smc-native-summarizer` | 1: checklist | Recorded findings only; no model-query tools or MCP |
+| `smc-native-fix-author` | 3: checklist, modeling, authoring | Saved model copy only; no live query or source-authoring MCP |
+
+The nine separately registered packages are `semantic-model-review`, `powerbi-modeling`, `semantic-model-authoring`, `semantic-model-consumption`, `fabriciq`, `semantic-model-bpa`, `semantic-model-memory-analysis`, `semantic-model-performance-analysis` and `microsoft-learn-semantic-models`. The deployment pins the versions actually returned by registration, never `latest` or a guessed version. Sources, licenses and adaptations are documented in [Skill provenance](../infra/foundry-native/SKILL-PROVENANCE.md).
+
+The source manifest and azd project are under [`infra/foundry-native`](../infra/foundry-native/); role instructions and application function schemas remain under [`infra/agents`](../infra/agents/). **`load_skill` and `read_skill_reference` are not registered function tools on these agents.** The harness exposes its own `skill` tool that loads an attached, versioned Skill package's `SKILL.md`. Other functions are genuine application callbacks, not substitutes for Skills.
+
+**Every harness built-in tool is disabled, including file reading.** Live testing showed that an agent which reads a Skill *reference file* through the harness file-read built-in leaves its response open indefinitely; the whole DAX/question-validation section (19 checks) failed this way in a full run, and the same prompt completed once reading was prevented (see [Reliability](#reliability-of-the-preview-harness)). The agents therefore use only the text the `skill` tool returns. The repository-authored `semantic-model-review` Skill carries its DAX and question-validation procedures inline for that reason; the third-party packages keep their reference files so they remain faithful copies, but their runtime-scope notice tells agents not to open them, and Microsoft Learn grounding (search and fetch through the approved MCP) supplies current detail instead. The deployment script refuses to publish an agent with any built-in enabled.
+
+The analyzer Skills define evidence-backed procedures, **not installed canonical analyzer engines**. BPA reports its actual rule coverage; storage analysis queries supported live `INFO.*` rowsets; performance analysis reports measured server-query timings. None may claim a Microsoft BPA notebook, Semantic Link/VertiPaq analyzer, Desktop visual trace or verified cold-cache execution without that executor's actual output.
+
+### MCP and read-only access
+
+The native project connection `smc-powerbi-readonly` targets `https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring`, authenticates with `ProjectManagedIdentity`, and is attached only to reviewer agents. It exposes only `connection_operations` and `dax_query_operations`, always with approval required. The app allows **Help only**, including the harness's `managed_tools` name wrapper; connection, query, mutation and cache operations through this separate identity remain denied.
+
+**No new Foundry-identity permission to a customer model is granted by deployment.** Live source checks use the application's existing constrained `run_dax` bridge to the authenticated Power BI MCP. That adapter connects to the selected model, verifies its GUID, and calls the DAX tool's exact read-only `Execute` operation. It never exposes refresh, cache clearing, model changes, XMLA writes, impersonation or another source. This avoids the legacy `executeQueries` REST endpoint, which does not support `INFO.*`.
+
+Enabling direct native MCP model access later requires a separately approved identity/permission design and a corresponding approval-policy update. Do not remove the approval gate or silently grant Write access to make a smoke test pass.
+
+### Microsoft Learn grounding
+
+The model, DAX and Prep for AI reviewers attach the repository-authored `microsoft-learn-semantic-models` Skill and Microsoft's public MCP at `https://learn.microsoft.com/api/mcp`. No account, secret or project connection is required. Only `microsoft_docs_search` and `microsoft_docs_fetch` are exposed, with approval always required.
+
+The Skill points to current first-party guidance for [semantic model best practices for data agents](https://learn.microsoft.com/fabric/data-science/semantic-model-best-practices), [Prep data for AI](https://learn.microsoft.com/power-bi/create-reports/copilot-prepare-data-ai), verified answers, star schemas, relationships, and DAX variables/DIVIDE/BLANK/filter context. It requires fetching the relevant full article and citing its URL, while keeping documented rules separate from evidence about the customer's model.
+
+The package's `references/grounding.json` drives both agent exposure and the application's embedded approval policy. The same query and source lists are also written into the Skill's `SKILL.md`, because the agents cannot open reference files; a test fails if the two ever differ. Only listed generic queries and canonical article URLs are approved. Customer names, model/workspace identifiers, expressions, result values, extra parameters, URL query strings/fragments and arbitrary destinations are refused. This application-side restriction is not a claim that a person using the Foundry portal cannot manually approve a different request.
+
+### Working context and memory
+
+Each bounded review batch creates an isolated native conversation. Its items share Skill loading and model metadata rather than competing cold conversations. The backend returns pending application-tool outputs into that conversation; it does not re-execute native tools already completed by Foundry, and it stops as soon as every requested item has a validated verdict. Conversation IDs are saved with caller-scoped review artifacts, and each item still has its own validated verdict and error state.
+
+The selected Copilot-harness preview **does not support Foundry Memory tools/stores**. Conversation working context is not cross-conversation long-term memory. Reload/resume, findings, exact question cases and model snapshots use the existing caller-scoped Rayfin database. No shared identity-based memory is enabled across users or models.
+
+### Orchestration: why not a Foundry workflow
+
+The browser schedules batches of at most three checks from one checklist section, and each batch is one durable conversation with a Foundry-hosted, versioned Copilot-harness agent whose tool calls are executed by the Rayfin functions. This was evaluated against a Foundry workflow and a workflow is **not** used:
+
+- Microsoft states that Foundry [is retiring workflows on December 1, 2026](https://learn.microsoft.com/azure/foundry/agents/concepts/workflow) and directs new orchestration to Microsoft Agent Framework. Building new work on a retiring feature was rejected.
+- The workflow designer composes the project's prompt agents; hosted agents are documented as unsupported there, and Copilot-harness agents are not listed as supported nodes.
+- The review needs **client-executed** tools (`run_dax`, `record_item_result`, copy-only edits). Those must run in a Rayfin function holding the signed-in user's token and writing the caller-scoped database. A declarative workflow cannot call back into them, and the user's token must not be handed to Foundry.
+
+Foundry does hold the long-running state that matters: each agent run is a background response in a Foundry conversation, polled with short requests and cancelled when it stalls. A future move of the orchestration itself into Foundry would mean Microsoft Agent Framework in a hosted agent plus an authenticated, user-delegated tool surface for the DAX/record callbacks. That is a separate design and was not attempted.
+
+### Reliability of the preview harness
+
+The harness is a preview and misbehaves in ways a client must tolerate. These were reproduced live and are handled explicitly:
+
+- **Responses that never finish.** Some responses stay `in_progress` indefinitely after emitting tool calls. The app runs every response in `background` mode and polls (a hung connection can never hold a function), treats a response that exceeds 40 s as stalled, cancels it, and restarts the unfinished items in a fresh conversation (at most three restarts inside the 190 s step budget). If the budget runs out the item becomes an explicit `error`; a verdict is never invented. Streaming responses cannot be cancelled and are not used.
+- **Lost tool-call ids.** The harness sometimes rejects the outputs of a call it just issued (`unknown call IDs`). That is treated like a stall and recovered the same way.
+- **Prompt wording can trigger stalls.** In a controlled A/B, a review prompt that told the agent to read mounted Skill files with its own file-view tool kept every response open, while a prompt that names the harness `skill` tool completed. Prompts therefore refer to the `skill` tool only (a regression test keeps file-path wording out of the review prompt).
+- **Reading Skill reference files hangs the response (root cause of the DAX section failures).** In a first full 57-check run, 37 checks recorded verdicts and 20 failed; all but one of the failures were the DAX / question-validation section. Stream traces showed the agent announcing it would read "the DAX review references", then the response never completing. Removing single pieces of the prompt (emoji, context line, wording, extra Skill load) did not help; forbidding reference reads, or publishing the agent without the file-read built-in, moved the same prompt from no completion in more than a dozen attempts to 2 of 3 in each case. The fix is layered: every built-in is disabled, instructions and the review prompt say not to read Skill files, the shared per-item guidance that told the agent to use direct MCP queries, clear caches or open `references/*.md` is restated for this runtime (without touching the local edition's shared text), and the review Skill carries its procedures inline. After that, the previously failing item completed in 103 s. Independent stalls still occur at a lower rate and are handled by the restart logic above.
+- **One query, not one round per measure.** The first healthy DAX run used 8 rounds of parallel queries and exhausted the 190 s step budget. The prompt now tells the agent to combine measures into one query and the heavy items say so explicitly; the same item then finished in 4 rounds.
+- **A step that mixes an MCP request with application tool calls hangs the response (second root cause).** After reference reads were prevented, the DAX Best Practices checks still stalled about nine times in ten, even on the healthy model agent. A stream of the failing prompt showed the model asking Microsoft Learn for DAX guidance in the same step as `run_dax` / `search_model` calls. Synthetic prompts isolated it: an approval request together with application calls hung 3 of 3 runs, the same request on its own completed 3 of 3, and every application-call-only step completed. Lower reasoning effort (published and measured) did not help. The prompt, the agent instructions and the Learn Skill now say that MCP tools (Learn search/fetch, Power BI Help) are requested only in a step of their own; the failing prompt then completed 5 of 5 times, and the six checks that had errored in the previous full run all completed on a retry with no stalls. Application tools themselves are unaffected, and MCP calls that were already approved and executed can safely appear next to application calls in later steps.
+- **Model search is time-bounded.** The `search_model` tool lets the agent supply a regular expression that runs on the function's only thread, so it executes under a hard execution timeout that also interrupts catastrophic backtracking (hits found before the limit are kept).
+- **Load sensitivity.** Dozens of parallel stress probes made both reviewer and fix agents stall for tens of minutes; after a quiet period normal service returned. Do not stress-test a shared project with large parallel batches.
+
+### User sign-in, scoped selection, remediation sign-off and final approval
+
+**Implemented.** Everything below uses the signed-in user's own Microsoft Entra token; there is no app-owner or service-principal fallback.
+
+**Sign-in and consent.** Deployment creates an Entra single-page-app registration (`<service-principal-name>-signin`, public client, no secret, no implicit grant) whose redirect URIs are the hosting origin, its `/redirect.html` page and localhost for development. The browser signs users in with MSAL.js (authorization code + PKCE; tokens kept only in MSAL's `sessionStorage` cache). Scopes are requested incrementally:
+
+| When | Delegated Power BI scopes | Why |
+|---|---|---|
+| Sign-in | `Workspace.Read.All`, `Item.Read.All`, `SemanticModel.ReadWrite.All`, `Dataset.Read.All` | List workspaces/models, read the model definition (Fabric's Get Definition requires read **and** write permission; the app only reads) and run read-only DAX. |
+| A Data Agent is selected | `Item.ReadWrite.All` | Fabric requires item read/write to export a definition; the app only reads. |
+| The user starts the approval request | `Dataset.ReadWrite.All` | Only for the optional settings request. |
+
+Users consent on first sign-in; a tenant administrator can pre-approve for everyone with the admin-consent URL the deployment prints. The script never grants consent. Each function validates the token's audience, tenant, client id (must be this sign-in app), expiry and that it is a delegated user token, then forwards it only to Fabric/Power BI. The token is not stored, logged or returned. (Signature verification is left to Fabric/Power BI, which enforce the user's permissions; the app's checks stop tokens issued to other apps being used here.) A review is bound to the Microsoft account that loaded it and cannot continue under another identity.
+
+**Pickers.** After sign-in the user picks a workspace (searchable; only workspaces visible to that user), then a semantic model, and optionally a Data Agent (default **None**; its workspace defaults to the model's). Lists come from Fabric with the user's token, paginated up to 1,000 entries per list with a visible "truncated" notice. Changing a workspace clears dependent selections.
+
+**Remediation sign-off.** Items whose latest finding is `warn`, `fail` or `manual` get a **Done** checkbox, stored per user, run and item. A tick is the user's own confirmation, never evidence: if the latest automated result is still `warn`/`fail` the item is flagged **not re-verified**. Items with `error` must be re-run first. Ticks, progress and the approval trail are included in the exported report.
+
+**Final approval.** The panel unlocks only when every in-scope check has a real result, none is an execution `error`, and every actionable item is marked Done. Two settings are handled separately and each needs an explicit confirmation that is recorded (actor, time, model fingerprint) in an append-only audit table:
+
+- **Approved for Copilot** — Power BI documents this only as a portal setting (Settings → Approved for Copilot). There is no public API for it, so the app links to the model's settings and records a **manual attestation** ("Confirmed manually by …").
+- **Copilot and Microsoft's MCP tools** (read-permission users may use Copilot, the Data Agent and Microsoft MCP tools on the model) — the app can ask Power BI to enable it with the same request the portal toggle sends. This is an **undocumented, experimental** endpoint. Live test on a temporary dataset created in the app's own workspace (and deleted afterwards): the request flow was accepted (HTTP 204), but Power BI offers no read-back (the metadata `featureSwitches` value did not change), so the app reports **"Requested via API – verify in the model settings"**, never "verified". If Power BI rejects the request the app records `failed` and points to the manual steps. It was never run against a customer model.
+
+The setting is documented in [Use Copilot with semantic models](https://learn.microsoft.com/power-bi/create-reports/copilot-semantic-models#control-copilot-access-for-semantic-models): users with write permission control whether read-only users can use Copilot; the default allows them.
+
+**What the sign-off and audit data do and do not prove.** Before recording an attestation or sending an approval request, the function asks Power BI to read the model with the user's token. A forged, expired or revoked token fails there, and a user who lost access cannot record an approval. The run-to-account binding (`run-identity`) is a consistency check that stops a review from silently continuing under another account; it is **not** an authorization boundary. Sign-offs, findings and the run record are rows the signed-in user owns and could edit through the app's data API. Approval rows are declared create-and-read only in the data model, so the app's data API offers no update or delete on them (deployment accepted that configuration; it was not exercised with a signed-in session). Neither the ticks nor the audit rows replace the real control: Power BI itself decides whether a person may change a model's settings, and the actual setting must still be confirmed in the model's settings page.
+
+**Not verified in this work:** the interactive Microsoft popup/consent flow in a browser; that the hosted Power BI MCP accepts the granular delegated scopes for DAX (read-only DAX was verified with a broader Azure CLI `user_impersonation` token); that Power BI accepts the approval request with a granular SPA token; and whether the Rayfin platform itself logs function arguments (the app never does).
+
+### Prompt, reasoning and cost optimization gate
+
+The portal's full **Agent Optimizer** currently supports ordinary prompt agents **without** the Microsoft Copilot harness. Do not remove the requested harness to enable that wizard. The text-only **Prompt Optimizer** is a separate capability; its suggestions still require review and evaluation, and it does not tune tools, reasoning effort or memory automatically.
+
+No optimized prompt or explicit reasoning-effort winner has been promoted. With the native baseline now measurable (see [Validation evidence](#validation-evidence-2026-10-31)), the next step is to compare each role on the same fixtures, preserving correct verdicts, exact question cases, source isolation, citations and copy-only patch validity. Measure completion within the step budget, tool calls and token use; a shorter prompt or lower effort alone is not proof of improvement. Summarization is a candidate for lower effort; DAX validation and TMDL fixes must retain correctness before cost reductions.
+
+**What was tested.** A per-request `reasoning` value is rejected on an agent endpoint ("Not allowed when agent is specified"); effort can only be set in the published agent definition, which accepts it. While investigating the stalls, `low` was published to the model reviewer as a diagnostic: it did not remove the hangs (0 of 4 completions on a prompt that otherwise stalled every time) and was reverted. The stalls had other causes (see [Reliability](#reliability-of-the-preview-harness)). This is a diagnostic result about hangs, not an evaluation of review quality, so no effort setting is promoted.
+
+The supported `prompt_optimize` MCP operation is not exposed in the current authoring session. No unsupported optimization job was submitted, no runtime was converted, and no manually rewritten prompt is represented as a Foundry-optimized result. Memory remains caller/run/model-scoped application state rather than an unsupported shared memory store.
 
 ## Prerequisites
 
 - Node.js **24 LTS**, Git, Azure CLI, and access to the Rayfin preview packages. The app pins Rayfin **1.36.2**. Registry credentials belong in your own credential store/configuration, never in the repository.
+- Azure Developer CLI (**azd 1.37+**) with current `microsoft.foundry` extensions and `azure.ai.agents` **1.0.0-beta.23+**. Use an authenticated azd profile for the same intended tenant/project. Older CLIs/extensions may silently omit the harness; deployment verifies the published definitions and fails rather than accepting that result.
 - An Azure subscription with permission to deploy resource groups, Foundry resources/models and role assignments, plus permission to create an Entra app registration and service principal.
 - Model availability and sufficient quota in the chosen region. Defaults are `gpt-5.4`, version `2026-03-05`, GlobalStandard, Sweden Central, **500 thousand tokens/minute**. Availability and quota vary by subscription.
 - A Fabric capacity and permission to create/use the target workspace and AppBackend. Keep the capacity running while the app is in use.
-- For the app owner: **Read + Write** to download the semantic model definition, and the permissions/capacity required by the hosted Power BI MCP for queries. An administrator must enable **Users can use the Power BI Model Context Protocol server endpoint**.
-- If an existing Data Agent is supplied, the app owner also needs permission to read its definition.
+- For **each user** who runs a review: **Read + Write** on the semantic model (Fabric's Get Definition requires it) and the permissions the hosted Power BI MCP needs to query it. An administrator must enable **Users can use the Power BI Model Context Protocol server endpoint**.
+- If an existing Data Agent is selected, the same user also needs Read + Write on it.
+- The deployer needs permission to create the Entra **sign-in app registration**. If your tenant does not allow users to consent to apps on their own, a tenant administrator must approve its delegated permissions once (the deployment prints the admin-consent URL).
 
 The automation assumes the Azure CLI account can access the intended Azure subscription and Fabric tenant. It does not silently grant source workspace access, change tenant settings, obtain administrator consent, or disable authentication. Resolve these prerequisites with the appropriate administrator first.
 
@@ -49,6 +156,8 @@ Set-Location rayfin-app
 npm ci
 Set-Location ..
 az login
+azd auth login
+azd extension install microsoft.foundry
 ```
 
 Preview Azure changes without creating anything:
@@ -77,11 +186,12 @@ The script performs these steps:
 
 1. Creates/reuses a dedicated Entra service principal and saves its deployment state privately.
 2. Deploys [`infra/main.bicep`](../infra/main.bicep): resource group, Entra-only Foundry account, project, GPT deployment and role assignments.
-3. Creates or versions the five prompt agents. Unchanged definitions are reused by hash.
+3. Initializes the native azd environment against those resources, registers/versions all nine Skill packages, creates/reuses the authenticated Power BI MCP connection, attaches public Learn MCP to the three reviewers, and deploys five new Copilot-harness agents. Unchanged Skill packages retain their recorded immutable versions; each agent deployment creates an immutable agent version. Any earlier ordinary prompt agents in the project are left untouched.
 4. Resolves/creates the Fabric workspace, previews Rayfin operations, then deploys its database schema, protected UI, authentication and functions.
-5. Sets the five `FOUNDRY_*` secrets through CLI standard input, without printing values, and emits the Fabric portal link.
+5. Creates/updates the Entra **sign-in app registration** (single-page app, public client; delegated Power BI scopes resolved from your tenant; redirect URIs from the real hosting origin). No secret, implicit grant or consent grant is created; the script prints the optional admin-consent URL.
+6. Sets the `FOUNDRY_*` secrets and `USER_AUTH_CLIENT_ID` (the sign-in app's client id, not a secret) through CLI standard input, without printing values, and emits the Fabric portal link.
 
-Per-environment state lives under `infra/.deployment/<environment>/state.json` and is git-ignored. **It contains the client secret.** Restrict its filesystem access and retain it securely for idempotent redeployments. Never commit, attach or share it. Rayfin also records deployment-specific URLs and public configuration in its ignored project state.
+Per-environment state lives under `infra/.deployment/<environment>/state.json` and is git-ignored. **It contains the client secret**, along with native package hashes/version pins and published-agent details. Restrict its filesystem access and retain it securely for redeployments. Never commit, attach or share it. The nested azd `.azure/` environment and Rayfin deployment state are also ignored.
 
 Useful deployment options:
 
@@ -91,24 +201,49 @@ Useful deployment options:
 | `--location`, `--model`, `--model-version`, `--model-capacity` | Select a supported deployment and quota allocation. |
 | `--skip-azure` | Reuse recorded Azure resources; update agents and Rayfin. |
 | `--skip-agents` | Leave existing agent definitions unchanged. |
-| `--skip-rayfin` | Update the Azure/agent backend without redeploying the app. |
+| `--skip-rayfin` | Update the Azure/agent backend without redeploying the app (the sign-in registration is skipped too, because its redirect URI needs the hosting origin). |
+| `--skip-signin` | Do not create/update the Entra sign-in app registration (the app then cannot sign users in until it is configured). |
+| `--azd-path <executable>` | Use a compatible isolated CLI without changing a shared/global installation. |
 
 For code-only app updates, pass the same subscription and workspace with `--skip-azure --skip-agents`. For agent changes, leave `--skip-agents` off. A recorded environment cannot be silently reused with a different subscription.
+
+For native-agent-only updates after the Azure phase:
+
+```powershell
+node scripts\deploy-native-foundry.mjs --environment <environment>
+node scripts\deploy-native-foundry.mjs --environment <environment> --agent model --skip-skills
+```
+
+`--agent` accepts one role key or exact native agent name. `--skip-skills` reuses registered versions; it does not mark changed source packages as uploaded. `--render-only` regenerates local declarations from resolved private version pins without cloud writes, and refuses unresolved versions. Package validation rejects missing/out-of-package references and symlinks before upload.
+
+Changing instructions, a Skill or the agent definition requires republishing: a changed Skill package is re-registered as a new immutable version and every agent must be republished to pin it. Agents are published as new versions of the same agent name; the deployment script never deletes an agent, Skill, connection or resource, and it refuses to publish a definition with any harness built-in enabled.
+
+The earlier ordinary-prompt `smc-*` agents are not used by this edition and are not required. Do not attempt to convert a harness agent in place or to mix the old response protocol with native agent names.
 
 Verify the deployment from `rayfin-app` using `npx rayfin up status --json` with your normal Rayfin login. Management health alone does not prove model access; complete the browser checks below.
 
 ## Use the app
 
-1. Open the **hosting URL emitted by deployment** (or open the app from its Fabric workspace) and sign in with Microsoft.
+1. Open the **hosting URL emitted by deployment** in its own browser tab (not inside the Fabric portal frame: Microsoft's sign-in pop-up cannot open from an embedded frame) and sign in to the Rayfin app.
 2. Wait for **Microsoft Foundry agents ready**, the configured model deployment, and five agents.
-3. Paste your semantic model URL, optionally an existing Fabric Data Agent URL, and select **Load model**.
-4. Run one row, a selection, a section, or **Run full checklist**. Without a Data Agent URL, there are **57 applicable checks**; the two Data-Agent-only sections are excluded.
-5. Open findings for **What to do** and technical evidence. **Open full report** offers HTML and Markdown downloads.
+3. Select **Sign in with Microsoft** and approve the permission request the first time. Choose a **workspace**, then a **semantic model** (use the search boxes), and optionally a **Data Agent** (default *No Data Agent*; its workspace defaults to the model's). You only see what your own account can see. Select **Load model**.
+4. Run one row, a selection, a section, or **Run full checklist**. Without a Data Agent, there are **57 applicable checks**; the two Data-Agent-only sections are excluded.
+5. Open findings for **What to do** and technical evidence. **Open full report** offers HTML and Markdown downloads, now including the remediation and approval trail.
 6. On supported findings, **Preview fix** generates a diff on a copy. Download the patch and model-copy ZIP for independent review. **Nothing is applied to the live model.**
+7. After you act on a finding in the model, tick its **Done** box. Items still reporting a warning/failure are marked *not re-verified – re-run to confirm*; use **Re-run** to verify.
+8. When every check has a result and every flagged item is Done, **Final approval – Copilot readiness** unlocks. Acknowledge any not-re-verified items, then confirm each setting separately: **Approved for Copilot** (open the model settings, tick the box, then select *I enabled this setting*) and **Copilot and Microsoft's MCP tools** (experimental *Apply automatically*, or the manual route). The app never reports either setting as verified, because Power BI offers no read-back.
 
-The app runs batches of at most three items within Fabric's 250-second function ceiling. Reviewer/fix-agent budgets are 190 seconds, leaving time for database work. Full reviews take multiple batches, and token throttling or a cold MCP connection can extend the overall time.
+> The screenshots below were captured from the built UI with **sample data and a fake sign-in** (no customer model, no live Microsoft or Foundry call). They show the layout, not a live deployment.
 
-Summaries and fix proposals use the saved review/snapshot and do not request a live Fabric resource token. A fix agent cannot run live DAX or write to the source; only preparation and review functions bind the Fabric audience.
+![Workspace, semantic model and Data Agent pickers](img/rayfin-01-pickers.png)
+
+![Done sign-off and final approval panel](img/rayfin-02-signoff-and-approval.png)
+
+![Confirmation before the experimental approval request](img/rayfin-03-approval-confirm.png)
+
+The app runs batches of at most three items within Fabric's 250-second function ceiling. Reviewer/fix-agent budgets are 190 seconds, leaving time for database work. Checks that need many live DAX queries can use a whole budget on their own: any item of a batch that did not finish is automatically retried once by itself with a fresh budget, and **Retry failed checks** runs failed items one at a time. A stalled agent response is cancelled after 40 seconds and restarted for the unfinished items. Full reviews take multiple batches (expect tens of minutes for all 57 checks), and token throttling or a cold MCP connection can extend the overall time. A long review needs the browser tab open: each call silently renews your Microsoft token, and **Resume remaining checks** continues after a closed tab.
+
+Summaries and fix proposals use the saved review/snapshot and do not request a live Fabric resource token. A fix agent cannot run live DAX or write to the source; only model preparation, review execution and the optional approval request use your Microsoft token.
 
 Question preparation (`i70`) runs first and saves the exact questions and DAX. Checks `i71`-`i75` reuse that set instead of inventing new questions. Regenerating it invalidates dependent findings, which must be rerun.
 
@@ -120,17 +255,30 @@ Question preparation (`i70`) runs first and saves the exact questions and DAX. C
 - **Stop after current batch** preserves completed findings. **Generate summary** retries only the summary if the checks completed but summary generation failed.
 - Reloading restores the signed-in user's saved review. **Reload app** also retries initialization/health failures. Changing a model or Data Agent URL disables execution until **Load model** is used again.
 
-Some checklist items are genuinely manual: report-scoped measures, team processes and Prep for AI settings not exposed by APIs. The app must say **not visible / needs verification**, not invent a failure or a successful check. The BPA and memory items run equivalent read-only checks; the app does not create or execute the upstream notebooks. It reports available server query timing, not fabricated cold-cache or trace timings.
+Some checklist items are genuinely manual: report-scoped measures, team processes and Prep for AI settings not exposed by APIs. The app must say **not visible / needs verification**, not invent a failure or a successful check. Analyzer procedures have the coverage boundaries described above; registration alone does not execute the upstream notebooks.
 
 ## Troubleshooting
 
 | Symptom | Action |
 |---|---|
+| "Microsoft sign-in is not configured for this deployment" | The `USER_AUTH_CLIENT_ID` secret or the sign-in app registration is missing. Redeploy without `--skip-signin` (and without `--skip-rayfin`). |
+| Sign-in asks for consent / fails with AADSTS65001, AADSTS90094 or AADSTS90095 | Your tenant needs user consent for the sign-in app's delegated Power BI permissions. Approve in the pop-up, or have a tenant administrator approve once with the admin-consent URL the deployment printed. |
+| Sign-in fails with AADSTS50011 | The redirect URI is not registered: rerun the deployment so the sign-in app lists the current hosting origin and `/redirect.html`. |
+| Pop-up blocked, or "cannot open from inside an embedded frame" | Allow pop-ups for the site and open the hosting URL in its own tab instead of the Fabric portal frame. |
+| "Sign in again" from a function | The Microsoft token expired or was issued to another app/tenant. Use **Sign in with Microsoft** again. |
+| "started before per-user sign-in" / "different Microsoft account" | A review is bound to the account that loaded it. Load the model again (or sign in with the original account). |
+| Workspace/model not listed, or "does not have access" | Fabric filters lists to your own permissions. Ask for access; loading also needs Read + Write on the model. |
 | Foundry credentials/model/agents not ready | Inspect the named configuration error, Azure AI User assignment and deployed `FOUNDRY_*` secrets. Rerun the appropriate deployment phase. Never paste secrets into chat or logs. |
-| Model definition denied | Verify the URL, app owner's tenant and Read + Write access. System-generated usage metrics models are not supported. |
-| MCP connection/query denied | Check the tenant MCP setting, source capacity and app owner's access. The adapter refuses a connection that resolves to another model GUID. |
+| "The agent stopped responding" / checks end as `error` | The preview harness stalled or lost tool-call ids more often than the restarts could absorb. Use **Retry failed checks**; completed findings stay saved. Avoid running large parallel stress tests against the same project, and do not edit agent instructions or prompts to make agents read Skill files or request MCP tools in the same step as application tools: the preview harness hangs on both (see [Reliability](#reliability-of-the-preview-harness)). |
+| Loading a model fails with "Premium capacity connection health…", or the app is unreachable | The Fabric capacity that hosts the workspace is paused (state **Inactive**). Resume it in the Azure portal or Fabric admin portal and retry. The app and the source model are both unavailable while it is paused. |
+| Foundry shows only function tools on an old agent | Open the `smc-native-*` agent. Verify its Microsoft Copilot harness, top-level pinned Skills and the project's nine Skill resources. The earlier ordinary-prompt agents are not used by this edition. |
+| Native MCP model operation denied | Expected under the current identity policy: use the app's read-only bridge. Direct native model access needs separate approval; do not broaden permissions as a workaround. |
+| Harness/Skill definition rejected by azd | Check azd and extension versions, the active `<environment>-native` environment, exact pinned Skill versions and the published definition. Do not fall back to ordinary prompt agents. |
+| Model definition denied | Verify the selected model, your Read + Write access and its workspace role. System-generated usage metrics models are not supported. |
+| MCP connection/query denied | Check the tenant MCP setting, source capacity and your access. The adapter refuses a connection that resolves to another model GUID. If only DAX fails for a signed-in user, the delegated scopes in `BASE_SCOPES` may need adjusting for the hosted MCP (unverified; see the guide). |
+| Approval request fails or Power BI rejects it | The request needs write access to the model and consent to `Dataset.ReadWrite.All`; the endpoint is undocumented and may change. Use the manual steps and attest them. |
 | Rate limit / timeout | Wait for quota recovery and use **Retry failed checks**. Completed findings stay saved. |
-| Browser returns to Microsoft sign-in | Reauthenticate in the app. Do not disable protected hosting or reuse another person's credentials. |
+| Browser returns to the Rayfin sign-in | Reauthenticate in the app. Do not disable protected hosting or reuse another person's credentials. |
 | A CLI/Node SDK test cannot exchange its Entra token | Direct external exchange requires a delegated Power BI/Fabric token with `Item.Execute.All`. A default Azure CLI `user_impersonation` token is not sufficient. Use the normal browser flow or an appropriately consented test client; do not broaden permissions merely to bypass the gate. |
 | `MissingInput` for a context argument | Keep literal `RayfinContext<...>` annotations on registered handlers; regenerate the contract using the supported dev host. |
 | Missing bundled checklist/skill file | Rebuild through the provided functions build command; resources must be embedded, not read from a deployment-specific source path. |
@@ -149,29 +297,52 @@ npm test
 npm run validate:functions
 ```
 
-`npm test` includes frontend **and** functions tests. The generated `packages/functions/src/types.ts` must be refreshed by the supported `rayfin dev functions apply`/development-host workflow, never hand-edited.
+`npm test` includes frontend **and** functions tests. `packages/functions/src/types.ts` is the contract the frontend is typed against: `npm run validate:functions` fails if it drifts from the registered functions. The supported `rayfin dev functions apply` host regenerates it; for the user-scoped functions it was edited by hand to match the registrations and verified only by that validator, because the development host could not be run in the authoring environment.
 
 From the repository root, `npm test` also covers shared/local behavior and deployment preview safety. A direct Foundry-engine harness can exercise a few items or the full model checklist with the deploying user's own Azure CLI identity:
 
 ```powershell
 node scripts\run-foundry.mjs "<semantic-model-url>" i09,i13
 node scripts\run-foundry.mjs "<semantic-model-url>" all --summary --report-dir "<private-report-folder>"
+node scripts\run-foundry.mjs "<semantic-model-url>" i02,i03,i07 --foundry-service-principal
 ```
 
-The harness uses the same compiled engine, deployed agents, skills and hosted MCP adapter. It verifies source-definition fingerprints before/after and can export reports, but **does not validate Rayfin authentication, owner-token bindings, database persistence or browser behavior**.
+The harness uses the same compiled engine, native agents, registered Skills and hosted MCP adapter. By default Foundry and Fabric calls use the deploying user's Azure CLI identity. `--foundry-service-principal` instead tests Foundry with the actual application identity from private deployment state; Fabric access still uses the operator's Azure CLI identity. It verifies source-definition fingerprints before/after and can export reports, but **does not validate Rayfin authentication, owner-token bindings, database persistence or browser behavior**.
 
 Before calling a deployment end-to-end verified, test in the actual app: sign-in, model load, all applicable checks, matching counters/rows, reload persistence, executive summary, both report formats, and a real copy-only patch/ZIP. Verify the source definition is unchanged. Record permission/sign-in blockers rather than claiming that mocks or a management health check prove this flow.
 
 ## Validation evidence (2026-10-31)
 
-- **117 automated tests passed:** 64 frontend, 35 functions and 18 shared/local/deployment tests. Type checking, production build, lint and the nine-function contract validator passed. The supported development host regenerated the function contract.
-- **ManufacturingOps live engine review:** 57 of 57 applicable items produced verdicts in about **28 minutes**: 10 pass, 17 warning, 9 fail, 19 manual, 2 not applicable. Model failures are recommendations, not application execution failures. Ten saved business-question queries ran; independent recalculations and measured server timings were recorded.
-- Both exported reports contained **57 findings**, with no unrun placeholders. The executive summary was generated from those findings.
-- A separate real fix preview authenticated as the **deployed Foundry service principal**, verified all five agents, changed three files on a copy, and produced a **26-file ZIP**. Patch application and every ZIP entry were checked against that copy.
-- Fresh source-definition reads before/after the review and fix preview had the same fingerprint. No patch was applied to the live model.
-- The exact Rayfin-packaged function entry loaded successfully in local test mode. Its generated metadata declared the Fabric audience only for model preparation and review, not report/summary/copy-only fix functions. Rayfin management health and deployment succeeded.
+Measured on the deployment described in this guide, against one sample semantic model (13 tables, 29 measures). Treat the numbers as results from a preview platform whose behavior changed several times during this work, not as guarantees.
 
-**Remaining validation boundary:** the deployed browser session expired. Reauthentication required approval that was unavailable, so no sign-in was automated or bypassed. The documented direct SDK exchange also refused the default Azure CLI token because it lacks delegated `Item.Execute.All`. Consequently, the post-fix signed-in Rayfin UI, its actual owner-token bindings and end-to-end database/browser flow are **not yet certified**, and new signed-in Foundry UI screenshots have not been captured. The direct live engine tests do not replace those checks.
+### Automated tests
+
+- **Frontend 171, functions 87, shared/deployment 49 tests pass.** Type checking, production build, lint and the function-contract validator also pass. They cover user-token validation, the pickers, sign-off, the approval gate and its audit rows, native conversation handling and restart logic, the time-bounded model search, agent/Skill definition checks (no harness built-in enabled, Learn policy in sync) and the deployment script's safety checks.
+
+### Live engine runs against a real model
+
+These runs use the compiled engine, the five published agents, the nine Skills and the Learn MCP exactly as the Rayfin functions do, authenticated as the app's Foundry service principal (Fabric access used the operator's own Azure CLI identity). They do **not** exercise Rayfin sign-in, the database or the browser. In every run the source model's definition fingerprint was identical before and after.
+
+| Run | Configuration | Verdicts recorded | Time | Execution errors |
+|---|---|---|---|---|
+| A | Before the root-cause fixes | 37 of 57 | 56 min | 20: the whole DAX / question-validation section, plus one |
+| B | Skill-file reads prevented, harness built-ins disabled | 51 of 57 | 71 min | 6: five DAX checks out of budget, one that coincided with republishing an agent during the run |
+| B retry | Plus MCP requests kept out of application-tool steps | 6 of 6 re-run checks | about 6 min | 0, no stalls |
+| C | Final configuration | **56 of 57**: 11 pass, 13 warn, 11 fail, 19 manual, 2 not applicable | 50 min | 1: `i17` (repeated preview stalls; it stalled again on two further attempts) |
+
+- The executive summary was generated live by the summarizer agent from all 57 findings (56 from run C plus `i17` from run B) in 17 s, with Verdict, Top 5 actions, Quick wins and Needs a person sections.
+- "fail" and "warn" are findings about the sample model, not application errors. The exported reports contain every finding with its evidence. Counts differ between runs because the agents judge a live model; none of the runs changed the model.
+- A heavy check can use its whole 190 s step on retries after preview stalls and end as an explicit `error` (never an invented verdict). The UI's **Retry failed checks** re-runs those one at a time.
+- Earlier in this work: a native copy-only fix preview (98 s, four files changed on a copy, 26-file ZIP, source unchanged); a three-check batch (63 to 109 s); Fabric listing with the operator's token (98 workspaces, 2 models and 6 Data Agents in the test workspace); an approval request accepted (HTTP 204) on a throwaway dataset that was created and deleted for that purpose; a read-back of the Entra registration (single tenant, public client, 6 SPA redirect URIs, no secret, no permission grant, 6 delegated Power BI scopes); and the database tables created by deployment.
+
+### Not verified
+
+- **The interactive part of the sign-in flow**: the Microsoft pop-up, consent, and a signed-in session using the app in a browser. The deployment, health and function contract are verified; a person must complete a first sign-in.
+- Whether the protected static hosting serves `/redirect.html` to the sign-in pop-up, and pop-ups opened from inside the Fabric portal frame (open the app in its own tab).
+- Whether the hosted Power BI MCP and Power BI's settings endpoint accept the granular delegated scopes issued to the sign-in app (they were verified with a broader Azure CLI token).
+- Whether the Rayfin platform itself logs function arguments (the app never does), and the append-only behavior of approval rows (declared in the data model; deployment accepted it).
+- A complete signed-in end-to-end review inside the deployed app, and the browser screenshots of the finished flow (the screenshots in this guide use sample data and a stand-in sign-in).
+- `i17` in the final configuration, and any run longer than about an hour on a shared preview project.
 
 ## Costs and lifecycle
 
@@ -179,4 +350,4 @@ Fabric capacity, Foundry model usage and any associated services incur charges. 
 
 The deployment script does **not** delete resources. Decommissioning the app, database, Foundry resource group and Entra application is a separate, explicitly approved operation. Do not remove the source model workspace or an unrelated capacity when cleaning up this app.
 
-References: [Power BI Authoring MCP](https://learn.microsoft.com/power-bi/developer/mcp/power-bi-authoring-mcp), [executeQueries limitations](https://learn.microsoft.com/rest/api/power-bi/datasets/execute-queries), [Foundry agent runtime](https://learn.microsoft.com/azure/ai-foundry/agents/concepts/runtime-components?view=foundry).
+References: [Power BI Authoring MCP](https://learn.microsoft.com/power-bi/developer/mcp/power-bi-authoring-mcp), [Microsoft Learn MCP](https://learn.microsoft.com/training/support/mcp), [executeQueries limitations](https://learn.microsoft.com/rest/api/power-bi/datasets/execute-queries), [Foundry runtime](https://learn.microsoft.com/azure/foundry/agents/concepts/runtime-components), [Copilot-harness limits and Memory support](https://learn.microsoft.com/azure/foundry/agents/concepts/limits-quotas-regions), [Agent Optimizer scope](https://learn.microsoft.com/azure/foundry/agents/quickstarts/quickstart-optimize-prompt-agent), [text Prompt Optimizer](https://learn.microsoft.com/azure/foundry/observability/how-to/prompt-optimizer).

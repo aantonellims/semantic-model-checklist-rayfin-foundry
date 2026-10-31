@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, buildAgentDefinitions } from '../scripts/deploy-foundry.mjs';
+import {
+  parseArgs, buildAgentDefinitions, ensureServicePrincipal, ensureUserSignIn, normalizeHostingOrigin, resolveSignInScopes,
+  buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
+} from '../scripts/deploy-foundry.mjs';
 
 test('deployment arguments reject typos and incomplete inputs', () => {
   assert.throws(() => parseArgs(['--skip-agent']), /Unknown option/);
@@ -54,5 +57,699 @@ test('Azure what-if never creates an app registration, a credential, or any clou
     assert.ok(commands.some((args) => args.includes('what-if')));
     assert.ok(commands.every((args) => !args.some((arg) => ['create', 'reset', 'append', 'delete'].includes(arg))));
     assert.equal(existsSync(new URL('../infra/.deployment/previewtest/state.json', import.meta.url)), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- user sign-in (Entra SPA app registration) ----------
+const POWER_BI = '00000009-0000-0000-c000-000000000000';
+const WANTED_SCOPES = ['Workspace.Read.All', 'Item.Read.All', 'SemanticModel.ReadWrite.All', 'Dataset.Read.All', 'Item.ReadWrite.All', 'Dataset.ReadWrite.All'];
+const HOSTING = 'https://example-app-0000000000-westus3.webapp.fabricapps.net';
+const LOCAL_URIS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+// Each origin is registered as is and with the MSAL pop-up redirect page the frontend serves (/redirect.html).
+const spaUris = (origin) => [origin, ...LOCAL_URIS].flatMap((base) => [base, `${base}/redirect.html`]);
+const TENANT = '11111111-2222-4333-8444-555555555555';
+const SECRET = 'FAKE-CLIENT-SECRET-DO-NOT-LOG';
+const SUBSCRIPTION = '00000000-0000-4000-8000-0000000000aa';
+const WORKSPACE = '00000000-0000-4000-8000-0000000000bb';
+
+// Fixture ids are made up: the script must take the real ones from the tenant, so these never match anything it knows.
+const scopeId = (index) => `aaaaaaaa-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
+const SCOPE_IDS = WANTED_SCOPES.map((_, index) => scopeId(index));
+function powerBiScopes() {
+  return [
+    ...WANTED_SCOPES.map((value, index) => ({ id: scopeId(index), value, type: 'User', isEnabled: true })),
+    { id: 'bbbbbbbb-0000-4000-8000-000000000001', value: 'Report.Read.All', type: 'User', isEnabled: true },
+    { id: 'bbbbbbbb-0000-4000-8000-000000000002', value: 'Tenant.ReadWrite.All', type: 'Admin', isEnabled: true },
+  ];
+}
+const newTenant = (overrides = {}) => ({ counter: 0, apps: [], servicePrincipals: [], scopes: powerBiScopes(), ...overrides });
+
+// In-memory stand-in for the Microsoft Graph v1.0 routes the sign-in step uses (anything else throws). It is
+// self-contained because the fake `az` below embeds its source.
+function routeGraph(tenant, method, route, body) {
+  const guid = () => `00000000-0000-4000-8000-${String(++tenant.counter).padStart(12, '0')}`;
+  const filterValue = (field) => {
+    const filter = /[?&]\$filter=([^&]*)/.exec(route)?.[1] ?? '';
+    const match = new RegExp(`^${field} eq '(.*)'$`).exec(filter);
+    return match ? match[1].replace(/''/g, "'") : undefined;
+  };
+  const patched = (current, patch) => {
+    const next = { ...current };
+    for (const [key, value] of Object.entries(patch)) next[key] = value && typeof value === 'object' && !Array.isArray(value) ? { ...next[key], ...value } : value;
+    return next;
+  };
+  // Like Graph, list results only carry the properties asked for with $select.
+  const project = (item) => {
+    const select = /[?&]\$select=([^&]*)/.exec(route)?.[1];
+    return select ? Object.fromEntries(select.split(',').filter((field) => field in item).map((field) => [field, item[field]])) : item;
+  };
+  let match;
+  if (method === 'GET' && route === "/servicePrincipals(appId='00000009-0000-0000-c000-000000000000')?$select=oauth2PermissionScopes") return { oauth2PermissionScopes: tenant.scopes };
+  if (method === 'GET' && route.startsWith('/applications?')) {
+    const appId = filterValue('appId');
+    const name = filterValue('displayName');
+    return { value: tenant.apps.filter((app) => (appId !== undefined ? app.appId === appId : app.displayName === name)).map(project) };
+  }
+  if (method === 'POST' && route === '/applications') {
+    const app = { id: guid(), appId: guid(), passwordCredentials: [], ...body };
+    tenant.apps.push(app);
+    return app;
+  }
+  if (method === 'PATCH' && (match = /^\/applications\/([0-9a-f-]{36})$/.exec(route))) {
+    const index = tenant.apps.findIndex((app) => app.id === match[1]);
+    if (index < 0) throw new Error('Request_ResourceNotFound: the application does not exist');
+    tenant.apps[index] = patched(tenant.apps[index], body);
+    return null;
+  }
+  if (method === 'GET' && route.startsWith('/servicePrincipals?')) {
+    const appId = filterValue('appId');
+    return { value: tenant.servicePrincipals.filter((principal) => principal.appId === appId).map(project) };
+  }
+  if (method === 'POST' && route === '/servicePrincipals') {
+    const principal = { id: guid(), appId: body.appId };
+    tenant.servicePrincipals.push(principal);
+    return principal;
+  }
+  throw new Error(`Unexpected Graph call: ${method} ${route}`);
+}
+
+// ensureUserSignIn wired to routeGraph through its injection points. failures: { 'POST /servicePrincipals': ['message', ...] }
+// makes the next calls to that route throw those messages.
+function harness({ tenant = newTenant(), state, failures = {}, options = { environment: 'smchecklist' } } = {}) {
+  const calls = [];
+  const logs = [];
+  const saves = [];
+  const sleeps = [];
+  state ??= { servicePrincipal: { tenantId: TENANT, clientId: 'foundry-app', clientSecret: SECRET } };
+  const deps = {
+    graph: (method, route, body) => {
+      calls.push({ method, route, body: body === undefined ? undefined : structuredClone(body) });
+      const failure = failures[`${method} ${route.split('?')[0]}`]?.shift();
+      if (failure) throw new Error(failure);
+      return structuredClone(routeGraph(tenant, method, route, body));
+    },
+    save: (current) => saves.push(structuredClone(current)),
+    log: (message) => logs.push(message),
+    sleep: async (ms) => { sleeps.push(ms); },
+  };
+  return { tenant, state, calls, logs, saves, sleeps, run: (hostingUrl = HOSTING) => ensureUserSignIn(options, state, hostingUrl, deps) };
+}
+const writes = (calls) => calls.filter((call) => call.method !== 'GET');
+const kinds = (calls) => calls.map((call) => `${call.method} ${call.route.split('?')[0]}`);
+
+test('--skip-signin is a plain flag that is documented in the help text', () => {
+  assert.ok(!parseArgs([]).skipSignin);
+  assert.equal(parseArgs(['--skip-signin']).skipSignin, true);
+  const options = parseArgs(['--skip-signin', '--subscription', 'sub', '--skip-rayfin']);
+  assert.deepEqual([options.skipSignin, options.skipRayfin, options.subscription], [true, true, 'sub']);
+  assert.throws(() => parseArgs(['--skip-sign-in']), /Unknown option/);
+  assert.throws(() => parseArgs(['--skip-signin', 'yes']), /Unexpected argument/);
+  const help = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy-foundry.mjs', import.meta.url)), '--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--skip-signin\s[^\n]*USER_AUTH_CLIENT_ID/);
+  assert.match(help.stdout, /--skip-rayfin/);
+});
+
+test('the hosting origin is normalized to scheme, host and a non-default port', () => {
+  for (const [input, expected] of [
+    [HOSTING, HOSTING],
+    [`${HOSTING}/`, HOSTING],
+    ['https://x.webapp.fabricapps.net/', 'https://x.webapp.fabricapps.net'],
+    ['  HTTPS://X.WebApp.FabricApps.net/app/index.html?tab=1#top  ', 'https://x.webapp.fabricapps.net'],
+    ['https://x.webapp.fabricapps.net:443/', 'https://x.webapp.fabricapps.net'],
+    ['https://x.webapp.fabricapps.net:8443/path', 'https://x.webapp.fabricapps.net:8443'],
+  ]) assert.equal(normalizeHostingOrigin(input), expected, input);
+});
+
+test('hosting origins that cannot be a safe redirect URI are rejected without echoing credentials', () => {
+  for (const [input, message] of [
+    ['http://x.webapp.fabricapps.net', /must use https \(it uses http\)/],
+    ['ftp://x.webapp.fabricapps.net', /must use https/],
+    ['javascript:alert(1)', /must use https/],
+    ['https://user:p%40ss@x.webapp.fabricapps.net/', /credentials/],
+    ['https://user@x.webapp.fabricapps.net/', /credentials/],
+    ['https://*.fabricapps.net', /concrete host/],
+    ["https://x'y.webapp.fabricapps.net", /concrete host/],
+    ['https://x(y).webapp.fabricapps.net', /concrete host/],
+    ['https://x$y.webapp.fabricapps.net', /concrete host/],
+    ['not a url', /valid absolute URL/],
+    ['x.webapp.fabricapps.net', /valid absolute URL/],
+    ['https://', /valid absolute URL/],
+    ['', /did not report a hosting URL/],
+    ['   ', /did not report a hosting URL/],
+    [undefined, /did not report a hosting URL/],
+    [null, /did not report a hosting URL/],
+    [42, /did not report a hosting URL/],
+  ]) assert.throws(() => normalizeHostingOrigin(input), message, String(input));
+  assert.throws(() => normalizeHostingOrigin('https://admin:hunter2@x.webapp.fabricapps.net/'), (error) => !/hunter2|admin/.test(error.message));
+});
+
+test('the sign-in app name derives from --service-principal and stays command-line safe', () => {
+  assert.equal(userSignInDisplayName({ environment: 'smchecklist' }), 'sp-smchecklist-rayfin-signin');
+  assert.equal(userSignInDisplayName({ environment: 'smchecklist', servicePrincipal: 'Contoso Rayfin_1.0' }), 'Contoso Rayfin_1.0-signin');
+  assert.equal(userSignInDisplayName({ environment: 'e', servicePrincipal: 'x'.repeat(113) }).length, 120);
+  for (const bad of ['a&b', 'a"b', 'a|b', 'a^b', 'a%PATH%', "a'b", 'a(b)', ' lead', '', 'x'.repeat(114)]) {
+    assert.throws(() => userSignInDisplayName({ environment: 'smchecklist', servicePrincipal: bad }), /sign-in app name/, JSON.stringify(bad));
+  }
+});
+
+test('Power BI scope ids come from the tenant, are never hard-coded, and the requested list is the reviewed one', () => {
+  assert.deepEqual(SIGNIN_SCOPES, WANTED_SCOPES);
+  assert.equal(POWER_BI_RESOURCE_APP_ID, POWER_BI);
+  const resolved = resolveSignInScopes(powerBiScopes());
+  assert.deepEqual(resolved.map((scope) => scope.value), WANTED_SCOPES);
+  assert.deepEqual(resolved.map((scope) => scope.id), SCOPE_IDS);
+  const shifted = powerBiScopes().map((scope) => ({ ...scope, id: scope.id.replace('aaaaaaaa', 'cccccccc').toUpperCase() }));
+  assert.ok(resolveSignInScopes(shifted).every((scope) => /^cccccccc-/.test(scope.id)), 'ids are taken as given (lower-cased), not looked up in a table');
+  const source = readFileSync(new URL('../scripts/deploy-foundry.mjs', import.meta.url), 'utf8');
+  assert.deepEqual([...new Set(source.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi))], [POWER_BI]);
+});
+
+test('a wanted scope that is missing, disabled or admin-only fails by name instead of being skipped', () => {
+  const without = (...values) => powerBiScopes().filter((scope) => !values.includes(scope.value));
+  assert.throws(() => resolveSignInScopes(without('Item.Read.All')), /Item\.Read\.All \(not offered by the Power BI Service\)/);
+  assert.throws(() => resolveSignInScopes(without('Item.Read.All', 'Dataset.Read.All')), (error) => /Item\.Read\.All/.test(error.message) && /Dataset\.Read\.All/.test(error.message));
+  const adminOnly = powerBiScopes().map((scope) => (scope.value === 'Workspace.Read.All' ? { ...scope, type: 'Admin' } : scope));
+  assert.throws(() => resolveSignInScopes(adminOnly), /Workspace\.Read\.All \(needs administrator consent: type Admin\)/);
+  const disabled = powerBiScopes().map((scope) => (scope.value === 'Dataset.ReadWrite.All' ? { ...scope, isEnabled: false } : scope));
+  assert.throws(() => resolveSignInScopes(disabled), /Dataset\.ReadWrite\.All \(disabled\)/);
+  const noId = powerBiScopes().map((scope) => (scope.value === 'Item.ReadWrite.All' ? { ...scope, id: 'nope' } : scope));
+  assert.throws(() => resolveSignInScopes(noId), /Item\.ReadWrite\.All \(has no valid id\)/);
+  for (const bad of [undefined, null, {}, 'scopes']) assert.throws(() => resolveSignInScopes(bad), /did not return the delegated permission scopes/);
+  // Scopes that were not asked for are never requested, whatever the tenant offers.
+  assert.ok(!resolveSignInScopes(powerBiScopes()).some((scope) => ['Report.Read.All', 'Tenant.ReadWrite.All'].includes(scope.value)));
+});
+
+test('the sign-in app payload is a secretless single-tenant SPA registration for the hosted origin', () => {
+  const payload = buildSignInAppPayload(`${HOSTING}/`, SCOPE_IDS);
+  assert.deepEqual(payload, {
+    signInAudience: 'AzureADMyOrg',
+    isFallbackPublicClient: false,
+    spa: { redirectUris: spaUris(HOSTING) },
+    web: { implicitGrantSettings: { enableAccessTokenIssuance: false, enableIdTokenIssuance: false } },
+    requiredResourceAccess: [{ resourceAppId: POWER_BI, resourceAccess: SCOPE_IDS.map((id) => ({ id, type: 'Scope' })) }],
+  });
+  for (const forbidden of ['passwordCredentials', 'keyCredentials', 'publicClient', 'identifierUris', 'api', 'displayName']) assert.ok(!(forbidden in payload), forbidden);
+  assert.equal(payload.web.redirectUris, undefined);
+  assert.deepEqual(payload.spa.redirectUris, [
+    HOSTING, `${HOSTING}/redirect.html`, 'http://localhost:5173', 'http://localhost:5173/redirect.html', 'http://127.0.0.1:5173', 'http://127.0.0.1:5173/redirect.html',
+  ]);
+  assert.ok(payload.spa.redirectUris.filter((uri) => uri.startsWith('http://')).every((uri) => LOCAL_URIS.some((local) => uri === local || uri === `${local}/redirect.html`)));
+  assert.equal(payload.requiredResourceAccess.length, 1);
+});
+
+test('the payload builder validates its inputs and does not mutate them', () => {
+  const ids = [...SCOPE_IDS];
+  buildSignInAppPayload(HOSTING, ids);
+  assert.deepEqual(ids, SCOPE_IDS);
+  assert.throws(() => buildSignInAppPayload('http://x.webapp.fabricapps.net', SCOPE_IDS), /must use https/);
+  assert.throws(() => buildSignInAppPayload(undefined, SCOPE_IDS), /did not report a hosting URL/);
+  for (const bad of [undefined, [], ['not-a-guid'], [SCOPE_IDS[0], 7]]) assert.throws(() => buildSignInAppPayload(HOSTING, bad), /scope id/);
+  const duplicated = buildSignInAppPayload(HOSTING, [SCOPE_IDS[0], SCOPE_IDS[0].toUpperCase(), SCOPE_IDS[1]]);
+  assert.deepEqual(duplicated.requiredResourceAccess[0].resourceAccess.map((access) => access.id), [SCOPE_IDS[0], SCOPE_IDS[1]]);
+});
+
+test('the redirect page registered for MSAL is the one the frontend hands to it', (t) => {
+  assert.deepEqual(SIGNIN_REDIRECT_PATHS, ['', '/redirect.html']);
+  // Read-only look at the frontend so the two cannot drift apart: Entra matches redirect URIs on their exact path.
+  const file = new URL('../rayfin-app/packages/frontend/src/auth.ts', import.meta.url);
+  if (!existsSync(file)) return t.skip('the frontend sign-in module is not in this checkout');
+  const declared = /export const REDIRECT_PATH = '([^']+)'/.exec(readFileSync(file, 'utf8'))?.[1];
+  if (!declared) return t.skip('REDIRECT_PATH was not found in the frontend sign-in module');
+  assert.ok(SIGNIN_REDIRECT_PATHS.includes(declared), `the frontend redirects MSAL to ${declared}, so SIGNIN_REDIRECT_PATHS in scripts/deploy-foundry.mjs must register it`);
+  return undefined;
+});
+
+test('an existing app registration is patched only where it drifted', () => {
+  const desired = buildSignInAppPayload(HOSTING, SCOPE_IDS);
+  const live = (overrides = {}) => ({
+    id: scopeId(90), appId: scopeId(91), displayName: 'x', ...structuredClone(desired), isFallbackPublicClient: null, passwordCredentials: [],
+    spa: { redirectUris: [...desired.spa.redirectUris].reverse() },
+    requiredResourceAccess: [{ resourceAppId: POWER_BI.toUpperCase(), resourceAccess: [...desired.requiredResourceAccess[0].resourceAccess].reverse() }],
+    ...overrides,
+  });
+  assert.equal(planSignInAppUpdate(live(), desired), null, 'order, case and null defaults are not drift');
+  assert.deepEqual(planSignInAppUpdate(live({ spa: { redirectUris: [HOSTING] } }), desired), { spa: { redirectUris: desired.spa.redirectUris } });
+  assert.deepEqual(planSignInAppUpdate(live({ spa: { redirectUris: [...desired.spa.redirectUris, 'https://stale.example.net'] } }), desired), { spa: { redirectUris: desired.spa.redirectUris } });
+  assert.deepEqual(planSignInAppUpdate(live({ signInAudience: 'AzureADandPersonalMicrosoftAccount' }), desired), { signInAudience: 'AzureADMyOrg' });
+  assert.deepEqual(planSignInAppUpdate(live({ isFallbackPublicClient: true }), desired), { isFallbackPublicClient: false });
+  assert.deepEqual(planSignInAppUpdate(live({ web: { implicitGrantSettings: { enableIdTokenIssuance: true, enableAccessTokenIssuance: false } } }), desired), { web: desired.web });
+  const fewer = desired.requiredResourceAccess[0].resourceAccess.slice(1);
+  assert.deepEqual(planSignInAppUpdate(live({ requiredResourceAccess: [{ resourceAppId: POWER_BI, resourceAccess: fewer }] }), desired), { requiredResourceAccess: desired.requiredResourceAccess });
+  const extra = [...live().requiredResourceAccess, { resourceAppId: '00000003-0000-0000-c000-000000000000', resourceAccess: [{ id: scopeId(50), type: 'Scope' }] }];
+  assert.deepEqual(planSignInAppUpdate(live({ requiredResourceAccess: extra }), desired), { requiredResourceAccess: desired.requiredResourceAccess });
+  assert.deepEqual(planSignInAppUpdate(live({ requiredResourceAccess: [], spa: undefined, signInAudience: undefined }), desired), {
+    signInAudience: 'AzureADMyOrg', spa: desired.spa, requiredResourceAccess: desired.requiredResourceAccess,
+  });
+});
+
+test('consent guidance names the tenant-admin URL and the final instructions say users must sign in', () => {
+  assert.equal(adminConsentUrl(TENANT, scopeId(7)), `https://login.microsoftonline.com/${TENANT}/adminconsent?client_id=${scopeId(7)}`);
+  const text = signInInstructions({ displayName: 'sp-x-rayfin-signin', clientId: scopeId(7), tenantId: TENANT }).join('\n');
+  assert.match(text, new RegExp(`sp-x-rayfin-signin \\(client id ${scopeId(7)}; client ids are not secret\\)`));
+  assert.match(text, /first time they sign in/);
+  assert.ok(text.includes(adminConsentUrl(TENANT, scopeId(7))));
+  assert.match(text, /requires each user to sign in with Microsoft/);
+});
+
+test('a first run creates the app registration and its enterprise application, records state and grants no consent', async () => {
+  const h = harness();
+  const result = await h.run(`${HOSTING}/`);
+  assert.equal(result.action, 'created');
+  assert.equal(result.tenantId, TENANT);
+  assert.equal(h.calls[0].route, `/servicePrincipals(appId='${POWER_BI}')?$select=oauth2PermissionScopes`);
+  assert.deepEqual(kinds(h.calls), [`GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'POST /applications', 'GET /servicePrincipals', 'POST /servicePrincipals']);
+  assert.match(h.calls[1].route, /^\/applications\?\$filter=displayName eq 'sp-smchecklist-rayfin-signin'&\$select=/);
+  assert.deepEqual(h.calls[2].body, { displayName: 'sp-smchecklist-rayfin-signin', ...buildSignInAppPayload(HOSTING, SCOPE_IDS) });
+  assert.deepEqual(h.calls[4].body, { appId: result.clientId });
+  const [app] = h.tenant.apps;
+  assert.equal(result.clientId, app.appId);
+  assert.deepEqual(h.state.userSignIn, {
+    clientId: app.appId, objectId: app.id, displayName: 'sp-smchecklist-rayfin-signin', redirectUris: spaUris(HOSTING), scopes: WANTED_SCOPES,
+  });
+  assert.deepEqual(h.saves.at(-1).userSignIn, h.state.userSignIn, 'the state is persisted');
+  assert.equal(h.tenant.servicePrincipals[0].appId, app.appId);
+  // The Foundry credentials in the state are left alone and never printed; no secret, grant or role assignment is created.
+  assert.equal(h.state.servicePrincipal.clientSecret, SECRET);
+  assert.ok(h.logs.every((line) => !line.includes(SECRET)));
+  assert.ok(h.calls.every((call) => !/oauth2PermissionGrants|addPassword|appRoleAssignment|adminconsent|keyCredentials/i.test(call.route + JSON.stringify(call.body ?? ''))));
+  assert.ok(h.logs.some((line) => line.includes(adminConsentUrl(TENANT, app.appId))));
+  assert.ok(h.logs.some((line) => /grants no admin consent/.test(line)));
+});
+
+test('a rerun changes nothing; the app is found by its recorded client id or, without state, by its exact name', async () => {
+  const h = harness();
+  const first = await h.run();
+  h.calls.length = 0;
+  const again = await h.run();
+  assert.equal(again.action, 'already up to date');
+  assert.equal(again.clientId, first.clientId);
+  assert.deepEqual(writes(h.calls), []);
+  assert.deepEqual(kinds(h.calls), [`GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'GET /servicePrincipals']);
+  assert.match(h.calls[1].route, new RegExp(`\\$filter=appId eq '${first.clientId}'`));
+
+  // State lost: the exact name finds it again, and a similarly named app is not mistaken for it.
+  h.tenant.apps.unshift({ id: scopeId(80), appId: scopeId(81), displayName: 'sp-smchecklist-rayfin-signin-old', passwordCredentials: [] });
+  delete h.state.userSignIn;
+  h.calls.length = 0;
+  const byName = await h.run();
+  assert.equal(byName.clientId, first.clientId);
+  assert.deepEqual(writes(h.calls), []);
+  assert.match(h.calls[1].route, /\$filter=displayName eq 'sp-smchecklist-rayfin-signin'&/);
+  assert.equal(h.state.userSignIn.clientId, first.clientId);
+});
+
+test('a recorded app that was deleted is replaced instead of being patched blindly', async () => {
+  const h = harness();
+  const first = await h.run();
+  h.tenant.apps.length = 0;
+  h.tenant.servicePrincipals.length = 0;
+  h.calls.length = 0;
+  const second = await h.run();
+  assert.equal(second.action, 'created');
+  assert.notEqual(second.clientId, first.clientId);
+  assert.equal(h.state.userSignIn.clientId, second.clientId);
+  assert.ok(h.logs.some((line) => line.includes(`${first.clientId} no longer exists`)));
+  assert.deepEqual(kinds(writes(h.calls)), ['POST /applications', 'POST /servicePrincipals']);
+});
+
+test('drifted redirect URIs and scopes are repaired with one targeted PATCH, setting the lists exactly', async () => {
+  const h = harness();
+  await h.run();
+  const app = h.tenant.apps[0];
+  app.spa.redirectUris.push('https://stale.example.net');
+  app.requiredResourceAccess[0].resourceAccess.pop();
+  h.calls.length = 0;
+  const repaired = await h.run();
+  assert.equal(repaired.action, 'updated (spa, requiredResourceAccess)');
+  const patches = h.calls.filter((call) => call.method === 'PATCH');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].route, `/applications/${app.id}`);
+  assert.deepEqual(Object.keys(patches[0].body).sort(), ['requiredResourceAccess', 'spa']);
+  assert.deepEqual(h.tenant.apps[0].spa.redirectUris, spaUris(HOSTING));
+  assert.equal(h.tenant.apps[0].requiredResourceAccess[0].resourceAccess.length, WANTED_SCOPES.length);
+  h.calls.length = 0;
+  assert.equal((await h.run()).action, 'already up to date');
+  assert.deepEqual(writes(h.calls), []);
+
+  // A different hosting origin only changes the SPA redirect URIs, and the old origin is dropped.
+  h.calls.length = 0;
+  await h.run('https://new-host.webapp.fabricapps.net');
+  assert.deepEqual(h.calls.filter((call) => call.method === 'PATCH').map((call) => call.body), [{ spa: { redirectUris: spaUris('https://new-host.webapp.fabricapps.net') } }]);
+});
+
+test('an app that was changed by hand to allow implicit grant or another tenant is brought back, and its secrets are flagged', async () => {
+  const h = harness();
+  await h.run();
+  Object.assign(h.tenant.apps[0], {
+    signInAudience: 'AzureADMultipleOrgs', isFallbackPublicClient: true,
+    web: { implicitGrantSettings: { enableAccessTokenIssuance: true, enableIdTokenIssuance: true } }, passwordCredentials: [{ keyId: scopeId(60) }],
+  });
+  h.calls.length = 0;
+  h.logs.length = 0;
+  await h.run();
+  assert.deepEqual(h.calls.filter((call) => call.method === 'PATCH').map((call) => call.body), [{
+    signInAudience: 'AzureADMyOrg', isFallbackPublicClient: false, web: { implicitGrantSettings: { enableAccessTokenIssuance: false, enableIdTokenIssuance: false } },
+  }]);
+  assert.ok(h.logs.some((line) => /WARNING: .*client secrets/.test(line)));
+  assert.equal(h.calls.some((call) => /passwordCredentials|removePassword/i.test(JSON.stringify(call.body ?? '') + call.method + call.route.split('?')[0])), false, 'secrets are only reported, never touched');
+});
+
+test('ambiguous, unusable or insecure inputs stop the step before anything is written', async () => {
+  const duplicate = (id, app) => ({ id: scopeId(id), appId: scopeId(app), displayName: 'sp-smchecklist-rayfin-signin', passwordCredentials: [] });
+  const ambiguous = harness({ tenant: newTenant({ apps: [duplicate(70, 71), duplicate(72, 73)] }) });
+  await assert.rejects(ambiguous.run(), (error) => error.message.includes('2 app registrations are named "sp-smchecklist-rayfin-signin"')
+    && error.message.includes(`client ids: ${scopeId(71)}, ${scopeId(73)}`));
+  assert.deepEqual(writes(ambiguous.calls), []);
+  assert.equal(ambiguous.saves.length, 0);
+
+  const missingScope = harness({ tenant: newTenant({ scopes: powerBiScopes().filter((scope) => scope.value !== 'Item.Read.All') }) });
+  await assert.rejects(missingScope.run(), /Item\.Read\.All/);
+  assert.equal(missingScope.calls.length, 1, 'only the scope lookup ran: nothing was created');
+  assert.equal(missingScope.saves.length, 0);
+
+  const insecure = harness();
+  await assert.rejects(insecure.run('http://x.webapp.fabricapps.net'), /must use https/);
+  assert.equal(insecure.calls.length, 0);
+
+  const noTenant = harness({ state: { servicePrincipal: {} } });
+  await assert.rejects(noTenant.run(), /No tenant id is recorded/);
+  assert.equal(noTenant.calls.length, 0);
+
+  const unreadable = harness({ failures: { [`GET /servicePrincipals(appId='${POWER_BI}')`]: ['Request_ResourceNotFound'] } });
+  await assert.rejects(unreadable.run(), /Could not read the Power BI Service principal.*Request_ResourceNotFound/s);
+  assert.equal(unreadable.calls.length, 1);
+});
+
+test('an enterprise application that already exists or is still replicating is tolerated; other errors are not', async () => {
+  const exists = harness({ failures: { 'POST /servicePrincipals': ['Another object with the same value for property servicePrincipalNames already exists.'] } });
+  assert.equal((await exists.run()).action, 'created');
+
+  const slow = harness({ failures: { 'POST /servicePrincipals': ["The appId 'x' of the service principal does not reference a valid application object.", 'Request_ResourceNotFound'] } });
+  await slow.run();
+  assert.deepEqual(slow.sleeps, [5000, 5000]);
+  assert.equal(slow.tenant.servicePrincipals.length, 1);
+
+  const denied = harness({ failures: { 'POST /servicePrincipals': ['Authorization_RequestDenied: Insufficient privileges to complete the operation.'] } });
+  await assert.rejects(denied.run(), /Insufficient privileges/);
+  assert.equal(denied.sleeps.length, 0);
+  assert.equal(denied.state.userSignIn.clientId, denied.tenant.apps[0].appId, 'the app registration was recorded before the enterprise application was attempted');
+
+  const never = harness({ failures: { 'POST /servicePrincipals': Array(8).fill('Request_ResourceNotFound') } });
+  await assert.rejects(never.run(), /Request_ResourceNotFound/);
+  assert.equal(never.sleeps.length, 7);
+});
+
+// ---------- end to end in a sandbox: a copy of the script, a fake `az` and a fake Rayfin CLI ----------
+// The real Azure CLI can never be reached: the fake `az` comes first on PATH, AZURE_CONFIG_DIR points at an empty folder
+// (no sign-in), and every run is probed first. State, Rayfin app folder and cloud are all fakes inside one temp folder.
+const fakeAzScript = () => `
+  const fs = require('node:fs');
+  ${routeGraph.toString()}
+  const args = process.argv.slice(2);
+  if (args[0] === '--fake-probe') { console.log('FAKE-AZ'); process.exit(0); }
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'az', args }) + '\\n');
+  if (args[0] === 'account' && args[1] === 'show') { console.log(process.env.FAKE_SUBSCRIPTION); process.exit(0); }
+  if (args[0] === 'account' && args[1] === 'set') process.exit(0);
+  if (args[0] === 'rest') {
+    const option = (name) => args[args.indexOf(name) + 1];
+    const prefix = 'https://graph.microsoft.com/v1.0';
+    const url = option('--url');
+    if (!url || !url.startsWith(prefix)) { console.error('ERROR: not a Microsoft Graph v1.0 URL: ' + url); process.exit(1); }
+    const tenant = JSON.parse(fs.readFileSync(process.env.FAKE_TENANT, 'utf8'));
+    try {
+      const body = args.includes('--body') ? JSON.parse(option('--body')) : undefined;
+      const result = routeGraph(tenant, option('--method'), url.slice(prefix.length), body);
+      fs.writeFileSync(process.env.FAKE_TENANT, JSON.stringify(tenant));
+      if (result !== null && result !== undefined) console.log(JSON.stringify(result, null, 2));
+    } catch (error) { console.error('ERROR: ' + error.message); process.exit(1); }
+    process.exit(0);
+  }
+  console.error('Unexpected az call: ' + args.join(' '));
+  process.exit(1);
+`;
+const fakeRayfinScript = `
+  const fs = require('node:fs');
+  const args = process.argv.slice(2);
+  const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'rayfin', ...entry }) + '\\n');
+  if (args[0] === 'up') {
+    log({ args });
+    console.log(args.includes('--dry-run') ? '{"status":"dry-run"}' : JSON.stringify({ status: 'success', deployment: { fabricPortalUrl: 'https://app.fabric.microsoft.com/groups/g/appbackends/b', hostingUrl: process.env.FAKE_HOSTING_URL } }));
+    process.exit(0);
+  }
+  if (args[0] === 'secret' && args[1] === 'set') {
+    let value = '';
+    try { value = fs.readFileSync(0, 'utf8'); } catch {}
+    log({ args, value });
+    process.exit(0);
+  }
+  console.error('Unexpected rayfin call: ' + args.join(' '));
+  process.exit(1);
+`;
+
+function installAzShim(bin, script) {
+  const windows = process.platform === 'win32';
+  writeFileSync(join(bin, windows ? 'az.cmd' : 'az'), windows
+    // Same shape as the real az.cmd: %* is expanded inside an IF (...) block, where an unquoted ")" argument ends the block early.
+    ? `@IF EXIST "${process.execPath}" (\r\n  "${process.execPath}" "${join(bin, script)}" %*\r\n) ELSE (\r\n  exit /b 1\r\n)\r\n`
+    : `#!/bin/sh\n"${process.execPath}" "${join(bin, script)}" "$@"\n`, { mode: 0o700 });
+}
+
+function sandboxVars(box, extra = {}) {
+  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  return {
+    [pathKey]: `${box.bin}${delimiter}${process.env[pathKey]}`, AZURE_CONFIG_DIR: box.config,
+    FAKE_LOG: box.log, FAKE_TENANT: box.tenant ?? '', FAKE_SUBSCRIPTION: SUBSCRIPTION, FAKE_HOSTING_URL: HOSTING, ...extra,
+  };
+}
+
+function assertFakeAz(box, extra) {
+  const probe = spawnSync('az --fake-probe', { shell: true, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
+  if (!/FAKE-AZ/.test(probe.stdout ?? '')) throw new Error('The fake az does not shadow the real Azure CLI; refusing to continue.');
+}
+
+function makeSandbox({ tenant = newTenant() } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-signin-'));
+  const box = { dir, bin: join(dir, 'bin'), config: join(dir, 'azure-config'), repo: join(dir, 'repo'), log: join(dir, 'calls.jsonl'), tenant: join(dir, 'tenant.json') };
+  const stateDir = join(box.repo, 'infra', '.deployment', 'signin');
+  const cliDir = join(box.repo, 'rayfin-app', 'node_modules', '@microsoft', 'rayfin-cli');
+  for (const folder of [box.bin, box.config, join(box.repo, 'scripts'), stateDir, cliDir]) mkdirSync(folder, { recursive: true });
+  box.stateFile = join(stateDir, 'state.json');
+  // The copy resolves its repo root from its own location, so it reads and writes only the state inside the sandbox.
+  copyFileSync(fileURLToPath(new URL('../scripts/deploy-foundry.mjs', import.meta.url)), join(box.repo, 'scripts', 'deploy-foundry.mjs'));
+  writeFileSync(box.stateFile, JSON.stringify({
+    azure: { subscription: SUBSCRIPTION, projectEndpoint: 'https://example.invalid/api/projects/p', modelDeploymentName: 'model' },
+    servicePrincipal: { displayName: 'sp-signin-rayfin', tenantId: TENANT, clientId: 'foundry-app', objectId: 'foundry-object', clientSecret: SECRET },
+  }));
+  writeFileSync(join(cliDir, 'package.json'), JSON.stringify({ name: '@microsoft/rayfin-cli', bin: { rayfin: 'cli.js' } }));
+  writeFileSync(join(cliDir, 'cli.js'), fakeRayfinScript);
+  writeFileSync(join(box.bin, 'fake-az.cjs'), fakeAzScript());
+  installAzShim(box.bin, 'fake-az.cjs');
+  writeFileSync(box.log, '');
+  writeFileSync(box.tenant, JSON.stringify(tenant));
+  try { assertFakeAz(box); } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
+  return box;
+}
+
+function runDeploy(box, args = [], extra = {}) {
+  return spawnSync(process.execPath, [
+    join(box.repo, 'scripts', 'deploy-foundry.mjs'), '--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--workspace-id', WORKSPACE, ...args,
+  ], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
+}
+
+const takeCalls = (box) => {
+  const entries = readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  writeFileSync(box.log, '');
+  return entries;
+};
+const graphCalls = (entries) => entries.filter((entry) => entry.tool === 'az' && entry.args[0] === 'rest').map((entry) => {
+  const at = (name) => entry.args[entry.args.indexOf(name) + 1];
+  return { method: at('--method'), url: at('--url'), body: entry.args.includes('--body') ? JSON.parse(at('--body')) : undefined, args: entry.args };
+});
+const secretsSet = (entries) => entries.filter((entry) => entry.tool === 'rayfin' && entry.args[0] === 'secret');
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+const FOUNDRY_SECRETS = ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET'];
+
+test('end to end (sandbox): the sign-in app is configured through az rest between rayfin up and the secrets, and a rerun changes nothing', () => {
+  const box = makeSandbox();
+  try {
+    const first = runDeploy(box, [], { FAKE_HOSTING_URL: `${HOSTING}/` });
+    assert.equal(first.status, 0, first.stderr);
+    const entries = takeCalls(box);
+    const label = entries.map((entry) => (entry.tool === 'rayfin' ? `rayfin ${entry.args.slice(0, 2).join(' ')}` : `az ${entry.args[0]}`)).join(', ');
+    const upIndex = entries.findIndex((entry) => entry.tool === 'rayfin' && entry.args.includes('--yes'));
+    const firstSecret = entries.findIndex((entry) => entry.tool === 'rayfin' && entry.args[0] === 'secret');
+    const graphIndexes = entries.flatMap((entry, index) => (entry.tool === 'az' && entry.args[0] === 'rest' ? [index] : []));
+    assert.equal(graphIndexes.length, 5, label);
+    assert.ok(upIndex >= 0 && graphIndexes.every((index) => index > upIndex && index < firstSecret), `Graph calls run after rayfin up and before the secrets: ${label}`);
+
+    // Exactly these Graph calls, through az rest, all against v1.0.
+    const calls = graphCalls(entries);
+    assert.deepEqual(calls.map((call) => `${call.method} ${call.url.slice(GRAPH.length).split('?')[0]}`), [
+      `GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'POST /applications', 'GET /servicePrincipals', 'POST /servicePrincipals',
+    ]);
+    assert.equal(calls[0].url, `${GRAPH}/servicePrincipals(appId='${POWER_BI}')?$select=oauth2PermissionScopes`);
+    assert.deepEqual(calls[0].args, ['rest', '--method', 'GET', '--url', calls[0].url, '-o', 'json']);
+    assert.deepEqual(calls[2].args.slice(0, 8), ['rest', '--method', 'POST', '--url', `${GRAPH}/applications`, '--headers', 'Content-Type=application/json', '--body']);
+    assert.deepEqual(calls[2].body, { displayName: 'sp-signin-rayfin-signin', ...buildSignInAppPayload(HOSTING, SCOPE_IDS) });
+
+    const tenant = JSON.parse(readFileSync(box.tenant, 'utf8'));
+    const [app] = tenant.apps;
+    assert.equal(tenant.apps.length, 1);
+    assert.deepEqual(tenant.servicePrincipals.map((principal) => principal.appId), [app.appId]);
+    assert.deepEqual(app.spa.redirectUris, spaUris(HOSTING));
+
+    const secrets = secretsSet(entries);
+    assert.deepEqual(secrets.map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID']);
+    assert.equal(secrets.at(-1).value, app.appId);
+    assert.equal(secrets.find((entry) => entry.args[2] === 'FOUNDRY_TENANT_ID').value, TENANT);
+
+    assert.ok(!first.stdout.includes(SECRET) && !first.stderr.includes(SECRET));
+    assert.match(first.stdout, new RegExp(`sp-signin-rayfin-signin \\(client id ${app.appId}`));
+    assert.ok(first.stdout.includes(`https://login.microsoftonline.com/${TENANT}/adminconsent?client_id=${app.appId}`));
+    assert.ok(first.stdout.indexOf('Done. Open the app in Fabric') < first.stdout.indexOf('requires each user to sign in with Microsoft'), 'the final instructions come last');
+
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    assert.deepEqual(state.userSignIn, { clientId: app.appId, objectId: app.id, displayName: 'sp-signin-rayfin-signin', redirectUris: spaUris(HOSTING), scopes: WANTED_SCOPES });
+    assert.equal(state.servicePrincipal.clientSecret, SECRET, 'the rest of the state is preserved');
+    assert.ok(!JSON.stringify(state.userSignIn).includes(SECRET));
+
+    const second = runDeploy(box, [], { FAKE_HOSTING_URL: HOSTING });
+    assert.equal(second.status, 0, second.stderr);
+    const rerun = takeCalls(box);
+    assert.deepEqual(graphCalls(rerun).map((call) => call.method), ['GET', 'GET', 'GET'], 'a rerun only reads');
+    assert.match(second.stdout, /already up to date/);
+    assert.equal(secretsSet(rerun).at(-1).value, app.appId);
+    assert.equal(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.length, 1);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): --skip-signin skips the step and --skip-rayfin skips it with a warning', () => {
+  const box = makeSandbox();
+  try {
+    const skipped = runDeploy(box, ['--skip-signin']);
+    assert.equal(skipped.status, 0, skipped.stderr);
+    const entries = takeCalls(box);
+    assert.deepEqual(graphCalls(entries), []);
+    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID is not touched');
+    assert.match(skipped.stdout, /Skipping the user sign-in app \(--skip-signin\)/);
+    assert.doesNotMatch(skipped.stdout, /requires each user to sign in/);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn, undefined);
+
+    const noRayfin = runDeploy(box, ['--skip-rayfin']);
+    assert.equal(noRayfin.status, 0, noRayfin.stderr);
+    const skippedRayfin = takeCalls(box);
+    assert.deepEqual(skippedRayfin.filter((entry) => entry.tool === 'rayfin'), []);
+    assert.deepEqual(graphCalls(skippedRayfin), []);
+    assert.match(noRayfin.stdout, /WARNING: the user sign-in app registration was skipped because the Rayfin deployment was skipped/);
+    assert.match(noRayfin.stdout, /Done \(Rayfin deployment skipped\)/);
+
+    const quiet = runDeploy(box, ['--skip-rayfin', '--skip-signin']);
+    assert.equal(quiet.status, 0, quiet.stderr);
+    assert.doesNotMatch(quiet.stdout, /WARNING/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a sign-in failure stops before any secret is set and bad inputs fail before any cloud call', () => {
+  const box = makeSandbox({ tenant: newTenant({ scopes: powerBiScopes().filter((scope) => scope.value !== 'Item.Read.All') }) });
+  try {
+    const missing = runDeploy(box);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /Item\.Read\.All \(not offered by the Power BI Service\)/);
+    assert.match(missing.stderr, /Rayfin secrets were not updated in this run[^]*--skip-signin/);
+    const entries = takeCalls(box);
+    assert.equal(graphCalls(entries).length, 1, 'only the scope lookup ran');
+    assert.deepEqual(secretsSet(entries), []);
+    assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps, []);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn, undefined);
+    assert.ok(!missing.stdout.includes(SECRET) && !missing.stderr.includes(SECRET));
+
+    const insecure = runDeploy(box, [], { FAKE_HOSTING_URL: 'http://insecure.example.net' });
+    assert.equal(insecure.status, 1);
+    assert.match(insecure.stderr, /must use https/);
+    const insecureCalls = takeCalls(box);
+    assert.deepEqual(graphCalls(insecureCalls), []);
+    assert.deepEqual(secretsSet(insecureCalls), []);
+
+    const badName = runDeploy(box, ['--service-principal', 'bad&name']);
+    assert.equal(badName.status, 1);
+    assert.match(badName.stderr, /sign-in app name/);
+    assert.deepEqual(takeCalls(box), [], 'nothing, not even az account show, ran');
+    assert.equal(runDeploy(box, ['--service-principal', 'bad&name', '--skip-signin']).status, 0, 'the name only matters when the step runs');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a sign-in app name with spaces survives the command line and the JSON body round-trips', () => {
+  const box = makeSandbox();
+  try {
+    const result = runDeploy(box, ['--service-principal', 'Contoso Rayfin_1.0']);
+    assert.equal(result.status, 0, result.stderr);
+    const calls = graphCalls(takeCalls(box));
+    assert.match(calls[1].url, /\$filter=displayName eq 'Contoso Rayfin_1\.0-signin'&\$select=/);
+    assert.equal(calls.find((call) => call.method === 'POST' && call.url.endsWith('/applications')).body.displayName, 'Contoso Rayfin_1.0-signin');
+    assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.map((app) => app.displayName), ['Contoso Rayfin_1.0-signin']);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn.displayName, 'Contoso Rayfin_1.0-signin');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+function withEnv(vars, work) {
+  const previous = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+  const print = console.log;
+  Object.assign(process.env, vars);
+  console.log = () => {};
+  try { return work(); } finally {
+    console.log = print;
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+}
+
+test('the Foundry service principal is looked up by its exact name, so the sign-in app is never mistaken for it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-sp-lookup-'));
+  const box = { bin: join(dir, 'bin'), config: join(dir, 'azure-config'), log: join(dir, 'calls.jsonl') };
+  mkdirSync(box.bin);
+  mkdirSync(box.config);
+  writeFileSync(box.log, '');
+  writeFileSync(join(box.bin, 'fake-az.cjs'), `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    if (args[0] === '--fake-probe') { console.log('FAKE-AZ'); process.exit(0); }
+    fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'az', args }) + '\\n');
+    const apps = JSON.parse(process.env.FAKE_APPS);
+    const option = (name) => args[args.indexOf(name) + 1];
+    if (args[0] === 'account' && args[1] === 'show') { console.log('${TENANT}'); process.exit(0); }
+    if (args[0] === 'ad' && args[1] === 'app' && args[2] === 'list') {
+      let matches = apps;
+      // --display-name is a prefix match in the real Azure CLI; --filter is whatever OData expression it is given.
+      if (args.includes('--display-name')) matches = apps.filter((app) => app.displayName.startsWith(option('--display-name')));
+      if (args.includes('--filter')) { const exact = /^displayName eq '(.*)'$/.exec(option('--filter')); matches = exact ? apps.filter((app) => app.displayName === exact[1]) : []; }
+      console.log(matches.length ? matches[0].appId : '');
+      process.exit(0);
+    }
+    if (args[0] === 'ad' && args[1] === 'sp' && args[2] === 'show') { console.log('object-of-' + option('--id')); process.exit(0); }
+    if (args[0] === 'ad' && args[1] === 'sp' && args[2] === 'create-for-rbac') { console.log(JSON.stringify({ appId: 'new-foundry-app', password: 'new-password' })); process.exit(0); }
+    console.error('Unexpected az call: ' + args.join(' '));
+    process.exit(1);
+  `);
+  installAzShim(box.bin, 'fake-az.cjs');
+  const signIn = { appId: 'signin-app-id', displayName: 'sp-envx-rayfin-signin' };
+  const foundry = { appId: 'foundry-app-id', displayName: 'sp-envx-rayfin' };
+  try {
+    // The sign-in app is listed first on purpose: a prefix match on "sp-envx-rayfin" would return it.
+    const extra = { FAKE_APPS: JSON.stringify([signIn, foundry]) };
+    assertFakeAz(box, extra);
+    const found = withEnv(sandboxVars(box, extra), () => ensureServicePrincipal({ environment: 'envx' }, { servicePrincipal: { clientId: 'foundry-app-id', clientSecret: 'kept-secret' } }));
+    assert.deepEqual(found, { displayName: 'sp-envx-rayfin', tenantId: TENANT, clientId: 'foundry-app-id', objectId: 'object-of-foundry-app-id', clientSecret: 'kept-secret' });
+    const lookups = readFileSync(box.log, 'utf8').trim().split('\n').map((line) => JSON.parse(line).args).filter((args) => args.slice(0, 3).join(' ') === 'ad app list');
+    assert.equal(lookups.length, 1);
+    assert.ok(lookups[0].includes('--filter') && !lookups[0].includes('--display-name'));
+
+    // With only the sign-in app present, a Foundry service principal is created rather than the sign-in app adopted.
+    const onlySignIn = { FAKE_APPS: JSON.stringify([signIn]) };
+    const created = withEnv(sandboxVars(box, onlySignIn), () => ensureServicePrincipal({ environment: 'envx' }, {}));
+    assert.equal(created.clientId, 'new-foundry-app');
+    assert.equal(created.clientSecret, 'new-password');
+    const calls = readFileSync(box.log, 'utf8').trim().split('\n').map((line) => JSON.parse(line).args);
+    assert.ok(calls.some((args) => args.slice(0, 3).join(' ') === 'ad sp create-for-rbac' && args.includes('sp-envx-rayfin')));
+    assert.ok(calls.every((args) => !args.includes('reset')), 'no credential was added to the sign-in app');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

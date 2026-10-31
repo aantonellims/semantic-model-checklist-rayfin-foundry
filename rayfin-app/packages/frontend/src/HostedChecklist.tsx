@@ -1,86 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
+import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { getRayfinClient } from '@/lib/rayfin-client';
+import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
+import { RemediationSummary, SignoffCell } from '@/Remediation';
+import {
+  approvalFrom, array, authSettingsFrom, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
+  sectionsFrom, signoffsFrom, string, validateResults,
+  type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
+} from '@/review-data';
+import { button, primary } from '@/ui';
+import { useUserSession } from '@/use-user-session';
 
 type Client = Awaited<ReturnType<typeof getRayfinClient>>;
-type Item = { id: string; text: string; critical: boolean };
-type Section = { id: string; title: string; scope: string; items: Item[] };
-type Finding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean };
-type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string };
-type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
-type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
-
-function functionOutput(value: unknown): unknown {
-  // Rayfin 1.36.2 decodes JSON-string outputs on the deployed transport.
-  return typeof value === 'string' ? JSON.parse(value) : value;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-function object(value: unknown): Record<string, unknown> {
-  if (!isObject(value)) throw new Error('The server returned an invalid response.');
-  return value;
-}
-function string(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('The server returned an invalid text field.');
-  return value;
-}
-function array(value: unknown): unknown[] {
-  if (!Array.isArray(value)) throw new Error('The server returned an invalid collection.');
-  return value;
-}
-function sectionsFrom(value: unknown): Section[] {
-  return array(value).map((entry) => {
-    const section = object(entry);
-    return {
-      id: string(section.id), title: string(section.title), scope: string(section.scope),
-      items: array(section.items).map((entry) => {
-        const item = object(entry);
-        return { id: string(item.id), text: string(item.text), critical: item.critical === true };
-      }),
-    };
-  });
-}
-function findingsFrom(value: unknown): Finding[] {
-  return array(value).map((entry) => {
-    const item = object(entry);
-    if (!['pass', 'warn', 'fail', 'manual', 'not_applicable', 'error'].includes(string(item.status))) {
-      throw new Error('The server returned an invalid finding status.');
-    }
-    return {
-      itemId: string(item.itemId), status: string(item.status), headline: string(item.headline),
-      evidence: string(item.evidence), recommendation: string(item.recommendation), fixable: item.fixable === true,
-    };
-  });
-}
-function validateResults(value: unknown, currentSections: Section[]) {
-  const next = findingsFrom(value);
-  const ids = new Set(currentSections.flatMap((section) => section.items.map((item) => item.id)));
-  if (new Set(next.map((finding) => finding.itemId)).size !== next.length || next.some((finding) => !ids.has(finding.itemId))) {
-    throw new Error('The saved findings do not match this checklist. Reload the model before continuing.');
-  }
-  return next;
-}
-
-function runFrom(value: unknown): Run {
-  const run = object(value);
-  return {
-    id: string(run.id), displayName: string(run.displayName), modelUrl: string(run.modelUrl),
-    dataAgentUrl: string(run.dataAgentUrl), agentModel: typeof run.agentModel === 'string' ? run.agentModel : '', status: string(run.status),
-  };
-}
-function healthFrom(value: unknown): FoundryHealth {
-  const health = object(value);
-  return {
-    ready: health.ready === true, model: typeof health.model === 'string' ? health.model : '',
-    agents: array(health.agents).map(string), missing: array(health.missing).map(string),
-    message: typeof health.message === 'string' ? health.message : '',
-  };
-}
-const message = (error: unknown) => error instanceof Error ? error.message : 'Unexpected operation failure.';
-const buttonBase = 'rounded border border-primary px-300 py-200 text-300 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline focus-visible:outline-ring';
-const button = `${buttonBase} text-primary`;
-const primary = `${buttonBase} bg-primary text-primary-foreground`;
 
 function download(content: BlobPart, type: string, name: string) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -96,9 +28,14 @@ export default function HostedChecklist() {
   const [sections, setSections] = useState<Section[]>([]);
   const [run, setRun] = useState<Run>();
   const [results, setResults] = useState<Finding[]>([]);
+  const [signoffs, setSignoffs] = useState<Signoffs>({});
+  const [approval, setApproval] = useState<Approval>();
   const [health, setHealth] = useState<FoundryHealth>();
-  const [modelUrl, setModelUrl] = useState('');
-  const [dataAgentUrl, setDataAgentUrl] = useState('');
+  const [authSettings, setAuthSettings] = useState<AuthSettings | null>();
+  const [userAuth, setUserAuth] = useState<UserAuth>();
+  const [selection, setSelection] = useState<Selection>({});
+  const [changing, setChanging] = useState(false);
+  const [loaded, setLoaded] = useState<{ modelUrl: string; dataAgentUrl: string }>();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState('Loading app...');
   const [error, setError] = useState('');
@@ -109,21 +46,36 @@ export default function HostedChecklist() {
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
+  const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
   const operation = useRef(false);
   const stopRequested = useRef(false);
+  const authCache = useRef(new Map<string, UserAuth>());
+  const unsaved = useRef(new Map<string, Signoff>());
+  const signoffQueue = useRef<Promise<void>>(Promise.resolve());
+  const currentRun = useRef<string | undefined>(undefined);
+  const session = useUserSession(userAuth, authSettings);
+  const { account, withToken } = session;
+  useEffect(() => { currentRun.current = run?.id; }, [run?.id]);
   const foundryReady = health?.ready === true;
-  const staleInputs = !!run && (modelUrl.trim() !== run.modelUrl || dataAgentUrl.trim() !== run.dataAgentUrl);
+  const modelUrl = modelUrlOf(selection);
+  const dataAgentUrl = dataAgentUrlOf(selection);
+  // A restored review hides the pickers until the user asks to change it; a model loaded through the pickers keeps them visible.
+  const showPickers = !run || changing;
+  const staleInputs = !!run && showPickers && (!loaded || loaded.modelUrl !== modelUrl || loaded.dataAgentUrl !== dataAgentUrl);
+  const canRun = !!run && foundryReady && !busy && !staleInputs && !!account;
 
   const applyReview = useCallback((value: unknown) => {
     const state = object(functionOutput(value));
     const next = runFrom(state.run);
     const nextSections = sectionsFrom(state.sections);
     const nextResults = validateResults(state.results, nextSections);
+    const nextSignoffs = signoffsFrom(state.signoffs);
+    const nextApproval = state.approval === undefined || state.approval === null ? undefined : approvalFrom(state.approval);
     setRun(next);
-    setModelUrl(next.modelUrl);
-    setDataAgentUrl(next.dataAgentUrl);
     setSections(nextSections);
     setResults(nextResults);
+    setSignoffs(nextSignoffs);
+    setApproval(nextApproval);
     setQuestionsReady(state.questionsReady === true);
   }, []);
 
@@ -132,7 +84,7 @@ export default function HostedChecklist() {
     void (async () => {
       try {
         const api = await getRayfinClient();
-        const [loaded, checked] = await Promise.allSettled([
+        const [hosted, checked] = await Promise.allSettled([
           api.functions.getHostedState.invoke(undefined, { timeoutMs: 60_000 }),
           api.functions.foundryStatus.invoke(undefined, { timeoutMs: 75_000 }),
         ]);
@@ -141,14 +93,30 @@ export default function HostedChecklist() {
         setHealth(checked.status === 'fulfilled'
           ? healthFrom(functionOutput(checked.value))
           : { ready: false, model: '', agents: [], missing: [], message: message(checked.reason) });
-        if (loaded.status === 'rejected') throw loaded.reason;
-        const state = object(functionOutput(loaded.value));
+        if (hosted.status === 'rejected') throw hosted.reason;
+        const state = object(functionOutput(hosted.value));
         setSections(sectionsFrom(state.sections).filter((section) => section.scope !== 'dataagent'));
+        const settings = authSettingsFrom(state.auth);
+        setAuthSettings(settings);
+        if (settings) {
+          const key = JSON.stringify(settings);
+          const known = authCache.current.get(key) ?? createUserAuth(settings);
+          authCache.current.set(key, known);
+          setUserAuth(known);
+        } else {
+          setUserAuth(undefined);
+        }
         if (state.run) {
           const previous = runFrom(state.run);
           if (!['preparing', 'error'].includes(previous.status)) {
             const restored = await api.functions.reviewState.invoke({ runId: previous.id }, { timeoutMs: 60_000 });
-            if (active) applyReview(restored);
+            if (active) {
+              applyReview(restored);
+              // A restored review was not loaded through the pickers in this session, so changing it starts from an empty choice.
+              setLoaded(undefined);
+              setChanging(false);
+              setSelection({});
+            }
           }
         }
       } catch (failure) {
@@ -163,19 +131,31 @@ export default function HostedChecklist() {
     return () => { active = false; };
   }, [reload, applyReview]);
 
+  // Listing data agents only needs the sign-in scopes; the extra Data Agent scopes are for reading a Data Agent definition.
+  const loaders = useMemo<ListLoaders | undefined>(() => client && {
+    workspaces: () => withToken({}, async (userToken) => listingFrom(functionOutput(
+      await client.functions.listWorkspaces.invoke({ userToken }, { timeoutMs: 60_000 })))),
+    models: (workspaceId) => withToken({}, async (userToken) => listingFrom(functionOutput(
+      await client.functions.listSemanticModels.invoke({ workspaceId, userToken }, { timeoutMs: 60_000 })))),
+    dataAgents: (workspaceId) => withToken({}, async (userToken) => listingFrom(functionOutput(
+      await client.functions.listDataAgents.invoke({ workspaceId, userToken }, { timeoutMs: 60_000 })))),
+  }, [client, withToken]);
+
   async function loadModel() {
-    if (!client || busy || operation.current) return;
+    if (!client || !account || busy || operation.current || !modelUrl) return;
     operation.current = true;
     setError('');
     setNotice('');
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
-    setBusy('Reading the model definition with the Fabric app owner identity...');
+    setBusy('Reading the model definition with your Microsoft access...');
     try {
-      applyReview(await client.functions.prepareReview.invoke({
-        modelUrl: modelUrl.trim(), dataAgentUrl: dataAgentUrl.trim(),
-      }, { timeoutMs: 240_000 }));
+      applyReview(await withToken({ dataAgent: !!dataAgentUrl }, (userToken) => client.functions.prepareReview.invoke({
+        modelUrl, dataAgentUrl, userToken,
+      }, { timeoutMs: 240_000 })));
+      setLoaded({ modelUrl, dataAgentUrl });
+      setChanging(true);
       setSelected(new Set());
     } catch (failure) {
       setError(message(failure));
@@ -186,7 +166,7 @@ export default function HostedChecklist() {
   }
 
   async function runItems(ids: string[]) {
-    if (!client || !run || !foundryReady || busy || staleInputs || operation.current || !ids.length) return;
+    if (!client || !run || !foundryReady || busy || staleInputs || operation.current || !ids.length || !account) return;
     operation.current = true;
     setRunning(true);
     stopRequested.current = false;
@@ -197,34 +177,47 @@ export default function HostedChecklist() {
     setReport(undefined);
     const targets = new Set(ids);
     if (!questionsReady && ids.some((id) => /^i7[1-5]$/.test(id))) targets.add('i70');
+    // Checks that have all failed before are retried one per backend step from the start: sharing a step is what starved them.
+    const batchSize = ids.every((id) => results.some((result) => result.itemId === id && result.status === 'error')) ? 1 : 3;
+    const dependent = (item: Item) => /^i7[1-5]$/.test(item.id);
+    const stopped = () => {
+      if (!stopRequested.current) return false;
+      setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
+      return true;
+    };
     try {
       let latest = results;
       let prepared = questionsReady;
+      // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
+      const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
+        setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
+        const response = object(functionOutput(await withToken({ dataAgent: !!run.dataAgentUrl }, (userToken) => client.functions.runReviewItems.invoke({
+          runId: run.id, itemIds: batch.map((item) => item.id), userToken,
+        }, { timeoutMs: 245_000 }))));
+        latest = validateResults(response.results, sections);
+        prepared = response.questionsReady === true;
+        applyReview(response);
+      };
       for (const section of sections) {
         const items = section.items.filter((item) => targets.has(item.id));
         const preparation = items.filter((item) => item.id === 'i70');
         const remaining = items.filter((item) => item.id !== 'i70');
         const batches = preparation.length ? [preparation] : [];
-        for (let offset = 0; offset < remaining.length; offset += 3) batches.push(remaining.slice(offset, offset + 3));
+        for (let offset = 0; offset < remaining.length; offset += batchSize) batches.push(remaining.slice(offset, offset + batchSize));
         for (const batch of batches) {
-          if (stopRequested.current) {
-            setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
-            return;
+          if (stopped()) return;
+          if (batch.some(dependent) && !prepared) continue;
+          await check(batch, section.title, 'Foundry agent checking');
+          // Checks that shared a backend step may have run out of time together: each one that failed gets a single retry with a whole step to itself.
+          if (batch.length < 2) continue;
+          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && result.status === 'error'))) {
+            if (stopped()) return;
+            if (dependent(item) && !prepared) continue;
+            await check([item], section.title, 'Foundry agent re-checking', ' on its own');
           }
-          if (batch.some((item) => /^i7[1-5]$/.test(item.id)) && !prepared) continue;
-          setBusy(`Foundry agent checking ${section.title}: ${batch.map((item) => item.id).join(', ')}...`);
-          const response = object(functionOutput(await client.functions.runReviewItems.invoke({
-            runId: run.id, itemIds: batch.map((item) => item.id),
-          }, { timeoutMs: 245_000 })));
-          latest = validateResults(response.results, sections);
-          prepared = response.questionsReady === true;
-          applyReview(response);
         }
       }
-      if (stopRequested.current) {
-        setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
-        return;
-      }
+      if (stopped()) return;
       const complete = sections.every((section) => section.items.every((item) => latest.some((result) => result.itemId === item.id && result.status !== 'error')));
       if (complete) {
         setBusy('Writing the executive summary...');
@@ -233,7 +226,10 @@ export default function HostedChecklist() {
       applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
       if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; execution errors are not manual assessments.');
     } catch (failure) {
-      setError(`${message(failure)} Completed findings have been saved. Reload the app to restore them and resume.`);
+      const reason = message(failure);
+      // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
+      const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app to restore them and resume.';
+      setError(`${reason}${advice}`);
     } finally {
       operation.current = false;
       setRunning(false);
@@ -310,6 +306,70 @@ export default function HostedChecklist() {
     }
   }
 
+  // Ticks are saved one after another so the server's answers arrive in the order they were made; each shows at once and is
+  // rolled back if saving fails. An item that is waiting its turn keeps the value the user chose while earlier answers arrive.
+  function toggleSignoff(itemId: string, done: boolean) {
+    if (!client || !run || unsaved.current.has(itemId)) return;
+    const runId = run.id;
+    const before = signoffs[itemId];
+    unsaved.current.set(itemId, { done, updatedAt: before?.updatedAt ?? '' });
+    setPendingSignoffs(new Set(unsaved.current.keys()));
+    setError('');
+    setSignoffs((previous) => ({ ...previous, [itemId]: { done, updatedAt: before?.updatedAt ?? '' } }));
+    const settle = () => {
+      unsaved.current.delete(itemId);
+      setPendingSignoffs(new Set(unsaved.current.keys()));
+    };
+    signoffQueue.current = signoffQueue.current.then(async () => {
+      try {
+        const response = object(functionOutput(await client.functions.setItemSignoff.invoke({ runId, itemId, done }, { timeoutMs: 60_000 })));
+        const confirmed = signoffsFrom(response.signoffs);
+        const gate = approvalFrom(response.approval);
+        settle();
+        if (currentRun.current !== runId) return;
+        setSignoffs({ ...confirmed, ...Object.fromEntries(unsaved.current) });
+        setApproval(gate);
+      } catch (failure) {
+        settle();
+        if (currentRun.current !== runId) return;
+        setSignoffs((previous) => {
+          const next = { ...previous };
+          if (before) next[itemId] = before; else delete next[itemId];
+          return next;
+        });
+        setError(message(failure));
+      }
+    });
+  }
+
+  // Errors are left to the approval dialog, which shows them next to the action that failed.
+  async function applyApproval(setting: SettingKey, method: ApprovalMethod) {
+    if (!client || !run || busy || operation.current) throw new Error('Another operation is still running. Try again when it finishes.');
+    operation.current = true;
+    setBusy(method === 'api' ? 'Asking Power BI to apply the setting...' : 'Recording your confirmation...');
+    try {
+      const response = object(functionOutput(await withToken({ approval: method === 'api' }, (userToken) => client.functions.applyCopilotApproval.invoke({
+        runId: run.id, setting, method, userToken,
+      }, { timeoutMs: 120_000 }))));
+      setApproval(approvalFrom(response.approval));
+    } finally {
+      operation.current = false;
+      setBusy('');
+    }
+  }
+
+  async function signIn() {
+    const before = account?.id;
+    const next = await session.signIn();
+    // Lists belong to one account, so choosing another account starts from an empty choice.
+    if (next && next.id !== before) setSelection({});
+  }
+
+  async function signOut() {
+    await session.signOut();
+    setSelection({});
+  }
+
   const total = sections.reduce((count, section) => count + section.items.length, 0);
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
@@ -320,7 +380,7 @@ export default function HostedChecklist() {
         <h1 className="text-xl font-semibold">Semantic Model Checklist Agent</h1>
       </header>
       <div className="mx-auto max-w-7xl space-y-5 p-6">
-        <p className="text-sm text-slate-600">Hosted entirely in Fabric. The checks run on Microsoft Foundry agents. Semantic model access uses the Fabric app owner&apos;s permissions. Checks are read-only.</p>
+        <p className="text-sm text-slate-600">Hosted entirely in Fabric. The checks run on Microsoft Foundry agents with your own Microsoft sign-in, so you can only choose workspaces and semantic models you already have access to. Checks are read-only; the optional final approval changes nothing until you confirm it.</p>
         <section aria-label="Microsoft Foundry agents" className="rounded border bg-white p-4">
           {foundryReady
             ? <p>Microsoft Foundry agents ready{health?.model ? ` · model ${health.model}` : ''} · {health?.agents.length} agents.</p>
@@ -328,17 +388,24 @@ export default function HostedChecklist() {
           <p className="mt-2 text-xs text-slate-600">No GitHub account or Copilot subscription is needed. The agents, model, and skills are provisioned by the deployment.</p>
         </section>
         <section className="space-y-3 rounded border bg-white p-4" aria-label="Semantic model">
-          <label className="block">
-            Semantic model URL
-            <input aria-label="Semantic model URL" disabled={!!busy} className="mt-1 w-full rounded border p-2" value={modelUrl} onChange={(event) => setModelUrl(event.target.value)} placeholder="https://app.powerbi.com/groups/.../modeling/..." />
-          </label>
-          <label className="block text-sm">
-            Existing Data Agent URL (optional)
-            <input aria-label="Existing Data Agent URL" disabled={!!busy} className="mt-1 w-full rounded border p-2" value={dataAgentUrl} onChange={(event) => setDataAgentUrl(event.target.value)} />
-          </label>
-          <button type="button" className={primary} disabled={!client || !!busy || !modelUrl.trim()} onClick={() => void loadModel()}>Load model</button>
-          {run && <p>Loaded: <strong>{run.displayName}</strong></p>}
-          {staleInputs && <p className="text-sm">Inputs changed. Load model again to start a review with these settings.</p>}
+          <SignInBar configured={!!authSettings} account={account} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+            disabled={!!busy} onSignIn={() => void signIn()} onSignOut={() => void signOut()} />
+          {showPickers ? (
+            <>
+              {loaders && !!authSettings && <ModelPickers accountId={account?.id} selection={selection} disabled={!!busy} loaders={loaders} onChange={setSelection} />}
+              <div className="flex flex-wrap items-center gap-3">
+                <button type="button" className={primary} disabled={!client || !account || !!busy || !modelUrl} onClick={() => void loadModel()}>Load model</button>
+                {staleInputs && <button type="button" className={button} disabled={!!busy} onClick={() => { setChanging(false); setSelection({}); }}>Keep current model</button>}
+              </div>
+              {run && <p>Loaded: <strong>{run.displayName}</strong></p>}
+              {staleInputs && <p className="text-sm">{modelUrl ? 'Inputs changed. Load model again to start a review with these settings.' : 'Choose a workspace and a semantic model, then load it to start a new review.'}</p>}
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              <p>Loaded: <strong>{run?.displayName}</strong></p>
+              <button type="button" className={button} disabled={!!busy} onClick={() => setChanging(true)}>Change model</button>
+            </div>
+          )}
         </section>
         {error && !detail && <div role="alert" className="rounded border border-destructive p-400 whitespace-pre-wrap">{error}</div>}
         <div role="status" aria-live="polite" className="text-sm">{busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : 'Ready.')}</div>
@@ -349,25 +416,27 @@ export default function HostedChecklist() {
             setNotice('');
             setReload((value) => value + 1);
           }}>Reload app</button>
-          <button type="button" className={primary} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}>Run full checklist</button>
-          <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs || !selected.size} onClick={() => void runItems([...selected])}>Run selected</button>
-          {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
-          {!!failed.length && <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(failed)}>Retry failed checks</button>}
+          <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}>Run full checklist</button>
+          <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}>Run selected</button>
+          {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
+          {!!failed.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(failed)}>Retry failed checks</button>}
           {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}>Generate summary</button>}
           {running && <button type="button" className={button} onClick={() => { stopRequested.current = true; }}>Stop after current batch</button>}
           <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}>Open full report</button>
           <span>{assessed.length} / {total} checks assessed</span>
           {['pass', 'warn', 'fail', 'manual', 'not_applicable', 'error'].map((status) => <span className="rounded border bg-white px-2 py-1 text-xs" key={status}>{status}: {results.filter((result) => result.status === status).length}</span>)}
         </div>
+        {!!run && !!authSettings && !account && <p className="text-sm">Sign in with Microsoft to run checks with your own access.</p>}
         <progress aria-label="Checklist progress" className="h-2 w-full" value={assessed.length} max={total || 1} />
+        {approval && !!results.length && <RemediationSummary approval={approval} />}
         {sections.map((section) => (
           <section key={section.id} className="overflow-hidden rounded border bg-white">
             <div className="flex items-center justify-between bg-slate-100 p-3">
               <h2 className="font-semibold">{section.title}</h2>
-              <button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems(section.items.map((item) => item.id))}>Run section</button>
+              <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(section.items.map((item) => item.id))}>Run section</button>
             </div>
             <table className="w-full text-sm">
-              <thead><tr className="border-b text-left"><th className="p-3">Select</th><th className="p-3">Check</th><th className="p-3">Finding</th><th className="p-3">Action</th></tr></thead>
+              <thead><tr className="border-b text-left"><th className="p-3">Select</th><th className="p-3">Check</th><th className="p-3">Finding</th><th className="p-3">Done</th><th className="p-3">Action</th></tr></thead>
               <tbody>
                 {section.items.map((item) => {
                   const finding = results.find((result) => result.itemId === item.id);
@@ -380,7 +449,10 @@ export default function HostedChecklist() {
                       })} /></td>
                       <td className="w-1/2 p-3"><button type="button" className="text-left hover:underline disabled:no-underline" disabled={!finding || !!busy} onClick={() => void openDetails(item)}>{item.critical && <strong>Critical: </strong>}{item.text}</button></td>
                       <td className="p-3">{finding ? <><strong>{finding.status}</strong><p>{finding.headline}</p></> : 'Not run'}</td>
-                      <td className="p-3"><button type="button" className={button} disabled={!run || !foundryReady || !!busy || staleInputs} onClick={() => void runItems([item.id])}>{finding ? 'Re-run' : 'Run'}</button></td>
+                      <td className="p-3"><SignoffCell itemId={item.id} status={finding?.status} done={signoffs[item.id]?.done === true}
+                        unverified={!!approval?.unverified.some((entry) => entry.itemId === item.id)} pending={pendingSignoffs.has(item.id)}
+                        disabled={!!busy || staleInputs} onChange={(done) => toggleSignoff(item.id, done)} /></td>
+                      <td className="p-3"><button type="button" className={button} disabled={!canRun} onClick={() => void runItems([item.id])}>{finding ? 'Re-run' : 'Run'}</button></td>
                     </tr>
                   );
                 })}
@@ -388,6 +460,12 @@ export default function HostedChecklist() {
             </table>
           </section>
         ))}
+        {run && approval && !!results.length && (
+          <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
+            extraPermissions={authSettings?.approvalScopes.map((scope) => scope.split('/').pop() ?? scope) ?? []}
+            itemText={(itemId) => sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId}
+            onApply={applyApproval} />
+        )}
       </div>
       {detail && (
         <aside role="dialog" aria-modal="true" aria-label="Finding details" className="fixed inset-y-0 right-0 z-30 w-full max-w-3xl overflow-auto border-l bg-white p-6 shadow-2xl">

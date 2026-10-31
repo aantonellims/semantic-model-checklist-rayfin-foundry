@@ -1,12 +1,14 @@
 import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { testStore } from './helpers/store.mjs';
+import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
 import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { setItemSignoff } from '../dist/remediation.js';
 
 const originalFetch = globalThis.fetch;
+const token = userToken();
 const url = 'https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-000000000002';
 const modelText = 'table A\n\tcolumn ID\n\t\tdataType: int64\n\t\tsummarizeBy: sum\n';
 const tool = (name, args) => ({ type: 'function_call', name, call_id: name, arguments: JSON.stringify(args) });
@@ -17,14 +19,21 @@ const verdict = (id, status = 'warn') => tool('record_item_result', {
 const cases = Array.from({ length: 8 }, (_, index) => ({ id: `q${index + 1}`, question: `Question ${index + 1}`, query: `EVALUATE ROW("value", ${index + 1})` }));
 let output;
 let requests;
+let modelAccess;
 beforeEach(() => {
   output = [];
   requests = [];
+  modelAccess = 200;
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
+    if (String(target).includes('api.powerbi.com')) return new Response(modelAccess === 200 ? '{}' : null, { status: modelAccess });
     if (String(target).includes('login.microsoftonline.com')) return json({ access_token: 'test-token', expires_in: 3600 });
-    if (String(target).endsWith('/openai/v1/responses')) return json({ status: 'completed', id: 'response', output });
+    if (String(target).includes('/conversations?')) return json({ id: `conversation-${requests.length}` });
+    if (String(target).includes('/responses?')) {
+      const request = JSON.parse(init.body);
+      return json({ status: 'completed', id: 'response', output: typeof request.input === 'string' ? output : [] });
+    }
     if (String(target).includes('/agents?')) return json({ data: [] });
     if (String(target).endsWith('/getDefinition?format=TMDL')) {
       return json({ definition: { parts: [{ path: 'definition/tables/A.tmdl', payloadType: 'InlineBase64', payload: Buffer.from(modelText).toString('base64') }] } });
@@ -65,21 +74,54 @@ test('a missing Foundry secret is a health failure without hiding the saved app 
   assert.match(health.message, /FOUNDRY_MODEL_DEPLOYMENT.*missing/);
 });
 
-test('model preparation validates and normalizes URL inputs before reading or storing anything', async () => {
-  const { ctx } = testStore();
-  await assert.rejects(prepareReview(ctx, null, ''), /URL.*text/);
-  await assert.rejects(prepareReview(ctx, url, null), /URL.*text/);
+test('model preparation validates and normalizes inputs and the user token before reading or storing anything', async () => {
+  const { ctx, rows } = testStore();
+  await assert.rejects(prepareReview(ctx, null, '', token), /Select a semantic model/);
+  await assert.rejects(prepareReview(ctx, url, null, token), /Select a semantic model/);
+  await assert.rejects(prepareReview(ctx, url, '', 'not-a-token'), /Sign in again/);
+  await assert.rejects(prepareReview(ctx, url, '', userToken({ appid: '99999999-9999-4999-8999-999999999999' })), /not issued to this app/);
+  await assert.rejects(prepareReview(ctx, url, '', userToken({ exp: Math.floor(Date.now() / 1000) - 10 })), /Sign in again/);
   assert.equal(requests.length, 0);
-  const state = JSON.parse(await prepareReview(ctx, `  ${url}  `, ' '));
+  assert.equal(rows.ReviewRun.length, 0);
+  const state = JSON.parse(await prepareReview(ctx, `  ${url}  `, ' ', token));
   assert.equal(state.run.modelUrl, url);
   assert.equal(state.run.dataAgentUrl, '');
+  const fabric = requests.filter(({ target }) => target.includes('api.fabric.microsoft.com'));
+  assert.ok(fabric.length >= 2);
+  for (const { init } of fabric) assert.equal(new Headers(init.headers).get('Authorization'), `Bearer ${token}`);
+  assert.ok(rows.AgentArtifact.some((row) => row.name === 'run-identity'));
+});
+
+test('a review can only continue under the Microsoft identity that loaded the model', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const other = userToken({ oid: '44444444-4444-4444-8444-444444444444' });
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], other), /different Microsoft account/);
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], ''), /Sign in again/);
+  const before = requests.length;
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], userToken({ tid: '55555555-5555-4555-8555-555555555555' })), /different tenant/);
+  assert.equal(requests.length, before);
+});
+
+test('a review run first proves the token is genuine and the user can still read the model, before any agent work starts', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const before = requests.length;
+  modelAccess = 401;
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], token), /Sign in again/);
+  modelAccess = 403;
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], token), /does not have access to this semantic model/);
+  const attempted = requests.slice(before);
+  assert.ok(attempted.length >= 2 && attempted.every(({ target }) => target.includes('api.powerbi.com')), 'only the access probe ran');
+  assert.equal(rows.ReviewRun[0].status, 'ready');
+  assert.equal(rows.ReviewFinding.length, 0);
 });
 
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
   const { ctx, rows } = testStore();
-  const prepared = JSON.parse(await prepareReview(ctx, url, ''));
+  const prepared = JSON.parse(await prepareReview(ctx, url, '', token));
   const id = prepared.run.id;
-  const result = JSON.parse(await runReviewItems(ctx, id, ['i01']));
+  const result = JSON.parse(await runReviewItems(ctx, id, ['i01'], token));
   assert.equal(result.results[0].status, 'error');
   assert.equal(result.results[0].itemId, 'i01');
   assert.match(result.errors.i01, /without recording/);
@@ -95,12 +137,12 @@ test('a failed agent becomes an execution error that survives reload and cannot 
 
 test('re-running a check updates the same record and does not inflate counters or mutate source files', async () => {
   const { ctx, rows } = testStore();
-  const { run } = JSON.parse(await prepareReview(ctx, url, ''));
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01']);
+  await runReviewItems(ctx, run.id, ['i01'], token);
   const firstId = rows.ReviewFinding[0].id;
   output = [verdict('i01', 'pass')];
-  const result = JSON.parse(await runReviewItems(ctx, run.id, ['i01']));
+  const result = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
   assert.equal(result.results.length, 1);
   assert.equal(result.results[0].status, 'pass');
   assert.equal(rows.ReviewFinding[0].id, firstId);
@@ -109,28 +151,81 @@ test('re-running a check updates the same record and does not inflate counters o
   assert.equal(requests.filter(({ target }) => target.includes('getDefinition')).length, 1);
 });
 
+test('re-running a check withdraws a tick made against an older verdict, including when the question set changes', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await setItemSignoff(ctx, run.id, 'i01', true);
+  assert.equal(rows.ReviewSignoff[0].done, true);
+  output = [verdict('i01', 'fail')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(rows.ReviewSignoff[0].done, false, 'a changed verdict withdraws the stored tick');
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(rows.ReviewSignoff[0].done, false, 'returning to the old verdict does not revive it');
+  assert.deepEqual(JSON.parse(await reviewState(ctx, run.id)).approval.pendingItems, ['i01']);
+
+  output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+  await runReviewItems(ctx, run.id, ['i70'], token);
+  output = [verdict('i71', 'warn')];
+  await runReviewItems(ctx, run.id, ['i71'], token);
+  await setItemSignoff(ctx, run.id, 'i71', true);
+  output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+  await runReviewItems(ctx, run.id, ['i70'], token);
+  const tick = rows.ReviewSignoff.find((row) => row.itemId === 'i71');
+  assert.equal(rows.ReviewFinding.find((finding) => finding.itemId === 'i71').status, 'error');
+  assert.equal(tick.done, false, 'the changed question set withdraws the tick on the dependent check');
+  output = [verdict('i71', 'warn')];
+  await runReviewItems(ctx, run.id, ['i71'], token);
+  assert.equal(tick.done, false, 'a later result with the old status does not revive it');
+  assert.ok(JSON.parse(await reviewState(ctx, run.id)).approval.pendingItems.includes('i71'));
+});
+
+test('withdrawing a tick or saving a conversation reference can never cost a recorded verdict', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  ctx.getDataClient = () => ({
+    ...data,
+    ReviewSignoff: { ...data.ReviewSignoff, select: (fields) => {
+      if (fields.length === 3 && fields.includes('done')) throw new Error('transient sign-off failure');
+      return data.ReviewSignoff.select(fields);
+    } },
+    AgentArtifact: { ...data.AgentArtifact, create: async (row) => {
+      if (String(row.name).startsWith('conversation-')) throw new Error('transient artifact failure');
+      return data.AgentArtifact.create(row);
+    } },
+  });
+  output = [verdict('i01', 'warn'), verdict('i02', 'fail'), verdict('i03', 'pass')];
+  const result = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02', 'i03'], token));
+  assert.deepEqual(result.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:fail', 'i03:pass']);
+  assert.equal(rows.ReviewFinding.length, 3);
+});
+
 test('rejects invalid batches and never validates questions against an unsaved or different set', async () => {
   const { ctx, rows } = testStore();
-  const { run } = JSON.parse(await prepareReview(ctx, url, ''));
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   for (const ids of [[], ['i01', 'i01'], ['i01', 'i02', 'i03', 'i04'], ['i01', 'i57'], ['unknown'], ['i70', 'i71']]) {
-    await assert.rejects(runReviewItems(ctx, run.id, ids));
+    await assert.rejects(runReviewItems(ctx, run.id, ids, token));
   }
-  await assert.rejects(runReviewItems(ctx, run.id, ['i71']), /question preparation/);
+  await assert.rejects(runReviewItems(ctx, run.id, ['i71'], token), /question preparation/);
   output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
-  const prepared = JSON.parse(await runReviewItems(ctx, run.id, ['i70']));
+  const prepared = JSON.parse(await runReviewItems(ctx, run.id, ['i70'], token));
   assert.equal(prepared.questionsReady, true);
   output = [verdict('i71', 'pass')];
-  await runReviewItems(ctx, run.id, ['i71']);
-  const input = JSON.parse(requests.filter(({ target }) => target.endsWith('/responses')).at(-1).init.body).input;
+  await runReviewItems(ctx, run.id, ['i71'], token);
+  const input = JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
   assert.ok(input.includes(JSON.stringify(cases)));
   output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
-  await runReviewItems(ctx, run.id, ['i70']);
+  await runReviewItems(ctx, run.id, ['i70'], token);
   assert.equal(rows.ReviewFinding.find((finding) => finding.itemId === 'i71').status, 'error');
 });
 
 test('a complete summary requires all in-scope items and zero execution errors', async () => {
   const { ctx, rows } = testStore();
-  const { run, sections } = JSON.parse(await prepareReview(ctx, url, ''));
+  const { run, sections } = JSON.parse(await prepareReview(ctx, url, '', token));
   for (const item of sections.flatMap((section) => section.items)) {
     rows.ReviewFinding.push({
       id: item.id, owner_id: 'test-owner', runId: run.id, itemId: item.id, status: 'pass',
@@ -140,7 +235,6 @@ test('a complete summary requires all in-scope items and zero execution errors',
   rows.ReviewFinding[0].status = 'error';
   await assert.rejects(summarizeReview(ctx, run.id), /Retry the failed checks/);
   rows.ReviewFinding[0].status = 'pass';
-  Object.defineProperty(ctx, 'Tokens', { get() { throw new Error('Live Fabric access is unavailable'); } });
   output = [{ type: 'message', content: [{ type: 'output_text', text: '### Verdict\nAll recorded assessments were reviewed.' }] }];
   await summarizeReview(ctx, run.id);
   assert.equal(rows.ReviewRun[0].status, 'complete');
@@ -149,10 +243,9 @@ test('a complete summary requires all in-scope items and zero execution errors',
 
 test('fix preview emits a real patch and ZIP from a copy, never a source write', async () => {
   const { ctx } = testStore();
-  const { run } = JSON.parse(await prepareReview(ctx, url, ''));
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   output = [verdict('i13', 'warn')];
-  await runReviewItems(ctx, run.id, ['i13']);
-  Object.defineProperty(ctx, 'Tokens', { get() { throw new Error('Live Fabric access is unavailable'); } });
+  await runReviewItems(ctx, run.id, ['i13'], token);
   output = [
     tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }),
     tool('finish_fix', { summary: 'Do not sum IDs', warnings: [] }),

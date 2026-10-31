@@ -1,0 +1,417 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '@/App';
+import { api, authSettings, finding, gate, resetHarness, reviewJson, seed, store, userAuth } from '@/test/harness';
+
+vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
+vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
+
+const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
+const items = ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
+const signedOff = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }]));
+
+/** Saves a review whose checks have the given statuses and whose listed items are already marked done. */
+function seedReview(statuses: Record<string, string>, done: string[] = []) {
+  seed({
+    sections: [{ id: 's1', title: 'Semantic Model Optimization', scope: 'model', items: items.filter((item) => item.id in statuses) }],
+    results: Object.entries(statuses).map(([id, status]) => finding(id, status)),
+    signoffs: signedOff(...done),
+  });
+}
+async function openReview() {
+  render(<App />);
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+}
+const finalApproval = () => screen.getByRole('region', { name: 'Final approval – Copilot readiness' });
+const card = (name: string) => within(screen.getByRole('region', { name }));
+
+beforeEach(resetHarness);
+
+describe('remediation sign-off', () => {
+  it('lets the user mark only warnings, failures and manual checks as done', async () => {
+    seedReview({ i01: 'warn', i02: 'pass', i03: 'fail', i04: 'manual', i05: 'error' });
+    store.saved.sections[0].items.push(items[5]);
+    await openReview();
+    for (const id of ['i01', 'i03', 'i04']) expect(screen.getByRole('checkbox', { name: `Mark ${id} done` })).toBeEnabled();
+    const passing = screen.getByRole('checkbox', { name: 'Mark i02 done' });
+    expect(passing).toBeDisabled();
+    expect(passing.closest('[title]')).toHaveAttribute('title', 'Nothing to fix: this check passed or does not apply.');
+    const notRun = screen.getByRole('checkbox', { name: 'Mark i06 done' });
+    expect(notRun).toBeDisabled();
+    expect(notRun.closest('[title]')).toHaveAttribute('title', 'Run this check before marking it done.');
+    expect(screen.queryByRole('checkbox', { name: 'Mark i05 done' })).toBeNull();
+    expect(screen.getByText('Re-run required')).toBeVisible();
+  });
+
+  it('records a sign-off, persists it through the backend and updates the remediation summary', async () => {
+    seedReview({ i01: 'warn', i02: 'pass', i03: 'manual' });
+    await openReview();
+    expect(screen.getByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Remediation progress' })).toHaveAttribute('value', '0');
+    expect(screen.getByRole('progressbar', { name: 'Remediation progress' })).toHaveAttribute('max', '2');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemId: 'i01', done: true }, expect.anything()));
+    expect(await screen.findByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeChecked();
+    expect(screen.getByRole('progressbar', { name: 'Remediation progress' })).toHaveAttribute('value', '1');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', done: false }, expect.anything()));
+    expect(await screen.findByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+  });
+
+  it('restores saved sign-offs and keeps them after a re-run of the item', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' }, ['i03']);
+    await openReview();
+    expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+    expect(screen.getByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-run' })[1]);
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemIds: ['i03'], userToken: tokenPattern }, expect.anything()));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
+  });
+
+  it('shows the change immediately, ignores a second click while saving, and rolls back with the error when saving fails', async () => {
+    seedReview({ i01: 'warn', i02: 'pass', i03: 'manual' });
+    let fail!: (reason: Error) => void;
+    api.setItemSignoff.invoke.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await openReview();
+    const box = screen.getByRole('checkbox', { name: 'Mark i01 done' });
+    fireEvent.click(box);
+    expect(box).toBeChecked();
+    expect(box).toHaveAttribute('aria-busy', 'true');
+    fireEvent.click(box);
+    expect(box).toBeChecked();
+    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1));
+    await act(async () => fail(new Error('Only warnings, failures and manual checks can be marked done.')));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Only warnings, failures and manual checks can be marked done.');
+    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toHaveAttribute('aria-busy');
+    expect(screen.getByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
+  });
+
+  it('keeps keyboard focus on the checkbox while its sign-off is saved', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' });
+    let release!: () => void;
+    api.setItemSignoff.invoke.mockImplementationOnce(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      store.saved = { ...store.saved, signoffs: { [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+      return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
+    });
+    await openReview();
+    const box = screen.getByRole('checkbox', { name: 'Mark i01 done' });
+    box.focus();
+    fireEvent.click(box);
+    expect(box).toHaveFocus();
+    await waitFor(() => expect(release).toBeTypeOf('function'));
+    await act(async () => release());
+    expect(await screen.findByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toHaveFocus();
+  });
+
+  it('saves quick successive ticks one at a time, in order, without losing a tick while an earlier answer arrives', async () => {
+    seedReview({ i01: 'warn', i03: 'fail', i04: 'manual' });
+    const turns: (() => void)[] = [];
+    api.setItemSignoff.invoke.mockImplementation(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+      await new Promise<void>((resolve) => { turns.push(resolve); });
+      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+      return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
+    });
+    await openReview();
+    for (const id of ['i01', 'i03', 'i04']) fireEvent.click(screen.getByRole('checkbox', { name: `Mark ${id} done` }));
+    for (const id of ['i01', 'i03', 'i04']) expect(screen.getByRole('checkbox', { name: `Mark ${id} done` })).toBeChecked();
+    await waitFor(() => expect(turns).toHaveLength(1));
+    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1);
+    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', done: true }, expect.anything());
+
+    await act(async () => turns[0]());
+    await waitFor(() => expect(turns).toHaveLength(2));
+    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(2);
+    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i03', done: true }, expect.anything());
+    expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Mark i04 done' })).toBeChecked();
+    expect(screen.getByText('Remediation: 1 of 3 actionable items marked done')).toBeVisible();
+
+    await act(async () => turns[1]());
+    await waitFor(() => expect(turns).toHaveLength(3));
+    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i04', done: true }, expect.anything());
+    await act(async () => turns[2]());
+    expect(await screen.findByText('Remediation: 3 of 3 actionable items marked done')).toBeVisible();
+    for (const id of ['i01', 'i03', 'i04']) {
+      expect(screen.getByRole('checkbox', { name: `Mark ${id} done` })).toBeChecked();
+      expect(screen.getByRole('checkbox', { name: `Mark ${id} done` })).not.toHaveAttribute('aria-busy');
+    }
+  });
+
+  it('rolls back only the tick that failed and still saves the ticks queued behind it', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' });
+    api.setItemSignoff.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
+    await openReview();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i03 done' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The data service is unavailable.');
+    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).not.toHaveAttribute('aria-busy'));
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
+    expect(screen.getByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
+  });
+
+  it('rolls an unticked item back to done when removing the sign-off fails', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' }, ['i01']);
+    api.setItemSignoff.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
+    await openReview();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The data service is unavailable.');
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeChecked();
+  });
+
+  it('flags a ticked item whose latest automated check still reports a problem', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' }, ['i01', 'i03']);
+    await openReview();
+    expect(screen.getAllByText('Not re-verified – re-run to confirm')).toHaveLength(1);
+    const row = screen.getByRole('checkbox', { name: 'Mark i01 done' }).closest('tr');
+    expect(within(row as HTMLElement).getByText('Not re-verified – re-run to confirm')).toBeVisible();
+  });
+
+  it('disables sign-offs while the user is changing the model', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' });
+    await openReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Change model' }));
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep current model' }));
+    expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeEnabled();
+  });
+});
+
+describe('final approval panel', () => {
+  it('appears only once at least one finding exists', async () => {
+    seed();
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(screen.queryByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeNull();
+    expect(screen.queryByText(/^Remediation:/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    expect(await screen.findByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeVisible();
+    expect(screen.getByText(/^Remediation:/)).toBeVisible();
+  });
+
+  it('lists why approval is not available yet and keeps every action disabled', async () => {
+    seedReview({ i01: 'warn', i03: 'manual', i04: 'pass' });
+    store.saved.sections[0].items.push(items[4]);
+    await openReview();
+    const panel = within(finalApproval());
+    expect(panel.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(panel.getByText('1 check has not been run yet.')).toBeVisible();
+    expect(panel.getByText('2 items still need to be marked done.')).toBeVisible();
+    for (const button of [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })]) {
+      expect(button).toBeDisabled();
+    }
+  });
+
+  it('asks the user to acknowledge items that were ticked but not re-verified before any action', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' }, ['i01', 'i03']);
+    await openReview();
+    const panel = within(finalApproval());
+    expect(panel.queryByText('Final approval is not available yet:')).toBeNull();
+    expect(panel.getByText(/marked done, but their latest automated check still reports a problem/)).toBeVisible();
+    expect(panel.getByText('i01: Check i01 (warn)')).toBeVisible();
+    const acknowledge = panel.getByRole('checkbox', { name: /I understand these items were not re-verified/ });
+    const actions = [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })];
+    for (const button of actions) expect(button).toBeDisabled();
+    fireEvent.click(acknowledge);
+    for (const button of actions) expect(button).toBeEnabled();
+    fireEvent.click(acknowledge);
+    for (const button of actions) expect(button).toBeDisabled();
+  });
+
+  it('needs no acknowledgement when every ticked item is a manual check', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const panel = within(finalApproval());
+    expect(panel.getByText('Every check has a result and every item that needs action is marked done.')).toBeVisible();
+    expect(panel.queryByRole('checkbox')).toBeNull();
+    expect(panel.getByRole('button', { name: 'Apply automatically (experimental)' })).toBeEnabled();
+  });
+
+  it('describes the manual route for Approved for Copilot and opens the model settings safely', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const approved = card('Approved for Copilot');
+    const link = approved.getByRole('link', { name: 'Open model settings' });
+    expect(link).toHaveAttribute('href', gate(store.saved).settingsUrl);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(approved.getByText('Steps: Settings → Approved for Copilot → tick the box → Apply')).toBeVisible();
+    expect(approved.queryByRole('button', { name: 'Apply automatically (experimental)' })).toBeNull();
+    expect(approved.getByRole('button', { name: 'I enabled this setting' })).toBeEnabled();
+    expect(card("Copilot and Microsoft's MCP tools").getByRole('link', { name: 'Open model settings to verify' })).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('does not render a settings link that is not https', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    api.reviewState.invoke.mockImplementation(async () => ({ ...reviewJson(store.saved), approval: { ...gate(store.saved), settingsUrl: 'javascript:alert(1)' } }));
+    await openReview();
+    expect(screen.queryByRole('link', { name: /Open model settings/ })).toBeNull();
+    expect(card('Approved for Copilot').getByText('The model settings link is not available.')).toBeVisible();
+  });
+
+  it('asks for confirmation in the page, never window.confirm, and records nothing when cancelled', async () => {
+    const nativeConfirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const trigger = card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' });
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveTextContent('records that you turned on "Approved for Copilot" in the settings of "Sample model"');
+    expect(dialog).toHaveTextContent('recorded with your Microsoft identity (Test User)');
+    expect(dialog).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: /Confirm/ })).toBeNull();
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    fireEvent.keyDown(await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' }), { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /Confirm/ })).toBeNull();
+    expect(api.applyCopilotApproval.invoke).not.toHaveBeenCalled();
+    expect(userAuth.getToken).not.toHaveBeenCalled();
+    expect(nativeConfirm).not.toHaveBeenCalled();
+  });
+
+  it('records a manual confirmation with the user token after Confirm, without asking for the approval permission', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const approved = card('Approved for Copilot');
+    expect(approved.getByText('Not requested yet')).toBeVisible();
+    fireEvent.click(approved.getByRole('button', { name: 'I enabled this setting' }));
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' })).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledWith({
+      runId: 'run-id', setting: 'approvedForCopilot', method: 'attest', userToken: tokenPattern,
+    }, expect.anything()));
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, undefined);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(approved.getByText('Confirmed manually by Test User')).toBeVisible();
+    expect(approved.getByText(/State: attested · Method: Manual · At: /)).toBeVisible();
+    expect(card("Copilot and Microsoft's MCP tools").getByText('Not requested yet')).toBeVisible();
+  });
+
+  it('asks Power BI through the experimental route only after Confirm, requesting the approval permission when needed', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const mcp = card("Copilot and Microsoft's MCP tools");
+    expect(mcp.getByText(/undocumented Power BI endpoint/)).toBeVisible();
+    fireEvent.click(mcp.getByRole('button', { name: 'Apply automatically (experimental)' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm: Apply automatically (experimental)' });
+    expect(dialog).toHaveTextContent('turn on "Copilot and Microsoft\'s MCP tools" for "Sample model"');
+    expect(dialog).toHaveTextContent('undocumented Power BI endpoint');
+    expect(dialog).toHaveTextContent('extra permission (Dataset.ReadWrite.All)');
+    expect(dialog).toHaveTextContent('recorded with your Microsoft identity (Test User)');
+    expect(userAuth.getToken).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledWith({
+      runId: 'run-id', setting: 'copilotMcpAccess', method: 'api', userToken: tokenPattern,
+    }, expect.anything()));
+    expect(userAuth.getToken).toHaveBeenLastCalledWith([...authSettings.scopes, ...authSettings.approvalScopes], undefined);
+    expect(await mcp.findByText('Requested via API – verify in model settings')).toBeVisible();
+    expect(mcp.getByText(/State: requested · Method: API · At: /)).toBeVisible();
+    expect(screen.queryByText(/\bverified\b/i)).toBeNull();
+  });
+
+  it('records a manual confirmation for the MCP setting too', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    const mcp = card("Copilot and Microsoft's MCP tools");
+    fireEvent.click(mcp.getByRole('button', { name: 'I enabled this setting' }));
+    fireEvent.click(within(await screen.findByRole('dialog', { name: "Confirm: Copilot and Microsoft's MCP tools" })).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledWith({
+      runId: 'run-id', setting: 'copilotMcpAccess', method: 'attest', userToken: tokenPattern,
+    }, expect.anything()));
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, undefined);
+    expect(await mcp.findByText('Confirmed manually by Test User')).toBeVisible();
+  });
+
+  it('shows a failed request with its message and points to the manual route', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    api.applyCopilotApproval.invoke.mockImplementationOnce(async () => {
+      store.saved.settings = {
+        ...store.saved.settings,
+        copilotMcpAccess: { state: 'failed', method: 'api', at: '2026-10-31T12:30:00.000Z', message: 'Power BI rejected the request (HTTP 403). Use the manual steps instead.' },
+      };
+      return { approval: gate(store.saved) };
+    });
+    await openReview();
+    const mcp = card("Copilot and Microsoft's MCP tools");
+    fireEvent.click(mcp.getByRole('button', { name: 'Apply automatically (experimental)' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm' }));
+    expect(await mcp.findByText('Power BI rejected the request (HTTP 403). Use the manual steps instead.')).toBeVisible();
+    expect(mcp.getByText(/State: failed · Method: API/)).toBeVisible();
+    expect(mcp.getByRole('button', { name: 'I enabled this setting' })).toBeEnabled();
+    expect(screen.getByText(/This app cannot read these settings back from Power BI/)).toBeVisible();
+  });
+
+  it('adds the manual-route suggestion to a recorded failure that does not already give one', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    store.saved.settings = {
+      approvedForCopilot: { state: 'failed', method: 'api', at: '2026-10-30T09:00:00.000Z' },
+      copilotMcpAccess: { state: 'failed', method: 'api', at: '2026-10-30T09:05:00.000Z', message: 'Power BI is unavailable.' },
+    };
+    await openReview();
+    expect(card('Approved for Copilot').getByText('The request did not succeed. Use the manual route instead.')).toBeVisible();
+    expect(card("Copilot and Microsoft's MCP tools").getByText('Power BI is unavailable. Use the manual route instead.')).toBeVisible();
+  });
+
+  it('keeps the dialog open and shows the error when recording fails, and allows another try', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    api.applyCopilotApproval.invoke.mockRejectedValueOnce(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
+    await openReview();
+    fireEvent.click(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Sign in again');
+    expect(within(dialog).getByRole('button', { name: 'Confirm' })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.applyCopilotApproval.invoke).toHaveBeenCalledTimes(2);
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, { forceRefresh: true });
+  });
+
+  it('disables the actions until the user is signed in', async () => {
+    store.user = undefined;
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    expect(await screen.findByText('Sign in with Microsoft to record an approval.')).toBeVisible();
+    const panel = within(finalApproval());
+    for (const button of [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })]) {
+      expect(button).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    await waitFor(() => expect(panel.getByRole('button', { name: 'Apply automatically (experimental)' })).toBeEnabled());
+  });
+
+  it('shows a setting that was already recorded in an earlier session', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    store.saved.settings = {
+      approvedForCopilot: { state: 'attested', method: 'manual', at: '2026-10-30T09:00:00.000Z' },
+      copilotMcpAccess: { state: 'requested', method: 'api', at: '2026-10-30T09:05:00.000Z' },
+    };
+    await openReview();
+    expect(card('Approved for Copilot').getByText('Confirmed manually by Test User')).toBeVisible();
+    expect(card("Copilot and Microsoft's MCP tools").getByText('Requested via API – verify in model settings')).toBeVisible();
+    expect(screen.getAllByText(/^State: /)).toHaveLength(2);
+  });
+
+  it('keeps the approval actions disabled while the model selection is stale', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    await openReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Change model' }));
+    expect(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep current model' }));
+    expect(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' })).toBeEnabled();
+  });
+});

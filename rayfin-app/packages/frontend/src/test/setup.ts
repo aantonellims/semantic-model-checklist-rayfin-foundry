@@ -6,3 +6,7 @@
 //-----------------------------------------------------------------------
 
 import '@testing-library/jest-dom';
+import { configure } from '@testing-library/react';
+
+// jsdom role queries are slow when several suites share a busy machine; the default 1 s wait is too tight and made specs flaky.
+configure({ asyncUtilTimeout: 5_000 });

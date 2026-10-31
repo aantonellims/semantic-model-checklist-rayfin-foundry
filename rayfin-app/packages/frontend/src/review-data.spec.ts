@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import { approvalFrom, authSettingsFrom, dataAgentUrlOf, functionOutput, listingFrom, modelUrlOf, signoffsFrom } from '@/review-data';
+
+const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
+const approval = (overrides: Record<string, unknown> = {}) => ({
+  ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
+  settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
+  settings: { approvedForCopilot: setting(), copilotMcpAccess: setting('requested', { method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' }) },
+  ...overrides,
+});
+const auth = (overrides: Record<string, unknown> = {}) => ({
+  clientId: 'client', tenantId: 'tenant', authority: 'https://login.microsoftonline.com/tenant',
+  scopes: ['https://analysis.windows.net/powerbi/api/Workspace.Read.All'], dataAgentScopes: [], approvalScopes: [], ...overrides,
+});
+
+describe('server data decoding', () => {
+  it('decodes decoded and JSON-encoded function outputs alike', () => {
+    expect(functionOutput({ a: 1 })).toEqual({ a: 1 });
+    expect(functionOutput('{"a":1}')).toEqual({ a: 1 });
+  });
+
+  it('decodes the approval contract, keeping optional setting fields only when present', () => {
+    expect(approvalFrom(approval())).toEqual({
+      ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
+      settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
+      settings: {
+        approvedForCopilot: { state: 'not_requested' },
+        copilotMcpAccess: { state: 'requested', method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' },
+      },
+    });
+  });
+
+  it('rejects an approval that does not follow the contract', () => {
+    expect(() => approvalFrom(approval({ settings: { approvedForCopilot: setting('verified'), copilotMcpAccess: setting() } }))).toThrow(/invalid approval state/);
+    expect(() => approvalFrom(approval({ done: -1 }))).toThrow(/invalid count/);
+    expect(() => approvalFrom(approval({ actionable: 1.5 }))).toThrow(/invalid count/);
+    expect(() => approvalFrom(approval({ settings: {} }))).toThrow(/invalid response/);
+    expect(() => approvalFrom(approval({ reasons: 'none' }))).toThrow(/invalid collection/);
+    expect(() => approvalFrom(null)).toThrow(/invalid response/);
+  });
+
+  it.each(['javascript:alert(1)', 'http://app.fabric.microsoft.com/groups', 'data:text/html,hi', 'not a url', '', 42])(
+    'never keeps %s as the model settings link', (value) => {
+      expect(approvalFrom(approval({ settingsUrl: value })).settingsUrl).toBe('');
+    },
+  );
+
+  it('decodes sign-offs and treats a missing map as empty', () => {
+    expect(signoffsFrom(undefined)).toEqual({});
+    expect(signoffsFrom(null)).toEqual({});
+    expect(signoffsFrom({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: 'yes' } }))
+      .toEqual({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: false, updatedAt: '' } });
+    expect(() => signoffsFrom({ i01: 'done' })).toThrow(/invalid response/);
+  });
+
+  it('decodes picker lists and rejects malformed ones', () => {
+    expect(listingFrom({ items: [{ id: 'a', name: 'Alpha' }], truncated: true })).toEqual({ items: [{ id: 'a', name: 'Alpha' }], truncated: true });
+    expect(listingFrom({ items: [] })).toEqual({ items: [], truncated: false });
+    expect(() => listingFrom({ items: [{ id: 'a' }] })).toThrow(/invalid text field/);
+    expect(() => listingFrom({})).toThrow(/invalid collection/);
+  });
+
+  it('treats a missing sign-in registration as not configured and rejects an incomplete one', () => {
+    expect(authSettingsFrom(null)).toBeNull();
+    expect(authSettingsFrom(undefined)).toBeNull();
+    expect(authSettingsFrom(auth())).toEqual(auth());
+    expect(() => authSettingsFrom(auth({ scopes: [] }))).toThrow(/incomplete Microsoft sign-in configuration/);
+    expect(() => authSettingsFrom(auth({ clientId: ' ' }))).toThrow(/incomplete Microsoft sign-in configuration/);
+    expect(() => authSettingsFrom(auth({ authority: 'http://login.example.com/tenant' }))).toThrow(/incomplete Microsoft sign-in configuration/);
+    expect(() => authSettingsFrom(auth({ scopes: 'all' }))).toThrow(/invalid collection/);
+  });
+
+  it('builds canonical portal URLs from the pickers and uses the model workspace for a Data Agent by default', () => {
+    const workspace = { id: 'ws-1', name: 'Finance' };
+    expect(modelUrlOf({})).toBe('');
+    expect(modelUrlOf({ workspace })).toBe('');
+    expect(modelUrlOf({ workspace, model: { id: 'm-1', name: 'Sales' } })).toBe('https://app.fabric.microsoft.com/groups/ws-1/semanticmodels/m-1');
+    expect(dataAgentUrlOf({ workspace })).toBe('');
+    expect(dataAgentUrlOf({ workspace, agent: { id: 'a-1', name: 'Agent' } })).toBe('https://app.fabric.microsoft.com/groups/ws-1/dataagents/a-1');
+    expect(dataAgentUrlOf({ workspace, agentWorkspace: { id: 'ws-2', name: 'Ops' }, agent: { id: 'a-1', name: 'Agent' } }))
+      .toBe('https://app.fabric.microsoft.com/groups/ws-2/dataagents/a-1');
+    expect(modelUrlOf({ workspace: { id: 'a/b', name: 'x' }, model: { id: '?c', name: 'y' } })).toBe('https://app.fabric.microsoft.com/groups/a%2Fb/semanticmodels/%3Fc');
+  });
+});

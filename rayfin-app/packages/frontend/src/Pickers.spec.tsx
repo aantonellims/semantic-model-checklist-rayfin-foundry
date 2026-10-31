@@ -1,0 +1,323 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '@/App';
+import {
+  account, api, authSettings, chooseModel, createUserAuth, finding, guid, loadChosenModel, portal, resetHarness, sections, store, userAuth, workspaces,
+} from '@/test/harness';
+
+vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
+vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
+
+const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
+const optionTexts = (list: HTMLElement) => within(list).getAllByRole('option').map((option) => option.textContent);
+
+beforeEach(() => {
+  resetHarness();
+  api.getHostedState.invoke.mockImplementation(async () => ({ sections, run: null, owner: 'owner', auth: authSettings }));
+});
+
+describe('Microsoft sign-in', () => {
+  it('explains when sign-in is not configured and disables loading and running without blocking the rest', async () => {
+    store.saved.results = [finding('i01')];
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections, run: store.saved.run, owner: 'owner', auth: null }));
+    render(<App />);
+    expect(await screen.findByText('Microsoft sign-in is not configured for this deployment. Redeploy with the sign-in registration (see README).')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull();
+    expect(screen.queryByText('Sign in with Microsoft to choose a workspace and a semantic model.')).toBeNull();
+    expect(await screen.findByText('Finding for i01')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Open full report' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Re-run' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Change model' }));
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+    expect(createUserAuth).not.toHaveBeenCalled();
+    expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
+  });
+
+  it('offers a Microsoft sign-in when signed out, and shows the account and a sign-out once signed in', async () => {
+    store.user = undefined;
+    render(<App />);
+    const signIn = await screen.findByRole('button', { name: 'Sign in with Microsoft' });
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
+    expect(screen.getByText('Sign in with Microsoft to choose a workspace and a semantic model.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+    expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
+    fireEvent.click(signIn);
+    expect(await screen.findByText('Test User')).toBeVisible();
+    expect(userAuth.signIn).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled();
+    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Sign in with Microsoft' })).toBeNull();
+  });
+
+  it('signs out, hides the lists and does not keep the previous selection', async () => {
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('button', { name: 'Sign in with Microsoft' })).toBeVisible();
+    expect(userAuth.signOut).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(screen.queryByText(/^Selected:/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+  });
+
+  it('keeps the sign-in button and shows the reason when signing in fails', async () => {
+    store.user = undefined;
+    userAuth.signIn.mockRejectedValueOnce(new Error('Microsoft sign-in was cancelled.'));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Microsoft' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Microsoft sign-in was cancelled.');
+    expect(screen.getByRole('button', { name: 'Sign in with Microsoft' })).toBeEnabled();
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
+  });
+
+  it('asks the user to sign in again when the server rejects the token, and refreshes the next token', async () => {
+    api.prepareReview.invoke.mockRejectedValueOnce(new Error('Function invocation failed: Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    expect(await screen.findByText(/Your Microsoft sign-in expired or is no longer valid/)).toBeVisible();
+    expect(screen.getAllByRole('alert')[0]).toHaveTextContent('Sign in again');
+    expect(screen.getByRole('button', { name: 'Sign in again' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await screen.findByText('Loaded model');
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, { forceRefresh: true });
+    expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull();
+  });
+
+  it('signs in again through the sign-in popup after an expired sign-in', async () => {
+    api.listWorkspaces.invoke.mockRejectedValueOnce(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
+    render(<App />);
+    expect(await screen.findByText(/Your Microsoft sign-in expired/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    await waitFor(() => expect(userAuth.signIn).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull());
+  });
+
+  it('keeps the choice when the same account signs in again, and starts empty when another account does', async () => {
+    api.prepareReview.invoke.mockRejectedValue(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in again' }));
+    await waitFor(() => expect(userAuth.signIn).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull());
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    const again = await screen.findByRole('button', { name: 'Sign in again' });
+    userAuth.signIn.mockImplementationOnce(async () => ({ ...account, id: 'another-account', name: 'Other User' }));
+    fireEvent.click(again);
+    expect(await screen.findByText('Other User')).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled());
+    expect(screen.queryByText(/^Selected:/)).toBeNull();
+    expect(api.listWorkspaces.invoke).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('user-scoped pickers', () => {
+  it('lists workspaces, then the semantic models of the chosen workspace, then optional Data Agents, each with a user token', async () => {
+    render(<App />);
+    const workspaceList = await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(optionTexts(workspaceList)).toEqual(['Finance', 'Marketing', 'Operations']);
+    expect(api.listWorkspaces.invoke).toHaveBeenCalledWith({ userToken: tokenPattern }, expect.anything());
+    expect(userAuth.getToken).toHaveBeenCalledWith(authSettings.scopes, undefined);
+    expect(screen.queryByRole('listbox', { name: 'Semantic model' })).toBeNull();
+    expect(screen.getByText('Choose a workspace to see its semantic models.')).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: 'Data Agent (optional)' })).toBeNull();
+
+    fireEvent.change(workspaceList, { target: { value: guid(1) } });
+    const modelList = await screen.findByRole('listbox', { name: 'Semantic model' });
+    expect(optionTexts(modelList)).toEqual(['Sales model', 'Budget model']);
+    expect(api.listSemanticModels.invoke).toHaveBeenCalledWith({ workspaceId: guid(1), userToken: tokenPattern }, expect.anything());
+    expect(api.listDataAgents.invoke).not.toHaveBeenCalled();
+
+    fireEvent.change(modelList, { target: { value: guid(11) } });
+    const agentSelect = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
+    await waitFor(() => expect(agentSelect).toBeEnabled());
+    expect(agentSelect).toHaveValue('');
+    expect(optionTexts(agentSelect)).toEqual(['No Data Agent', 'Sales agent']);
+    expect(screen.getByRole('combobox', { name: 'Data Agent workspace' })).toHaveValue(guid(1));
+    expect(api.listDataAgents.invoke).toHaveBeenCalledWith({ workspaceId: guid(1), userToken: tokenPattern }, expect.anything());
+    expect(userAuth.getToken).not.toHaveBeenCalledWith(expect.arrayContaining(authSettings.dataAgentScopes), expect.anything());
+    expect(new Set(api.listWorkspaces.invoke.mock.calls.concat(api.listSemanticModels.invoke.mock.calls, api.listDataAgents.invoke.mock.calls)
+      .map(([args]) => args.userToken)).size).toBe(3);
+
+    fireEvent.change(agentSelect, { target: { value: guid(21) } });
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await waitFor(() => expect(api.prepareReview.invoke).toHaveBeenCalledWith({
+      modelUrl: portal(guid(1), 'semanticmodels', guid(11)), dataAgentUrl: portal(guid(1), 'dataagents', guid(21)), userToken: tokenPattern,
+    }, { timeoutMs: 240_000 }));
+    expect(userAuth.getToken).toHaveBeenLastCalledWith([...authSettings.scopes, ...authSettings.dataAgentScopes], undefined);
+  });
+
+  it('filters long lists by search text and says when only the first part of a list was loaded', async () => {
+    const many = Array.from({ length: 30 }, (_, index) => ({ id: guid(100 + index), name: `Workspace ${String(index).padStart(2, '0')}` }));
+    api.listWorkspaces.invoke.mockResolvedValue({ items: many, truncated: true });
+    render(<App />);
+    const list = await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(within(list).getAllByRole('option')).toHaveLength(30);
+    expect(screen.getByText('Showing the first 30 workspaces – refine with search')).toBeVisible();
+    const search = screen.getByRole('searchbox', { name: 'Search workspaces' });
+    fireEvent.change(search, { target: { value: 'WORKSPACE 07' } });
+    expect(optionTexts(list)).toEqual(['Workspace 07']);
+    fireEvent.change(search, { target: { value: 'nothing like this' } });
+    expect(screen.getByText('No workspaces match "nothing like this"')).toBeVisible();
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
+  });
+
+  it('does not show a truncation notice for a complete list', async () => {
+    render(<App />);
+    await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(screen.queryByText(/refine with search/)).toBeNull();
+  });
+
+  it('clears the model and the Data Agent when the workspace changes', async () => {
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    const agentSelect = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
+    await waitFor(() => expect(agentSelect).toBeEnabled());
+    fireEvent.change(agentSelect, { target: { value: guid(21) } });
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
+
+    fireEvent.change(screen.getByRole('listbox', { name: 'Workspace' }), { target: { value: guid(2) } });
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+    expect(screen.queryByRole('combobox', { name: 'Data Agent (optional)' })).toBeNull();
+    expect(screen.queryByText('Sales model')).toBeNull();
+    expect(optionTexts(await screen.findByRole('listbox', { name: 'Semantic model' }))).toEqual(['Campaign model']);
+    fireEvent.change(screen.getByRole('listbox', { name: 'Semantic model' }), { target: { value: guid(13) } });
+    const nextAgents = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
+    await waitFor(() => expect(nextAgents).toBeEnabled());
+    expect(nextAgents).toHaveValue('');
+  });
+
+  it('chooses a Data Agent from a different workspace than the model, and clears the agent when that workspace changes', async () => {
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    const agentSelect = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
+    await waitFor(() => expect(agentSelect).toBeEnabled());
+    fireEvent.change(agentSelect, { target: { value: guid(21) } });
+    expect(agentSelect).toHaveValue(guid(21));
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Data Agent workspace' }), { target: { value: guid(3) } });
+    await waitFor(() => expect(api.listDataAgents.invoke).toHaveBeenCalledWith({ workspaceId: guid(3), userToken: tokenPattern }, expect.anything()));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Data Agent (optional)' })).toBeEnabled());
+    expect(screen.getByRole('combobox', { name: 'Data Agent (optional)' })).toHaveValue('');
+    expect(optionTexts(screen.getByRole('combobox', { name: 'Data Agent (optional)' }))).toEqual(['No Data Agent', 'Operations agent']);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Data Agent (optional)' }), { target: { value: guid(23) } });
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await waitFor(() => expect(api.prepareReview.invoke).toHaveBeenCalledWith({
+      modelUrl: portal(guid(1), 'semanticmodels', guid(11)), dataAgentUrl: portal(guid(3), 'dataagents', guid(23)), userToken: tokenPattern,
+    }, { timeoutMs: 240_000 }));
+  });
+
+  it('shows loading and empty states', async () => {
+    let release!: (value: unknown) => void;
+    api.listWorkspaces.invoke.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    render(<App />);
+    expect(await screen.findByText('Loading workspaces...')).toBeVisible();
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
+    await act(async () => release({ items: workspaces, truncated: false }));
+    fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: guid(3) } });
+    expect(await screen.findByText('No semantic models you can access in this workspace')).toBeVisible();
+    expect(screen.queryByRole('listbox', { name: 'Semantic model' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+  });
+
+  it('shows an empty state when the user can access no workspace and when a workspace has no Data Agents', async () => {
+    api.listWorkspaces.invoke.mockResolvedValueOnce({ items: [], truncated: false });
+    const first = render(<App />);
+    expect(await screen.findByText('No workspaces you can access')).toBeVisible();
+    first.unmount();
+    render(<App />);
+    await chooseModel(guid(2), guid(13));
+    expect(await screen.findByText('No Data Agents you can access in this workspace')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: 'Data Agent (optional)' })).toHaveValue('');
+  });
+
+  it('shows an error with a retry for each list', async () => {
+    api.listWorkspaces.invoke.mockRejectedValueOnce(new Error('Fabric could not list workspaces (HTTP 500).'));
+    api.listSemanticModels.invoke.mockRejectedValueOnce(new Error('Fabric is throttling requests. Wait a moment and try again.'));
+    render(<App />);
+    let alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Fabric could not list workspaces (HTTP 500).');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: guid(2) } });
+    alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Fabric is throttling requests');
+    expect(screen.queryByRole('listbox', { name: 'Semantic model' })).toBeNull();
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('option', { name: 'Campaign model' })).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.listSemanticModels.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets the user carry on without a Data Agent when the agent list fails', async () => {
+    api.listDataAgents.invoke.mockRejectedValueOnce(new Error('Your account does not have access to Data Agents in this workspace.'));
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    expect(await screen.findByRole('alert')).toHaveTextContent('does not have access to Data Agents');
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await waitFor(() => expect(api.prepareReview.invoke).toHaveBeenCalledWith({
+      modelUrl: portal(guid(1), 'semanticmodels', guid(11)), dataAgentUrl: '', userToken: tokenPattern,
+    }, { timeoutMs: 240_000 }));
+  });
+});
+
+describe('user tokens', () => {
+  it('asks for a fresh token for every runReviewItems batch', async () => {
+    store.saved.sections = [{ ...sections[0], items: Array.from({ length: 7 }, (_, index) => ({ id: `i0${index + 1}`, text: `Check ${index + 1}`, critical: false })) }];
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await screen.findByText('Done. Open a finding or the full report.');
+    const tokens = api.runReviewItems.invoke.mock.calls.map(([args]) => args.userToken);
+    expect(tokens).toHaveLength(3);
+    expect(tokens.every((token) => /^test-token-\d+$/.test(token))).toBe(true);
+    expect(new Set(tokens).size).toBe(3);
+    expect(userAuth.getToken).toHaveBeenCalledTimes(3);
+    expect(userAuth.getToken.mock.calls.every(([scopes]) => scopes.length === authSettings.scopes.length)).toBe(true);
+  });
+
+  it('adds the Data Agent scopes when the review includes a Data Agent', async () => {
+    store.saved.run.dataAgentUrl = portal(guid(1), 'dataagents', guid(21));
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+    await screen.findByText('Finding for i01');
+    expect(userAuth.getToken).toHaveBeenLastCalledWith([...authSettings.scopes, ...authSettings.dataAgentScopes], undefined);
+  });
+
+  it('refuses to run checks until the user is signed in, then runs with the signed-in user', async () => {
+    store.user = undefined;
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    expect(await screen.findByText('Sign in with Microsoft to run checks with your own access.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(screen.queryByText('Sign in with Microsoft to run checks with your own access.')).toBeNull();
+  });
+
+  it('never renders, logs, stores or puts the token in the URL', async () => {
+    const consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) => vi.spyOn(console, method).mockImplementation(() => undefined));
+    render(<App />);
+    await loadChosenModel(guid(1), guid(11));
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await screen.findByText('Done. Open a finding or the full report.');
+    expect(store.tokens).toBeGreaterThan(3);
+    const everything = [
+      document.body.innerHTML, window.location.href, JSON.stringify({ ...window.localStorage }), JSON.stringify({ ...window.sessionStorage }),
+      JSON.stringify(consoleSpies.flatMap((spy) => spy.mock.calls)),
+    ].join('\n');
+    expect(everything).not.toContain('test-token');
+  });
+});

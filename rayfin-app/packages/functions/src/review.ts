@@ -2,24 +2,19 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
-import { AudienceType, type RayfinContext } from '@microsoft/fabric-user-data-functions';
-import type { UniversalAppSchema } from '@rayfin-app/shared';
-import { loadChecklist } from './core/checklist.js';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
 import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
-import { ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
+import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, type Finding, type QuestionCase, type Section, type Status } from './engine.js';
+import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, type Finding, type QuestionCase, type Status } from './engine.js';
 import { PowerBiQueries } from './powerbi.js';
 import { publicError } from './errors.js';
+import { checklist, findings, loadRun, scoped } from './runs.js';
+import { invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
+import { verifyModelAccess } from './approval.js';
+import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
 
-type FabricContext = RayfinContext<UniversalAppSchema, AudienceType.Fabric>;
-const checklist = (): Section[] => {
-  const dir = resourceDir();
-  return loadChecklist(join(dir, 'checklist.md'), join(dir, 'checklist-extra.md')) as Section[];
-};
-const scoped = (url: string) => checklist().filter((section) => section.scope !== 'dataagent' || !!url);
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 // One function invocation must finish inside Fabric's 250 s ceiling, including the database writes.
@@ -44,7 +39,7 @@ const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODE
 export async function hostedState(ctx: StoreContext): Promise<string> {
   const runs = await ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
     .orderBy({ createdAt: 'desc' }).first(1).execute();
-  return JSON.stringify({ sections: checklist(), run: runs[0] ?? null, owner: ownerId(ctx) });
+  return JSON.stringify({ sections: checklist(), run: runs[0] ?? null, owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
 }
 
 /** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential. */
@@ -62,24 +57,22 @@ export async function foundryStatus(ctx: StoreContext): Promise<string> {
   }
 }
 
-function modelClient(url: string, ctx: FabricContext) {
+function modelClient(url: string, userToken: string) {
   return new SemanticModelClient({
     ...parseModelUrl(url),
     signal: AbortSignal.timeout(190_000),
-    // The app owner's Fabric identity reads the definition and runs read-only DAX; no other resource is available.
-    getToken: async (resource: string) => {
-      if (resource !== 'https://api.fabric.microsoft.com') throw new Error('Only Fabric access is available to the checklist agents.');
-      return ctx.Tokens.Fabric;
-    },
+    // The signed-in user's own Fabric identity reads the definition and runs read-only DAX, so access follows that user's permissions.
+    getToken: userTokenProvider(userToken),
   });
 }
 
-export async function prepareReview(ctx: FabricContext, modelUrl: string, dataAgentUrl: string): Promise<string> {
-  if (typeof modelUrl !== 'string' || typeof dataAgentUrl !== 'string' || !modelUrl.trim()) throw new Error('Provide a semantic model URL and an optional Data Agent URL as text.');
+export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAgentUrl: string, userToken: string): Promise<string> {
+  if (typeof modelUrl !== 'string' || typeof dataAgentUrl !== 'string' || !modelUrl.trim()) throw new Error('Select a semantic model and, optionally, a Data Agent.');
+  const identity = validateUserToken(userToken, requiredUserAuth(ctx));
   modelUrl = modelUrl.trim();
   dataAgentUrl = dataAgentUrl.trim();
   if (modelUrl.length > 2048 || dataAgentUrl.length > 2048) throw new Error('Review input is too long.');
-  const model = modelClient(modelUrl, ctx);
+  const model = modelClient(modelUrl, userToken);
   const info = await model.getInfo();
   if (!isRecord(info) || typeof info.id !== 'string' || typeof info.displayName !== 'string') throw new Error('Fabric returned invalid model metadata.');
   const files = await model.loadDefinition();
@@ -97,22 +90,13 @@ export async function prepareReview(ctx: FabricContext, modelUrl: string, dataAg
       const agentFiles = await fetchItemDefinition({ ...agent, getToken: model.getToken, signal: model.signal });
       await writeArtifact(ctx, id, 'data-agent-definition', Buffer.from(gzipSync(strToU8(JSON.stringify([...agentFiles])))).toString('base64'));
     }
+    await saveRunIdentity(ctx, id, identity, createHash('sha256').update(snapshot).digest('hex'));
     await ctx.getDataClient().ReviewRun.update({ id }, { status: 'ready' });
     return await reviewState(ctx, id);
   } catch (error) {
     await ctx.getDataClient().ReviewRun.update({ id }, { status: 'error' });
     throw error;
   }
-}
-
-async function loadRun(ctx: StoreContext, id: string) {
-  // Rayfin 1.36.2 findById() selects only the primary key, so fields are always selected explicitly.
-  const rows = await ctx.getDataClient().ReviewRun.select([
-    'id', 'modelUrl', 'dataAgentUrl', 'agentModel', 'displayName', 'status', 'createdAt',
-  ]).where({ id: { eq: id } }).first(1).execute();
-  const run = rows[0];
-  if (!run || ['preparing', 'error'].includes(run.status)) throw new Error('Load the semantic model successfully before running checks.');
-  return run;
 }
 
 async function loadSnapshot(ctx: StoreContext, id: string) {
@@ -124,14 +108,14 @@ async function loadSnapshot(ctx: StoreContext, id: string) {
   return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName } };
 }
 
-async function loadModel(ctx: FabricContext, id: string) {
+async function loadModel(ctx: StoreContext, id: string, userToken: string) {
   const { run, info, files } = await loadSnapshot(ctx, id);
-  const model = modelClient(run.modelUrl, ctx);
+  const model = modelClient(run.modelUrl, userToken);
   model.info = info;
   model.files = files;
   const queries = new PowerBiQueries({
     workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
-    getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => ctx.Tokens.Fabric,
+    getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
   });
   return {
     run, model: Object.assign(model, {
@@ -141,26 +125,24 @@ async function loadModel(ctx: FabricContext, id: string) {
   };
 }
 
-async function findings(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewFinding.select([
-    'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'fixable', 'updatedAt',
-  ]).where({ runId: { eq: runId } }).first(100).execute();
-}
-
 export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
   const run = await loadRun(ctx, id);
   const results = await findings(ctx, id);
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute()
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0 });
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
 }
 
-export async function runReviewItems(ctx: FabricContext, id: string, itemIds: string[]): Promise<string> {
+export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string): Promise<string> {
   if (!Array.isArray(itemIds) || itemIds.length < 1 || itemIds.length > 3 || new Set(itemIds).size !== itemIds.length) {
     throw new Error('Run between one and three distinct checklist items per invocation.');
   }
-  const { run, model, info, queries } = await loadModel(ctx, id);
+  await requireRunIdentity(ctx, id, validateUserToken(userToken, requiredUserAuth(ctx)));
+  // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model.
+  const target = parseModelUrl((await loadRun(ctx, id)).modelUrl);
+  await verifyModelAccess(userToken, target.workspaceId, target.modelId);
+  const { run, model, info, queries } = await loadModel(ctx, id, userToken);
   const sections = scoped(run.dataAgentUrl);
   const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
   if (itemIds.some((item) => !valid.has(item))) throw new Error('Unknown or out-of-scope checklist item.');
@@ -190,6 +172,7 @@ export async function runReviewItems(ctx: FabricContext, id: string, itemIds: st
       await queries.close();
     }
   })();
+  const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
     for (const previous of (await findings(ctx, id)).filter((finding) => /^i7[1-5]$/.test(finding.itemId))) {
@@ -198,6 +181,7 @@ export async function runReviewItems(ctx: FabricContext, id: string, itemIds: st
         evidence: '- **Reason:** This result used an older set of questions.',
         recommendation: '- Re-run this check to validate the saved question set.', updatedAt: new Date(),
       });
+      changed.push({ itemId: previous.itemId, status: 'error' });
     }
   }
   for (const itemId of itemIds) {
@@ -207,8 +191,7 @@ export async function runReviewItems(ctx: FabricContext, id: string, itemIds: st
       evidence: `- **Reason:** ${(result.failures.get(itemId) ?? 'no verdict was returned within the time available').slice(0, 300)}`,
       recommendation: '- **Run this check again** with the Re-run button; if it keeps failing, review it manually.',
     };
-    const digest = createHash('sha256').update(`${id}:${itemId}`).digest('hex').slice(0, 32);
-    const findingId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20)}`;
+    const findingId = deterministicId(`${id}:${itemId}`);
     const fields = {
       status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
       recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
@@ -216,6 +199,16 @@ export async function runReviewItems(ctx: FabricContext, id: string, itemIds: st
     const existing = await data.ReviewFinding.select(['id']).where({ id: { eq: findingId } }).first(1).execute();
     if (existing.length) await data.ReviewFinding.update({ id: findingId }, fields);
     else await data.ReviewFinding.create({ id: findingId, owner_id: ownerId(ctx), runId: id, itemId, ...fields });
+    changed.push({ itemId, status: finding.status });
+  }
+  // Everything below is secondary to the verdicts saved above and must never cost one. A tick made against an older verdict
+  // is withdrawn here (reads already ignore it) and the conversation ids are only an audit trail.
+  for (const { itemId, status } of changed) {
+    await invalidateStaleSignoff(ctx, id, itemId, status).catch(() => console.error('Could not withdraw an outdated sign-off.'));
+  }
+  for (const [itemId, conversationId] of Object.entries(result.conversations)) {
+    await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
+      .catch(() => console.error('Could not save a conversation reference.'));
   }
   const state = JSON.parse(await reviewState(ctx, id)) as Record<string, unknown>;
   return JSON.stringify({ ...state, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
@@ -264,7 +257,12 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
     info: { displayName: run.displayName }, summary,
   };
   const { renderReport } = await import('./core/reportMarkdown.js');
-  return JSON.stringify({ html: renderReportHtml(report), markdown: renderReport(report) });
+  const remediation = remediationReport(report.sections, report.results, await remediationState(ctx, id));
+  const html = renderReportHtml(report);
+  return JSON.stringify({
+    html: html.includes('</body>') ? html.replace('</body>', `${remediation.html}</body>`) : `${html}${remediation.html}`,
+    markdown: `${renderReport(report)}\n${remediation.markdown}`,
+  });
 }
 
 export async function previewReviewFix(ctx: StoreContext, id: string, itemId: string): Promise<string> {

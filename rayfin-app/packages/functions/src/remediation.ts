@@ -1,0 +1,161 @@
+import { randomUUID } from 'node:crypto';
+import { parseModelUrl } from './core/fabric.js';
+import { ACTIONABLE_STATUSES, SETTINGS, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
+import { findings, loadRun, scoped } from './runs.js';
+import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
+import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAuth.js';
+
+export interface RunIdentity { oid: string; tid: string; fingerprint: string }
+
+/** Ties a review to the Microsoft identity that loaded the model, so later steps cannot run under someone else's token. */
+export async function saveRunIdentity(ctx: StoreContext, runId: string, identity: UserIdentity, fingerprint: string): Promise<void> {
+  await writeArtifact(ctx, runId, 'run-identity', JSON.stringify({ oid: identity.oid, tid: identity.tenantId, fingerprint } satisfies RunIdentity));
+}
+
+async function readRunIdentity(ctx: StoreContext, runId: string): Promise<RunIdentity | undefined> {
+  let raw: string;
+  try {
+    raw = await readArtifact(ctx, runId, 'run-identity');
+  } catch {
+    return undefined;
+  }
+  const value: unknown = JSON.parse(raw);
+  if (!value || typeof value !== 'object') return undefined;
+  const { oid, tid, fingerprint } = value as Record<string, unknown>;
+  return typeof oid === 'string' && typeof tid === 'string' && typeof fingerprint === 'string' ? { oid, tid, fingerprint } : undefined;
+}
+
+export async function requireRunIdentity(ctx: StoreContext, runId: string, identity: UserIdentity): Promise<RunIdentity> {
+  const stored = await readRunIdentity(ctx, runId);
+  if (!stored) throw new Error('This review was started before per-user sign-in. Load the model again to start a new review under your own access.');
+  if (stored.oid !== identity.oid || stored.tid !== identity.tenantId) {
+    throw new Error('This review was started by a different Microsoft account. Sign in with that account or load the model again.');
+  }
+  return stored;
+}
+
+async function signoffRows(ctx: StoreContext, runId: string) {
+  return await ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
+    .where({ runId: { eq: runId } }).first(200).execute();
+}
+
+export function signoffMap(rows: { itemId: string; done: boolean; updatedAt: Date | string }[]): Record<string, { done: boolean; updatedAt: string }> {
+  return Object.fromEntries(rows.map((row) => [row.itemId, { done: row.done, updatedAt: new Date(row.updatedAt).toISOString() }]));
+}
+
+export async function approvalSummary(ctx: StoreContext, runId: string) {
+  const run = await loadRun(ctx, runId);
+  const [results, signoffs, approvals] = await Promise.all([
+    findings(ctx, runId), signoffRows(ctx, runId),
+    ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
+      .where({ runId: { eq: runId } }).first(200).execute(),
+  ]);
+  // A tick only counts for the finding it was made against: a re-run that changed the verdict needs a fresh confirmation.
+  const statusOf = new Map(results.map((result) => [result.itemId, result.status]));
+  const current = signoffs.map((row) => ({ ...row, done: row.done && row.statusAtSignoff === statusOf.get(row.itemId) }));
+  const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
+  return {
+    ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current }),
+    settingsUrl: settingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
+  };
+}
+
+export async function remediationState(ctx: StoreContext, runId: string) {
+  const { signoffs, ...approval } = await approvalSummary(ctx, runId);
+  return { signoffs, approval };
+}
+
+export async function approvalState(ctx: StoreContext, runId: string): Promise<string> {
+  return JSON.stringify((await remediationState(ctx, runId)).approval);
+}
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] as string);
+const SETTING_LABELS: Record<SettingKey, string> = { approvedForCopilot: 'Approved for Copilot', copilotMcpAccess: "Copilot and Microsoft's MCP tools" };
+
+/** The sign-off and approval trail appended to the exported report, so the file shows what was acted on and what was not. */
+export function remediationReport(
+  sections: { items: { id: string; text: string }[] }[], results: Record<string, { status: string }>,
+  state: { signoffs: Record<string, { done: boolean; updatedAt: string }>; approval: Omit<Awaited<ReturnType<typeof approvalSummary>>, 'signoffs'> },
+): { markdown: string; html: string } {
+  const rows = sections.flatMap((section) => section.items).filter((item) => ACTIONABLE_STATUSES.has(results[item.id]?.status ?? ''))
+    .map((item) => {
+      const status = results[item.id].status;
+      const signed = state.signoffs[item.id];
+      const unverified = state.approval.unverified.some((entry) => entry.itemId === item.id);
+      const remediation = signed?.done ? `Done ${signed.updatedAt.slice(0, 10)}${unverified ? ' (not re-verified)' : ''}` : 'Pending';
+      return { id: item.id, text: item.text, status, remediation };
+    });
+  const settings = SETTINGS.map((setting) => {
+    const current = state.approval.settings[setting];
+    const text = current.state === 'not_requested' ? 'not requested'
+      : `${current.state}${current.method ? ` (${current.method})` : ''}${current.at ? ` ${current.at.slice(0, 10)}` : ''}`;
+    return { label: SETTING_LABELS[setting], text };
+  });
+  const heading = `${state.approval.done} of ${state.approval.actionable} actionable items marked done by the reviewer.`;
+  const markdown = [
+    '## Remediation sign-off', '', heading, '',
+    ...(rows.length ? ['| Item | Status | Remediation |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.id} ${row.text.replace(/\|/g, '\\|')} | ${row.status} | ${row.remediation} |`)] : ['No items needed remediation.']),
+    '', '## Final Copilot approval', '',
+    ...settings.map((setting) => `- ${setting.label}: ${setting.text}`),
+    '', '_A done mark is the reviewer\'s own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification._', '',
+  ].join('\n');
+  const html = `<section><h2>Remediation sign-off</h2><p>${escapeHtml(heading)}</p>${rows.length
+    ? `<table><thead><tr><th>Item</th><th>Status</th><th>Remediation</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(`${row.id} ${row.text}`)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.remediation)}</td></tr>`).join('')}</tbody></table>`
+    : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}</ul><p><em>A done mark is the reviewer's own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification.</em></p></section>`;
+  return { markdown, html };
+}
+
+const signoffRowId = (runId: string, itemId: string) => deterministicId(`signoff:${runId}:${itemId}`);
+
+/** A re-run that changed an item's verdict withdraws the old confirmation for good, even if the verdict later changes back. */
+export async function invalidateStaleSignoff(ctx: StoreContext, runId: string, itemId: string, status: string): Promise<void> {
+  const data = ctx.getDataClient();
+  const id = signoffRowId(runId, itemId);
+  const [row] = await data.ReviewSignoff.select(['id', 'done', 'statusAtSignoff']).where({ id: { eq: id } }).first(1).execute();
+  if (row?.done && row.statusAtSignoff !== status) await data.ReviewSignoff.update({ id }, { done: false, updatedAt: new Date() });
+}
+
+export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean): Promise<string> {
+  if (typeof itemId !== 'string' || typeof done !== 'boolean') throw new Error('Provide a checklist item and whether it is done.');
+  const run = await loadRun(ctx, runId);
+  if (!scoped(run.dataAgentUrl).some((section) => section.items.some((item) => item.id === itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+  const finding = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  if (!finding || !ACTIONABLE_STATUSES.has(finding.status)) {
+    throw new Error('Only warnings, failures and manual checks can be marked done. Re-run checks that could not finish.');
+  }
+  const data = ctx.getDataClient();
+  const id = signoffRowId(runId, itemId);
+  const fields = { done, statusAtSignoff: finding.status, findingUpdatedAt: new Date(finding.updatedAt), updatedAt: new Date() };
+  const existing = await data.ReviewSignoff.select(['id']).where({ id: { eq: id } }).first(1).execute();
+  if (existing.length) await data.ReviewSignoff.update({ id }, fields);
+  else await data.ReviewSignoff.create({ id, owner_id: ownerId(ctx), runId, itemId, ...fields });
+  return JSON.stringify(await remediationState(ctx, runId));
+}
+
+export async function applyCopilotApproval(ctx: StoreContext, runId: string, setting: string, method: string, userToken: string): Promise<string> {
+  if (!(SETTINGS as readonly string[]).includes(setting) || !['api', 'attest'].includes(method)) throw new Error('Choose a supported setting and method.');
+  if (method === 'api' && setting !== 'copilotMcpAccess') throw new Error('Power BI has no setting API for Approved for Copilot. Use the manual steps and confirm them here.');
+  const identity = validateUserToken(userToken, requiredUserAuth(ctx));
+  const stored = await requireRunIdentity(ctx, runId, identity);
+  const run = await loadRun(ctx, runId);
+  const approval = (await remediationState(ctx, runId)).approval;
+  if (!approval.ready) throw new Error(`Final approval is not available yet. ${approval.reasons.join(' ')}`);
+  const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
+  // The claims were not signature-checked here, so prove the token is genuine (and still has access) before recording who acted.
+  await verifyModelAccess(userToken, workspaceId, modelId);
+  let outcome: 'requested' | 'attested' | 'failed';
+  let message: string;
+  if (method === 'api') {
+    const result = await requestCopilotMcpAccess(userToken, workspaceId, modelId);
+    outcome = result.ok ? 'requested' : 'failed';
+    message = result.message;
+  } else {
+    outcome = 'attested';
+    message = `Confirmed manually by ${identity.name}.`;
+  }
+  await ctx.getDataClient().ReviewApproval.create({
+    id: randomUUID(), owner_id: ownerId(ctx), runId, setting: setting as SettingKey, outcome, method: method === 'api' ? 'api' : 'manual',
+    actor: identity.name, message: message.slice(0, 500), modelFingerprint: stored.fingerprint, createdAt: new Date(),
+  });
+  return JSON.stringify({ approval: (await remediationState(ctx, runId)).approval });
+}

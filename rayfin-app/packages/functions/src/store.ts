@@ -1,8 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
 
 export type StoreContext = Pick<RayfinContext<UniversalAppSchema>, 'getDataClient' | 'accessToken' | 'Secrets'>;
+
+/** Stable UUID-shaped id so a (run, item) pair always maps to the same row and writes stay idempotent. */
+export function deterministicId(seed: string): string {
+  const digest = createHash('sha256').update(seed).digest('hex').slice(0, 32);
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20)}`;
+}
 
 export function ownerId(ctx: StoreContext): string {
   const claims: unknown = JSON.parse(Buffer.from(ctx.accessToken.split('.')[1] ?? '', 'base64url').toString('utf8'));

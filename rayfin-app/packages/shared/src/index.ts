@@ -28,8 +28,32 @@ export interface AgentArtifactRecord {
   part: number;
   content: string;
 }
+export interface ReviewSignoffRecord {
+  id: string;
+  owner_id: string;
+  runId: string;
+  itemId: string;
+  done: boolean;
+  statusAtSignoff: string;
+  findingUpdatedAt: Date;
+  updatedAt: Date;
+}
+export interface ReviewApprovalRecord {
+  id: string;
+  owner_id: string;
+  runId: string;
+  setting: string;
+  outcome: string;
+  method: string;
+  actor: string;
+  message: string;
+  modelFingerprint: string;
+  createdAt: Date;
+}
 export type UniversalAppSchema = {
   ReviewRun: ReviewRunRecord;
   ReviewFinding: ReviewFindingRecord;
   AgentArtifact: AgentArtifactRecord;
+  ReviewSignoff: ReviewSignoffRecord;
+  ReviewApproval: ReviewApprovalRecord;
 };

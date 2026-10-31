@@ -1,0 +1,294 @@
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { runAgent, nativeMcpApproval, existingAgents, AGENT_NAMES } from '../dist/foundry.js';
+
+const originalFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = originalFetch; });
+const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test', runtime: 'copilot', getToken: async () => 'test-token' };
+const reply = (body) => new Response(JSON.stringify(body));
+const complete = (output) => ({ id: 'response', status: 'completed', output });
+const message = { type: 'message', content: [{ type: 'output_text', text: 'Finished.' }] };
+
+test('native harness requests use an explicit isolated conversation and never previous_response_id or agent_reference', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), body, headers: new Headers(init.headers) });
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${calls.length}` });
+    return reply(complete([message]));
+  };
+  const first = await runAgent(client, { agent: AGENT_NAMES.model, input: 'First review', timeoutMs: 1000 });
+  const second = await runAgent(client, { agent: AGENT_NAMES.model, input: 'Second review', timeoutMs: 1000 });
+  assert.notEqual(first.conversationId, second.conversationId);
+  const requests = calls.filter((call) => call.url.includes('/responses?'));
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.ok(request.url.includes(`/agents/${AGENT_NAMES.model}/endpoint/protocols/openai/responses?api-version=v1`));
+    assert.equal(request.headers.get('Foundry-Features'), 'MicrosoftCopilot=V1Preview');
+    assert.equal(typeof request.body.conversation, 'string');
+    assert.equal('previous_response_id' in request.body, false);
+    assert.equal('agent_reference' in request.body, false);
+  }
+});
+
+test('harness-executed filesystem/Skill calls are not executed again by the application', async () => {
+  let applicationCalls = 0;
+  globalThis.fetch = async (url) => String(url).includes('/conversations?')
+    ? reply({ id: 'conversation' })
+    : reply(complete([
+      { type: 'function_call', name: 'read_file', call_id: 'builtin', arguments: '{"path":"SKILL.md"}' },
+      { type: 'function_call_output', call_id: 'builtin', output: 'Native skill content' },
+      message,
+    ]));
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Load Skill', timeoutMs: 1000,
+    tools: { read_file: async () => { applicationCalls++; return 'Wrong executor'; } },
+  });
+  assert.equal(applicationCalls, 0);
+  assert.equal(result.text, 'Finished.');
+});
+
+test('pending application callbacks return outputs in the same conversation and let the harness finish', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    return reply(complete(requests.length === 1
+      ? [{ type: 'function_call', name: 'record', call_id: 'external', arguments: '{}' }]
+      : [message]));
+  };
+  await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000,
+    tools: { record: async () => 'Saved' },
+  });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].conversation, 'conversation');
+  assert.deepEqual(requests[1].input, [{ type: 'function_call_output', call_id: 'external', output: 'Saved' }]);
+});
+
+test('stopWhen ends a native run as soon as the application has recorded everything, without another model round', async () => {
+  const requests = [];
+  let recorded = false;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    requests.push(JSON.parse(init.body));
+    return reply(complete([{ type: 'function_call', name: 'record', call_id: 'external', arguments: '{}' }]));
+  };
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000,
+    tools: { record: async () => { recorded = true; return 'Saved'; } }, stopWhen: () => recorded,
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(result.text, 'DONE');
+  assert.equal(result.conversationId, 'conversation');
+});
+
+test('native responses run in the background and are polled with short requests until terminal', async () => {
+  const calls = [];
+  let polls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init.method, body: init.body ? JSON.parse(init.body) : undefined });
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    if (init.method === 'POST') return reply({ id: 'resp_1', status: 'in_progress' });
+    polls++;
+    return reply(polls < 2 ? { id: 'resp_1', status: 'in_progress' } : complete([message]));
+  };
+  const result = await runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000 });
+  assert.equal(result.text, 'Finished.');
+  const submit = calls.find((call) => call.url.includes('/responses?') && call.method === 'POST');
+  assert.equal(submit.body.background, true);
+  const polled = calls.filter((call) => call.method === 'GET');
+  assert.equal(polled.length, 2);
+  assert.ok(polled.every((call) => call.url.includes('/responses/resp_1?api-version=v1')));
+});
+
+test('a transient poll failure is retried instead of failing the step', async () => {
+  let polls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    if (init.method === 'POST') return reply({ id: 'resp_1', status: 'queued' });
+    polls++;
+    return polls === 1 ? new Response('{}', { status: 503 }) : reply(complete([message]));
+  };
+  const result = await runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000 });
+  assert.equal(result.text, 'Finished.');
+  assert.equal(polls, 2);
+});
+
+test('an unfinished native response is cancelled before the step deadline instead of hanging', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init.method });
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    return reply({ id: 'resp_stuck', status: 'in_progress' });
+  };
+  await assert.rejects(
+    runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 5_000 }),
+    /did not finish within the time available/,
+  );
+  assert.ok(calls.some((call) => call.method === 'POST' && call.url.includes('/responses/resp_stuck/cancel?api-version=v1')));
+});
+
+test('a stalled native response is cancelled and the run restarts in a fresh conversation with the rebuilt prompt', async () => {
+  const calls = [];
+  let conversations = 0;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init.method, body: init.body ? JSON.parse(init.body) : undefined });
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    if (String(url).includes('/cancel')) return reply({ id: 'resp_stuck', status: 'cancelled' });
+    if (init.method === 'POST') return reply(conversations === 1 ? { id: 'resp_stuck', status: 'in_progress' } : complete([message]));
+    return reply({ id: 'resp_stuck', status: 'in_progress' });
+  };
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review i01 and i02', timeoutMs: 120_000, stallMs: 20, pollMs: 5,
+    maxRestarts: 1, restartInput: () => 'Review i02 only',
+  });
+  assert.equal(result.text, 'Finished.');
+  assert.equal(result.conversationId, 'conversation-2');
+  assert.ok(result.toolCalls.includes('restart:stalled-response'));
+  assert.ok(calls.some((call) => call.method === 'POST' && call.url.includes('/responses/resp_stuck/cancel?api-version=v1')));
+  const submissions = calls.filter((call) => call.method === 'POST' && call.url.includes('/responses?'));
+  assert.deepEqual(submissions.map((call) => [call.body.conversation, call.body.input]), [
+    ['conversation-1', 'Review i01 and i02'], ['conversation-2', 'Review i02 only'],
+  ]);
+});
+
+test('a stall is an explicit error when restarts are unavailable or exhausted, never a silent success', async () => {
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    if (String(url).includes('/cancel')) return reply({ id: 'resp_stuck', status: 'cancelled' });
+    return reply({ id: 'resp_stuck', status: 'in_progress' });
+  };
+  const options = { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 120_000, stallMs: 20, pollMs: 5 };
+  await assert.rejects(runAgent(client, options), /stopped responding/);
+  await assert.rejects(runAgent(client, { ...options, maxRestarts: 2, restartInput: () => 'Retry' }), /stopped responding/);
+});
+
+test('a restart is not attempted when too little time remains to finish it', async () => {
+  let conversations = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    if (String(url).includes('/cancel')) return reply({ id: 'resp_stuck', status: 'cancelled' });
+    return reply({ id: 'resp_stuck', status: 'in_progress' });
+  };
+  await assert.rejects(
+    runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 40_000, stallMs: 20, pollMs: 5, maxRestarts: 2 }),
+    /stopped responding/,
+  );
+  assert.equal(conversations, 1);
+});
+
+test('tool-call ids the harness reports but never stored are recovered by restarting in a fresh conversation', async () => {
+  let conversations = 0;
+  const submissions = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    const body = JSON.parse(init.body);
+    submissions.push(body);
+    if (submissions.length === 1) return reply(complete([{ type: 'function_call', name: 'record', call_id: 'lost', arguments: '{}' }]));
+    if (submissions.length === 2) return new Response(JSON.stringify({ error: { message: 'Invalid function_call_output batch; unknown call IDs: lost' } }), { status: 400 });
+    return reply(complete([message]));
+  };
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 120_000, maxRestarts: 1, restartInput: () => 'Review again',
+    tools: { record: async () => 'Saved' },
+  });
+  assert.equal(result.text, 'Finished.');
+  assert.equal(result.conversationId, 'conversation-2');
+  assert.deepEqual(submissions.map((body) => body.conversation), ['conversation-1', 'conversation-1', 'conversation-2']);
+  assert.equal(submissions[2].input, 'Review again');
+  submissions.length = 0;
+  await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 120_000, tools: { record: async () => 'Saved' } }), /stopped responding/);
+});
+
+test('a failed or cancelled native response is reported, never treated as an answer', async () => {
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    return reply({ id: 'resp_1', status: 'failed', error: { message: 'model overloaded' } });
+  };
+  await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 5_000 }), /failed: model overloaded/);
+});
+
+test('native MCP approval is limited to explicit Help, never model access, mutation or cache clearing', () => {
+  const approval = (name, operation, label = 'powerbi_modeling') => nativeMcpApproval({
+    name, server_label: label, arguments: JSON.stringify({ request: { operation } }),
+  });
+
+  assert.equal(approval('connection_operations', 'Help').approve, true);
+  assert.equal(approval('dax_query_operations', 'Help').approve, true);
+  assert.equal(approval('powerbi_modeling___connection_operations', 'Help', 'managed_tools').approve, true);
+  assert.equal(approval('powerbi_modeling___dax_query_operations', 'Help', 'managed_tools').approve, true);
+  for (const operation of ['ConnectFabric', 'Execute', 'Validate', 'ClearCache', 'Delete', 'Update']) {
+    assert.equal(approval('dax_query_operations', operation).approve, false);
+  }
+  assert.equal(approval('database_operations', 'Help').approve, false);
+  assert.equal(approval('connection_operations', 'Help', 'untrusted').approve, false);
+  assert.equal(approval('powerbi_modeling___connection_operations', 'Help', 'untrusted').approve, false);
+  assert.equal(approval('untrusted___connection_operations', 'Help', 'managed_tools').approve, false);
+  assert.equal(approval('powerbi_modeling___database_operations', 'Help', 'managed_tools').approve, false);
+  assert.equal(approval('powerbi_modeling___dax_query_operations', 'Execute', 'managed_tools').approve, false);
+  assert.equal(nativeMcpApproval({ name: 'connection_operations', server_label: 'powerbi_modeling', arguments: 'not json' }).approve, false);
+});
+
+test('Learn grounding approves only curated public topics and canonical articles, including harness namespacing', () => {
+  const approval = (name, args, server_label = 'microsoft_learn') =>
+    nativeMcpApproval({ name, server_label, arguments: JSON.stringify(args) });
+  const query = 'Power BI prepare semantic model for AI data schema AI instructions verified answers';
+  assert.equal(approval('microsoft_docs_search', { query }).approve, true);
+  assert.equal(approval('microsoft_docs_search', { query: ` ${query.toUpperCase()} ` }).approve, true);
+  assert.equal(approval('microsoft_learn___microsoft_docs_search', { query }, 'managed_tools').approve, true);
+  const url = 'https://learn.microsoft.com/power-bi/create-reports/copilot-prepare-data-ai';
+  assert.equal(approval('microsoft_docs_fetch', { url }).approve, true);
+  assert.equal(approval('microsoft_docs_fetch', { url: url.replace('.com/', '.com/en-us/') }).approve, true);
+  for (const unsafe of [
+    { query: 'Customer ExamplePrivateModel actual measure SUM(Secret[Amount])' },
+    { query: `${query} workspace 00000000-0000-0000-0000-000000000001` },
+    { query: `${' '.repeat(300)}${query}` },
+    { query, access_token: 'private-test-value' },
+  ]) assert.equal(approval('microsoft_docs_search', unsafe).approve, false);
+  for (const unsafe of [
+    url.replace('https:', 'http:'), url.replace('learn.microsoft.com', 'learn.microsoft.com.example.com'),
+    url.replace('https://', 'https://customer@'), `${url}?model=private`, `${url}#private-data`,
+    url.replace('/power-bi/', '/private/../power-bi/'), 'https://learn.microsoft.com/azure/private-query',
+  ]) assert.equal(approval('microsoft_docs_fetch', { url: unsafe }).approve, false);
+  assert.equal(approval('microsoft_docs_fetch', { url, headers: { secret: 'private-test-value' } }).approve, false);
+  assert.equal(approval('microsoft_code_sample_search', { query }).approve, false);
+  assert.equal(approval('microsoft_docs_search', { query }, 'untrusted').approve, false);
+  assert.equal(approval('microsoft_learn___microsoft_docs_search', { query }, 'untrusted').approve, false);
+  assert.equal(approval('other___microsoft_docs_search', { query }, 'managed_tools').approve, false);
+});
+
+test('approval responses are returned through the native conversation protocol', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    requests.push(JSON.parse(init.body));
+    return reply(complete(requests.length === 1 ? [{
+      type: 'mcp_approval_request', id: 'approval', name: 'dax_query_operations', server_label: 'powerbi_modeling',
+      arguments: JSON.stringify({ request: { operation: 'ClearCache' } }),
+    }] : [message]));
+  };
+  await runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000 });
+  assert.equal(requests[1].input[0].type, 'mcp_approval_response');
+  assert.equal(requests[1].input[0].approval_request_id, 'approval');
+  assert.equal(requests[1].input[0].approve, false);
+});
+
+test('native health requires a published harness and genuine immutable Skill references', async () => {
+  let definition;
+  globalThis.fetch = async (url) => reply(String(url).includes('/agents?')
+    ? { data: [{ name: AGENT_NAMES.model }] }
+    : { versions: { latest: { definition } } });
+  for (const bad of [
+    { skills: [{ name: 'review', version: '1' }] },
+    { harness: { type: 'microsoft_copilot_preview' }, skills: [] },
+    { harness: { type: 'microsoft_copilot_preview' }, skills: ['not a reference'] },
+    { harness: { type: 'microsoft_copilot_preview' }, skills: [{ name: 'review', version: 'latest' }] },
+  ]) {
+    definition = bad;
+    await assert.rejects(existingAgents(client), /harness or native Skill/);
+  }
+  definition = { harness: { type: 'microsoft_copilot_preview' }, skills: [{ name: 'review', version: '2' }] };
+  assert.deepEqual(await existingAgents(client), [AGENT_NAMES.model]);
+});

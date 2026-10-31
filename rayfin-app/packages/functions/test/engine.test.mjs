@@ -2,7 +2,10 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, proposeFix, skillTools, listSkills, questionCases, REVIEW_TOOLS, FIX_TOOLS } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS } from '../dist/engine.js';
+import { FOUNDRY_REWRITES, foundryGuidance } from '../dist/foundryGuidance.js';
+import { guidanceFor } from '../dist/core/prompts.js';
+import { loadChecklist } from '../dist/core/checklist.js';
 import { resourceDir } from '../dist/resources.js';
 import { readOnlyDax } from '../dist/powerbi.js';
 
@@ -30,6 +33,42 @@ test('embedded resources include every checklist, skill and reference and are pr
   assert.ok(readdirSync(join(dir, 'skills', 'semantic-model-review', 'references')).includes('dax-best-practices.md'));
 });
 
+test('the review prompt names the harness skill tool and avoids the file-path wording that stalls native responses', () => {
+  const prompt = reviewPrompt(section, model, info, 'Workspace');
+  assert.match(prompt, /harness skill tool/);
+  assert.match(prompt, /Never call load_skill or read_skill_reference/);
+  assert.match(prompt, /Skill reference files cannot be opened here/);
+  assert.match(prompt, /MCP tool only in a step of their own: never request them in the same step as run_dax/);
+  // Live bisection showed that telling the harness to read mounted Skill paths with its view tool kept every response open.
+  assert.doesNotMatch(prompt, /\/home\/session|filesystem|view tool|mounted/i);
+});
+
+test('every checklist item is restated for this runtime: queries use run_dax, no cache clearing, no reference-file or MCP-query instructions', () => {
+  const checklist = loadChecklist(join(resourceDir(), 'checklist.md'), join(resourceDir(), 'checklist-extra.md'));
+  const ids = checklist.flatMap((entry) => entry.items.map((item) => item.id));
+  assert.ok(ids.length >= 57 && ids.includes('i57') && ids.includes('i75'));
+  for (const id of ids) {
+    const { how } = foundryGuidance(id);
+    assert.doesNotMatch(how, /\bMCP\b|_operations|ClearCache|references\/[\w-]+\.md|Cold ms|Warm ms/i, `${id}: ${how.slice(0, 80)}`);
+  }
+  // Each rewrite must still match the shared text, so an edit to the shared prompts cannot silently disable it.
+  for (const [id, rewrites] of Object.entries(FOUNDRY_REWRITES)) {
+    const shared = guidanceFor(id).how;
+    for (const [from, to] of rewrites) {
+      assert.ok(shared.includes(from), `${id}: shared guidance no longer contains "${from}"`);
+      assert.ok(foundryGuidance(id).how.includes(to), `${id}: rewrite not applied`);
+    }
+  }
+  assert.equal(foundryGuidance('i13').how, guidanceFor('i13').how, 'items without a conflict are used unchanged');
+  assert.match(foundryGuidance('i74').how, /twice with run_dax/);
+  // The prompt the agent actually receives uses the restated guidance, not the shared local-edition text.
+  const dax = { id: 's8', title: 'DAX', scope: 'model', notes: [], items: [{ id: 'i74', text: 'Query speed', critical: false }, { id: 'i04', text: 'Partitions', critical: false }] };
+  const prompt = reviewPrompt(dax, model, info, 'Workspace');
+  assert.match(prompt, /twice with run_dax/);
+  assert.match(prompt, /partition definitions in the TMDL files/);
+  assert.doesNotMatch(prompt, /ClearCache|partition_operations|dax_query_operations/);
+});
+
 test('skill tools reject traversal and clearly report missing resources', async () => {
   const tools = skillTools(join(resourceDir(), 'skills'));
   const signal = AbortSignal.timeout(1000);
@@ -42,6 +81,39 @@ test('skill tools reject traversal and clearly report missing resources', async 
 test('only read-only DAX is accepted, without silently truncating queries', () => {
   for (const query of ['EVALUATE ROW("x", 1)', '-- comment\nDEFINE MEASURE A[X] = 1\nEVALUATE ROW("x", [X])', '/* comment */ EVALUATE {1}']) assert.equal(readOnlyDax(query), query);
   for (const query of ['', 'DELETE FROM A', '<Execute>alter</Execute>', 'EVALUATE ' + 'x'.repeat(20_000), 1]) assert.throws(() => readOnlyDax(query));
+});
+
+test('model search accepts ordinary patterns and stops catastrophic ones at a hard time limit', () => {
+  const tmdl = new Map([['definition/tables/Sales.tmdl', 'table Sales\n\tmeasure Total = SUM(Sales[Amount])\n\tcolumn ID\n\t\tsummarizeBy: sum\n']]);
+  assert.match(searchFiles(tmdl, 'summarizeBy:\\s*sum'), /Sales\.tmdl:4:/);
+  assert.match(searchFiles(tmdl, '^\\s*measure\\s+\\w+\\s*=\\s*(SUM|AVERAGE)\\('), /Sales\.tmdl:2:/);
+  assert.match(searchFiles(tmdl, '(SUM|AVERAGE)\\(Sales'), /Sales\.tmdl:2:/);
+  assert.equal(searchFiles(tmdl, 'nothing here'), 'No matches.');
+  assert.match(searchFiles(tmdl, '(unclosed'), /^Invalid regex/);
+
+  const hostile = new Map([['a.tmdl', 'hit one\nhit two'], ['b.tmdl', 'x'.repeat(60)]]);
+  const started = Date.now();
+  const stopped = searchFiles(hostile, 'hit|(x+x+)+y', { timeoutMs: 200 });
+  assert.ok(Date.now() - started < 1_500, 'a catastrophic pattern is interrupted instead of blocking the function');
+  assert.match(stopped, /a\.tmdl:1: hit one\na\.tmdl:2: hit two\nSearch stopped at its time limit/, 'hits found before the limit are kept');
+  assert.match(searchFiles(tmdl, 'Sales'), /Sales\.tmdl:1: table Sales/, 'the function stays usable after an interrupted search');
+
+  const longLine = new Map([['y.tmdl', `${'z'.repeat(1_000)}needle`]]);
+  assert.match(searchFiles(longLine, 'needle$'), /y\.tmdl:1: z+/, 'whole lines are searched, so a match after a long prefix is not missed');
+  const many = new Map([['z.tmdl', Array.from({ length: 300 }, () => 'hit').join('\n')]]);
+  assert.equal(searchFiles(many, 'hit').split('\n').length, 80, 'hits are capped');
+});
+
+test('a burst of hostile searches shares one time budget instead of holding the thread once per call', () => {
+  const hostile = new Map([['b.tmdl', 'x'.repeat(60)]]);
+  const budget = createSearchBudget(450);
+  const started = Date.now();
+  const answers = Array.from({ length: 6 }, () => searchFiles(hostile, '(x+x+)+y', { budget, timeoutMs: 200 }));
+  assert.ok(Date.now() - started < 1_500, 'total blocked time stays near the budget');
+  assert.equal(answers.filter((answer) => /time limit/.test(answer)).length >= 2, true);
+  assert.match(answers.at(-1), /search time for this step is used up/);
+  assert.ok(budget.remainingMs <= 0);
+  assert.equal(searchFiles(new Map([['a.tmdl', 'hit']]), 'hit', { budget: createSearchBudget() }), 'a.tmdl:1: hit', 'a fresh budget works normally');
 });
 
 test('a verdict must match the requested ID, and counters cannot contain an unrelated finding', async () => {
@@ -75,6 +147,48 @@ test('one failed parallel item does not discard another completed verdict', asyn
   const result = await reviewSection(client, { section: two, itemIds: ['i01', 'i02'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
   assert.equal(result.findings.size, 1);
   assert.equal(result.failures.has('i02'), true);
+});
+
+test('a native batch uses one conversation and shared Skills while recording each requested verdict separately', async () => {
+  const two = { ...section, items: [...section.items, { id: 'i02', text: 'Check types', critical: false }] };
+  let conversations = 0;
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) {
+      conversations++;
+      return new Response(JSON.stringify({ id: 'native-conversation' }));
+    }
+    const body = JSON.parse(init.body);
+    responses++;
+    assert.match(body.input, /- i01 /);
+    assert.match(body.input, /- i02:/);
+    return respond([
+      tool('record_item_result', finding, 'first'),
+      tool('record_item_result', { ...finding, item_id: 'i02' }, 'second'),
+    ]);
+  };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, {
+    section: two, itemIds: ['i01', 'i02'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000,
+  });
+  assert.equal(conversations, 1);
+  assert.equal(responses, 1);
+  assert.equal(result.failures.size, 0);
+  assert.deepEqual([...result.findings.keys()], ['i01', 'i02']);
+  assert.deepEqual(result.conversations, { i01: 'native-conversation', i02: 'native-conversation' });
+});
+
+test('a partially completed native batch preserves its recorded verdict and explicitly fails the missing item', async () => {
+  const two = { ...section, items: [...section.items, { id: 'i02', text: 'Check types', critical: false }] };
+  let responses = 0;
+  globalThis.fetch = async (url) => String(url).includes('/conversations?')
+    ? new Response(JSON.stringify({ id: 'native-conversation' }))
+    : respond(++responses === 1 ? [tool('record_item_result', finding)] : []);
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, {
+    section: two, itemIds: ['i01', 'i02'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000,
+  });
+  assert.equal(result.findings.size, 1);
+  assert.equal(result.failures.has('i02'), true);
+  assert.equal(result.failures.has('i01'), false);
 });
 
 test('question preparation records a validated reusable set and later checks receive those exact queries', async () => {

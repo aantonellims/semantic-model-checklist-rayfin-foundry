@@ -3,14 +3,15 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withinDeadline } from './deadline.js';
 import { publicError } from './errors.js';
+import { LEARN_GROUNDING_POLICY } from './resources.generated.js';
 
-/** The Foundry prompt agents created by infra/agents (see scripts/deploy-foundry.mjs). */
+/** Native Copilot-harness agents deployed from infra/foundry-native. */
 export const AGENT_NAMES = {
-  model: 'smc-model-reviewer',
-  dax: 'smc-dax-reviewer',
-  prepai: 'smc-prepai-reviewer',
-  summary: 'smc-summarizer',
-  fix: 'smc-fix-author',
+  model: 'smc-native-model-reviewer',
+  dax: 'smc-native-dax-reviewer',
+  prepai: 'smc-native-prepai-reviewer',
+  summary: 'smc-native-summarizer',
+  fix: 'smc-native-fix-author',
 } as const;
 export type AgentKey = keyof typeof AGENT_NAMES;
 
@@ -18,6 +19,7 @@ export type ToolHandler = (args: Record<string, unknown>, signal: AbortSignal) =
 
 export interface FoundryClient {
   readonly endpoint: string;
+  readonly runtime?: 'copilot';
   getToken(): Promise<string>;
 }
 
@@ -25,6 +27,7 @@ export interface RunResult {
   text: string;
   rounds: number;
   toolCalls: string[];
+  conversationId?: string;
 }
 
 const ENDPOINT_PATTERN = /^https:\/\/([a-z0-9-]+)\.services\.ai\.azure\.com\/api\/projects\/([A-Za-z0-9_-]+)$/;
@@ -91,7 +94,7 @@ export function foundryClient(ctx: Pick<StoreContext, 'Secrets'>): FoundryClient
   const tenantId = requiredSecret(ctx, 'FOUNDRY_TENANT_ID');
   const clientId = requiredSecret(ctx, 'FOUNDRY_CLIENT_ID');
   const clientSecret = requiredSecret(ctx, 'FOUNDRY_CLIENT_SECRET');
-  return { endpoint, getToken: () => servicePrincipalToken(tenantId, clientId, clientSecret) };
+  return { endpoint, runtime: 'copilot', getToken: () => servicePrincipalToken(tenantId, clientId, clientSecret) };
 }
 
 function messageFrom(body: unknown, status: number): string {
@@ -109,12 +112,14 @@ async function post(client: FoundryClient, path: string, payload: unknown, deadl
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.');
+    if (process.env.SMC_TRACE) console.log(`  Foundry POST ${path} attempt ${attempt + 1}`);
     const response = await fetch(`${client.endpoint}${path}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(client.runtime === 'copilot' ? { 'Foundry-Features': 'MicrosoftCopilot=V1Preview' } : {}) },
       body: JSON.stringify(payload),
       signal,
     });
+    if (process.env.SMC_TRACE) console.log(`  Foundry HTTP ${response.status} ${path}`);
     const text = await response.text();
     let body: unknown;
     try { body = JSON.parse(text); } catch { body = undefined; }
@@ -154,10 +159,67 @@ export async function existingAgents(client: FoundryClient): Promise<string[]> {
   if (!Array.isArray(body.data)) throw new Error('Foundry returned an invalid agent list.');
   const data = body.data as { name?: unknown }[];
   const wanted = new Set<string>(Object.values(AGENT_NAMES));
-  return data.map((agent) => agent.name).filter((name): name is string => typeof name === 'string' && wanted.has(name));
+  const found = data.map((agent) => agent.name).filter((name): name is string => typeof name === 'string' && wanted.has(name));
+  if (client.runtime === 'copilot') {
+    await Promise.all(found.map(async (name) => {
+      const agent = await get(client, `/agents/${encodeURIComponent(name)}?api-version=v1`);
+      const versions = agent.versions as { latest?: { definition?: { harness?: { type?: string }; skills?: unknown[] } } } | undefined;
+      const definition = versions?.latest?.definition;
+      if (definition?.harness?.type !== 'microsoft_copilot_preview' || !Array.isArray(definition.skills) || !definition.skills.length
+        || !definition.skills.every((skill) => skill && typeof skill === 'object' && 'name' in skill && typeof skill.name === 'string'
+          && 'version' in skill && /^[1-9]\d*$/.test(String(skill.version)))) {
+        throw new Error(`Agent ${name} is missing the Microsoft Copilot harness or native Skill references. Redeploy the native configuration.`);
+      }
+    }));
+  }
+  return found;
 }
 
-interface OutputItem { type?: string; name?: string; arguments?: string; call_id?: string; content?: { type?: string; text?: string }[] }
+interface OutputItem { id?: string; type?: string; name?: string; server_label?: string; arguments?: string; call_id?: string; content?: { type?: string; text?: string }[] }
+
+function mcpToolName(item: Pick<OutputItem, 'name' | 'server_label'>, label: string): string | undefined {
+  if (item.server_label === label) return item.name;
+  const prefix = `${label}___`;
+  return item.server_label === 'managed_tools' && item.name?.startsWith(prefix) ? item.name.slice(prefix.length) : undefined;
+}
+
+function approvedLearnRequest(name: string | undefined, args: unknown): boolean {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  if (name === 'microsoft_docs_search' && 'query' in args && typeof args.query === 'string'
+    && args.query.length <= 256 && Object.keys(args).every((key) => key === 'query')) {
+    const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase();
+    const query = args.query;
+    return LEARN_GROUNDING_POLICY.queries.some((allowed) => normalize(allowed) === normalize(query));
+  }
+  if (name === 'microsoft_docs_fetch' && 'url' in args && typeof args.url === 'string'
+    && Object.keys(args).every((key) => key === 'url')) {
+    return LEARN_GROUNDING_POLICY.sourcePaths.some((path) =>
+      args.url === `https://learn.microsoft.com${path}` || args.url === `https://learn.microsoft.com/en-us${path}`);
+  }
+  return false;
+}
+
+export function nativeMcpApproval(item: Pick<OutputItem, 'name' | 'server_label' | 'arguments'>): { approve: boolean; reason: string } {
+  try {
+    const args: unknown = JSON.parse(item.arguments || '{}');
+    const learnName = mcpToolName(item, LEARN_GROUNDING_POLICY.serverLabel);
+    if (learnName) {
+      return approvedLearnRequest(learnName, args)
+        ? { approve: true, reason: 'Read-only official Learn grounding using an approved public topic or canonical article; no customer-model content.' }
+        : { approve: false, reason: 'Learn grounding permits only approved generic queries and canonical article URLs. Do not send customer names, IDs, expressions, values or extra parameters to the public endpoint.' };
+    }
+    const request = args && typeof args === 'object' && 'request' in args ? args.request : undefined;
+    const operation = request && typeof request === 'object' && 'operation' in request ? request.operation : undefined;
+    const name = mcpToolName(item, 'powerbi_modeling');
+    if (['connection_operations', 'dax_query_operations'].includes(name ?? '')
+      && operation === 'Help') {
+      return { approve: true, reason: 'Read-only MCP Help/schema inspection; no customer resource access.' };
+    }
+  } catch {
+    // Malformed requests are denied, never interpreted as an implicit approval.
+  }
+  return { approve: false, reason: 'Direct Foundry-identity source access is not approved. Use the app-authenticated run_dax tool for the selected model; source writes and cache clearing are prohibited.' };
+}
 
 function outputText(items: OutputItem[]): string {
   return items.filter((item) => item.type === 'message')
@@ -177,7 +239,14 @@ export async function runAgent(client: FoundryClient, options: {
   maxRounds?: number;
   /** Checked after each round of tool calls; return true to finish without another model round trip. */
   stopWhen?: () => boolean;
+  /** Native runtime only: fresh conversations allowed after a stalled response (rebuilt through restartInput). */
+  maxRestarts?: number;
+  restartInput?: () => string;
+  /** Native runtime only: tuning hooks for how long one response may stay in progress and how often it is polled. */
+  stallMs?: number;
+  pollMs?: number;
 }): Promise<RunResult> {
+  if (client.runtime === 'copilot') return await runCopilotAgent(client, options);
   return await withinDeadline(options.timeoutMs, async (signal) => {
     const deadline = Date.now() + options.timeoutMs;
     const handlers = options.tools ?? {};
@@ -227,5 +296,154 @@ export async function runAgent(client: FoundryClient, options: {
       if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls };
     }
     throw new Error('The agent used too many tool rounds without finishing. Run the check again.');
+  });
+}
+
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'incomplete']);
+/** Time reserved at the end of a step to cancel an unfinished response before the hard deadline. */
+const CANCEL_RESERVE_MS = 12_000;
+
+class NativeRequestError extends Error {}
+
+/** One short, abortable request to the native harness endpoint; transient failures are retried. */
+async function nativeRequest(client: FoundryClient, method: 'GET' | 'POST', path: string, signal: AbortSignal, options: { attempts?: number; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+  const attempts = options.attempts ?? 3;
+  const token = await client.getToken();
+  let lastError: unknown;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`${client.endpoint}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Foundry-Features': 'MicrosoftCopilot=V1Preview' },
+        ...(method === 'POST' ? { body: '{}' } : {}),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 20_000)]),
+      });
+      const body: unknown = await response.json().catch(() => undefined);
+      if (response.ok && body && typeof body === 'object' && !Array.isArray(body)) return body as Record<string, unknown>;
+      const message = `Foundry request failed: ${messageFrom(body, response.status)}`;
+      if (response.status !== 429 && response.status < 500) throw new NativeRequestError(message);
+      lastError = new Error(message);
+    } catch (error) {
+      if (error instanceof NativeRequestError) throw error;
+      signal.throwIfAborted();
+      lastError = error;
+    }
+    if (attempt >= attempts) throw lastError instanceof Error ? lastError : new Error('Foundry request failed.');
+    await sleep(Math.min(500 * 2 ** attempt, 3000), undefined, { signal });
+  }
+}
+
+/** A native response that stayed in progress far longer than any healthy turn and had to be cancelled. */
+class StalledResponseError extends Error {}
+
+/** A healthy harness turn takes seconds (the slowest observed was about 35 s); the preview occasionally keeps a response open forever. */
+const STALL_MS = 40_000;
+/** A restart needs a fresh conversation start-up plus at least one round, so do not begin one with less time left. */
+const MIN_RESTART_MS = 40_000;
+
+/**
+ * Waits for a background response to reach a terminal state by polling short requests, so a stalled
+ * connection can never hang the function. An unfinished response is cancelled before the step ends (or once it
+ * has clearly stalled) so it cannot keep running or hold its conversation after the app has given up on it.
+ */
+async function settleResponse(client: FoundryClient, base: string, submitted: Record<string, unknown>, deadline: number, signal: AbortSignal, options: { stallMs: number; pollMs?: number }): Promise<Record<string, unknown>> {
+  const id = typeof submitted.id === 'string' ? submitted.id : '';
+  const hardLimit = deadline - CANCEL_RESERVE_MS;
+  const limit = Math.min(Date.now() + options.stallMs, hardLimit);
+  let response = submitted;
+  for (let poll = 0; !(typeof response.status === 'string' && TERMINAL_STATUSES.has(response.status)); poll++) {
+    if (!id) throw new Error('The Copilot harness returned no response ID.');
+    if (Date.now() >= limit) {
+      await nativeRequest(client, 'POST', `${base}/responses/${encodeURIComponent(id)}/cancel?api-version=v1`, AbortSignal.timeout(8_000), { attempts: 1, timeoutMs: 8_000 })
+        .catch(() => undefined);
+      throw Date.now() >= hardLimit
+        ? new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.')
+        : new StalledResponseError('The agent response stalled and was cancelled.');
+    }
+    await sleep(options.pollMs ?? Math.min(1_500 + poll * 500, 4_000), undefined, { signal });
+    response = await nativeRequest(client, 'GET', `${base}/responses/${encodeURIComponent(id)}?api-version=v1`, signal, { attempts: 2, timeoutMs: 10_000 });
+  }
+  return response;
+}
+
+async function runCopilotAgent(client: FoundryClient, options: {
+  agent: string; input: string; tools?: Record<string, ToolHandler>; timeoutMs: number; maxRounds?: number; stopWhen?: () => boolean;
+  /** Fresh conversations allowed after a stalled response; the replacement prompt comes from restartInput. */
+  maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number;
+}): Promise<RunResult> {
+  return await withinDeadline(options.timeoutMs, async (signal) => {
+    const deadline = Date.now() + options.timeoutMs;
+    const base = `/agents/${encodeURIComponent(options.agent)}/endpoint/protocols/openai`;
+    const startConversation = async (): Promise<string> => {
+      const conversation = await post(client, `${base}/conversations?api-version=v1`, {}, deadline, signal);
+      if (typeof conversation.id !== 'string' || !conversation.id) throw new Error('The Copilot harness returned no conversation ID.');
+      return conversation.id;
+    };
+    let conversationId = await startConversation();
+    let restarts = 0;
+    let input: unknown = options.input;
+    const toolCalls: string[] = [];
+    for (let round = 1; round <= (options.maxRounds ?? 60); round++) {
+      const roundStarted = Date.now();
+      let response: Record<string, unknown>;
+      try {
+        const submitted = await post(client, `${base}/responses?api-version=v1`, {
+          conversation: conversationId, store: true, background: true, input,
+        }, deadline, signal);
+        response = await settleResponse(client, base, submitted, deadline, signal, { stallMs: options.stallMs ?? STALL_MS, pollMs: options.pollMs });
+      } catch (error) {
+        // The preview sometimes reports tool-call ids it never stored; like a stalled response, only a fresh conversation recovers.
+        const recoverable = error instanceof StalledResponseError || (error instanceof Error && /unknown call ids/i.test(error.message));
+        if (!recoverable) throw error;
+        if (restarts >= (options.maxRestarts ?? 0) || deadline - Date.now() < MIN_RESTART_MS) {
+          throw new Error('The agent stopped responding. Completed results are saved; run the check again.');
+        }
+        restarts++;
+        toolCalls.push('restart:stalled-response');
+        if (process.env.SMC_TRACE) console.log(`  native round ${round}: ${error instanceof StalledResponseError ? 'stalled' : 'tool-call ids lost'} after ${((Date.now() - roundStarted) / 1000).toFixed(0)}s; restarting in a new conversation (${restarts})`);
+        conversationId = await startConversation();
+        input = options.restartInput ? options.restartInput() : options.input;
+        continue;
+      }
+      if (response.status !== 'completed') throw new Error(`The Copilot harness run ${String(response.status)}: ${messageFrom({ error: response.error }, 0)}`);
+      if (!Array.isArray(response.output)) throw new Error('The Copilot harness returned no output.');
+      const items = response.output as OutputItem[];
+      if (process.env.SMC_TRACE) {
+        const names = items.filter((item) => ['function_call', 'mcp_approval_request', 'mcp_call'].includes(item.type ?? '')).map((item) => `${item.type}:${item.name}`);
+        console.log(`  native round ${round}: ${((Date.now() - roundStarted) / 1000).toFixed(1)}s ${names.join(',')}`);
+      }
+      const handled = new Set(items.filter((item) => item.type === 'function_call_output').map((item) => item.call_id));
+      toolCalls.push(...items.filter((item) => item.type === 'mcp_call' && item.name).map((item) => `mcp:${item.name}`));
+      toolCalls.push(...items.filter((item) => item.type === 'function_call' && item.name && handled.has(item.call_id)).map((item) => `harness:${item.name}`));
+      const calls = items.filter((item) => item.type === 'function_call' && item.name && item.call_id && !handled.has(item.call_id));
+      const approvals = items.filter((item) => item.type === 'mcp_approval_request' && item.id);
+      if (!calls.length && !approvals.length) return { text: outputText(items), rounds: round, toolCalls, conversationId };
+      const outputs = await Promise.all(calls.map(async (call) => {
+        const name = String(call.name);
+        toolCalls.push(name);
+        let output: string;
+        try {
+          signal.throwIfAborted();
+          const args: unknown = JSON.parse(call.arguments || '{}');
+          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be a JSON object.');
+          const handler = options.tools?.[name];
+          if (!handler) throw new Error(`The application does not expose tool ${name}. Use only the harness skill tool and the application tools you were given; Skill files cannot be opened.`);
+          output = await handler(args as Record<string, unknown>, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          console.error(`Native application tool failed: ${name}`);
+          output = `Tool error: ${publicError(error)}`;
+        }
+        return { type: 'function_call_output', call_id: call.call_id, output: output.slice(0, 60_000) };
+      }));
+      if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls, conversationId };
+      input = [
+        ...outputs,
+        ...approvals.map((approval) => ({
+          type: 'mcp_approval_response', approval_request_id: approval.id, ...nativeMcpApproval(approval),
+        })),
+      ];
+    }
+    throw new Error('The Copilot harness used too many application tool rounds without finishing.');
   });
 }

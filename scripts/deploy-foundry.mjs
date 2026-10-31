@@ -2,9 +2,10 @@
 // End-to-end deployment of the Foundry-backed Semantic Model Checklist on Rayfin:
 //   1. Azure: resource group, Microsoft Foundry account + project + model deployment (infra/main.bicep)
 //   2. Entra: service principal the Rayfin function uses to call the Foundry agents
-//   3. Foundry: the five checklist agents (instructions + skills catalog + tool schemas)
+//   3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents
 //   4. Fabric: workspace on your capacity, then the Rayfin app (UI, database, functions)
-//   5. Rayfin secrets: Foundry endpoint, deployment name and service principal (never printed)
+//   5. Entra: user sign-in (SPA) app registration for the deployed origin, so each user signs in with their own identity
+//   6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed)
 // Every step is idempotent: run it again to update.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -27,16 +28,19 @@ Options
   --environment <name>       Resource name prefix, 3-20 chars (default "smchecklist").
   --location <region>        Azure region (default "swedencentral").
   --model <name>             Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity.
-  --service-principal <name> Entra app registration name (default "sp-<environment>-rayfin").
+  --service-principal <name> Entra app registration name (default "sp-<environment>-rayfin"); the sign-in app is "<name>-signin".
+  --azd-path <path>          Compatible azd executable (1.37+), if not on PATH.
   --skip-azure | --skip-agents | --skip-rayfin   Skip a phase.
+  --skip-signin              Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).
+                             It is also skipped, with a warning, when --skip-rayfin is used.
   --use-azure-cli-token      Authenticate the Rayfin CLI with your Azure CLI sign-in (CI or cache problems).
   --what-if                  Preview the Azure deployment only.
 `;
 
 export function parseArgs(argv) {
   const options = { environment: 'smchecklist', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
-  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'use-azure-cli-token', 'what-if', 'help']);
-  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal']);
+  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'use-azure-cli-token', 'what-if', 'help']);
+  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -53,7 +57,8 @@ export function parseArgs(argv) {
   return options;
 }
 
-const quote = (value) => (/[\s"&|<>^]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
+// Parentheses must be quoted too: az.cmd expands %* inside an IF (...) block, where an unquoted ")" ends the block early.
+const quote = (value) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
 function exec(command, args, { cwd = root, input, env, capture = true, allowFailure = false } = {}) {
   const windows = process.platform === 'win32';
   const result = spawnSync(windows ? [command, ...args.map(quote)].join(' ') : command, windows ? [] : args, {
@@ -72,6 +77,8 @@ const azJson = (args, options) => JSON.parse(az([...args, '-o', 'json'], options
 const azTsv = (args) => az([...args, '-o', 'tsv']).stdout.trim();
 const log = (message) => console.log(message);
 const step = (message) => log(`\n==> ${message}`);
+// OData string literal for $filter expressions (single quotes are doubled).
+const odataString = (value) => `'${String(value).replace(/'/g, "''")}'`;
 
 async function sleep(ms) { await new Promise((resolve) => setTimeout(resolve, ms)); }
 function azureToken(resource) { return azTsv(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']); }
@@ -100,10 +107,11 @@ function currentPrincipal() {
   return { id: azTsv(['ad', 'signed-in-user', 'show', '--query', 'id']), type: 'User' };
 }
 
-function ensureServicePrincipal(options, state) {
+export function ensureServicePrincipal(options, state) {
   const displayName = options.servicePrincipal ?? `sp-${options.environment}-rayfin`;
   const tenantId = azTsv(['account', 'show', '--query', 'tenantId']);
-  let appId = azTsv(['ad', 'app', 'list', '--display-name', displayName, '--query', '[0].appId']);
+  // --display-name is a prefix match and would also return the "<name>-signin" user sign-in app, so match the name exactly.
+  let appId = azTsv(['ad', 'app', 'list', '--filter', `displayName eq ${odataString(displayName)}`, '--query', '[0].appId']);
   let secret = state.servicePrincipal?.clientId === appId ? state.servicePrincipal.clientSecret : undefined;
   if (!appId) {
     log(`Creating the Entra app registration "${displayName}"...`);
@@ -271,10 +279,23 @@ async function deployRayfin(options, state) {
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
 
+  // The sign-in redirect URI is the hosting origin, which is only known once the app has been deployed.
+  let signIn;
+  if (options.skipSignin) log('\nSkipping the user sign-in app (--skip-signin): the USER_AUTH_CLIENT_ID secret is left unchanged.');
+  else {
+    step('Configuring user sign-in (Microsoft Entra app registration used by the browser)');
+    try {
+      signIn = await ensureUserSignIn(options, state, receipt.deployment?.hostingUrl);
+    } catch (error) {
+      throw new Error(`${error instanceof Error ? error.message : error}\nThe Rayfin app is deployed, but the Rayfin secrets were not updated in this run. Fix the problem above and run again (every step is idempotent), or use --skip-signin.`);
+    }
+  }
+
   step('Configuring the Rayfin secrets (values are not printed)');
   const secrets = {
     FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint, FOUNDRY_MODEL_DEPLOYMENT: state.azure.modelDeploymentName,
     FOUNDRY_TENANT_ID: state.servicePrincipal.tenantId, FOUNDRY_CLIENT_ID: state.servicePrincipal.clientId, FOUNDRY_CLIENT_SECRET: state.servicePrincipal.clientSecret,
+    ...(signIn ? { USER_AUTH_CLIENT_ID: signIn.clientId } : {}),
   };
   for (const [name, value] of Object.entries(secrets)) {
     exec(process.execPath, [cli, 'secret', 'set', name, '--stdin'], { cwd: appDir, env, input: value });
@@ -282,7 +303,216 @@ async function deployRayfin(options, state) {
   }
   state.rayfin = { workspaceId, portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl };
   saveState(options.environment, state);
-  return state.rayfin;
+  return { ...state.rayfin, signIn };
+}
+
+// ---------- 4. Entra: user sign-in (SPA) app registration ----------
+// The browser signs each user in with MSAL.js (authorization code + PKCE) and the app then calls Power BI and Fabric with
+// that user's own delegated token. The registration is a public client: no secret and no implicit grant. This script never
+// grants consent: users consent on first sign-in, and a tenant administrator may optionally approve for everyone.
+export const POWER_BI_RESOURCE_APP_ID = '00000009-0000-0000-c000-000000000000';
+// Scope ids are never hard-coded: they are resolved from the tenant's Power BI Service principal at deploy time.
+export const SIGNIN_SCOPES = ['Workspace.Read.All', 'Item.Read.All', 'SemanticModel.ReadWrite.All', 'Dataset.Read.All', 'Item.ReadWrite.All', 'Dataset.ReadWrite.All'];
+export const SIGNIN_LOCAL_REDIRECT_URIS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+// Entra matches a redirect URI on its exact path, and the MSAL pop-up flow returns to the frontend's redirect page
+// (REDIRECT_PATH in rayfin-app/packages/frontend/src/auth.ts), so each origin is registered as is and with that page.
+export const SIGNIN_REDIRECT_PATHS = ['', '/redirect.html'];
+const GRAPH_URL = 'https://graph.microsoft.com/v1.0';
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function userSignInDisplayName(options) {
+  const name = `${options.servicePrincipal ?? `sp-${options.environment}-rayfin`}-signin`;
+  // The name travels through a Windows command line and an OData filter, so keep it to a conservative character set.
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$/.test(name)) {
+    throw new Error(`The sign-in app name "${name}" (--service-principal plus "-signin") must start with a letter or digit, use only letters, digits, spaces, ".", "_" and "-", and be at most 120 characters. Use another --service-principal name, or --skip-signin.`);
+  }
+  return name;
+}
+
+// The hosted origin (https scheme, host and any non-default port) is all a redirect URI needs; path, query and fragment are dropped.
+export function normalizeHostingOrigin(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('Rayfin did not report a hosting URL, so the sign-in redirect URI cannot be derived. Run again once the app is deployed, or use --skip-signin.');
+  }
+  let url;
+  try { url = new URL(value.trim()); } catch { throw new Error('The hosting URL is not a valid absolute URL, so it cannot be used as a sign-in redirect URI.'); }
+  if (url.protocol !== 'https:') throw new Error(`The hosting URL must use https (it uses ${url.protocol.slice(0, -1)}); Microsoft Entra only accepts https redirect URIs for a hosted app.`);
+  if (url.username || url.password) throw new Error('The hosting URL must not contain credentials.');
+  if (!url.hostname || /[*!$'(),;]/.test(url.hostname)) throw new Error('The hosting URL must name one concrete host without wildcards or characters that Microsoft Entra rejects in redirect URIs.');
+  return url.origin;
+}
+
+// Picks the wanted delegated scopes out of the Power BI Service principal's oauth2PermissionScopes. Every wanted scope must
+// exist, be enabled and be user-consentable (type "User"); anything else fails by name instead of being skipped silently.
+export function resolveSignInScopes(permissionScopes, wanted = SIGNIN_SCOPES) {
+  if (!Array.isArray(permissionScopes)) throw new Error('Microsoft Graph did not return the delegated permission scopes of the Power BI Service principal.');
+  const resolved = [];
+  const problems = [];
+  for (const value of wanted) {
+    const matches = permissionScopes.filter((scope) => scope?.value === value);
+    const enabled = matches.filter((scope) => scope.isEnabled !== false);
+    const userConsentable = enabled.filter((scope) => scope.type === 'User');
+    const usable = userConsentable.find((scope) => GUID.test(String(scope.id)));
+    if (usable) resolved.push({ value, id: usable.id.toLowerCase() });
+    else if (!matches.length) problems.push(`${value} (not offered by the Power BI Service)`);
+    else if (!enabled.length) problems.push(`${value} (disabled)`);
+    else if (!userConsentable.length) problems.push(`${value} (needs administrator consent: type ${enabled[0].type})`);
+    else problems.push(`${value} (has no valid id)`);
+  }
+  if (problems.length) throw new Error(`The sign-in app needs enabled, user-consentable Power BI delegated scopes, but: ${problems.join('; ')}.`);
+  return resolved;
+}
+
+// Microsoft Graph application settings for the sign-in app (the caller adds displayName when creating).
+export function buildSignInAppPayload(hostingUrl, scopeIds) {
+  const origin = normalizeHostingOrigin(hostingUrl);
+  if (!Array.isArray(scopeIds) || !scopeIds.length || !scopeIds.every((id) => typeof id === 'string' && GUID.test(id))) {
+    throw new Error('At least one Power BI delegated scope id (a GUID) is required to build the sign-in app.');
+  }
+  return {
+    signInAudience: 'AzureADMyOrg',
+    isFallbackPublicClient: false,
+    spa: { redirectUris: [origin, ...SIGNIN_LOCAL_REDIRECT_URIS].flatMap((base) => SIGNIN_REDIRECT_PATHS.map((suffix) => `${base}${suffix}`)) },
+    web: { implicitGrantSettings: { enableAccessTokenIssuance: false, enableIdTokenIssuance: false } },
+    requiredResourceAccess: [{
+      resourceAppId: POWER_BI_RESOURCE_APP_ID,
+      resourceAccess: [...new Set(scopeIds.map((id) => id.toLowerCase()))].map((id) => ({ id, type: 'Scope' })),
+    }],
+  };
+}
+
+const sameSet = (left, right) => {
+  const a = [...new Set(left ?? [])].sort();
+  const b = [...new Set(right ?? [])].sort();
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+};
+const accessKeys = (resources) => (resources ?? []).flatMap((resource) => {
+  const appId = String(resource.resourceAppId).toLowerCase();
+  return [`resource:${appId}`, ...(resource.resourceAccess ?? []).map((access) => `${appId}:${access.type}:${String(access.id).toLowerCase()}`)];
+});
+
+// The settings of an existing app registration that differ from the desired state (the redirect URI and scope lists are
+// set exactly, order ignored), or null when it already matches.
+export function planSignInAppUpdate(app, desired) {
+  const patch = {};
+  if (app.signInAudience !== desired.signInAudience) patch.signInAudience = desired.signInAudience;
+  if ((app.isFallbackPublicClient ?? false) !== desired.isFallbackPublicClient) patch.isFallbackPublicClient = desired.isFallbackPublicClient;
+  if (!sameSet(app.spa?.redirectUris, desired.spa.redirectUris)) patch.spa = { redirectUris: desired.spa.redirectUris };
+  const implicit = app.web?.implicitGrantSettings;
+  if (implicit?.enableAccessTokenIssuance || implicit?.enableIdTokenIssuance) patch.web = { implicitGrantSettings: desired.web.implicitGrantSettings };
+  if (!sameSet(accessKeys(app.requiredResourceAccess), accessKeys(desired.requiredResourceAccess))) patch.requiredResourceAccess = desired.requiredResourceAccess;
+  return Object.keys(patch).length ? patch : null;
+}
+
+export function adminConsentUrl(tenantId, clientId) {
+  return `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/adminconsent?client_id=${encodeURIComponent(clientId)}`;
+}
+
+export function signInInstructions({ displayName, clientId, tenantId }) {
+  return [
+    '\nUser sign-in',
+    `  Sign-in app: ${displayName} (client id ${clientId}; client ids are not secret)`,
+    '  Each user is asked to consent to the delegated Power BI permissions the first time they sign in with Microsoft.',
+    '  If your tenant does not let users consent on their own, a tenant administrator can approve once for everyone:',
+    `    ${adminConsentUrl(tenantId, clientId)}`,
+    '  The app now requires each user to sign in with Microsoft.',
+  ];
+}
+
+// Microsoft Graph v1.0 through `az rest`; returns the parsed JSON body (null for an empty response).
+function graphRequest(method, route, body) {
+  const args = ['rest', '--method', method, '--url', `${GRAPH_URL}${route}`];
+  if (body !== undefined) args.push('--headers', 'Content-Type=application/json', '--body', JSON.stringify(body));
+  return azJson(args);
+}
+
+// Creates the enterprise application (service principal) so consent can be given; returns false when it already existed.
+async function ensureSignInServicePrincipal(graph, clientId, say, wait) {
+  const present = () => (graph('GET', `/servicePrincipals?$filter=appId eq ${odataString(clientId)}&$select=id,appId`)?.value ?? []).length > 0;
+  if (present()) return false;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      graph('POST', '/servicePrincipals', { appId: clientId });
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/already exists|MultipleObjectsWithSameKeyValue/i.test(message)) return false;
+      // A just-created app registration can take a few seconds to replicate before its service principal can be created.
+      if (attempt >= 8 || !/does not reference a valid application object|ResourceNotFound|does not exist/i.test(message)) throw error;
+      say('  waiting for the new app registration to replicate...');
+      await wait(5_000);
+    }
+  }
+}
+
+// Idempotent: reuses the app recorded in state (or found by its exact name), patches only what drifted, never writes
+// a secret and never grants consent. deps replaces the Graph transport, state persistence, logging and waiting (tests).
+export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
+  const graph = deps.graph ?? graphRequest;
+  const save = deps.save ?? ((current) => saveState(options.environment, current));
+  const say = deps.log ?? log;
+  const wait = deps.sleep ?? sleep;
+  const displayName = userSignInDisplayName(options);
+  const tenantId = state.servicePrincipal?.tenantId;
+  if (!tenantId) throw new Error('No tenant id is recorded for this environment. Run the Azure deployment first.');
+  normalizeHostingOrigin(hostingUrl);
+
+  // Resolve the scope ids before anything is created: if the tenant cannot offer them, nothing is written.
+  let powerBi;
+  try {
+    powerBi = graph('GET', `/servicePrincipals(appId='${POWER_BI_RESOURCE_APP_ID}')?$select=oauth2PermissionScopes`);
+  } catch (error) {
+    throw new Error(`Could not read the Power BI Service principal (${POWER_BI_RESOURCE_APP_ID}) from Microsoft Graph, so its delegated scopes cannot be resolved.\n${error instanceof Error ? error.message : error}`);
+  }
+  const scopes = resolveSignInScopes(powerBi?.oauth2PermissionScopes);
+  const desired = buildSignInAppPayload(hostingUrl, scopes.map((scope) => scope.id));
+
+  const applications = (filter) => graph('GET', `/applications?$filter=${filter}&$select=id,appId,displayName,signInAudience,isFallbackPublicClient,spa,web,requiredResourceAccess,passwordCredentials`)?.value ?? [];
+  let app;
+  const recorded = state.userSignIn?.clientId;
+  if (typeof recorded === 'string' && GUID.test(recorded)) {
+    app = applications(`appId eq ${odataString(recorded)}`)[0];
+    if (!app) say(`The recorded sign-in app ${recorded} no longer exists; looking for "${displayName}" by name instead.`);
+  }
+  if (!app) {
+    const matches = applications(`displayName eq ${odataString(displayName)}`);
+    if (matches.length > 1) {
+      throw new Error(`${matches.length} app registrations are named "${displayName}" (client ids: ${matches.map((match) => match.appId).join(', ')}). Delete the duplicates in the Microsoft Entra admin center or choose another --service-principal name, then run again.`);
+    }
+    app = matches[0];
+  }
+
+  let action = 'already up to date';
+  const verified = (candidate) => {
+    if (!GUID.test(String(candidate?.id)) || !GUID.test(String(candidate?.appId))) throw new Error('Microsoft Graph did not return valid ids for the sign-in app registration.');
+    return candidate;
+  };
+  if (!app) {
+    app = verified(graph('POST', '/applications', { displayName, ...desired }));
+    action = 'created';
+  } else {
+    verified(app);
+    const patch = planSignInAppUpdate(app, desired);
+    if (patch) {
+      graph('PATCH', `/applications/${app.id}`, patch);
+      action = `updated (${Object.keys(patch).join(', ')})`;
+    }
+    if (app.passwordCredentials?.length) say('  WARNING: this app registration has client secrets. The browser sign-in flow does not use one; consider removing them in the Microsoft Entra admin center.');
+  }
+
+  const record = { clientId: app.appId, objectId: app.id, displayName: app.displayName ?? displayName, redirectUris: desired.spa.redirectUris, scopes: scopes.map((scope) => scope.value) };
+  state.userSignIn = record;
+  save(state);
+
+  const servicePrincipalCreated = await ensureSignInServicePrincipal(graph, record.clientId, say, wait);
+  say(`User sign-in app "${record.displayName}" (client id ${record.clientId}): ${action}${servicePrincipalCreated ? '; enterprise application created' : ''}.`);
+  say(`  SPA redirect URIs: ${record.redirectUris.join(', ')}`);
+  say(`  Delegated Power BI scopes: ${record.scopes.join(', ')}`);
+  say('  No client secret or implicit grant is configured, and this script grants no admin consent and creates no permission grant.');
+  say('  Each user is asked to consent to these permissions the first time they sign in.');
+  say('  Optional, e.g. if your tenant does not let users consent on their own: a tenant administrator can approve once for everyone:');
+  say(`    ${adminConsentUrl(tenantId, record.clientId)}`);
+  return { ...record, tenantId, action };
 }
 
 // ---------- main ----------
@@ -291,6 +521,8 @@ async function main() {
   if (options.help || !options.subscription) { console.log(HELP); process.exitCode = options.help ? 0 : 1; return; }
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
   if (options.whatIf && options.skipAzure) throw new Error('--what-if cannot be combined with --skip-azure; it previews Azure only and never deploys Rayfin.');
+  // Fail before any cloud call if the sign-in app name could not be used later.
+  if (!options.whatIf && !options.skipRayfin && !options.skipSignin) userSignInDisplayName(options);
   const state = loadState(options.environment);
   if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
     throw new Error('This environment belongs to a different subscription. Choose another --environment rather than overwriting its deployment state.');
@@ -304,11 +536,20 @@ async function main() {
     if (!outputs) process.exit(1);
   }
   if (!state.azure) throw new Error('No Azure deployment recorded for this environment. Run without --skip-azure first.');
-  if (!options.skipAgents) await deployAgents(state.azure.projectEndpoint, state.azure.modelDeploymentName);
+  if (!options.skipAgents) {
+    step('Deploying versioned native Skills, authenticated MCP and Microsoft Copilot harness agents');
+    exec(process.execPath, [
+      path.join(root, 'scripts', 'deploy-native-foundry.mjs'), '--environment', options.environment,
+      ...(options.azdPath ? ['--azd', options.azdPath] : []),
+    ], { capture: false });
+    state.native = loadState(options.environment).native;
+  }
   if (!options.skipRayfin) {
     const result = await deployRayfin(options, state);
     log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
+    if (result.signIn) for (const line of signInInstructions(result.signIn)) log(line);
   } else {
+    if (!options.skipSignin) log('\nWARNING: the user sign-in app registration was skipped because the Rayfin deployment was skipped; its redirect URI is the hosting origin, which is only known after "rayfin up". Run again without --skip-rayfin to configure it.');
     log('\nDone (Rayfin deployment skipped).');
   }
 }
