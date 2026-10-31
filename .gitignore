@@ -9,3 +9,11 @@ report*.md
 *.tsbuildinfo
 .tsbuildinfo
 dist/
+# Retained generated files from the archived hosted-Copilot experiment.
+rayfin-app/.native-functions/
+rayfin-app/packages/functions/src/core/
+rayfin-app/packages/functions/resources/
+rayfin-app/packages/functions/local.settings.json
+rayfin-app/packages/functions/deploymetadata.json
+rayfin-app/packages/functions/runtimemetadata.json
+rayfin-app/rayfin/.temp/

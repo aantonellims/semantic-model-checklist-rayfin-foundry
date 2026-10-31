@@ -6,30 +6,39 @@ Paste a Power BI / Fabric semantic model URL. A GitHub Copilot agent runs a **re
 - The agent reads the model through the hosted **Power BI authoring MCP** with *your* Fabric token. It is read-only (a permission guard rejects every write).
 - The two **Data Agent** sections only appear if you also paste the URL of an existing Data Agent.
 
-## Deploy to Rayfin (Fabric App)
+## Run locally with GitHub Copilot
 
-One command builds the app, deploys it to Fabric with Rayfin, and starts the agent that runs the checks.
+**`main` is the restored local version.** The web UI, Express API, GitHub Copilot runtime, skills, and MCP integration run on your computer. No Rayfin deployment or active capacity for hosting this app is required. The source semantic model must still be available in Fabric.
 
-**Prerequisites:** Node 24 LTS (supported by the bundled Rayfin CLI), Git, a GitHub Copilot plan, and either a Fabric workspace you can create items in (its GUID, from the workspace URL) or a capacity GUID.
+**Prerequisites:** Node 24 LTS, Git, a GitHub account with Copilot, and access to the semantic model. Reading its definition requires **Read + Write** permission, although this app does not modify it.
 
-```bash
+```powershell
 git clone https://github.com/aantonellims/semantic-model-checklist-agent.git
 cd semantic-model-checklist-agent
-npm install
-npm run deploy -- --workspace-id <workspace-guid>
+npm ci
+npm start
 ```
 
-No workspace yet? Use `--capacity-id <capacity-guid>` instead and one is created.
+Open **http://localhost:3000** and keep the terminal running. Complete Microsoft sign-in in the app, select the Copilot model, and paste your semantic model URL. Runs and findings are held in memory and disappear when the server restarts.
 
-`npm run deploy` signs you in to Fabric if needed (a browser opens), builds and deploys the app, prints a **Fabric portal link**, then **starts the agent in the same window**. Keep that window open while you use the app. Open the Fabric portal link, complete Fabric sign-in, and follow *Getting started* below. The protected hosting URL (`*.fabricapps.net`) alone may show "Sign in required"; use the Fabric portal link instead. If GitHub Copilot isn't available on this computer, use **Sign in with a different GitHub account** in the checklist page.
+The default Copilot mode reuses your existing local Copilot login. If no usable login exists, authenticate the project-local CLI first:
 
-Next time, just run `npm start` to start the agent again (the app URL is remembered). To update the app after changing the UI, run `npm run deploy -- --workspace-id <workspace-guid>` again.
+```powershell
+npx --no-install copilot login --web-flow
+npm start
+```
 
-Why is the agent started on your computer? This deployment puts the web page in Rayfin and runs the GitHub Copilot runtime separately on your computer. An entirely Rayfin-hosted agent has not been validated. More: [`docs/rayfin.md`](docs/rayfin.md), [`docs/deployment.md`](docs/deployment.md) (hosting the agent on a server).
+Alternatively, **Sign in with a different GitHub account** in the local UI uses the CLI's browser flow with a localhost callback. GitHub authorization is handled on GitHub's own site, never by entering your password in this app.
+
+## Rayfin versions
+
+The hosted GitHub Copilot experiment is preserved on **`feat/fabric-hosted-copilot`**, not deleted or promoted to `main`. Its runtime and model loading worked in Fabric, but the complete GitHub authorization/checklist/report flow was not validated. It is **not the recommended version**.
+
+The next Rayfin version will use **Microsoft Foundry agents**, with explicitly configured skills and MCP tools. That is a separate follow-up; it has not been built or deployed by this rollback. Existing Fabric deployments are unchanged. The legacy `npm run deploy` command deploys a Rayfin UI shell and starts a local API; it does not deploy Foundry agents. Use `npm start` for the current local app.
 
 ## Getting started (screenshots)
 
-Once deployed, open the app and follow these steps.
+Start the local app, open http://localhost:3000, and follow these steps.
 
 > Screenshots use sample data (no customer model). Codes shown are examples; yours will differ.
 
@@ -39,14 +48,14 @@ Click **Sign in with Microsoft** (optionally type your tenant ID, domain or emai
 ![Microsoft sign-in](docs/img/01-sign-in-microsoft.png)
 
 ### 2. Pick the model and paste the semantic model URL
-By default the agent uses the app's own GitHub Copilot profile, so **no GitHub sign-in is needed**. Choose the LLM in the dropdown, paste the URL, then **Load model** or **Run full checklist**.
+By default the agent uses your existing local GitHub Copilot login, so **no additional GitHub sign-in is needed when that login is usable**. Choose the LLM in the dropdown, paste the URL, then **Load model** or **Run full checklist**.
 
 ![Main page](docs/img/02-main-page.png)
 
 ### 3. (Optional) Use your own GitHub account
 Click **Sign in with a different GitHub account**.
 - **Run on your own machine:** a browser tab opens on GitHub's own authorization page; just approve it.
-- **Run on a server / Rayfin:** the app shows a short one-time code like the one below. Open <https://github.com/login/device> (GitHub's official page), type the code and approve. The code only links this app session to your GitHub account; you never type your password into this app and nothing needs to be configured in GitHub.
+- **Remote API (legacy):** the CLI uses a device code instead. GitHub may require account sign-in before showing <https://github.com/login/device>. This is not the recommended local workflow.
 
 ![GitHub sign-in code](docs/img/03-sign-in-github-code.png)
 
@@ -78,24 +87,30 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 - `src/copilotEnv.js`, `src/githubAuth.js`, `src/auth.js`: Copilot identity and model selection, GitHub sign-in, Microsoft sign-in.
 - `src/server.js` + `public/index.html`: Express API with live progress (SSE), CORS allow-list, and the single-page UI. `rayfin-app/`: the Rayfin (Fabric App) shell that hosts the UI.
 
+## Local validation (2026-10-31)
+
+- **Node 24.22.1:** all **64 automated tests** passed (13 local engine/auth tests and 51 legacy frontend tests). Frontend build, typecheck, and lint passed.
+- The real local Copilot runtime authenticated with the existing `aantonellims` login, listed **17 models**, found both bundled skills, and reached the Power BI MCP. The normal Microsoft signed-out gate returned HTTP 401; invalid model URLs and unavailable model selections returned HTTP 400.
+- The supplied **ManufacturingOps** model completed all **57 applicable checks** through the local API, including live MCP/DAX execution, and generated an executive summary plus HTML and Markdown reports. Results: **15 pass, 16 warning, 5 fail, 19 manual, 2 not applicable**. Failures describe model issues; manual findings require unavailable UI settings or team input. There were no missing-verdict or infrastructure-error fallback findings.
+- Browser testing covered model entry/loading, a single-item run, a selected-item run, finding details, and copy-only fix preview. The downloaded ZIP contained 26 model files; its unified patch changed six summarization settings across four files. The live source-definition fingerprint was unchanged. The completed report displayed ManufacturingOps with no unrun placeholders.
+- Live Fabric tests used a separate localhost instance with **`AUTH_MODE=az`** and an existing Azure CLI account. They do **not** prove first-time Microsoft or GitHub sign-in. No patch was applied to the source, and no cloud deployment was changed.
+
 ## Known limitations
 
 - **Single user per instance**: the Microsoft and GitHub sign-ins are one server-side session each, and runs live in memory. Do not share one instance between people (see `docs/deployment.md` for the multi-user path).
 - Reading the definition needs **Read + Write** permission on the model; system-generated "Usage Metrics" models are not supported.
 - Prep for AI settings (AI schema, verified answers, instructions) may not be exposed by the definition or MCP; those items are then reported as `manual` rather than `fail`.
-- Fresh-clone build and deployment to a temporary Fabric workspace were verified. CUA browser validation stopped at a blank Microsoft sign-in page; the full signed-in checklist/report flow on ManufacturingOps is not yet validated by this README test. CLI sign-in reused an existing account, so first-time Fabric and GitHub sign-in remain unverified.
-- The test machine used Node 26 and produced a Rayfin engine warning; the bundled CLI supports Node 20, 22 and 24. Node 24 LTS is recommended; it was not exercised in this test.
+- First-time GitHub and Microsoft sign-in are not proven by reusing an existing account. Automated sign-in tests use mocked transports.
 - The Docker image has not been built here.
 
-## Run locally (optional)
+## CLI and local checks
 
-Prerequisites: Node 20+, a GitHub Copilot plan (signed in with `copilot` or `gh auth login`), access to the semantic model (**Read + Write** permission is needed to read its definition).
-
-```bash
-npm install
-npm start            # http://localhost:3000
+```powershell
+npm test
+node scripts/run.js "<model url>" report.md
+node scripts/run-items.js "<model url>" i64,i09
 ```
 
-Open http://localhost:3000 and follow the steps in *Getting started* above. Pick the agent's model in the dropdown (the list comes from your Copilot plan). Other commands: `npm test`, `node scripts/run.js "<model url>" report.md` (no UI), `node scripts/run-items.js "<model url>" i64,i09`.
+For a local integration test using an **already authenticated Azure CLI account**, start a separate test instance with `$env:AUTH_MODE='az'; $env:PORT='3001'; npm start`. This uses that Azure CLI account for Fabric access and does **not** exercise the UI's Microsoft device-code sign-in. Remove those variables or use a new terminal for normal use. Do not deploy this test mode or expose the single-user API to other people.
 
 More: [`docs/ux-and-fix-preview.md`](docs/ux-and-fix-preview.md) (UX and fix-preview brief), [`docs/deployment.md`](docs/deployment.md), [`docs/rayfin.md`](docs/rayfin.md).

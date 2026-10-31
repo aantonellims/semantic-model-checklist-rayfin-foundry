@@ -1,5 +1,7 @@
 # Deploying the app (Azure Web App, container, Rayfin) - Copilot, MCP, skills and models
 
+**Current recommendation:** use the restored single-user local version on `main` (`npm ci`, then `npm start`). Deployment alternatives below are legacy architecture notes. The hosted-Copilot experiment remains on `feat/fabric-hosted-copilot`; the separate Microsoft Foundry/Rayfin version has not yet been implemented. This rollback does not change or delete existing cloud deployments.
+
 ## Short answer: which GitHub/Copilot profile does a deployed app use?
 
 On a web app there is no developer machine login, so you choose the identity explicitly. In order of preference for **a single user or a small trusted team**:
@@ -88,7 +90,8 @@ Other variables: `COPILOT_MODEL` (default model), `COPILOT_APP_HOME` (Copilot da
 
 ## Rayfin / Fabric Apps
 
-- Rayfin **functions cannot host this agent** (the Copilot SDK needs a Node runtime plus the CLI process). Use Rayfin for the static UI and data entities, and keep the agent API on Azure Web App / Container Apps.
+- This branch's Rayfin deployment hosts the static UI and uses a separately running Express/Copilot API. The archived native experiment demonstrated runtime startup in Fabric functions using a compiled native package, but full GitHub sign-in and end-to-end review were not validated; do not treat it as production-ready.
+- A future separate Rayfin version will use Microsoft Foundry agents with explicit MCP and skills configuration. No Foundry resources are created by the current local version.
 - The UI and report pages are plain HTML/JS and portable; the API contract is documented in `docs/ux-and-fix-preview.md`.
 
 ## Known limitations before a multi-user deployment (important)
