@@ -61,7 +61,7 @@ try {
     if (p === '/api/checklist') return json(route, sections);
     if (p === '/api/copilot/status') return json(route, copilot);
     if (p === '/api/github/status') return json(route, copilot.github);
-    if (p === '/api/github/login') return json(route, { userCode: '7844-B94E', verificationUri: 'https://github.com/login/device', method: 'cli' });
+    if (p === '/api/github/login') return json(route, { verificationUri: 'https://github.com/login/oauth/authorize?client_id=example&state=sample', method: 'cli-web' });
     if (p === '/api/runs' && m === 'POST') return json(route, { id: 'demo' }, 202);
     if (p === '/api/runs/demo/items' && m === 'POST') return json(route, { id: 'demo' }, 202);
     if (p === '/api/runs/demo/events') {
@@ -84,7 +84,7 @@ try {
   await page.waitForSelector('#code b');
   await shot('01-sign-in-microsoft.png', { clip: { x: 0, y: 0, width: 1180, height: 330 } });
 
-  // 2. Main page: the app's GitHub Copilot profile + model picker
+  // 2. Main page: the user's local GitHub Copilot sign-in + model picker
   signedIn = true;
   await page.goto(BASE);
   await page.waitForSelector('#app:not([hidden])');
@@ -92,9 +92,10 @@ try {
   await page.fill('#url', 'https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000000/datasets/11111111-1111-1111-1111-111111111111');
   await shot('02-main-page.png', { clip: { x: 0, y: 0, width: 1180, height: 520 } });
 
-  // 3. Optional: sign in with your own GitHub account (code to type at github.com/login/device)
+  // 3. Optional local browser sign-in; no device code is shown in this flow.
   await page.click('#ghconnect');
-  await page.waitForSelector('#ghcode b');
+  await page.waitForSelector('#ghcode a');
+  if (!(await page.locator('#ghcode').innerText()).includes('browser window opened')) throw new Error('Expected local GitHub browser flow.');
   await shot('03-sign-in-github-code.png', { clip: { x: 0, y: 40, width: 1180, height: 190 } });
 
   // 4. Results after "Run full checklist"

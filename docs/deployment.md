@@ -1,33 +1,17 @@
-# Deployment modes
+# Deploying the app (Azure Web App, container, Rayfin) - Copilot, MCP, skills and models
 
-## Fabric Apps / Rayfin (primary deployment)
-
-Follow [the README](../README.md#deploy-to-rayfin-fabric-app). The React interface,
-database, and Copilot runtime are hosted in Fabric; no local agent or separate
-Azure server is required. `npm run deploy -- --workspace-id <workspace-guid>`
-packages the native Linux runtime as well as deploying the app.
-
-The Fabric app uses per-user encrypted GitHub profiles and owner-scoped persisted
-review records. External Fabric calls use the **app owner's permissions**, not
-automatically the visiting user's permissions. Share the app only with people
-authorized to use that access. See [the hosted architecture](rayfin.md) for the
-identity boundary, bounded execution, and current validation limits.
-
-## Optional legacy Express / container deployment
-
-**The remaining sections describe the separate, single-user Express application
-started by `npm start`, not the hosted Fabric application.** Its environment
-variables, in-memory state, and shared-session limitations do not apply to the
-Rayfin implementation. No container deployment is required for Fabric.
+**Current recommendation:** use the restored single-user local version on `main` (`npm ci`, then `npm start`). Deployment alternatives below are legacy architecture notes. The hosted-Copilot experiment remains on `feat/fabric-hosted-copilot`; the separate Microsoft Foundry/Rayfin version has not yet been implemented. This rollback does not change or delete existing cloud deployments.
 
 ## Short answer: which GitHub/Copilot profile does a deployed app use?
 
-On a web app there is no developer machine login, so you choose the identity explicitly. In order of preference for **a single user or a small trusted team**:
+The local app uses the launching user's own Copilot account, discovered at runtime; no developer account is hardcoded. Each user must run a separate local instance. A shared server would need per-user authentication and isolation, which this version does not implement.
+
+The following legacy configuration alternatives are explicit operator choices, never bundled credentials:
 
 | Option | Copilot identity | Setup | Best for |
 |---|---|---|---|
-| **A. The app owner's profile (default) + optional "Sign in with a different GitHub account"** | By default the profile configured for the app (option B or the host login); end users never see GitHub. The optional button switches to the signed-in user's **own** Copilot plan (`github-user` mode) | Nothing to configure. The button runs the Copilot CLI sign-in in the app's isolated Copilot home: the normal **browser sign-in** when you use the app on the same machine as the server (`localhost`), otherwise a **code** to type at github.com/login/device (GitHub's callback cannot reach a remote server). Optional alternative: your own OAuth App via `GITHUB_CLIENT_ID` | Owner-run deployment: users just use the app; the owner can sign in once |
-| **B. Service token** | One account's Copilot plan (`COPILOT_GITHUB_TOKEN`) | Store the token as an App Service setting / Key Vault secret | Unattended use by one owner; usage is billed to that account |
+| **A. Your own local Copilot login (default)** | The user launching the local app; **Sign in with a different GitHub account** switches to the account that user authorizes (`github-user` mode) | Sign in to the local Copilot CLI with your own account. The optional in-app button uses a localhost browser callback and an isolated app home. | A separate local installation per user |
+| **B. Explicit user-supplied token** | The licensed account owning the user-provided `COPILOT_GITHUB_TOKEN` | Set it outside source code; never distribute it with the repository or share it between users. | Explicit single-user configuration, not a shared default identity |
 | **C. Bring your own model** | No Copilot seat: Azure AI Foundry / Azure OpenAI / OpenAI / Anthropic | `COPILOT_PROVIDER_*` variables, managed identity | Teams, production, central cost control |
 
 Everything else is configuration as code and is the same in all three: the skills ship in `skills/`, the Power BI MCP is attached per session (read-only guard), the model list is read from the runtime, and the readiness banner / `GET /api/copilot/status` shows what is missing.
@@ -83,7 +67,7 @@ Preflight: on start the server logs `Preflight OK: N model(s) available, skills 
 ## Authentication modes (environment variables)
 
 1. **Local (default)** - uses the Copilot / `gh` login of the machine. Fine for a developer, **not for a server**.
-1b. **`github-user`** - the user clicks **Connect GitHub Copilot** (GitHub device flow, needs `GITHUB_CLIENT_ID`); the app then uses that user's own Copilot plan and the runtime ignores the host login.
+1b. **`github-user`** - the user clicks **Sign in with a different GitHub account** and authorizes the CLI's local browser flow (device flow for a remote API). No OAuth App registration is needed for the CLI method. The app then uses that user's own Copilot plan in its isolated home. `GITHUB_CLIENT_ID` is only for the optional custom OAuth App method.
 2. **`github-token`** - set `COPILOT_GITHUB_TOKEN`. The runtime ignores the host login and uses this token. The token owner needs a Copilot license; all usage is billed to that identity.
 3. **`byok` (bring your own model, no Copilot seat)** - Azure AI Foundry / Azure OpenAI / OpenAI / Anthropic:
    ```
@@ -105,6 +89,12 @@ Other variables: `COPILOT_MODEL` (default model), `COPILOT_APP_HOME` (Copilot da
 - Startup: `npm ci && npm start` with `HOST=0.0.0.0` (App Service provides `PORT`).
 - Long requests: agent runs take minutes; the app returns immediately and streams progress (SSE). Disable proxy buffering / keep idle timeout above 4 minutes.
 - State: runs live in memory. Use a single instance (or sticky sessions) and expect runs to disappear on restart; persist them (Cosmos/Blob) before scaling out.
+
+## Rayfin / Fabric Apps
+
+- This branch's Rayfin deployment hosts the static UI and uses a separately running Express/Copilot API. The archived native experiment demonstrated runtime startup in Fabric functions using a compiled native package, but full GitHub sign-in and end-to-end review were not validated; do not treat it as production-ready.
+- A future separate Rayfin version will use Microsoft Foundry agents with explicit MCP and skills configuration. No Foundry resources are created by the current local version.
+- The UI and report pages are plain HTML/JS and portable; the API contract is documented in `docs/ux-and-fix-preview.md`.
 
 ## Known limitations before a multi-user deployment (important)
 
