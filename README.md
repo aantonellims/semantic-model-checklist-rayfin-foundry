@@ -61,13 +61,13 @@ Expect `ready: true`, authenticated Copilot, both skills marked `found: true`, a
 
 The hosted GitHub Copilot experiment is preserved on **`feat/fabric-hosted-copilot`**, not deleted or promoted to `main`. Its runtime and model loading worked in Fabric, but the complete GitHub authorization/checklist/report flow was not validated. It is **not the recommended version**.
 
-The next Rayfin version will use **Microsoft Foundry agents**, with explicitly configured skills and MCP tools. That is a separate follow-up; it has not been built or deployed by this rollback. Existing Fabric deployments are unchanged. The legacy `npm run deploy` command deploys a Rayfin UI shell and starts a local API; it does not deploy Foundry agents. Use `npm start` for the current local app.
+The next version will host the **same checklist UI and workflow in Rayfin**, with **Microsoft Foundry agents replacing the entire Copilot agent backend**. Its deployment will provision the Foundry resource/project, model, agents, skills, MCP configuration, and supporting backend; app users will need neither GitHub Copilot nor a local server. This separate version has not yet been built or deployed. Existing Fabric deployments are unchanged. The legacy `npm run deploy` command deploys a Rayfin UI shell and starts a local API; it does not deploy Foundry agents. Use `npm start` for the current local app.
 
 ## Getting started (screenshots)
 
 Start the local app, open http://localhost:3000, and follow these steps.
 
-> Screenshots use sample data (no customer model). Codes shown are examples; yours will differ.
+> Screenshots were regenerated from the current UI using sample data and mocked identity/model responses (no customer model). They illustrate the guide, not successful live sign-in. Codes shown are examples; yours will differ.
 
 ### 1. Sign in with Microsoft
 Click **Sign in with Microsoft** (optionally type your tenant ID, domain or email). The app shows a one-time code: open <https://login.microsoft.com/device>, enter it and sign in with the account that has access to the model. Review the permissions shown by Microsoft; the app's read-only guard does not limit the permissions granted by the sign-in itself.
@@ -84,7 +84,7 @@ Click **Sign in with a different GitHub account**.
 - **Run on your own machine:** a browser tab opens on GitHub's own authorization page; just approve it.
 - **Remote API (legacy):** the CLI uses a device code instead. GitHub may require account sign-in before showing <https://github.com/login/device>. This is not the recommended local workflow.
 
-![GitHub sign-in code](docs/img/03-sign-in-github-code.png)
+![Optional local GitHub browser sign-in](docs/img/03-sign-in-github-code.png)
 
 ### 4. Read the results
 Each checklist item gets a status and a one-line finding. Click a row for details.
@@ -118,18 +118,21 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 
 - **Node 24.22.1:** all **65 automated tests** passed (14 local engine/auth/skill-reference tests and 51 legacy frontend tests). Frontend build, typecheck, and lint passed.
 - The missing upstream RLS skill reference was restored. A regression test now checks all bundled local Markdown references; identity tests verify that the default configuration contains no fixed token and that explicit user credentials select that user's token.
+- A clean GitHub clone passed the documented `npm ci`, all 14 local tests, and a real cached-user Copilot check with inherited GitHub token variables removed; 17 models were available.
 - The real local Copilot runtime authenticated with the test operator's existing login, listed **17 models**, found both bundled skills, and reached the Power BI MCP. This account is test evidence, not application configuration. The normal Microsoft signed-out gate returned HTTP 401; invalid model URLs and unavailable model selections returned HTTP 400.
 - A separate SDK check removed `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_GITHUB_TOKEN` from its own process environment and confirmed the test operator's cached CLI login (`authType: user`). The running server may prefer an inherited token when one is present; no token value was printed or copied into the repository.
 - The supplied **ManufacturingOps** model completed all **57 applicable checks** through the local API, including live MCP/DAX execution, and generated an executive summary plus HTML and Markdown reports. Results: **15 pass, 16 warning, 5 fail, 19 manual, 2 not applicable**. Failures describe model issues; manual findings require unavailable UI settings or team input. There were no missing-verdict or infrastructure-error fallback findings.
 - Browser testing covered model entry/loading, a single-item run, a selected-item run, finding details, and copy-only fix preview. The downloaded ZIP contained 26 model files; its unified patch changed six summarization settings across four files. The live source-definition fingerprint was unchanged. The completed report displayed ManufacturingOps with no unrun placeholders.
-- Live Fabric tests used a separate localhost instance with **`AUTH_MODE=az`** and an existing Azure CLI account. They do **not** prove first-time Microsoft or GitHub sign-in. No patch was applied to the source, and no cloud deployment was changed.
+- The full baseline review used a separate localhost instance with **`AUTH_MODE=az`** and an existing Azure CLI account. Subsequently, the test user completed the **normal Microsoft sign-in** in the local UI, and a real model-description check succeeded through that app session without `AUTH_MODE=az`.
+- The release audit tightened the MCP guard: `ExecuteXmla` and other `Execute*` operations are rejected, and exact `Execute` is permitted only on the DAX query tool. Regression tests cover these cases even when a tool claims to be read-only; a live DAX correctness check also completed with the stricter guard.
+- These checks do not prove first-time GitHub account setup or administrator consent in a new tenant. No patch was applied to the source, and no cloud deployment was changed.
 
 ## Known limitations
 
 - **Single user per instance**: the Microsoft and GitHub sign-ins are one server-side session each, and runs live in memory. Do not share one instance between people (see `docs/deployment.md` for the multi-user path).
 - Reading the definition needs **Read + Write** permission on the model; system-generated "Usage Metrics" models are not supported.
 - Prep for AI settings (AI schema, verified answers, instructions) may not be exposed by the definition or MCP; those items are then reported as `manual` rather than `fail`.
-- First-time GitHub and Microsoft sign-in are not proven by reusing an existing account. Automated sign-in tests use mocked transports.
+- First-time GitHub account setup and new-tenant administrator consent are not proven by reusing an existing account. Automated sign-in tests use mocked transports; the normal Microsoft app sign-in was separately verified with the test user's existing account.
 - The Docker image has not been built here.
 
 ## CLI and local checks

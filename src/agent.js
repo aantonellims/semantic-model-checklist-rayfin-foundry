@@ -140,7 +140,7 @@ export function buildTools({ model, results, emit, dataAgent, validIds }) {
 
 const TOOL_NAMES = ['list_model_files', 'read_model_file', 'search_model', 'record_item_result', 'read_data_agent_definition', 'mcp:*', 'skill', 'tool_search_tool'];
 const MCP_SERVER = 'powerbi-modeling';
-const READ_ONLY_OPS = /^(help|get\w*|list\w*|execute\w*|validate\w*|exporttmdl|connectfabric|connect|disconnect|clearcache|checkstatus)$/i;
+const READ_ONLY_OPS = /^(help|get\w*|list\w*|execute|validate\w*|exporttmdl|connectfabric|connect|disconnect|clearcache|checkstatus)$/i;
 
 // Allows read-only MCP operations and benign built-ins; rejects any mutating MCP operation, shell, file writes and URLs.
 export function permissionHandler(request) {
@@ -153,6 +153,9 @@ export function permissionHandler(request) {
       op = String(body?.operation ?? body?.Operation ?? '');
     } catch {
       /* fall through: unknown shape handled below */
+    }
+    if (/^execute$/i.test(op) && !/dax_query_operations$/i.test(String(request.toolName ?? ''))) {
+      return { kind: 'reject', feedback: 'Only read-only DAX query execution is permitted.' };
     }
     if (op ? READ_ONLY_OPS.test(op) : request.readOnly) return { kind: 'approve-once' };
     return { kind: 'reject', feedback: `Operation "${op || 'unknown'}" is not allowed: this review is read-only.` };

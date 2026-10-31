@@ -42,10 +42,13 @@ test('bundled skills include every local Markdown reference', async () => {
 
 test('permission guard allows read-only MCP operations and blocks mutations', async () => {
   const { permissionHandler } = await import('../src/agent.js');
-  const mcp = (operation, readOnly = false, serverName = 'powerbi-modeling') => ({ kind: 'mcp', readOnly, serverName, args: { request: { operation } } });
+  const mcp = (operation, readOnly = false, serverName = 'powerbi-modeling', toolName = 'dax_query_operations') => ({ kind: 'mcp', readOnly, serverName, toolName, args: { request: { operation } } });
   assert.equal(permissionHandler(mcp('List', false, 'msxi-snap')).kind, 'reject');
   for (const op of ['Help', 'List', 'Get', 'Execute', 'ConnectFabric', 'ExportTMDL']) assert.equal(permissionHandler(mcp(op)).kind, 'approve-once', op);
-  for (const op of ['Create', 'Update', 'Delete', 'Refresh', 'Rename', 'RefreshWithAPI']) assert.equal(permissionHandler(mcp(op)).kind, 'reject', op);
+  for (const op of ['Create', 'Update', 'Delete', 'Refresh', 'Rename', 'RefreshWithAPI', 'ExecuteXmla', 'ExecuteXMLA', 'ExecuteMutation']) assert.equal(permissionHandler(mcp(op, true)).kind, 'reject', op);
+  assert.equal(permissionHandler(mcp('Execute', true, 'powerbi-modeling', 'database_operations')).kind, 'reject');
+  assert.equal(permissionHandler(mcp('Execute', true, 'powerbi-modeling', 'powerbi-modeling-dax_query_operations')).kind, 'approve-once');
+  assert.equal(permissionHandler({ kind: 'mcp', serverName: 'powerbi-modeling', readOnly: true, args: { request: { operation: 'Execute' } } }).kind, 'reject');
   assert.equal(permissionHandler({ kind: 'mcp', serverName: 'powerbi-modeling', readOnly: false, args: { request: JSON.stringify({ operation: 'Delete' }) } }).kind, 'reject');
   assert.equal(permissionHandler({ kind: 'shell' }).kind, 'reject');
 });
