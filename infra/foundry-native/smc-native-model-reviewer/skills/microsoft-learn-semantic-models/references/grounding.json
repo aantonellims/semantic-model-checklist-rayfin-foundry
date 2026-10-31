@@ -1,0 +1,30 @@
+{
+  "endpoint": "https://learn.microsoft.com/api/mcp",
+  "serverLabel": "microsoft_learn",
+  "tools": ["microsoft_docs_search", "microsoft_docs_fetch"],
+  "queries": [
+    "Power BI prepare semantic model for AI data schema AI instructions verified answers",
+    "Power BI star schema guidance semantic model relationships",
+    "DAX best practices DIVIDE variables filter context",
+    "Fabric data agent semantic model best practices",
+    "Power BI verified answers Copilot",
+    "Power BI AI instructions semantic model",
+    "Power BI semantic model performance optimization",
+    "DAX BLANK handling and filter context best practices"
+  ],
+  "sourcePaths": [
+    "/fabric/data-science/semantic-model-best-practices",
+    "/fabric/data-science/data-agent-semantic-model",
+    "/power-bi/create-reports/copilot-prepare-data-ai",
+    "/power-bi/create-reports/copilot-prepare-data-ai-verified-answers",
+    "/power-bi/create-reports/tutorial-copilot-power-bi-prepare-model",
+    "/power-bi/guidance/star-schema",
+    "/power-bi/transform-model/desktop-relationships-understand",
+    "/dax/best-practices/dax-divide-function-operator",
+    "/dax/best-practices/dax-variables",
+    "/dax/best-practices/dax-avoid-converting-blank",
+    "/dax/calculate-function-dax",
+    "/dax/filter-function-dax",
+    "/dax/dax-overview"
+  ]
+}

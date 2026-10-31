@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const nativeRoot = path.join(root, 'infra', 'foundry-native');
+const manifest = JSON.parse(fs.readFileSync(path.join(nativeRoot, 'agents.json'), 'utf8'));
+const project = path.join(nativeRoot, manifest.projectDirectory);
+const learnPolicy = JSON.parse(fs.readFileSync(path.join(project, 'skills', 'microsoft-learn-semantic-models', 'references', 'grounding.json'), 'utf8'));
+
+function nativeMcpTools(agent) {
+  return [
+    ...(agent.mcp ? [{
+      type: 'mcp', server_label: 'powerbi_modeling', server_url: manifest.mcpEndpoint,
+      project_connection_id: manifest.connectionName, require_approval: 'always',
+      allowed_tools: ['connection_operations', 'dax_query_operations'],
+    }] : []),
+    ...(agent.learn ? [{
+      type: 'mcp', server_label: learnPolicy.serverLabel, server_url: learnPolicy.endpoint,
+      require_approval: 'always', allowed_tools: learnPolicy.tools,
+    }] : []),
+  ];
+}
+
+export function parseNativeArgs(args) {
+  const options = { environment: 'smchecklist', azd: process.env.AZD_EXECUTABLE || 'azd' };
+  const values = new Set(['environment', 'azd', 'agent']);
+  const flags = new Set(['render-only', 'skip-skills', 'help']);
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i].slice(2);
+    if (!args[i].startsWith('--') || (!values.has(key) && !flags.has(key))) throw new Error(`Unknown option: ${args[i]}`);
+    const name = key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+    if (flags.has(key)) options[name] = true;
+    else {
+      const value = args[++i];
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for --${key}`);
+      options[name] = value;
+    }
+  }
+  if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('Invalid deployment environment name.');
+  if (options.agent && !manifest.agents.some((agent) => [agent.key, agent.name].includes(options.agent))) throw new Error(`Unknown native agent: ${options.agent}`);
+  return options;
+}
+
+export function validateSkillPackage(name, directory) {
+  const hash = createHash('sha256');
+  const skill = fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+  if (!skill.startsWith('---\n') || !new RegExp(`^name: ${name}$`, 'm').test(skill) || !/^description: (?!['"])\S/m.test(skill)) {
+    throw new Error(`Skill ${name} needs valid unquoted name/description front matter.`);
+  }
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (entry.isFile()) {
+        const content = fs.readFileSync(file);
+        hash.update(path.relative(directory, file).split(path.sep).join('/')).update(content);
+        if (!entry.name.endsWith('.md')) continue;
+        for (const match of content.toString('utf8').matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+          const target = match[1].split('#')[0];
+          if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+          const resolved = path.resolve(path.dirname(file), decodeURIComponent(target));
+          const relative = path.relative(directory, resolved);
+          if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative) || !fs.existsSync(resolved)) {
+            throw new Error(`Skill ${name} has a missing or out-of-package reference: ${path.relative(directory, file)} -> ${target}`);
+          }
+        }
+      } else throw new Error('Skill packages cannot contain symlinks or special files.');
+    }
+  };
+  walk(directory);
+  return hash.digest('hex');
+}
+
+export function buildNativeProject(skillVersions) {
+  const groups = JSON.parse(fs.readFileSync(path.join(root, 'infra', 'agents', 'tools.json'), 'utf8'));
+  const services = { 'ai-project': { host: 'azure.ai.project', endpoint: '${FOUNDRY_PROJECT_ENDPOINT}' } };
+  const definitions = {};
+  for (const agent of manifest.agents) {
+    const skills = agent.skills.map((name) => {
+      const version = skillVersions[name]?.version;
+      if (!/^[1-9]\d*$/.test(String(version))) throw new Error(`Native Skill ${name} has no resolved immutable version. Register it before rendering.`);
+      return { name, version: String(version) };
+    });
+    const instructions = agent.instructions.map((name) => fs.readFileSync(path.join(root, 'infra', 'agents', name), 'utf8').trim())
+      .join('\n\n')
+      .replace(/`load_skill` \/ `read_skill_reference` \(load `powerbi-modeling` for modelling rules\)/g, 'attached versioned Power BI Skills');
+    definitions[agent.name] = {
+      kind: 'prompt', name: agent.name, model: '${AZURE_AI_MODEL_DEPLOYMENT_NAME}', description: agent.description,
+      harness: { type: 'microsoft_copilot_preview' }, skills, instructions,
+      tools: [
+        { type: 'microsoft_copilot_toolset_preview', defaultConfig: { enabled: false }, configs: [] },
+        ...agent.toolSets.flatMap((name) => {
+          if (!groups[name]) throw new Error(`Unknown native function tool set: ${name}`);
+          return groups[name];
+        }),
+        ...nativeMcpTools(agent),
+      ],
+    };
+    services[agent.name] = { host: 'azure.ai.agent', project: '.', uses: ['ai-project'], $ref: `agents/${agent.name}.json` };
+  }
+  return { definitions, config: { name: 'semantic-model-checklist-native', infra: { provider: 'microsoft.foundry' }, services } };
+}
+
+export function verifyNativeDefinition(definition, agent, skillVersions) {
+  if (definition?.kind !== 'prompt' || definition.harness?.type !== 'microsoft_copilot_preview') {
+    throw new Error(`Published ${agent.name} is missing the requested Copilot harness.`);
+  }
+  const expected = new Map(agent.skills.map((name) => [name, String(skillVersions[name]?.version)]));
+  if (!Array.isArray(definition.skills) || definition.skills.length !== expected.size
+    || new Set(definition.skills.map((skill) => skill.name)).size !== expected.size
+    || definition.skills.some((skill) => expected.get(skill.name) !== String(skill.version))) {
+    throw new Error(`Published ${agent.name} has incorrect native Skill references.`);
+  }
+  if (definition.tools?.some((tool) => ['load_skill', 'read_skill_reference'].includes(tool.name))) {
+    throw new Error(`Published ${agent.name} still exposes legacy function-based Skill loading.`);
+  }
+  // Reading Skill files through a harness built-in leaves responses open indefinitely, so no built-in may be enabled.
+  const builtins = definition.tools?.find((tool) => tool.type === 'microsoft_copilot_toolset_preview');
+  if ((builtins?.default_config ?? builtins?.defaultConfig)?.enabled !== false || (builtins.configs ?? []).some((config) => config.enabled !== false)) {
+    throw new Error(`Published ${agent.name} has unsafe or missing Copilot built-in restrictions.`);
+  }
+  const mcps = definition.tools.filter((tool) => tool.type === 'mcp');
+  const expectedMcps = nativeMcpTools(agent);
+  if (mcps.length !== expectedMcps.length || new Set(mcps.map((mcp) => mcp.server_label)).size !== expectedMcps.length
+    || expectedMcps.some((expected) => {
+      const mcp = mcps.find((tool) => tool.server_label === expected.server_label);
+      const allowed = Array.isArray(mcp?.allowed_tools) ? mcp.allowed_tools : mcp?.allowed_tools?.tool_names;
+      return !mcp || mcp.project_connection_id !== expected.project_connection_id || mcp.server_url !== expected.server_url
+        || mcp.require_approval !== 'always' || !Array.isArray(allowed) || allowed.length !== expected.allowed_tools.length
+        || !expected.allowed_tools.every((name) => allowed.includes(name));
+    })) {
+    throw new Error(`Published ${agent.name} has an incorrect native MCP policy.`);
+  }
+}
+
+export function deployNative(args = process.argv.slice(2)) {
+  const options = parseNativeArgs(args);
+  if (options.help) {
+    console.log('Usage: node scripts/deploy-native-foundry.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--render-only]');
+    return;
+  }
+  const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');
+  if (!fs.existsSync(stateFile)) throw new Error('Deploy the Azure Foundry resources first; no private deployment state was found.');
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  if (!state.azure?.projectEndpoint || !state.azure?.projectResourceId) throw new Error('Deploy the Azure Foundry resources first.');
+  const nativeState = state.native ?? { skills: {}, agents: {} };
+  nativeState.skills ??= {};
+  nativeState.agents ??= {};
+  const nativeEnvironment = `${options.environment}-native`;
+  const deploy = !options.renderOnly;
+  const save = () => {
+    state.native = nativeState;
+    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  };
+  function command(commandArgs, capture = true) {
+    const result = spawnSync(options.azd, commandArgs, {
+      cwd: project, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, AZD_ALPHA_ENABLE_AGENTS_MANAGED_HARNESS: 'true' },
+      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`azd ${commandArgs.slice(0, 3).join(' ')} failed: ${(result.stderr || '').slice(-1200)}`);
+    return capture ? result.stdout : '';
+  }
+  const json = (commandArgs) => JSON.parse(command([...commandArgs, '--output', 'json']));
+  const hashes = Object.fromEntries(manifest.skills.map((name) => [name, validateSkillPackage(name, path.join(project, 'skills', name))]));
+  if (deploy) {
+    const version = /\bversion (\d+)\.(\d+)\.(\d+)/i.exec(command(['version']));
+    if (!version || Number(version[1]) < 1 || (Number(version[1]) === 1 && Number(version[2]) < 37)) {
+      throw new Error('Native harness deployment requires azd 1.37+ and current microsoft.foundry extensions. Use --azd to select a compatible CLI.');
+    }
+    if (!fs.existsSync(path.join(project, '.azure', nativeEnvironment, '.env'))) {
+      command(['env', 'new', nativeEnvironment, '--subscription', state.azure.subscription, '--no-prompt']);
+    }
+    for (const [name, value] of Object.entries({
+      FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
+      AZURE_AI_PROJECT_ENDPOINT: state.azure.projectEndpoint,
+      AZURE_AI_PROJECT_ID: state.azure.projectResourceId,
+      AZURE_AI_MODEL_DEPLOYMENT_NAME: state.azure.modelDeploymentName,
+      AZURE_SUBSCRIPTION_ID: state.azure.subscription,
+      AZURE_TENANT_ID: state.servicePrincipal.tenantId,
+    })) command(['env', 'set', name, value, '--environment', nativeEnvironment]);
+    const current = json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]);
+    const parents = Array.isArray(current) ? current : current.data;
+    if (!Array.isArray(parents)) throw new Error('Foundry returned an invalid native Skill list.');
+    for (const name of manifest.skills) {
+      const parent = parents.find((skill) => skill.name === name);
+      if (options.skipSkills) {
+        const version = nativeState.skills[name]?.version ?? parent?.default_version;
+        if (!parent || !/^[1-9]\d*$/.test(String(version))) throw new Error(`Cannot skip unregistered Skill ${name}.`);
+        nativeState.skills[name] ??= { version: String(version) };
+        continue;
+      }
+      if (parent && nativeState.skills[name]?.hash === hashes[name]) continue;
+      const skill = json(['ai', 'skill', parent ? 'update' : 'create', name, '--file', path.join(project, 'skills', name), '--project-endpoint', state.azure.projectEndpoint]);
+      if (!/^[1-9]\d*$/.test(String(skill.version))) throw new Error(`Skill ${name} returned no immutable version.`);
+      nativeState.skills[name] = { version: String(skill.version), hash: hashes[name] };
+      save();
+      console.log(`Skill ${name}: version ${skill.version}`);
+    }
+    const listed = json(['ai', 'connection', 'list', '--kind', 'remote-tool', '--project-endpoint', state.azure.projectEndpoint]);
+    const connections = Array.isArray(listed) ? listed : listed?.data;
+    if (!Array.isArray(connections)) throw new Error('Foundry returned an invalid project connection list.');
+    const found = connections.find((connection) => connection.name === manifest.connectionName || connection.name?.endsWith(`/${manifest.connectionName}`));
+    if (found && (found.target !== manifest.mcpEndpoint || found.authType !== 'ProjectManagedIdentity')) {
+      throw new Error(`Existing connection ${manifest.connectionName} has a different endpoint or identity policy. Review it explicitly before deployment.`);
+    }
+    if (!found) {
+      json(['ai', 'connection', 'create', manifest.connectionName, '--kind', 'remote-tool', '--target', manifest.mcpEndpoint,
+        '--auth-type', 'project-managed-identity', '--audience', 'https://api.fabric.microsoft.com',
+        '--project-endpoint', state.azure.projectEndpoint]);
+    }
+    save();
+  }
+  const rendered = buildNativeProject(nativeState.skills);
+  fs.mkdirSync(path.join(project, 'agents'), { recursive: true });
+  for (const [name, definition] of Object.entries(rendered.definitions)) {
+    fs.writeFileSync(path.join(project, 'agents', `${name}.json`), JSON.stringify(definition, null, 2));
+  }
+  fs.writeFileSync(path.join(project, 'azure.yaml'), JSON.stringify(rendered.config, null, 2));
+  if (deploy) {
+    for (const agent of manifest.agents.filter((agent) => !options.agent || [agent.key, agent.name].includes(options.agent))) {
+      console.log(`Deploying ${agent.name} with Copilot harness and ${agent.skills.length} native Skills...`);
+      command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false);
+      const published = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
+      verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills);
+      nativeState.agents[agent.key] = { name: agent.name, published };
+      save();
+    }
+  }
+  console.log(deploy ? 'Native Skills and selected harness agents deployed.' : 'Native configuration rendered without cloud writes.');
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) deployNative();

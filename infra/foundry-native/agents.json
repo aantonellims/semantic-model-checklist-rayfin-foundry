@@ -1,0 +1,66 @@
+{
+  "projectDirectory": "smc-native-model-reviewer",
+  "connectionName": "smc-powerbi-readonly",
+  "mcpEndpoint": "https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring",
+  "skills": [
+    "semantic-model-review",
+    "powerbi-modeling",
+    "semantic-model-authoring",
+    "semantic-model-consumption",
+    "fabriciq",
+    "semantic-model-bpa",
+    "semantic-model-memory-analysis",
+    "semantic-model-performance-analysis",
+    "microsoft-learn-semantic-models"
+  ],
+  "agents": [
+    {
+      "key": "model",
+      "name": "smc-native-model-reviewer",
+      "description": "Copilot-harness semantic model reviewer with versioned Power BI/Fabric and analyzer Skills.",
+      "instructions": ["native-common.md", "model-reviewer.md"],
+      "toolSets": ["model", "dax", "record"],
+      "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring", "semantic-model-consumption", "semantic-model-bpa", "semantic-model-memory-analysis", "semantic-model-performance-analysis", "microsoft-learn-semantic-models"],
+      "learn": true,
+      "mcp": true
+    },
+    {
+      "key": "dax",
+      "name": "smc-native-dax-reviewer",
+      "description": "Copilot-harness DAX and question-validation reviewer with native Skills and persisted exact question cases.",
+      "instructions": ["native-common.md", "dax-reviewer.md"],
+      "toolSets": ["model", "dax", "questions", "record"],
+      "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring", "semantic-model-consumption", "fabriciq", "semantic-model-performance-analysis", "microsoft-learn-semantic-models"],
+      "learn": true,
+      "mcp": true
+    },
+    {
+      "key": "prepai",
+      "name": "smc-native-prepai-reviewer",
+      "description": "Copilot-harness Prep for AI reviewer with native Fabric/Power BI Skills and optional Data Agent snapshot tools.",
+      "instructions": ["native-common.md", "prepai-reviewer.md"],
+      "toolSets": ["model", "dax", "dataAgent", "record"],
+      "skills": ["semantic-model-review", "semantic-model-authoring", "semantic-model-consumption", "fabriciq", "powerbi-modeling", "microsoft-learn-semantic-models"],
+      "learn": true,
+      "mcp": true
+    },
+    {
+      "key": "summary",
+      "name": "smc-native-summarizer",
+      "description": "Copilot-harness report writer using only recorded findings, without source model access.",
+      "instructions": ["summarizer.md"],
+      "toolSets": [],
+      "skills": ["semantic-model-review"],
+      "mcp": false
+    },
+    {
+      "key": "fix",
+      "name": "smc-native-fix-author",
+      "description": "Copilot-harness, copy-only TMDL fix author with native Power BI Skills and no source-authoring MCP.",
+      "instructions": ["native-common.md", "fix-author.md"],
+      "toolSets": ["model", "fix"],
+      "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring"],
+      "mcp": false
+    }
+  ]
+}

@@ -1,0 +1,116 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { buildNativeProject, parseNativeArgs, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-native-foundry.mjs';
+
+const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
+const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
+const skills = Object.fromEntries(manifest.skills.map((name) => [name, { version: '17' }]));
+
+test('native deployment rejects unknown options, absent values, invalid environments and unknown agents before any cloud work', () => {
+  assert.throws(() => parseNativeArgs(['--skip-skill']), /Unknown option/);
+  assert.throws(() => parseNativeArgs(['--agent']), /Missing value/);
+  assert.throws(() => parseNativeArgs(['--environment', '..']), /Invalid deployment/);
+  assert.throws(() => parseNativeArgs(['--agent', 'wrong-agent']), /Unknown native agent/);
+  assert.equal(parseNativeArgs(['--agent', 'model', '--render-only']).renderOnly, true);
+});
+
+test('all five native agents pin registered Skills and restrict built-ins, with no function-based Skill impostors', () => {
+  const { config, definitions } = buildNativeProject(skills);
+  assert.equal(Object.keys(definitions).length, 5);
+  assert.equal(Object.keys(config.services).length, 6);
+  for (const agent of manifest.agents) {
+    const definition = definitions[agent.name];
+    verifyNativeDefinition(definition, agent, skills);
+    const builtins = definition.tools.find((tool) => tool.type === 'microsoft_copilot_toolset_preview');
+    assert.deepEqual(builtins, { type: 'microsoft_copilot_toolset_preview', defaultConfig: { enabled: false }, configs: [] }, 'no harness built-in (including file reading) is enabled');
+    assert.doesNotMatch(definition.instructions, /filesystem[- _]?read/i, 'instructions never invite file reads');
+    assert.ok(definition.skills.every((skill) => skill.version === '17'));
+    assert.ok(definition.tools.every((tool) => !['load_skill', 'read_skill_reference'].includes(tool.name)));
+    if (['summary', 'fix'].includes(agent.key)) assert.ok(definition.tools.every((tool) => tool.type !== 'mcp'));
+    if (agent.key === 'summary') assert.ok(definition.tools.every((tool) => tool.type !== 'function'));
+    if (agent.key !== 'fix') assert.ok(definition.tools.every((tool) => !/replace|delete|update|refresh/i.test(tool.name ?? '')));
+    const learn = definition.tools.find((tool) => tool.server_label === 'microsoft_learn');
+    if (['model', 'dax', 'prepai'].includes(agent.key)) {
+      assert.equal(learn.server_url, 'https://learn.microsoft.com/api/mcp');
+      assert.equal(learn.require_approval, 'always');
+      assert.equal('project_connection_id' in learn, false);
+      assert.deepEqual(learn.allowed_tools, ['microsoft_docs_search', 'microsoft_docs_fetch']);
+      assert.ok(definition.skills.some((skill) => skill.name === 'microsoft-learn-semantic-models'));
+    } else assert.equal(learn, undefined);
+  }
+});
+
+test('rendering never fabricates a Skill version', () => {
+  assert.throws(() => buildNativeProject({}), /no resolved immutable version/);
+  assert.throws(() => buildNativeProject({ ...skills, 'powerbi-modeling': { version: 'latest' } }), /no resolved immutable version/);
+});
+
+test('published verification rejects missing Skills, changed runtime, unrestricted built-ins or MCP policy drift', () => {
+  const agent = manifest.agents.find((agent) => agent.key === 'model');
+  const { definitions } = buildNativeProject(skills);
+  const original = definitions[agent.name];
+  for (const mutate of [
+    (d) => { delete d.harness; },
+    (d) => { d.skills[0].version = 'latest'; },
+    (d) => { d.tools[0].defaultConfig.enabled = true; },
+    (d) => { d.tools[0].configs = [{ name: 'filesystem_read', enabled: true }]; },
+    (d) => { d.tools = d.tools.filter((tool) => tool.type !== 'microsoft_copilot_toolset_preview'); },
+    (d) => { d.tools.find((tool) => tool.type === 'mcp').require_approval = 'never'; },
+    (d) => { d.tools.find((tool) => tool.type === 'mcp').allowed_tools.push('database_operations'); },
+    (d) => { d.tools.find((tool) => tool.server_label === 'microsoft_learn').require_approval = 'never'; },
+    (d) => { d.tools = d.tools.filter((tool) => tool.server_label !== 'microsoft_learn'); },
+  ]) {
+    const changed = structuredClone(original);
+    mutate(changed);
+    assert.throws(() => verifyNativeDefinition(changed, agent, skills));
+  }
+});
+
+test('all nine native packages contain valid Skill manifests and self-contained Markdown references', () => {
+  assert.equal(manifest.skills.length, 9);
+  for (const name of manifest.skills) {
+    assert.match(validateSkillPackage(name, path.join(base, manifest.projectDirectory, 'skills', name)), /^[a-f0-9]{64}$/);
+  }
+});
+
+test('the review Skill carries its DAX and question procedures inline and no Skill invites file reads, MCP queries or cache clearing', () => {
+  const skillText = (name) => fs.readFileSync(path.join(base, manifest.projectDirectory, 'skills', name, 'SKILL.md'), 'utf8');
+  const review = skillText('semantic-model-review');
+  assert.match(review, /## DAX best practices procedure/);
+  assert.match(review, /## Question-to-DAX validation procedure/);
+  assert.doesNotMatch(review, /references\/|filesystem_read|dax_query_operations|ClearCache|ConnectFabric/);
+  assert.equal(fs.existsSync(path.join(base, manifest.projectDirectory, 'skills', 'semantic-model-review', 'references')), false);
+  for (const name of manifest.skills) assert.doesNotMatch(skillText(name), /Use attached Skills and filesystem_read/, name);
+});
+
+test('the Learn Skill inlines the grounding policy the app enforces, and every agent is told to keep MCP requests out of application-tool steps', () => {
+  const skillDir = path.join(base, manifest.projectDirectory, 'skills', 'microsoft-learn-semantic-models');
+  const policy = JSON.parse(fs.readFileSync(path.join(skillDir, 'references', 'grounding.json'), 'utf8'));
+  const skill = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
+  assert.ok(policy.queries.length >= 8 && policy.sourcePaths.length >= 13);
+  for (const query of policy.queries) assert.ok(skill.includes(`- ${query}\n`) || skill.includes(`- ${query}\r\n`), `query missing from the Skill text: ${query}`);
+  for (const sourcePath of policy.sourcePaths) assert.ok(skill.includes(`- ${sourcePath}\n`) || skill.includes(`- ${sourcePath}\r\n`), `path missing from the Skill text: ${sourcePath}`);
+  assert.doesNotMatch(skill, /Read \[the grounding policy\]/, 'the agent cannot open the reference file, so the Skill must not ask it to');
+  assert.match(skill, /step of their own/);
+  const { definitions } = buildNativeProject(skills);
+  for (const agent of manifest.agents.filter((candidate) => candidate.key !== 'summary')) {
+    assert.match(definitions[agent.name].instructions, /only in a step of their own, never in the same step as application tool calls/, agent.key);
+  }
+});
+
+test('Skill validation accepts Windows newlines but rejects escaped or missing reference files', () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'smc-native-skill-'));
+  try {
+    const source = '---\r\nname: test-skill\r\ndescription: A self-contained test Skill.\r\n---\r\n';
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), source);
+    assert.match(validateSkillPackage('test-skill', directory), /^[a-f0-9]{64}$/);
+    for (const target of ['../outside.md', 'missing.md']) {
+      fs.writeFileSync(path.join(directory, 'SKILL.md'), `${source}\r\n[Reference](${target})`);
+      assert.throws(() => validateSkillPackage('test-skill', directory), /missing or out-of-package/);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

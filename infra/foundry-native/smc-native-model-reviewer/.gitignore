@@ -1,0 +1,4 @@
+.azure
+# Rendered by scripts/deploy-native-foundry.mjs with this operator's resolved immutable Skill versions; never commit.
+agents/
+azure.yaml
