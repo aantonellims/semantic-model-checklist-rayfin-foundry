@@ -21,3 +21,4 @@ rayfin-app/packages/functions/resources/
 # Generated per-deployment infrastructure outputs and service-principal state
 infra/.deployment/
 infra/**/*.parameters.local.json
+rayfin-app/packages/functions/src/resources.generated.ts

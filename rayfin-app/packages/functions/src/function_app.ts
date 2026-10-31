@@ -1,4 +1,4 @@
-import { AudienceType, UserDataFunctions, type RayfinContext } from '@microsoft/fabric-user-data-functions';
+import { AudienceType, UserDataFunctions, UserThrownError, type RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
 import {
   foundryStatus, hostedState, itemDetails, prepareReview, previewReviewFix, reviewReport, reviewState,
@@ -6,15 +6,24 @@ import {
 } from './review.js';
 
 const udf = new UserDataFunctions();
-type App = RayfinContext<UniversalAppSchema>;
-type FabricApp = RayfinContext<UniversalAppSchema, AudienceType.Fabric>;
 
-udf.func('getHostedState', async (ctx: App): Promise<string> => hostedState(ctx), []);
-udf.func('foundryStatus', async (ctx: App): Promise<string> => foundryStatus(ctx), []);
-udf.func('prepareReview', async (modelUrl: string, dataAgentUrl: string, ctx: FabricApp): Promise<string> => prepareReview(ctx, modelUrl, dataAgentUrl), []);
-udf.func('reviewState', async (runId: string, ctx: App): Promise<string> => reviewState(ctx, runId), []);
-udf.func('runReviewItems', async (runId: string, itemIds: string[], ctx: FabricApp): Promise<string> => runReviewItems(ctx, runId, itemIds), []);
-udf.func('itemDetails', async (runId: string, itemId: string, ctx: App): Promise<string> => itemDetails(ctx, runId, itemId), []);
-udf.func('summarizeReview', async (runId: string, ctx: FabricApp): Promise<string> => summarizeReview(ctx, runId), []);
-udf.func('reviewReport', async (runId: string, ctx: App): Promise<string> => reviewReport(ctx, runId), []);
-udf.func('previewReviewFix', async (runId: string, itemId: string, ctx: FabricApp): Promise<string> => previewReviewFix(ctx, runId, itemId), []);
+// The runtime masks unexpected errors as InternalError; surface a bounded message to the app instead.
+async function guard(work: () => Promise<string>): Promise<string> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof UserThrownError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new UserThrownError(message.slice(0, 600));
+  }
+}
+
+udf.func('getHostedState', async (ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => hostedState(ctx)), []);
+udf.func('foundryStatus', async (ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => foundryStatus(ctx)), []);
+udf.func('prepareReview', async (modelUrl: string, dataAgentUrl: string, ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => prepareReview(ctx, modelUrl, dataAgentUrl)), []);
+udf.func('reviewState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewState(ctx, runId)), []);
+udf.func('runReviewItems', async (runId: string, itemIds: string[], ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => runReviewItems(ctx, runId, itemIds)), []);
+udf.func('itemDetails', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => itemDetails(ctx, runId, itemId)), []);
+udf.func('summarizeReview', async (runId: string, ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => summarizeReview(ctx, runId)), []);
+udf.func('reviewReport', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewReport(ctx, runId)), []);
+udf.func('previewReviewFix', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema, AudienceType.Fabric>): Promise<string> => guard(() => previewReviewFix(ctx, runId, itemId)), []);

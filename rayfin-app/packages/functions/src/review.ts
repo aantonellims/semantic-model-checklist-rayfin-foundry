@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { AudienceType, type RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
@@ -13,9 +13,10 @@ import { AGENT_NAMES, existingAgents, foundryClient, optionalSecret } from './fo
 import { proposeFix, reviewSection, STATUSES, summarizeFindings, type Finding, type Section } from './engine.js';
 
 type FabricContext = RayfinContext<UniversalAppSchema, AudienceType.Fabric>;
-const resources = join(dirname(fileURLToPath(import.meta.url)), '..', 'resources');
-const skillsDir = join(resources, 'skills');
-const checklist = (): Section[] => loadChecklist(join(resources, 'checklist.md'), join(resources, 'checklist-extra.md')) as Section[];
+const checklist = (): Section[] => {
+  const dir = resourceDir();
+  return loadChecklist(join(dir, 'checklist.md'), join(dir, 'checklist-extra.md')) as Section[];
+};
 const scoped = (url: string) => checklist().filter((section) => section.scope !== 'dataagent' || !!url);
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -145,7 +146,7 @@ export async function runReviewItems(ctx: FabricContext, id: string, itemIds: st
     dataAgent = { url: run.dataAgentUrl, files: decodeFiles(JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'data-agent-definition'), 'base64'))))) };
   }
   const result = await reviewSection(foundryClient(ctx), {
-    section: targets[0], itemIds, model, info, skillsDir, timeoutMs: REVIEW_TIMEOUT_MS, dataAgent,
+    section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: REVIEW_TIMEOUT_MS, dataAgent,
   });
   const data = ctx.getDataClient();
   for (const itemId of itemIds) {
@@ -216,7 +217,7 @@ export async function previewReviewFix(ctx: FabricContext, id: string, itemId: s
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
   if (!item || !finding?.fixable) throw new Error('This finding does not support a model-definition fix preview.');
-  const fix = await proposeFix(foundryClient(ctx), { model, item, finding, info, skillsDir, timeoutMs: FIX_TIMEOUT_MS });
+  const fix = await proposeFix(foundryClient(ctx), { model, item, finding, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: FIX_TIMEOUT_MS });
   return JSON.stringify({
     summary: fix.summary, warnings: fix.warnings, noFix: fix.noFix,
     html: `<style>${DIFF_CSS}</style>${renderDiffHtml(fix.changes)}`,
