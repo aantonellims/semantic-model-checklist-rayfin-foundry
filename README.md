@@ -30,6 +30,29 @@ npm start
 
 Alternatively, **Sign in with a different GitHub account** in the local UI uses the CLI's browser flow with a localhost callback. GitHub authorization is handled on GitHub's own site, never by entering your password in this app.
 
+## MCP and skills: configured automatically for this app
+
+You do **not** need to manually register a Power BI MCP server in your personal Copilot configuration or install a Fabric plugin bundle to run this app. The repository includes its required skills, and `src/agent.js` attaches them and the MCP server to each review/fix session through the Copilot SDK.
+
+| Component | Configuration and scope |
+|---|---|
+| Power BI authoring MCP | Server name `powerbi-modeling`, hosted at `https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring`. The app supplies your signed-in Fabric token for model inspection and DAX queries. `PBI_MCP_URL` can override the endpoint; no override is needed normally. |
+| [`semantic-model-review`](skills/semantic-model-review/) | Bundled procedures for checklist evidence, TMDL inspection, Best Practice Analyzer rules, memory/performance analysis, DAX best practices, and question-to-DAX validation. |
+| [`powerbi-modeling`](skills/powerbi-modeling/) | Bundled Power BI/Fabric semantic-model guidance and references for star schemas, relationships, DAX, performance, and security roles. |
+| Session safeguards | The app limits the available tools and applies its review permission guard. Generic authoring examples in a skill do not authorize changes to the live model; fixes operate on an in-memory copy. |
+
+**This is app-scoped setup, not a global Copilot installation.** It does not install the entire Fabric skills ecosystem (Spark, Warehouse, pipelines, administration, etc.) or the optional Microsoft Learn MCP server. Those are not required by this semantic-model checklist. The local SDK can read your existing Copilot configuration for authentication, but the app explicitly supplies the tools and skills it needs.
+
+At startup, preflight checks Copilot authentication, the available model list, both skill files, and MCP endpoint reachability. The UI displays configuration problems. You can inspect the same non-secret status in PowerShell while the server is running:
+
+```powershell
+Invoke-RestMethod http://localhost:3000/api/copilot/status |
+  Select-Object ready, mode, auth, skills, mcp, problems |
+  ConvertTo-Json -Depth 6
+```
+
+Expect `ready: true`, authenticated Copilot, both skills marked `found: true`, and `mcp.reachable: true`. MCP reachability alone is not proof of authorized model access: complete Microsoft sign-in and run a check against a model you can access. A missing Copilot login, missing skill, or unreachable MCP is surfaced explicitly rather than treated as a successful review.
+
 ## Rayfin versions
 
 The hosted GitHub Copilot experiment is preserved on **`feat/fabric-hosted-copilot`**, not deleted or promoted to `main`. Its runtime and model loading worked in Fabric, but the complete GitHub authorization/checklist/report flow was not validated. It is **not the recommended version**.
@@ -91,6 +114,7 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 
 - **Node 24.22.1:** all **64 automated tests** passed (13 local engine/auth tests and 51 legacy frontend tests). Frontend build, typecheck, and lint passed.
 - The real local Copilot runtime authenticated with the existing `aantonellims` login, listed **17 models**, found both bundled skills, and reached the Power BI MCP. The normal Microsoft signed-out gate returned HTTP 401; invalid model URLs and unavailable model selections returned HTTP 400.
+- A separate SDK check removed `GH_TOKEN`, `GITHUB_TOKEN`, and `COPILOT_GITHUB_TOKEN` from its own process environment and confirmed the cached CLI login as `aantonellims` (`authType: user`). The running server may prefer an inherited token when one is present; no token value was printed or copied into the repository.
 - The supplied **ManufacturingOps** model completed all **57 applicable checks** through the local API, including live MCP/DAX execution, and generated an executive summary plus HTML and Markdown reports. Results: **15 pass, 16 warning, 5 fail, 19 manual, 2 not applicable**. Failures describe model issues; manual findings require unavailable UI settings or team input. There were no missing-verdict or infrastructure-error fallback findings.
 - Browser testing covered model entry/loading, a single-item run, a selected-item run, finding details, and copy-only fix preview. The downloaded ZIP contained 26 model files; its unified patch changed six summarization settings across four files. The live source-definition fingerprint was unchanged. The completed report displayed ManufacturingOps with no unrun placeholders.
 - Live Fabric tests used a separate localhost instance with **`AUTH_MODE=az`** and an existing Azure CLI account. They do **not** prove first-time Microsoft or GitHub sign-in. No patch was applied to the source, and no cloud deployment was changed.
