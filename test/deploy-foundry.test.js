@@ -155,6 +155,12 @@ function routeGraph(tenant, method, route, body) {
     tenant.servicePrincipals.push(principal);
     return principal;
   }
+  if (method === 'GET' && route.startsWith('/oauth2PermissionGrants?')) return { value: tenant.grants ?? [] };
+  if (method === 'POST' && route === '/oauth2PermissionGrants') {
+    const grant = { id: guid(), ...body };
+    (tenant.grants ??= []).push(grant);
+    return grant;
+  }
   throw new Error(`Unexpected Graph call: ${method} ${route}`);
 }
 
@@ -332,8 +338,16 @@ test('consent guidance names the tenant-admin URL and the final instructions say
   assert.equal(adminConsentUrl(TENANT, scopeId(7)), `https://login.microsoftonline.com/${TENANT}/adminconsent?client_id=${scopeId(7)}`);
   const text = signInInstructions({ displayName: 'sp-x-rayfin-signin', clientId: scopeId(7), tenantId: TENANT }).join('\n');
   assert.match(text, new RegExp(`sp-x-rayfin-signin \\(client id ${scopeId(7)}; client ids are not secret\\)`));
+  assert.match(text, /Until a tenant administrator consents, each user is sent to Microsoft/);
   assert.match(text, /first time they sign in/);
   assert.ok(text.includes(adminConsentUrl(TENANT, scopeId(7))));
+  assert.match(text, /requires each user to sign in with Microsoft/);
+});
+
+test('the final instructions do not ask users to consent, or print the admin URL, once tenant-wide consent is in place', () => {
+  const text = signInInstructions({ displayName: 'sp-x-rayfin-signin', clientId: scopeId(7), tenantId: TENANT, consentInPlace: true }).join('\n');
+  assert.match(text, /Tenant-wide consent is in place: users are not asked to consent/);
+  assert.doesNotMatch(text, /first time they sign in|adminconsent/);
   assert.match(text, /requires each user to sign in with Microsoft/);
 });
 
@@ -343,7 +357,11 @@ test('a first run creates the app registration and its enterprise application, r
   assert.equal(result.action, 'created');
   assert.equal(result.tenantId, TENANT);
   assert.equal(h.calls[0].route, `/servicePrincipals(appId='${POWER_BI}')?$select=oauth2PermissionScopes`);
-  assert.deepEqual(kinds(h.calls), [`GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'POST /applications', 'GET /servicePrincipals', 'POST /servicePrincipals']);
+  assert.deepEqual(kinds(h.calls), [
+    `GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'POST /applications', 'GET /servicePrincipals', 'POST /servicePrincipals',
+    // Read-only look at whether tenant-wide consent is already in place (the Power BI service is not in this fixture tenant, so no grants are read).
+    'GET /servicePrincipals', 'GET /servicePrincipals',
+  ]);
   assert.match(h.calls[1].route, /^\/applications\?\$filter=displayName eq 'sp-smchecklist-rayfin-signin'&\$select=/);
   assert.deepEqual(h.calls[2].body, { displayName: 'sp-smchecklist-rayfin-signin', ...buildSignInAppPayload(HOSTING, SCOPE_IDS) });
   assert.deepEqual(h.calls[4].body, { appId: result.clientId });
@@ -357,9 +375,57 @@ test('a first run creates the app registration and its enterprise application, r
   // The Foundry credentials in the state are left alone and never printed; no secret, grant or role assignment is created.
   assert.equal(h.state.servicePrincipal.clientSecret, SECRET);
   assert.ok(h.logs.every((line) => !line.includes(SECRET)));
-  assert.ok(h.calls.every((call) => !/oauth2PermissionGrants|addPassword|appRoleAssignment|adminconsent|keyCredentials/i.test(call.route + JSON.stringify(call.body ?? ''))));
+  assert.ok(writes(h.calls).every((call) => !/oauth2PermissionGrants|addPassword|appRoleAssignment|adminconsent|keyCredentials/i.test(call.route + JSON.stringify(call.body ?? ''))));
   assert.ok(h.logs.some((line) => line.includes(adminConsentUrl(TENANT, app.appId))));
   assert.ok(h.logs.some((line) => /No admin consent was granted/.test(line)));
+  assert.equal(result.consentInPlace, false);
+});
+
+test('a run with --grant-admin-consent grants one tenant-wide delegated grant to the Power BI service, reports it, and a rerun adds nothing', async () => {
+  const powerBiPrincipal = '00000000-0000-4000-8000-0000000000cc';
+  const tenant = newTenant({ servicePrincipals: [{ id: powerBiPrincipal, appId: POWER_BI }] });
+  const h = harness({ tenant, options: { environment: 'smchecklist', grantAdminConsent: true } });
+  const result = await h.run();
+  assert.equal(result.consentInPlace, true);
+  assert.equal(tenant.grants.length, 1);
+  const [grant] = tenant.grants;
+  assert.equal(grant.consentType, 'AllPrincipals');
+  assert.equal(grant.resourceId, powerBiPrincipal);
+  assert.equal(grant.clientId, tenant.servicePrincipals.find((principal) => principal.appId === result.clientId).id);
+  assert.deepEqual(grant.scope.split(' ').sort(), [...WANTED_SCOPES].sort());
+  assert.ok(h.logs.some((line) => /Tenant-wide consent granted/.test(line)));
+  assert.ok(h.logs.every((line) => !/No admin consent was granted/.test(line)));
+  assert.doesNotMatch(signInInstructions(result).join('\n'), /first time they sign in|adminconsent/);
+
+  const again = await h.run();
+  assert.equal(again.consentInPlace, true);
+  assert.equal(tenant.grants.length, 1);
+  assert.ok(h.logs.some((line) => /Tenant-wide consent already in place/.test(line)));
+});
+
+test('without the flag, a rerun reports consent that is already in place without changing anything, and an unreadable or partial grant never fails the run', async () => {
+  const powerBiPrincipal = '00000000-0000-4000-8000-0000000000cc';
+  const withPowerBi = () => newTenant({ servicePrincipals: [{ id: powerBiPrincipal, appId: POWER_BI }] });
+
+  const granted = withPowerBi();
+  await harness({ tenant: granted, options: { environment: 'smchecklist', grantAdminConsent: true } }).run();
+  const reread = harness({ tenant: granted });
+  const result = await reread.run();
+  assert.equal(result.consentInPlace, true);
+  assert.deepEqual(writes(reread.calls), []);
+  assert.ok(reread.logs.some((line) => /Tenant-wide consent is already in place/.test(line)));
+  assert.ok(reread.logs.every((line) => !/No admin consent was granted/.test(line)));
+
+  const partial = withPowerBi();
+  await harness({ tenant: partial, options: { environment: 'smchecklist', grantAdminConsent: true } }).run();
+  partial.grants[0].scope = 'Workspace.Read.All';
+  const narrow = harness({ tenant: partial });
+  assert.equal((await narrow.run()).consentInPlace, false);
+  assert.ok(narrow.logs.some((line) => /No admin consent was granted/.test(line)));
+
+  const denied = harness({ tenant: withPowerBi(), failures: { 'GET /oauth2PermissionGrants': ['Authorization_RequestDenied: Insufficient privileges to complete the operation.'] } });
+  assert.equal((await denied.run()).consentInPlace, false);
+  assert.ok(denied.logs.some((line) => /No admin consent was granted/.test(line)));
 });
 
 test('a rerun changes nothing; the app is found by its recorded client id or, without state, by its exact name', async () => {
@@ -370,7 +436,8 @@ test('a rerun changes nothing; the app is found by its recorded client id or, wi
   assert.equal(again.action, 'already up to date');
   assert.equal(again.clientId, first.clientId);
   assert.deepEqual(writes(h.calls), []);
-  assert.deepEqual(kinds(h.calls), [`GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'GET /servicePrincipals']);
+  // The last two reads look at whether tenant-wide consent is already in place; they never write.
+  assert.deepEqual(kinds(h.calls), [`GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'GET /servicePrincipals', 'GET /servicePrincipals', 'GET /servicePrincipals']);
   assert.match(h.calls[1].route, new RegExp(`\\$filter=appId eq '${first.clientId}'`));
 
   // State lost: the exact name finds it again, and a similarly named app is not mistaken for it.
@@ -605,13 +672,14 @@ test('end to end (sandbox): the sign-in app is configured through az rest betwee
     const upIndex = entries.findIndex((entry) => entry.tool === 'rayfin' && entry.args.includes('--yes'));
     const firstSecret = entries.findIndex((entry) => entry.tool === 'rayfin' && entry.args[0] === 'secret');
     const graphIndexes = entries.flatMap((entry, index) => (entry.tool === 'az' && entry.args[0] === 'rest' ? [index] : []));
-    assert.equal(graphIndexes.length, 5, label);
+    assert.equal(graphIndexes.length, 7, label);
     assert.ok(upIndex >= 0 && graphIndexes.every((index) => index > upIndex && index < firstSecret), `Graph calls run after rayfin up and before the secrets: ${label}`);
 
-    // Exactly these Graph calls, through az rest, all against v1.0.
+    // Exactly these Graph calls, through az rest, all against v1.0. The last two only read, to see whether tenant-wide consent is already in place.
     const calls = graphCalls(entries);
     assert.deepEqual(calls.map((call) => `${call.method} ${call.url.slice(GRAPH.length).split('?')[0]}`), [
       `GET /servicePrincipals(appId='${POWER_BI}')`, 'GET /applications', 'POST /applications', 'GET /servicePrincipals', 'POST /servicePrincipals',
+      'GET /servicePrincipals', 'GET /servicePrincipals',
     ]);
     assert.equal(calls[0].url, `${GRAPH}/servicePrincipals(appId='${POWER_BI}')?$select=oauth2PermissionScopes`);
     assert.deepEqual(calls[0].args, ['rest', '--method', 'GET', '--url', calls[0].url, '-o', 'json']);
@@ -642,7 +710,7 @@ test('end to end (sandbox): the sign-in app is configured through az rest betwee
     const second = runDeploy(box, [], { FAKE_HOSTING_URL: HOSTING });
     assert.equal(second.status, 0, second.stderr);
     const rerun = takeCalls(box);
-    assert.deepEqual(graphCalls(rerun).map((call) => call.method), ['GET', 'GET', 'GET'], 'a rerun only reads');
+    assert.deepEqual(graphCalls(rerun).map((call) => call.method), ['GET', 'GET', 'GET', 'GET', 'GET'], 'a rerun only reads');
     assert.match(second.stdout, /already up to date/);
     assert.equal(secretsSet(rerun).at(-1).value, app.appId);
     assert.equal(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.length, 1);

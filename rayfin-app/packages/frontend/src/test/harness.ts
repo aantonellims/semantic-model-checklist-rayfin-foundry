@@ -115,10 +115,20 @@ export async function resumeLastReview() {
   fireEvent.click(await screen.findByRole('button', { name: 'Resume last review' }));
 }
 
+/** Chooses an entry of a workspace or model list by its id, the way a click on its row does. */
+export function pick(list: HTMLElement, id: string) {
+  const option = list.querySelector<HTMLElement>(`[data-value="${id}"]`);
+  if (!option) throw new Error(`The list has no entry ${id}.`);
+  fireEvent.click(option);
+}
+
+/** The lists are listboxes rather than form controls, so they report "disabled" through aria-disabled. */
+export const listDisabled = (list: HTMLElement) => list.getAttribute('aria-disabled') === 'true';
+
 /** Picks a workspace and a semantic model in the pickers, waiting for each list to load. */
 export async function chooseModel(workspaceId = guid(1), modelId = guid(11)) {
-  fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: workspaceId } });
-  fireEvent.change(await screen.findByRole('listbox', { name: 'Semantic model' }), { target: { value: modelId } });
+  pick(await screen.findByRole('listbox', { name: 'Workspace' }), workspaceId);
+  pick(await screen.findByRole('listbox', { name: 'Semantic model' }), modelId);
 }
 
 export async function loadChosenModel(workspaceId = guid(1), modelId = guid(11)) {

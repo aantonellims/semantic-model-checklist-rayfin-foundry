@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import { AuthContext, type AuthContextValue } from '@/hooks/auth.context';
 import {
-  account, api, authSettings, chooseModel, createUserAuth, finding, guid, loadChosenModel, portal, resetHarness, resumeLastReview, sections, store, tokensBeyondLists, userAuth, workspaces,
+  account, api, authSettings, chooseModel, createUserAuth, finding, guid, loadChosenModel, pick, portal, resetHarness, resumeLastReview, sections, store, tokensBeyondLists, userAuth, workspaces,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -195,13 +195,13 @@ describe('user-scoped pickers', () => {
     expect(screen.getByText('Choose a workspace to see its semantic models.')).toBeVisible();
     expect(screen.queryByRole('combobox', { name: 'Data Agent (optional)' })).toBeNull();
 
-    fireEvent.change(workspaceList, { target: { value: guid(1) } });
+    pick(workspaceList, guid(1));
     const modelList = await screen.findByRole('listbox', { name: 'Semantic model' });
     expect(optionTexts(modelList)).toEqual(['Sales model', 'Budget model']);
     expect(api.listSemanticModels.invoke).toHaveBeenCalledWith({ workspaceId: guid(1), userToken: tokenPattern }, expect.anything());
     expect(api.listDataAgents.invoke).not.toHaveBeenCalled();
 
-    fireEvent.change(modelList, { target: { value: guid(11) } });
+    pick(modelList, guid(11));
     const agentSelect = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
     await waitFor(() => expect(agentSelect).toBeEnabled());
     expect(agentSelect).toHaveValue('');
@@ -241,6 +241,65 @@ describe('user-scoped pickers', () => {
     expect(screen.queryByText(/refine with search/)).toBeNull();
   });
 
+  it('moves through a list with the keyboard, and only Enter or Space chooses', async () => {
+    const highlighted = (list: HTMLElement) => document.getElementById(list.getAttribute('aria-activedescendant') ?? '')?.textContent;
+    render(<App />);
+    const workspaceList = await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(highlighted(workspaceList)).toBe('Finance');
+    fireEvent.keyDown(workspaceList, { key: 'ArrowDown' });
+    expect(highlighted(workspaceList)).toBe('Marketing');
+    fireEvent.keyDown(workspaceList, { key: 'End' });
+    expect(highlighted(workspaceList)).toBe('Operations');
+    fireEvent.keyDown(workspaceList, { key: 'ArrowDown' });
+    expect(highlighted(workspaceList)).toBe('Operations');
+    fireEvent.keyDown(workspaceList, { key: 'Home' });
+    expect(highlighted(workspaceList)).toBe('Finance');
+    fireEvent.keyDown(workspaceList, { key: 'ArrowUp' });
+    expect(highlighted(workspaceList)).toBe('Finance');
+    fireEvent.keyDown(workspaceList, { key: 'PageDown' });
+    expect(highlighted(workspaceList)).toBe('Operations');
+    fireEvent.keyDown(workspaceList, { key: 'PageUp' });
+    expect(highlighted(workspaceList)).toBe('Finance');
+    expect(api.listSemanticModels.invoke).not.toHaveBeenCalled();
+    expect(within(workspaceList).getAllByRole('option').filter((option) => option.getAttribute('aria-selected') === 'true')).toHaveLength(0);
+
+    fireEvent.keyDown(workspaceList, { key: 'ArrowDown' });
+    fireEvent.keyDown(workspaceList, { key: 'Enter' });
+    const modelList = await screen.findByRole('listbox', { name: 'Semantic model' });
+    expect(api.listSemanticModels.invoke).toHaveBeenCalledWith({ workspaceId: guid(2), userToken: tokenPattern }, expect.anything());
+    expect(within(screen.getByRole('listbox', { name: 'Workspace' })).getByRole('option', { name: 'Marketing' })).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.keyDown(modelList, { key: ' ' });
+    expect(within(modelList).getByRole('option', { name: 'Campaign model' })).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(modelList, { key: 'a' });
+    expect(within(modelList).getByRole('option', { name: 'Campaign model' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('combobox', { name: 'Data Agent (optional)' })).toBeVisible();
+  });
+
+  it('keeps the highlighted row inside the filtered rows and ignores the keyboard while the lists are locked', async () => {
+    const highlighted = (list: HTMLElement) => document.getElementById(list.getAttribute('aria-activedescendant') ?? '')?.textContent;
+    api.getHostedState.invoke.mockResolvedValue({ sections, run: null, auth: authSettings });
+    render(<App />);
+    const workspaceList = await screen.findByRole('listbox', { name: 'Workspace' });
+    fireEvent.keyDown(workspaceList, { key: 'End' });
+    expect(highlighted(workspaceList)).toBe('Operations');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search workspaces' }), { target: { value: 'fin' } });
+    expect(highlighted(screen.getByRole('listbox', { name: 'Workspace' }))).toBe('Finance');
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search workspaces' }), { target: { value: '' } });
+    await loadChosenModel(guid(1), guid(11));
+    api.runReviewItems.invoke.mockReturnValueOnce(new Promise(() => undefined));
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    const locked = screen.getByRole('listbox', { name: 'Workspace' });
+    expect(locked).toHaveAttribute('aria-disabled', 'true');
+    api.listSemanticModels.invoke.mockClear();
+    fireEvent.keyDown(locked, { key: 'ArrowDown' });
+    fireEvent.keyDown(locked, { key: 'Enter' });
+    pick(locked, guid(2));
+    expect(api.listSemanticModels.invoke).not.toHaveBeenCalled();
+    expect(within(locked).getByRole('option', { name: 'Finance' })).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('clears the model and the Data Agent when the workspace changes', async () => {
     render(<App />);
     await chooseModel(guid(1), guid(11));
@@ -249,12 +308,12 @@ describe('user-scoped pickers', () => {
     fireEvent.change(agentSelect, { target: { value: guid(21) } });
     expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
 
-    fireEvent.change(screen.getByRole('listbox', { name: 'Workspace' }), { target: { value: guid(2) } });
+    pick(screen.getByRole('listbox', { name: 'Workspace' }), guid(2));
     expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
     expect(screen.queryByRole('combobox', { name: 'Data Agent (optional)' })).toBeNull();
     expect(screen.queryByText('Sales model')).toBeNull();
     expect(optionTexts(await screen.findByRole('listbox', { name: 'Semantic model' }))).toEqual(['Campaign model']);
-    fireEvent.change(screen.getByRole('listbox', { name: 'Semantic model' }), { target: { value: guid(13) } });
+    pick(screen.getByRole('listbox', { name: 'Semantic model' }), guid(13));
     const nextAgents = await screen.findByRole('combobox', { name: 'Data Agent (optional)' });
     await waitFor(() => expect(nextAgents).toBeEnabled());
     expect(nextAgents).toHaveValue('');
@@ -287,7 +346,7 @@ describe('user-scoped pickers', () => {
     expect(await screen.findByText('Loading workspaces...')).toBeVisible();
     expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
     await act(async () => release({ items: workspaces, truncated: false }));
-    fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: guid(3) } });
+    pick(await screen.findByRole('listbox', { name: 'Workspace' }), guid(3));
     expect(await screen.findByText('No semantic models you can access in this workspace')).toBeVisible();
     expect(screen.queryByRole('listbox', { name: 'Semantic model' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
@@ -311,7 +370,7 @@ describe('user-scoped pickers', () => {
     let alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Fabric could not list workspaces (HTTP 500).');
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
-    fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: guid(2) } });
+    pick(await screen.findByRole('listbox', { name: 'Workspace' }), guid(2));
     alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Fabric is throttling requests');
     expect(screen.queryByRole('listbox', { name: 'Semantic model' })).toBeNull();
@@ -319,6 +378,18 @@ describe('user-scoped pickers', () => {
     expect(await screen.findByRole('option', { name: 'Campaign model' })).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(api.listSemanticModels.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops a load error about the earlier choice as soon as the user picks something else', async () => {
+    api.prepareReview.invoke.mockRejectedValueOnce(new Error('The Fabric capacity that hosts this model is paused or not reachable.'));
+    render(<App />);
+    await chooseModel(guid(1), guid(11));
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('capacity that hosts this model is paused');
+    pick(screen.getByRole('listbox', { name: 'Semantic model' }), guid(12));
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
+    await waitFor(() => expect(api.prepareReview.invoke).toHaveBeenCalledTimes(2));
   });
 
   it('lets the user carry on without a Data Agent when the agent list fails', async () => {

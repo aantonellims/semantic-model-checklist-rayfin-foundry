@@ -1,0 +1,83 @@
+import { Play, RotateCw } from 'lucide-react';
+import { SignoffCell } from '@/Remediation';
+import { checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { StatusBadge } from '@/status';
+import { button, card, compact } from '@/ui';
+
+type Props = {
+  section: Section; results: Finding[]; selected: ReadonlySet<string>; signoffs: Signoffs;
+  /** Items marked done whose latest automated check still reports a problem. */
+  unverified: ReadonlySet<string>;
+  /** Items whose sign-off is still being saved. */
+  pending: ReadonlySet<string>;
+  busy: boolean; staleInputs: boolean; canRun: boolean;
+  onSelect: (itemId: string, on: boolean) => void; onOpen: (item: Item) => void; onRun: (itemIds: string[]) => void; onSignoff: (itemId: string, done: boolean) => void;
+};
+
+/** One section of the checklist: its checks, their verdicts, and the controls to run them and mark them done. */
+export function CheckSection({ section, results, selected, signoffs, unverified, pending, busy, staleInputs, canRun, onSelect, onOpen, onRun, onSignoff }: Props) {
+  const assessedHere = section.items.filter((item) => results.some((result) => result.itemId === item.id && result.status !== 'error')).length;
+  return (
+    <section className={`${card} rise overflow-hidden`}>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-slate-100 bg-slate-50/70 px-5 py-3.5">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold text-slate-900">{section.title}</h2>
+          <div className="mt-1.5 flex items-center gap-3">
+            <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-200" aria-hidden>
+              <div className={`h-full rounded-full transition-[width] duration-500 ${section.items.length && assessedHere === section.items.length ? 'bg-emerald-500' : 'bg-primary'}`} style={{ width: `${section.items.length ? (assessedHere / section.items.length) * 100 : 0}%` }} />
+            </div>
+            <p className="text-xs text-slate-500">{assessedHere} of {section.items.length} assessed</p>
+          </div>
+        </div>
+        <button type="button" className={button} disabled={!canRun} onClick={() => onRun(section.items.map((item) => item.id))}><Play className="size-3.5" aria-hidden />Run section</button>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[46rem] text-sm">
+          <thead>
+            <tr className="text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              <th className="w-16 px-4 py-2.5">Select</th>
+              <th className="px-3 py-2.5">Check</th>
+              <th className="px-3 py-2.5">Finding</th>
+              <th className="w-36 px-3 py-2.5">Done</th>
+              <th className="w-28 px-3 py-2.5">Action</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {section.items.map((item) => {
+              const finding = results.find((result) => result.itemId === item.id);
+              return (
+                <tr key={item.id} data-status={finding?.status} className={`align-top transition-colors ${selected.has(item.id) ? 'bg-primary/5' : 'hover:bg-slate-50/80'}`}>
+                  <td className="px-4 py-3.5">
+                    <input type="checkbox" className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed" aria-label={`Select ${item.id}`} checked={selected.has(item.id)} disabled={busy}
+                      onChange={(event) => onSelect(item.id, event.target.checked)} />
+                  </td>
+                  <td className="w-[45%] px-3 py-3.5">
+                    <button type="button" className="text-left leading-snug text-slate-800 enabled:hover:text-primary enabled:hover:underline" disabled={!finding || busy} onClick={() => onOpen(item)}>
+                      {item.critical && <strong className="mr-2 inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 align-[1px] text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical<span className="sr-only">: </span></strong>}
+                      {checkTitle(item.text)}
+                    </button>
+                  </td>
+                  <td className="px-3 py-3.5">
+                    {finding
+                      ? <div className="space-y-1"><StatusBadge status={finding.status} /><p className="leading-snug text-slate-600">{finding.headline}</p></div>
+                      : <span className="text-slate-400">Not run</span>}
+                  </td>
+                  <td className="px-3 py-3.5">
+                    <SignoffCell itemId={item.id} status={finding?.status} done={signoffs[item.id]?.done === true} unverified={unverified.has(item.id)}
+                      pending={pending.has(item.id)} disabled={busy || staleInputs} onChange={(done) => onSignoff(item.id, done)} />
+                  </td>
+                  <td className="px-3 py-3.5">
+                    <button type="button" className={`${button} ${compact}`} disabled={!canRun} onClick={() => onRun([item.id])}>
+                      {finding ? <RotateCw className="size-3.5" aria-hidden /> : <Play className="size-3.5" aria-hidden />}
+                      {finding ? 'Re-run' : 'Run'}
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

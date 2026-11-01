@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
+import { CheckSection } from '@/CheckSection';
+import { Hero } from '@/Hero';
 import { getRayfinClient } from '@/lib/rayfin-client';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
-import { RemediationSummary, SignoffCell } from '@/Remediation';
+import { RemediationSummary } from '@/Remediation';
 import {
-  approvalFrom, array, authSettingsFrom, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
-  sectionsFrom, signoffsFrom, string, validateResults,
+  approvalFrom, array, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
+  sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { button, primary } from '@/ui';
+import { StatusBadge } from '@/status';
+import { toneOf } from '@/status-tones';
+import { Stepper, type Step } from '@/Stepper';
+import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
 
 type Client = Awaited<ReturnType<typeof getRayfinClient>>;
@@ -63,6 +69,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const signoffQueue = useRef<Promise<void>>(Promise.resolve());
   const currentRun = useRef<string | undefined>(undefined);
   const session = useUserSession(userAuth, authSettings, signInHint);
+  const modelHeadingId = useId();
   const { account, withToken } = session;
   // The chosen workspace and model belong to the account that chose them, so another account always starts from an empty choice.
   const [picked, setPicked] = useState<{ accountId?: string; selection: Selection }>({ selection: NOTHING_CHOSEN });
@@ -392,97 +399,117 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
   const failed = results.filter((result) => result.status === 'error').map((result) => result.itemId);
+  const unverifiedIds = new Set(approval?.unverified.map((entry) => entry.itemId) ?? []);
+  const countOf = (status: string) => results.filter((result) => result.status === status).length;
+  const percent = Math.round((assessed.length / (total || 1)) * 100);
+  const everythingAssessed = !!run && total > 0 && !missing.length;
+  const remediated = !!approval && approval.pendingItems.length === 0;
+  const settingsRecorded = !!approval && Object.values(approval.settings).every((setting) => setting.state !== 'not_requested');
+  const steps: Step[] = [
+    { title: 'Choose a model', caption: run ? 'Model loaded' : 'From your own access', state: run ? 'done' : 'current' },
+    { title: 'Run the checks', caption: run ? `${assessed.length} of ${total} assessed` : 'Needs a model first', state: !run ? 'todo' : everythingAssessed ? 'done' : 'current' },
+    { title: 'Fix and sign off', caption: approval && results.length ? `${approval.done} of ${approval.actionable} done` : 'After the checks', state: !everythingAssessed ? 'todo' : remediated ? 'done' : 'current' },
+    { title: 'Approve for Copilot', caption: settingsRecorded ? 'Recorded' : 'The final step', state: !everythingAssessed || !remediated ? 'todo' : settingsRecorded ? 'done' : 'current' },
+  ];
+  const detailFinding = detail && results.find((result) => result.itemId === detail.item.id);
   return (
-    <main className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="bg-slate-900 px-6 py-4 text-white">
-        <h1 className="text-xl font-semibold">Semantic Model Checklist Agent</h1>
-      </header>
-      <div className="mx-auto max-w-7xl space-y-5 p-6">
-        <p className="text-sm text-slate-600">Hosted entirely in Fabric. The checks run on Microsoft Foundry agents with your own Microsoft sign-in, so you can only choose workspaces and semantic models you already have access to. Checks are read-only; the optional final approval changes nothing until you confirm it.</p>
-        <section aria-label="Microsoft Foundry agents" className="rounded border bg-white p-4">
-          {foundryReady
-            ? <p>Microsoft Foundry agents ready{health?.model ? ` · model ${health.model}` : ''} · {health?.agents.length} agents.</p>
-            : <p role={health ? 'alert' : 'status'} className="text-destructive">{health ? `Microsoft Foundry agents are not ready. ${health.message}` : 'Checking Microsoft Foundry agents...'}</p>}
-          <p className="mt-2 text-xs text-slate-600">No GitHub account or Copilot subscription is needed. The agents, model, and skills are provisioned by the deployment.</p>
-        </section>
-        <section className="space-y-3 rounded border bg-white p-4" aria-label="Semantic model">
-          <SignInBar configured={!!authSettings} account={account} restoring={session.restoring} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
-            hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
-          {showPickers ? (
-            <>
-              {loaders && !!authSettings && <ModelPickers accountId={account?.id} pending={session.restoring || session.signingIn} selection={selection} disabled={!!busy} loaders={loaders} onChange={setSelection} />}
-              <div className="flex flex-wrap items-center gap-3">
-                <button type="button" className={primary} disabled={!client || !account || !!busy || !modelUrl} onClick={() => void loadModel()}>Load model</button>
-                {staleInputs && <button type="button" className={button} disabled={!!busy} onClick={() => { setChanging(false); setSelection({}); }}>Keep current model</button>}
+    <main className="min-h-screen bg-[#f3f5f9] text-slate-900">
+      <Hero health={health} ready={foundryReady} total={total} />
+      <div className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
+        <Stepper steps={steps} />
+        <section aria-labelledby={modelHeadingId} className={`${card} rise`}>
+          <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4 border-b border-slate-100 px-6 py-5">
+            <div className="flex items-start gap-3">
+              <span className={iconTile}><Box className="size-[18px]" aria-hidden /></span>
+              <div>
+                <h2 id={modelHeadingId} className="text-lg font-semibold text-slate-900">Choose a semantic model</h2>
+                <p className="mt-0.5 text-sm text-slate-500">Only the workspaces and models your own account can open are listed.</p>
               </div>
-              {run && <p>Loaded: <strong>{run.displayName}</strong></p>}
-              {staleInputs && <p className="text-sm">{modelUrl ? 'Inputs changed. Load model again to start a review with these settings.' : 'Choose a workspace and a semantic model, then load it to start a new review.'}</p>}
-              {!run && resumable && (
-                <div role="group" aria-label="Last review" className="flex flex-wrap items-center gap-3 rounded border bg-slate-50 p-3 text-sm">
-                  <p>Last review: <strong>{resumable.displayName}</strong>{startedOn(resumable.createdAt)}</p>
-                  <button type="button" className={button} disabled={!!busy} onClick={() => void resumeReview()}>Resume last review</button>
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="flex flex-wrap items-center gap-3">
-              <p>Loaded: <strong>{run?.displayName}</strong></p>
-              <button type="button" className={button} disabled={!!busy} onClick={() => setChanging(true)}>Change model</button>
             </div>
-          )}
+            <SignInBar configured={!!authSettings} account={account} restoring={session.restoring} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+              hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
+          </div>
+          <div className="space-y-5 px-6 py-5">
+            {showPickers ? (
+              <>
+                {loaders && !!authSettings && <ModelPickers accountId={account?.id} pending={session.restoring || session.signingIn} selection={selection} disabled={!!busy} loaders={loaders} onChange={(next) => { setSelection(next); setError(''); }} />}
+                <div className="flex flex-wrap items-center gap-3">
+                  <button type="button" className={primary} disabled={!client || !account || !!busy || !modelUrl} onClick={() => void loadModel()}>Load model<ArrowRight className="size-4" aria-hidden /></button>
+                  {staleInputs && <button type="button" className={button} disabled={!!busy} onClick={() => { setChanging(false); setSelection({}); }}>Keep current model</button>}
+                  {run && <p className="inline-flex items-center gap-2 text-sm text-slate-600"><CircleCheck className="size-4 text-emerald-600" aria-hidden />Loaded: <strong className="font-semibold text-slate-900">{run.displayName}</strong></p>}
+                </div>
+                {staleInputs && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{modelUrl ? 'Inputs changed. Load model again to start a review with these settings.' : 'Choose a workspace and a semantic model, then load it to start a new review.'}</p>}
+                {!run && resumable && (
+                  <div role="group" aria-label="Last review" className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 text-sm">
+                    <span className="grid size-8 place-items-center rounded-lg bg-white text-slate-500 ring-1 ring-inset ring-slate-200"><History className="size-4" aria-hidden /></span>
+                    <p className="min-w-0 flex-1 text-slate-600">Last review: <strong className="font-semibold text-slate-900">{resumable.displayName}</strong>{startedOn(resumable.createdAt)}</p>
+                    <button type="button" className={button} disabled={!!busy} onClick={() => void resumeReview()}>Resume last review</button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+                <CircleCheck className="size-5 shrink-0 text-emerald-600" aria-hidden />
+                <p className="min-w-0 flex-1 text-sm text-slate-600">Loaded: <strong className="font-semibold text-slate-900">{run?.displayName}</strong></p>
+                <button type="button" className={button} disabled={!!busy} onClick={() => setChanging(true)}>Change model</button>
+              </div>
+            )}
+          </div>
         </section>
-        {error && !detail && <div role="alert" className="rounded border border-destructive p-400 whitespace-pre-wrap">{error}</div>}
-        <div role="status" aria-live="polite" className="text-sm">{busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : 'Ready.')}</div>
-        <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className={button} disabled={!!busy} onClick={() => {
-            setBusy('Loading app...');
-            setError('');
-            setNotice('');
-            setReload((value) => value + 1);
-          }}>Reload app</button>
-          <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}>Run full checklist</button>
-          <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}>Run selected</button>
-          {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
-          {!!failed.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(failed)}>Retry failed checks</button>}
-          {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}>Generate summary</button>}
-          {running && <button type="button" className={button} onClick={() => { stopRequested.current = true; }}>Stop after current batch</button>}
-          <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}>Open full report</button>
-          <span>{assessed.length} / {total} checks assessed</span>
-          {['pass', 'warn', 'fail', 'manual', 'not_applicable', 'error'].map((status) => <span className="rounded border bg-white px-2 py-1 text-xs" key={status}>{status}: {results.filter((result) => result.status === status).length}</span>)}
-        </div>
-        {!!run && !!authSettings && !account && <p className="text-sm">Finish the Microsoft sign-in above to run checks with your own access.</p>}
-        <progress aria-label="Checklist progress" className="h-2 w-full" value={assessed.length} max={total || 1} />
+        {error && !detail && <div role="alert" className={`${callout.error} whitespace-pre-wrap`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</div>}
+        <section aria-label="Run the checks" className={`${card} rise space-y-4 p-5 sm:p-6`}>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>
+            <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}><ListChecks className="size-4" aria-hidden />Run selected</button>
+            {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
+            {!!failed.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(failed)}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
+            {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}><Sparkles className="size-4" aria-hidden />Generate summary</button>}
+            {running && <button type="button" className={stop} onClick={() => { stopRequested.current = true; }}><Square className="size-3.5" aria-hidden />Stop after current batch</button>}
+            <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}><FileText className="size-4" aria-hidden />Open full report</button>
+            <span className="grow" />
+            <button type="button" className={quiet} disabled={!!busy} onClick={() => {
+              setBusy('Loading app...');
+              setError('');
+              setNotice('');
+              setReload((value) => value + 1);
+            }}><RotateCw className="size-4" aria-hidden />Reload app</button>
+          </div>
+          <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm text-slate-600">
+            {!!busy && <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />}
+            {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
+          </div>
+          {!!run && !!authSettings && !account && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to run checks with your own access.</p>}
+          <div className="space-y-3 border-t border-slate-100 pt-4">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-sm font-semibold text-slate-900">{assessed.length} / {total} checks assessed</span>
+              <span className="text-xs font-medium tabular-nums text-slate-500" aria-hidden>{percent}%</span>
+            </div>
+            <progress aria-label="Checklist progress" className="sr-only" value={assessed.length} max={total || 1} />
+            <div className="flex h-2.5 overflow-hidden rounded-full bg-slate-200/80" aria-hidden>
+              {STATUSES.filter((status) => countOf(status) > 0).map((status) => (
+                <div key={status} className={`${toneOf(status).bar} transition-[width] duration-500`} style={{ width: `${(countOf(status) / (total || 1)) * 100}%` }} />
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {STATUSES.map((status) => (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700" key={status}>
+                  <span className={`size-2 rounded-full ${toneOf(status).dot}`} aria-hidden />
+                  {toneOf(status).label}: {countOf(status)}
+                </span>
+              ))}
+            </div>
+          </div>
+        </section>
         {approval && !!results.length && <RemediationSummary approval={approval} />}
         {sections.map((section) => (
-          <section key={section.id} className="overflow-hidden rounded border bg-white">
-            <div className="flex items-center justify-between bg-slate-100 p-3">
-              <h2 className="font-semibold">{section.title}</h2>
-              <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(section.items.map((item) => item.id))}>Run section</button>
-            </div>
-            <table className="w-full text-sm">
-              <thead><tr className="border-b text-left"><th className="p-3">Select</th><th className="p-3">Check</th><th className="p-3">Finding</th><th className="p-3">Done</th><th className="p-3">Action</th></tr></thead>
-              <tbody>
-                {section.items.map((item) => {
-                  const finding = results.find((result) => result.itemId === item.id);
-                  return (
-                    <tr key={item.id} className="border-b align-top">
-                      <td className="p-3"><input type="checkbox" aria-label={`Select ${item.id}`} checked={selected.has(item.id)} disabled={!!busy} onChange={(event) => setSelected((previous) => {
-                        const next = new Set(previous);
-                        if (event.target.checked) next.add(item.id); else next.delete(item.id);
-                        return next;
-                      })} /></td>
-                      <td className="w-1/2 p-3"><button type="button" className="text-left hover:underline disabled:no-underline" disabled={!finding || !!busy} onClick={() => void openDetails(item)}>{item.critical && <strong>Critical: </strong>}{item.text}</button></td>
-                      <td className="p-3">{finding ? <><strong>{finding.status}</strong><p>{finding.headline}</p></> : 'Not run'}</td>
-                      <td className="p-3"><SignoffCell itemId={item.id} status={finding?.status} done={signoffs[item.id]?.done === true}
-                        unverified={!!approval?.unverified.some((entry) => entry.itemId === item.id)} pending={pendingSignoffs.has(item.id)}
-                        disabled={!!busy || staleInputs} onChange={(done) => toggleSignoff(item.id, done)} /></td>
-                      <td className="p-3"><button type="button" className={button} disabled={!canRun} onClick={() => void runItems([item.id])}>{finding ? 'Re-run' : 'Run'}</button></td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </section>
+          <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}
+            busy={!!busy} staleInputs={staleInputs} canRun={canRun}
+            onSelect={(itemId, on) => setSelected((previous) => {
+              const next = new Set(previous);
+              if (on) next.add(itemId); else next.delete(itemId);
+              return next;
+            })}
+            onOpen={(item) => void openDetails(item)} onRun={(ids) => void runItems(ids)} onSignoff={toggleSignoff} />
         ))}
         {run && approval && !!results.length && (
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
@@ -492,32 +519,45 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         )}
       </div>
       {detail && (
-        <aside role="dialog" aria-modal="true" aria-label="Finding details" className="fixed inset-y-0 right-0 z-30 w-full max-w-3xl overflow-auto border-l bg-white p-6 shadow-2xl">
-          <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}>Close details</button>
-          <h2 className="my-4 text-lg font-semibold">{detail.item.text}</h2>
-          <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
-          {results.find((result) => result.itemId === detail.item.id)?.fixable && <button type="button" className={`${primary} my-4`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}>Preview fix</button>}
-          {error && <p role="alert" className="my-400 text-destructive">{error}</p>}
-          {busy && <p role="status">{busy}</p>}
-          {fix && <section aria-label="Proposed fix">
-            <h3 className="font-semibold">{fix.summary || fix.noFix}</h3>
-            <ul>{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-            <p className="my-2 text-sm">This is a proposal on a copy. Nothing is written to the semantic model.</p>
-            <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
-            {!!fix.patch && <div className="mt-4 flex gap-3">
-              <button type="button" className={button} onClick={() => download(fix.patch, 'text/plain', 'model-fix.patch')}>Download .patch</button>
-              <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}>Download model copy ZIP</button>
-            </div>}
-          </section>}
-        </aside>
+        <>
+          <div aria-hidden className="fixed inset-0 z-20 bg-slate-950/35 backdrop-blur-[2px]" onClick={() => { if (!busy) { setDetail(undefined); setFix(undefined); } }} />
+          <aside role="dialog" aria-modal="true" aria-label="Finding details" className="rise fixed inset-y-0 right-0 z-30 flex w-full max-w-3xl flex-col bg-white shadow-2xl ring-1 ring-slate-900/10">
+            <div className="flex items-start gap-4 border-b border-slate-100 bg-slate-50/70 px-6 py-4">
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {detailFinding && <StatusBadge status={detailFinding.status} />}
+                  {detail.item.critical && <span className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical check</span>}
+                </div>
+                <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
+              </div>
+              <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
+              <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
+              {detailFinding?.fixable && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}><Sparkles className="size-4" aria-hidden />Preview fix</button>}
+              {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
+              {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
+              {fix && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
+                <h3 className="font-semibold text-slate-900">{fix.summary || fix.noFix}</h3>
+                <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+                <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>
+                <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
+                {!!fix.patch && <div className="flex flex-wrap gap-3 pt-1">
+                  <button type="button" className={button} onClick={() => download(fix.patch, 'text/plain', 'model-fix.patch')}><Download className="size-4" aria-hidden />Download .patch</button>
+                  <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}><Download className="size-4" aria-hidden />Download model copy ZIP</button>
+                </div>}
+              </section>}
+            </div>
+          </aside>
+        </>
       )}
-      {report && <section role="dialog" aria-modal="true" aria-label="Full readiness report" className="fixed inset-0 z-40 flex flex-col bg-white p-4">
-        <div className="mb-3 flex gap-3">
-          <button type="button" className={button} onClick={() => setReport(undefined)}>Close report</button>
-          <button type="button" className={button} onClick={() => download(report.markdown, 'text/markdown', 'readiness-report.md')}>Download Markdown</button>
-          <button type="button" className={button} onClick={() => download(report.html, 'text/html', 'readiness-report.html')}>Download HTML</button>
+      {report && <section role="dialog" aria-modal="true" aria-label="Full readiness report" className="rise fixed inset-0 z-40 flex flex-col bg-slate-100 p-4 sm:p-6">
+        <div className="mb-3 flex flex-wrap items-center gap-2.5">
+          <button type="button" className={button} onClick={() => setReport(undefined)}><X className="size-4" aria-hidden />Close report</button>
+          <button type="button" className={button} onClick={() => download(report.markdown, 'text/markdown', 'readiness-report.md')}><Download className="size-4" aria-hidden />Download Markdown</button>
+          <button type="button" className={button} onClick={() => download(report.html, 'text/html', 'readiness-report.html')}><Download className="size-4" aria-hidden />Download HTML</button>
         </div>
-        <iframe title="Full readiness report" className="min-h-0 flex-1 border" srcDoc={report.html} sandbox="" />
+        <iframe title="Full readiness report" className="min-h-0 flex-1 rounded-xl border border-slate-200 bg-white shadow-sm" srcDoc={report.html} sandbox="" />
       </section>}
     </main>
   );

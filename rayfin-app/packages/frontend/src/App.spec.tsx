@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import {
-  api, authSettings, chooseModel, finding, getClient, guid, health, loadChosenModel, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, userAuth,
+  api, authSettings, chooseModel, finding, getClient, guid, health, listDisabled, loadChosenModel, pick, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -174,18 +174,18 @@ describe('Foundry-backed Fabric checklist', () => {
     render(<App />);
     await loadChosenModel(guid(1), guid(11));
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
-    fireEvent.change(screen.getByRole('listbox', { name: 'Semantic model' }), { target: { value: guid(12) } });
+    pick(screen.getByRole('listbox', { name: 'Semantic model' }), guid(12));
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
     expect(screen.getByText(/Inputs changed\. Load model again/)).toBeVisible();
-    fireEvent.change(screen.getByRole('listbox', { name: 'Semantic model' }), { target: { value: guid(11) } });
+    pick(screen.getByRole('listbox', { name: 'Semantic model' }), guid(11));
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
     api.runReviewItems.invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
-    expect(screen.getByRole('listbox', { name: 'Workspace' })).toBeDisabled();
-    expect(screen.getByRole('listbox', { name: 'Semantic model' })).toBeDisabled();
+    expect(listDisabled(screen.getByRole('listbox', { name: 'Workspace' }))).toBe(true);
+    expect(listDisabled(screen.getByRole('listbox', { name: 'Semantic model' }))).toBe(true);
     expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
     await act(async () => { finish(reviewJson(store.saved)); });
-    await waitFor(() => expect(screen.getByRole('listbox', { name: 'Semantic model' })).toBeEnabled());
+    await waitFor(() => expect(listDisabled(screen.getByRole('listbox', { name: 'Semantic model' }))).toBe(false));
   });
 
   it('shows a resumed model by name and lets the user keep it or change it', async () => {

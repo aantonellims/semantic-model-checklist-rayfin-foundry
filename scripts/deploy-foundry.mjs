@@ -413,13 +413,17 @@ export function adminConsentUrl(tenantId, clientId) {
   return `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/adminconsent?client_id=${encodeURIComponent(clientId)}`;
 }
 
-export function signInInstructions({ displayName, clientId, tenantId }) {
+export function signInInstructions({ displayName, clientId, tenantId, consentInPlace = false }) {
   return [
     '\nUser sign-in',
     `  Sign-in app: ${displayName} (client id ${clientId}; client ids are not secret)`,
-    '  Each user is asked to consent to the delegated Power BI permissions the first time they sign in with Microsoft.',
-    '  If your tenant does not let users consent on their own, a tenant administrator can approve once for everyone:',
-    `    ${adminConsentUrl(tenantId, clientId)}`,
+    ...(consentInPlace
+      ? ['  Tenant-wide consent is in place: users are not asked to consent, and the app signs them in silently with the Fabric account they already use.']
+      : [
+        '  Until a tenant administrator consents, each user is sent to Microsoft to approve the delegated Power BI permissions the first time they sign in with Microsoft.',
+        '  A tenant administrator can approve once for everyone (or rerun this script with --grant-admin-consent):',
+        `    ${adminConsentUrl(tenantId, clientId)}`,
+      ]),
     '  The app now requires each user to sign in with Microsoft.',
   ];
 }
@@ -452,12 +456,17 @@ async function ensureSignInServicePrincipal(graph, clientId, say, wait) {
 
 // Tenant-wide (AllPrincipals) delegated consent: one oauth2PermissionGrant from the sign-in app to the Power BI Service. It only
 // pre-approves the listed scopes; every user still gets just their own access. Idempotent: an existing grant is widened, never narrowed.
-export function grantTenantConsent(graph, clientAppId, scopeValues, say = log) {
+function consentTarget(graph, clientAppId) {
   const servicePrincipal = (appId) => graph('GET', `/servicePrincipals?$filter=appId eq ${odataString(appId)}&$select=id`)?.value?.[0]?.id;
   const clientId = servicePrincipal(clientAppId);
   const resourceId = servicePrincipal(POWER_BI_RESOURCE_APP_ID);
   if (!GUID.test(String(clientId)) || !GUID.test(String(resourceId))) throw new Error('Could not find the enterprise applications needed to grant consent. Run the step again in a minute.');
   const grants = graph('GET', `/oauth2PermissionGrants?$filter=clientId eq '${clientId}' and resourceId eq '${resourceId}'`)?.value ?? [];
+  return { clientId, resourceId, grants };
+}
+
+export function grantTenantConsent(graph, clientAppId, scopeValues, say = log) {
+  const { clientId, resourceId, grants } = consentTarget(graph, clientAppId);
   const existing = grants.find((grant) => grant.consentType === 'AllPrincipals');
   const wanted = new Set(scopeValues);
   if (existing) {
@@ -471,8 +480,21 @@ export function grantTenantConsent(graph, clientAppId, scopeValues, say = log) {
   return 'granted';
 }
 
-// Idempotent: reuses the app recorded in state (or found by its exact name), patches only what drifted, never writes
-// a secret and never grants consent. deps replaces the Graph transport, state persistence, logging and waiting (tests).
+// Read-only: whether tenant-wide consent already covers every wanted scope, so a rerun can say so instead of asking for it again.
+// Any failure (for example a caller who may not read grants) means "unknown", which must never stop a deployment.
+export function tenantConsentInPlace(graph, clientAppId, scopeValues) {
+  try {
+    const covered = new Set(consentTarget(graph, clientAppId).grants
+      .filter((grant) => grant.consentType === 'AllPrincipals')
+      .flatMap((grant) => String(grant.scope ?? '').split(/\s+/).filter(Boolean)));
+    return scopeValues.every((scope) => covered.has(scope));
+  } catch {
+    return false;
+  }
+}
+
+// Idempotent: reuses the app recorded in state (or found by its exact name), patches only what drifted and never writes
+// a secret. It grants consent only with --grant-admin-consent. deps replaces the Graph transport, state persistence, logging and waiting (tests).
 export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
   const graph = deps.graph ?? graphRequest;
   const save = deps.save ?? ((current) => saveState(options.environment, current));
@@ -535,15 +557,20 @@ export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
   say(`  SPA redirect URIs: ${record.redirectUris.join(', ')}`);
   say(`  Delegated Power BI scopes: ${record.scopes.join(', ')}`);
   say('  No client secret or implicit grant is configured.');
+  let consentInPlace = false;
   if (options.grantAdminConsent) {
     const outcome = grantTenantConsent(graph, record.clientId, record.scopes, say);
+    consentInPlace = true;
     say(`  Tenant-wide consent ${outcome}: users are no longer asked to consent, and the app signs them in silently.`);
+  } else if (tenantConsentInPlace(graph, record.clientId, record.scopes)) {
+    consentInPlace = true;
+    say('  Tenant-wide consent is already in place for these scopes (nothing was changed): users are not asked to consent, and the app signs them in silently.');
   } else {
     say('  No admin consent was granted. Until someone consents, the app cannot sign users in silently: each user is sent to Microsoft to approve it the first time (inside Fabric, the app asks them to open it in its own tab).');
     say('  To remove that prompt for everyone, rerun with --grant-admin-consent, or have a tenant administrator approve once:');
     say(`    ${adminConsentUrl(tenantId, record.clientId)}`);
   }
-  return { ...record, tenantId, action };
+  return { ...record, tenantId, action, consentInPlace };
 }
 
 // ---------- main ----------

@@ -129,3 +129,15 @@ test('errors redact credentials, and finished operations clear their deadline ti
   assert.ok(!redacted.includes('secret-token') && !redacted.includes('password123') && !redacted.includes('=another'));
   assert.equal(await withinDeadline(1000, async () => 'finished'), 'finished');
 });
+
+test('a paused or unreachable capacity is explained in plain words, and other errors are left alone', () => {
+  const fabric = 'getDefinition failed: {"errorCode":"UnknownError","message":"Dataset Workload failed to export the dataset with dataset id fa000003-0000-4000-8000-00000000e004. Premium capacity connection health issue","isRetriable":false}';
+  for (const text of [fabric, 'CapacityNotActive: the request cannot be processed', 'The capacity is paused.', 'Workspace capacity suspended by the administrator']) {
+    const friendly = publicError(new Error(text));
+    assert.match(friendly, /capacity that hosts this model is paused or not reachable/);
+    assert.ok(!friendly.includes('fa000003') && !friendly.includes('{'), 'no ids or raw JSON reach the user');
+  }
+  for (const text of ['getDefinition failed (404). Reading the definition requires Read+Write permission.', 'Fabric is throttling requests. Wait a moment and try again.', 'The capacity unit limit was reached on the shared tier.']) {
+    assert.equal(publicError(new Error(text)), text);
+  }
+});

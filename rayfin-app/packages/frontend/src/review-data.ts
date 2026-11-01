@@ -21,6 +21,8 @@ export type Listing = { items: Choice[]; truncated: boolean };
 export const STATUSES = ['pass', 'warn', 'fail', 'manual', 'not_applicable', 'error'];
 /** Findings that ask the person to act, so they can be marked done. */
 export const ACTIONABLE = ['warn', 'fail', 'manual'];
+/** A critical check is shown with a badge, so the warning sign the checklist source puts in front of its text is dropped. */
+export const checkTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?)+/u, '');
 
 export function functionOutput(value: unknown): unknown {
   // Rayfin 1.36.2 decodes JSON-string outputs on the deployed transport.
@@ -46,7 +48,8 @@ function count(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error('The server returned an invalid count.');
   return value;
 }
-export const message = (error: unknown) => error instanceof Error ? error.message : 'Unexpected operation failure.';
+// The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it.
+export const message = (error: unknown) => error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
 
 export function sectionsFrom(value: unknown): Section[] {
   return array(value).map((entry) => {

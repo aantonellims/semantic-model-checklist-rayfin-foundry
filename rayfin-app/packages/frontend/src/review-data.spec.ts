@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approvalFrom, authSettingsFrom, dataAgentUrlOf, functionOutput, listingFrom, modelUrlOf, signoffsFrom } from '@/review-data';
+import { approvalFrom, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, listingFrom, message, modelUrlOf, signoffsFrom } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
 const approval = (overrides: Record<string, unknown> = {}) => ({
@@ -80,5 +80,21 @@ describe('server data decoding', () => {
     expect(dataAgentUrlOf({ workspace, agentWorkspace: { id: 'ws-2', name: 'Ops' }, agent: { id: 'a-1', name: 'Agent' } }))
       .toBe('https://app.fabric.microsoft.com/groups/ws-2/dataagents/a-1');
     expect(modelUrlOf({ workspace: { id: 'a/b', name: 'x' }, model: { id: '?c', name: 'y' } })).toBe('https://app.fabric.microsoft.com/groups/a%2Fb/semanticmodels/%3Fc');
+  });
+
+  it('drops the plumbing prefix of an error message, and nothing else', () => {
+    expect(message(new Error('UserThrown: The Fabric capacity that hosts this model is paused.'))).toBe('The Fabric capacity that hosts this model is paused.');
+    expect(message(new Error('UserThrown:Sign in again: expired.'))).toBe('Sign in again: expired.');
+    expect(message(new Error('Function invocation failed: UserThrown: kept as is'))).toBe('Function invocation failed: UserThrown: kept as is');
+    expect(message(new Error('A plain failure'))).toBe('A plain failure');
+    expect(message('not an error')).toBe('Unexpected operation failure.');
+  });
+
+  it('drops the warning sign the checklist source puts in front of a critical check, and nothing else', () => {
+    expect(checkTitle('\u26A0\uFE0F Is the model a star schema?')).toBe('Is the model a star schema?');
+    expect(checkTitle('\u26A0 Are relationships defined?')).toBe('Are relationships defined?');
+    expect(checkTitle('  \u26A0\uFE0F  \u26A0\uFE0F Spaced out')).toBe('Spaced out');
+    expect(checkTitle('Is a \u26A0\uFE0F inside kept?')).toBe('Is a \u26A0\uFE0F inside kept?');
+    expect(checkTitle('A plain check')).toBe('A plain check');
   });
 });
