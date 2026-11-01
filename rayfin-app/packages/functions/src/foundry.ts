@@ -242,6 +242,11 @@ export async function runAgent(client: FoundryClient, options: {
   /** Native runtime only: fresh conversations allowed after a stalled response (rebuilt through restartInput). */
   maxRestarts?: number;
   restartInput?: () => string;
+  /**
+   * Native runtime only: a status line appended to every tool result of a round (the harness refuses text next to tool results),
+   * e.g. how much time is left, so the agent can wrap up before the step ends. Return an empty string to add nothing.
+   */
+  statusLine?: () => string;
   /** Native runtime only: tuning hooks for how long one response may stay in progress and how often it is polled. */
   stallMs?: number;
   pollMs?: number;
@@ -336,8 +341,8 @@ async function nativeRequest(client: FoundryClient, method: 'GET' | 'POST', path
 /** A native response that stayed in progress far longer than any healthy turn and had to be cancelled. */
 class StalledResponseError extends Error {}
 
-/** A healthy harness turn takes seconds (the slowest observed was about 35 s); the preview occasionally keeps a response open forever. */
-const STALL_MS = 40_000;
+/** A healthy harness turn takes seconds, but one that digests large tool results can take 40 s or more; the preview occasionally keeps a response open forever. */
+const STALL_MS = 55_000;
 /** A restart needs a fresh conversation start-up plus at least one round, so do not begin one with less time left. */
 const MIN_RESTART_MS = 40_000;
 
@@ -369,7 +374,7 @@ async function settleResponse(client: FoundryClient, base: string, submitted: Re
 async function runCopilotAgent(client: FoundryClient, options: {
   agent: string; input: string; tools?: Record<string, ToolHandler>; timeoutMs: number; maxRounds?: number; stopWhen?: () => boolean;
   /** Fresh conversations allowed after a stalled response; the replacement prompt comes from restartInput. */
-  maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number;
+  maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number; statusLine?: () => string;
 }): Promise<RunResult> {
   return await withinDeadline(options.timeoutMs, async (signal) => {
     const deadline = Date.now() + options.timeoutMs;
@@ -431,12 +436,17 @@ async function runCopilotAgent(client: FoundryClient, options: {
           output = await handler(args as Record<string, unknown>, signal);
         } catch (error) {
           signal.throwIfAborted();
-          console.error(`Native application tool failed: ${name}`);
+          console.error(`Native application tool failed: ${name}${process.env.SMC_TRACE ? `: ${publicError(error).slice(0, 300)}` : ''}`);
           output = `Tool error: ${publicError(error)}`;
         }
         return { type: 'function_call_output', call_id: call.call_id, output: output.slice(0, 60_000) };
       }));
       if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls, conversationId };
+      const status = options.statusLine?.();
+      if (status) {
+        if (process.env.SMC_TRACE) console.log(`  status line: ${status.slice(0, 120)}`);
+        for (const output of outputs) output.output = `${output.output}\n\n${status}`;
+      }
       input = [
         ...outputs,
         ...approvals.map((approval) => ({

@@ -190,6 +190,65 @@ describe('a check that fails inside a batch gets its own backend step', () => {
   });
 });
 
+describe('checks that run live queries get a backend step of their own', () => {
+  const heavySection = (ids: string[], heavy: string[]): Section => ({
+    ...sections[0], items: ids.map((itemId) => ({ id: itemId, text: `Check ${itemId}`, critical: false, ...(heavy.includes(itemId) ? { heavy: true } : {}) })),
+  });
+
+  it('runs the cheap checks together first, then each heavy check in a call of its own', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02', 'i03', 'i04', 'i05', 'i06'], ['i02', 'i03'])];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i04', 'i05'], ['i06'], ['i02'], ['i03']]);
+    expect(screen.getByText('6 / 6 checks assessed')).toBeVisible();
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the heavy check being run, so a long step is not mistaken for a hang', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02'], ['i02'])];
+    const heavy = latch();
+    answerWith(async (ids) => {
+      if (ids.includes('i02')) await heavy.opened;
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByText(`Foundry agent checking ${title}: i02...`)).toBeVisible();
+    await act(async () => { heavy.open(); });
+    await screen.findByText(done);
+  });
+
+  it('does not retry a heavy check that failed on its own, and leaves that to an explicit retry', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02', 'i03'], ['i02'])];
+    answerWith((ids) => ids.filter((id) => id === 'i02'));
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
+    expect(requested()).toEqual([['i01', 'i03'], ['i02']]);
+    expect(screen.getByText('2 / 3 checks assessed')).toBeVisible();
+  });
+
+  it('still retries a cheap check that failed inside a shared step, and leaves the heavy checks alone', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02', 'i03'], ['i03'])];
+    answerWith((_ids, call) => (call === 1 ? ['i02'] : []));
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02'], ['i02'], ['i03']]);
+  });
+
+  it('prepares the questions first and still gives each heavy validation check its own call', async () => {
+    store.saved.sections = [heavySection(['i70', 'i71', 'i72', 'i73', 'i74', 'i75'], ['i70', 'i71', 'i73', 'i74'])];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i70'], ['i72', 'i75'], ['i71'], ['i73'], ['i74']]);
+  });
+});
+
 describe('stopping after the current batch', () => {
   it('does not start a single-item retry when the stop was requested during the batch', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];

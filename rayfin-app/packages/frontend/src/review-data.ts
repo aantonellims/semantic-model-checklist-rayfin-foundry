@@ -1,6 +1,7 @@
 import type { AuthSettings } from '@/auth';
+import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
 
-export type Item = { id: string; text: string; critical: boolean };
+export type Item = { id: string; text: string; critical: boolean; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
 export type Finding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean };
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
@@ -49,7 +50,9 @@ function count(value: unknown): number {
   return value;
 }
 // The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it.
-export const message = (error: unknown) => error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
+export const message = (error: unknown) => isSessionLost(error)
+  ? SESSION_ENDED
+  : error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
 
 export function sectionsFrom(value: unknown): Section[] {
   return array(value).map((entry) => {
@@ -58,10 +61,18 @@ export function sectionsFrom(value: unknown): Section[] {
       id: string(section.id), title: string(section.title), scope: string(section.scope),
       items: array(section.items).map((entry) => {
         const item = object(entry);
-        return { id: string(item.id), text: string(item.text), critical: item.critical === true };
+        return { id: string(item.id), text: string(item.text), critical: item.critical === true, ...(item.heavy === true ? { heavy: true } : {}) };
       }),
     };
   });
+}
+/** Cheap checks share a backend step in groups of `size`; each check that runs live queries gets a step to itself, after them. */
+export function planBatches(items: Item[], size: number): Item[][] {
+  const batches: Item[][] = [];
+  const light = items.filter((item) => !item.heavy);
+  for (let offset = 0; offset < light.length; offset += size) batches.push(light.slice(offset, offset + size));
+  for (const item of items.filter((candidate) => candidate.heavy)) batches.push([item]);
+  return batches;
 }
 export function findingsFrom(value: unknown): Finding[] {
   return array(value).map((entry) => {

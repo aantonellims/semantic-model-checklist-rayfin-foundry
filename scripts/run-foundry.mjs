@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
 if (!url || !itemList) {
-  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>]');
+  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
   process.exit(1);
 }
 const environment = rest.includes('--environment') ? rest[rest.indexOf('--environment') + 1] : 'smchecklist';
@@ -32,6 +32,8 @@ const az = (resource) => {
   return value;
 };
 const { foundryClient, AGENT_NAMES } = await load('foundry.js');
+const { HEAVY_ITEMS } = await load('foundryGuidance.js');
+const stepSeconds = rest.includes('--step-seconds') ? Number(rest[rest.indexOf('--step-seconds') + 1]) : 190;
 const client = rest.includes('--foundry-service-principal') ? foundryClient({ Secrets: {
   FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
   FOUNDRY_TENANT_ID: state.servicePrincipal.tenantId,
@@ -62,11 +64,15 @@ try {
     const ids = section.items.filter((item) => wanted.includes(item.id)).map((item) => item.id);
     if (!ids.length) continue;
     const pending = ids.filter((id) => id !== 'i70');
+    // Mirrors the app: cheap checks share a step three at a time, then each check that runs live queries gets a step to itself.
+    const light = pending.filter((id) => !HEAVY_ITEMS.has(id));
+    const heavy = pending.filter((id) => HEAVY_ITEMS.has(id));
     const batches = ids.includes('i70') ? [['i70']] : [];
-    for (let offset = 0; offset < pending.length; offset += 3) batches.push(pending.slice(offset, offset + 3));
+    for (let offset = 0; offset < light.length; offset += 3) batches.push(light.slice(offset, offset + 3));
+    for (const id of heavy) batches.push([id]);
     const runBatch = async (batch) => {
       const started = Date.now();
-      const result = await engine.reviewSection(client, { section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: 190_000, questions });
+      const result = await engine.reviewSection(client, { section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: stepSeconds * 1000, questions });
       if (result.questions) questions = result.questions;
       Object.assign(conversations, result.conversations);
       toolCalls.push(...result.toolCalls);

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS } from '../dist/engine.js';
-import { FOUNDRY_REWRITES, foundryGuidance } from '../dist/foundryGuidance.js';
+import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
+import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
 import { loadChecklist } from '../dist/core/checklist.js';
 import { resourceDir } from '../dist/resources.js';
@@ -67,6 +68,125 @@ test('every checklist item is restated for this runtime: queries use run_dax, no
   assert.match(prompt, /twice with run_dax/);
   assert.match(prompt, /partition definitions in the TMDL files/);
   assert.doesNotMatch(prompt, /ClearCache|partition_operations|dax_query_operations/);
+});
+
+test('the review prompt carries the verified INFO column reference, so the agent does not guess names that cost a round each', () => {
+  const prompt = reviewPrompt(section, model, info, 'Workspace');
+  assert.ok(prompt.includes(DAX_METADATA_REFERENCE));
+  assert.match(prompt, /INFO\.VIEW\.COLUMNS\(\): Table, Name, DataType/);
+  assert.match(prompt, /INFO\.VIEW\.RELATIONSHIPS\(\): FromTable, FromColumn, ToTable, ToColumn/);
+  assert.match(prompt, /INFO\.STORAGETABLECOLUMNSEGMENTS\(\): DIMENSION_NAME.*POS_TO_ID.*USED_SIZE/);
+  assert.match(prompt, /SUMX\(INFO\.STORAGETABLECOLUMNS\(\), \[DICTIONARY_SIZE\]\) \+ SUMX\(INFO\.STORAGETABLECOLUMNSEGMENTS\(\), \[USED_SIZE\]\)/);
+  assert.match(prompt, /divide bytes by 1048576 for MB/);
+  assert.doesNotMatch(DAX_METADATA_REFERENCE, /dax_query_operations|ClearCache|\bMCP\b/);
+});
+
+test('a rejected query comes back with a hint that fixes the cause, not just the error', () => {
+  assert.match(daxErrorHint("Power BI MCP: DAX query execution failed: Query (1, 256) Column 'SortByColumn' cannot be found or may not be used in this expression."), /list the real ones once with EVALUATE TOPN\(1, INFO\.VIEW\.COLUMNS\(\)\)/);
+  assert.match(daxErrorHint('Query (15, 32) The SUM function only accepts a column reference as an argument.'), /SUMX\(INFO\.X\(\), \[col\]\)/);
+  assert.equal(daxErrorHint('Query (1, 1) The syntax for X is incorrect.'), '');
+  assert.ok(daxErrorHint("Column 'X' cannot be found") .length < 300);
+});
+
+test('run_dax gives the agent the hint along with the engine error, and still reports other errors unchanged', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const failures = ["Power BI MCP: DAX query execution failed: Query (1, 50) Column 'Table' cannot be found or may not be used in this expression.", 'Power BI MCP: The query timed out.'];
+  let calls = 0;
+  const outputs = [];
+  globalThis.fetch = async (_url, init) => {
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    return respond(++calls <= 2 ? [tool('run_dax', { query: 'EVALUATE INFO.COLUMNS()' }, `dax${calls}`)] : [tool('record_item_result', finding)]);
+  };
+  const failing = { ...model, executeDax: async () => { throw new Error(failures.shift()); } };
+  await reviewSection(client, { section, itemIds: ['i01'], model: failing, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  assert.match(outputs[0], /^Tool error: Power BI MCP: DAX query execution failed: .*Column 'Table' cannot be found.* Hint: INFO functions expose a fixed set of columns/);
+  assert.equal(outputs[1], 'Tool error: Power BI MCP: The query timed out.');
+});
+
+test('every check that runs live queries is marked heavy, and the app receives the flag with the checklist', () => {
+  const sections = checklist();
+  const ids = sections.flatMap((entry) => entry.items.map((item) => item.id));
+  for (const id of HEAVY_ITEMS) assert.ok(ids.includes(id), `${id} is not a checklist item`);
+  for (const id of ids) {
+    if (/^RUN\b/.test(guidanceFor(id).how)) assert.ok(HEAVY_ITEMS.has(id), `${id} runs live queries but is not marked heavy`);
+  }
+  for (const entry of sections) for (const item of entry.items) assert.equal(item.heavy === true, HEAVY_ITEMS.has(item.id), item.id);
+  assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i03' && item.heavy === true));
+  assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i01' && !('heavy' in item)));
+});
+
+test('the status line tells a native agent how much time is left, and nothing is held back while there is plenty', async () => {
+  let executed = 0;
+  const outputs = [];
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    return respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', finding)]);
+  };
+  const counting = { ...model, executeDax: async () => { executed++; return { rowCount: 1, rows: [{ value: 1 }] }; } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model: counting, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  assert.equal(executed, 1);
+  assert.match(outputs[0], /"rowCount":1/);
+  assert.match(outputs[0], /\n\n\[Application status: about 1[67]\d seconds of this step remain; items still without a verdict: i01\.\]$/);
+  assert.doesNotMatch(outputs[0], /Wrap up|Final call/);
+  assert.doesNotMatch(result.findings.get('i01').evidence, /time pressure/);
+});
+
+test('late in a step the status line asks the agent to wrap up, and the verdict is marked as time-limited', async () => {
+  let executed = 0;
+  const outputs = [];
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    return respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', finding)]);
+  };
+  const counting = { ...model, executeDax: async () => { executed++; return { rowCount: 1, rows: [{ value: 1 }] }; } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model: counting, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 100_000 });
+  assert.equal(executed, 1, 'a query is still allowed while only a wrap-up is requested');
+  assert.match(outputs[0], /Wrap up now: stop opening new lines of investigation and call record_item_result/);
+  assert.match(result.findings.get('i01').evidence, /Concluded under time pressure/);
+  assert.ok(result.findings.get('i01').evidence.startsWith(finding.evidence));
+});
+
+test('in the final window the evidence tools refuse, so recording the verdicts is all that is left', async () => {
+  let executed = 0;
+  const outputs = [];
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    return respond(++responses === 1
+      ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax'), tool('read_model_file', { path: 'definition/tables/A.tmdl' }, 'file'), tool('search_model', { pattern: 'column' }, 'search'), tool('list_model_files', {}, 'list')]
+      : [tool('record_item_result', finding)]);
+  };
+  const counting = { ...model, executeDax: async () => { executed++; return { rowCount: 1, rows: [{ value: 1 }] }; } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model: counting, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 70_000 });
+  assert.equal(executed, 0);
+  assert.equal(outputs.length, 4);
+  for (const output of outputs.slice(0, 4)) {
+    assert.match(output, /^Time is up for investigating: call record_item_result now for i01 using the evidence you already have/);
+    assert.match(output, /Final call: in your next response call record_item_result for every remaining item/);
+  }
+  assert.equal(result.failures.size, 0);
+  assert.match(result.findings.get('i01').evidence, /Concluded under time pressure/);
+});
+
+test('the time-limit note never pushes a verdict past the evidence limit', async () => {
+  const long = 'x'.repeat(4000);
+  let responses = 0;
+  globalThis.fetch = async (url) => String(url).includes('/conversations?')
+    ? new Response(JSON.stringify({ id: 'native-conversation' }))
+    : respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', { ...finding, evidence: long })]);
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 70_000 });
+  const evidence = result.findings.get('i01').evidence;
+  assert.equal(evidence.length, 4000);
+  assert.match(evidence, /…\n\n_Concluded under time pressure/);
 });
 
 test('skill tools reject traversal and clearly report missing resources', async () => {

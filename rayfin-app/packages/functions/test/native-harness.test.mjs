@@ -67,6 +67,56 @@ test('pending application callbacks return outputs in the same conversation and 
   assert.deepEqual(requests[1].input, [{ type: 'function_call_output', call_id: 'external', output: 'Saved' }]);
 });
 
+test('a status line is appended to every tool result of a round, and nothing but tool results is sent with them', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    requests.push(JSON.parse(init.body));
+    return reply(complete(requests.length === 1
+      ? [{ type: 'function_call', name: 'record', call_id: 'a', arguments: '{}' }, { type: 'function_call', name: 'record', call_id: 'b', arguments: '{}' }]
+      : [message]));
+  };
+  let asked = 0;
+  await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000,
+    tools: { record: async () => 'Saved' }, statusLine: () => `[status ${++asked}]`,
+  });
+  assert.equal(asked, 1, 'the clock is read once per round, after the tools have finished');
+  assert.deepEqual(requests[1].input, [
+    { type: 'function_call_output', call_id: 'a', output: 'Saved\n\n[status 1]' },
+    { type: 'function_call_output', call_id: 'b', output: 'Saved\n\n[status 1]' },
+  ]);
+  // The harness rejects a text message next to tool results ("Tool continuation cannot be combined with text input").
+  assert.ok(requests[1].input.every((entry) => entry.type === 'function_call_output'));
+});
+
+test('an empty status line adds nothing, and no status is asked for once the run is finished', async () => {
+  const requests = [];
+  let recorded = false;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    requests.push(JSON.parse(init.body));
+    return reply(complete(requests.length === 1
+      ? [{ type: 'function_call', name: 'record', call_id: 'a', arguments: '{}' }]
+      : [message]));
+  };
+  let asked = 0;
+  await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000,
+    tools: { record: async () => { recorded = true; return 'Saved'; } }, statusLine: () => { asked++; return ''; },
+  });
+  assert.equal(recorded, true);
+  assert.deepEqual(requests[1].input, [{ type: 'function_call_output', call_id: 'a', output: 'Saved' }]);
+  asked = 0;
+  requests.length = 0;
+  await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 1000,
+    tools: { record: async () => 'Saved' }, stopWhen: () => true, statusLine: () => { asked++; return 'never sent'; },
+  });
+  assert.equal(asked, 0);
+  assert.equal(requests.length, 1);
+});
+
 test('stopWhen ends a native run as soon as the application has recorded everything, without another model round', async () => {
   const requests = [];
   let recorded = false;

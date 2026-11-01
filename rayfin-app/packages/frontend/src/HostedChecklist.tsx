@@ -1,5 +1,5 @@
 import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { CheckSection } from '@/CheckSection';
@@ -9,9 +9,10 @@ import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
 import {
   approvalFrom, array, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
-  sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
+  sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
+import { forgetInterruptedReview, isSessionLost, peekInterruptedReview, reloadApp, rememberInterruptedReview, SESSION_ENDED } from '@/session-recovery';
 import { StatusBadge } from '@/status';
 import { toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -62,6 +63,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
+  // The review that was running when the session ended: once the session is back it is restored and its unfinished checks carry on.
+  const interrupted = useRef<string | undefined | null>(null);
+  if (interrupted.current === null) interrupted.current = peekInterruptedReview();
+  // The review restored after a lost session, until its unfinished checks have been started.
+  const carryOn = useRef<string | undefined>(undefined);
+  const [reconnected, setReconnected] = useState(false);
   const operation = useRef(false);
   const stopRequested = useRef(false);
   const authCache = useRef(new Map<string, UserAuth>());
@@ -129,7 +136,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         // The app opens on the pickers. The server only sends a review this account can continue, and it is offered for resuming
         // rather than loaded, so a model chosen in an earlier visit never shows up as if it had just been picked.
         const previous = state.run ? runFrom(state.run) : undefined;
-        setResumable(previous && !['preparing', 'error'].includes(previous.status) && !currentRun.current ? previous : undefined);
+        const offered = previous && !['preparing', 'error'].includes(previous.status) && !currentRun.current ? previous : undefined;
+        setResumable(offered);
+        // A review interrupted by a lost session only carries on for the account that can still continue it.
+        if (interrupted.current && offered?.id !== interrupted.current) {
+          interrupted.current = undefined;
+          forgetInterruptedReview();
+        }
       } catch (failure) {
         if (active) {
           setError(`Could not initialize the hosted app: ${message(failure)}`);
@@ -152,7 +165,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       await client.functions.listDataAgents.invoke({ workspaceId, userToken }, { timeoutMs: 60_000 })))),
   }, [client, withToken]);
 
-  async function resumeReview() {
+  // After a lost session the interrupted review is restored as soon as it is offered, and its unfinished checks carry on.
+  const restoreInterrupted = useEffectEvent(() => { void resumeReview(true); });
+  useEffect(() => {
+    if (!client || !resumable || resumable.id !== interrupted.current || busy || operation.current) return;
+    interrupted.current = undefined;
+    forgetInterruptedReview();
+    restoreInterrupted();
+  }, [client, resumable, busy]);
+
+  async function resumeReview(afterLostSession = false) {
     if (!client || !resumable || busy || operation.current) return;
     operation.current = true;
     setError('');
@@ -169,7 +191,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       setChanging(false);
       setSelection({});
       setSelected(new Set());
+      if (afterLostSession) {
+        carryOn.current = resumable.id;
+        setReconnected(true);
+      }
     } catch (failure) {
+      // The session is still not back: keep the marker, so the next reconnect restores this review too.
+      if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(resumable.id);
       setError(message(failure));
     } finally {
       operation.current = false;
@@ -185,6 +213,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
+    carryOn.current = undefined;
+    setReconnected(false);
     setBusy('Reading the model definition with your Microsoft access...');
     try {
       applyReview(await withToken({ dataAgent: !!dataAgentUrl }, (userToken) => client.functions.prepareReview.invoke({
@@ -207,6 +237,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     operation.current = true;
     setRunning(true);
     stopRequested.current = false;
+    carryOn.current = undefined;
     setError('');
     setNotice('');
     setDetail(undefined);
@@ -239,8 +270,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const items = section.items.filter((item) => targets.has(item.id));
         const preparation = items.filter((item) => item.id === 'i70');
         const remaining = items.filter((item) => item.id !== 'i70');
-        const batches = preparation.length ? [preparation] : [];
-        for (let offset = 0; offset < remaining.length; offset += batchSize) batches.push(remaining.slice(offset, offset + batchSize));
+        const batches = [...(preparation.length ? [preparation] : []), ...planBatches(remaining, batchSize)];
         for (const batch of batches) {
           if (stopped()) return;
           if (batch.some(dependent) && !prepared) continue;
@@ -264,14 +294,26 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; execution errors are not manual assessments.');
     } catch (failure) {
       const reason = message(failure);
-      // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
-      const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';
-      setError(`${reason}${advice}`);
+      if (isSessionLost(failure)) {
+        // Everything already checked is saved. Remember the review, so that once the session is back it is restored and carries on.
+        rememberInterruptedReview(run.id);
+        setError(`${reason} Completed findings have been saved. Choose Reconnect and resume to carry on where it stopped.`);
+      } else {
+        // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
+        const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';
+        setError(`${reason}${advice}`);
+      }
     } finally {
       operation.current = false;
       setRunning(false);
       setBusy('');
     }
+  }
+
+  // A reload establishes the session again; the interrupted review is restored and continued once it is back.
+  function reconnectAndResume() {
+    if (run) rememberInterruptedReview(run.id);
+    reloadApp();
   }
 
   async function generateSummary() {
@@ -405,6 +447,15 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const everythingAssessed = !!run && total > 0 && !missing.length;
   const remediated = !!approval && approval.pendingItems.length === 0;
   const settingsRecorded = !!approval && Object.values(approval.settings).every((setting) => setting.state !== 'not_requested');
+  // A review restored after a lost session carries on with the checks it had not finished, as soon as the checks can run again.
+  const continueReview = useEffectEvent(() => {
+    carryOn.current = undefined;
+    if (missing.length) void runItems(missing);
+  });
+  useEffect(() => {
+    if (!run || carryOn.current !== run.id || !canRun || running) return;
+    continueReview();
+  }, [run, canRun, running]);
   const steps: Step[] = [
     { title: 'Choose a model', caption: run ? 'Model loaded' : 'From your own access', state: run ? 'done' : 'current' },
     { title: 'Run the checks', caption: run ? `${assessed.length} of ${total} assessed` : 'Needs a model first', state: !run ? 'todo' : everythingAssessed ? 'done' : 'current' },
@@ -456,7 +507,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             )}
           </div>
         </section>
-        {error && !detail && <div role="alert" className={`${callout.error} whitespace-pre-wrap`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</div>}
+        {error && !detail && (
+          <div role="alert" className={`${callout.error} whitespace-pre-wrap`}>
+            <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+            <span className="min-w-0 flex-1">{error}</span>
+            {error.includes(SESSION_ENDED) && <button type="button" className={button} onClick={reconnectAndResume}><RotateCw className="size-4" aria-hidden />Reconnect and resume</button>}
+          </div>
+        )}
+        {reconnected && !error && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Your Fabric session was reconnected and this review was restored where it stopped.</p>}
         <section aria-label="Run the checks" className={`${card} rise space-y-4 p-5 sm:p-6`}>
           <div className="flex flex-wrap items-center gap-2.5">
             <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>

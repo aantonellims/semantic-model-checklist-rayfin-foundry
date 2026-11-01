@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approvalFrom, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, listingFrom, message, modelUrlOf, signoffsFrom } from '@/review-data';
+import { approvalFrom, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, listingFrom, message, modelUrlOf, planBatches, sectionsFrom, signoffsFrom } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
 const approval = (overrides: Record<string, unknown> = {}) => ({
@@ -88,6 +88,31 @@ describe('server data decoding', () => {
     expect(message(new Error('Function invocation failed: UserThrown: kept as is'))).toBe('Function invocation failed: UserThrown: kept as is');
     expect(message(new Error('A plain failure'))).toBe('A plain failure');
     expect(message('not an error')).toBe('Unexpected operation failure.');
+  });
+
+  it('says in plain words that the session ended instead of showing the bare HTTP error', () => {
+    expect(message(new Error('HTTP Error 401'))).toBe('Your Fabric session ended, so the app could not continue.');
+    expect(message(Object.assign(new Error('Authentication required'), { status: 401 }))).toBe('Your Fabric session ended, so the app could not continue.');
+    expect(message(new Error('HTTP Error 500'))).toBe('HTTP Error 500');
+  });
+
+  it('keeps the heavy flag of a check only when the server set it', () => {
+    const [section] = sectionsFrom([{ id: 's1', title: 'Model', scope: 'model', items: [
+      { id: 'i01', text: 'Light', critical: false }, { id: 'i02', text: 'Heavy', critical: true, heavy: true }, { id: 'i03', text: 'Not really', critical: false, heavy: 'yes' },
+    ] }]);
+    expect(section.items).toEqual([
+      { id: 'i01', text: 'Light', critical: false }, { id: 'i02', text: 'Heavy', critical: true, heavy: true }, { id: 'i03', text: 'Not really', critical: false },
+    ]);
+  });
+
+  it('plans cheap checks first in shared groups, then each heavy check on its own, keeping the checklist order within each kind', () => {
+    const item = (id: string, heavy = false) => ({ id, text: id, critical: false, ...(heavy ? { heavy: true } : {}) });
+    const ids = (batches: { id: string }[][]) => batches.map((batch) => batch.map((entry) => entry.id));
+    expect(ids(planBatches([item('i01'), item('i02', true), item('i03'), item('i04'), item('i05', true), item('i06'), item('i07')], 3)))
+      .toEqual([['i01', 'i03', 'i04'], ['i06', 'i07'], ['i02'], ['i05']]);
+    expect(ids(planBatches([item('i01'), item('i02'), item('i03')], 1))).toEqual([['i01'], ['i02'], ['i03']]);
+    expect(ids(planBatches([item('i01', true), item('i02', true)], 3))).toEqual([['i01'], ['i02']]);
+    expect(planBatches([], 3)).toEqual([]);
   });
 
   it('drops the warning sign the checklist source puts in front of a critical check, and nothing else', () => {
