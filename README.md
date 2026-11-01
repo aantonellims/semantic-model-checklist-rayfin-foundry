@@ -155,7 +155,7 @@ On fixable findings, **Preview fix** shows a colored diff of the change on an in
 
 - **Single user per instance**: the Microsoft and GitHub sign-ins are one server-side session each, and runs live in memory. Do not share one instance between people (see `docs/deployment.md` for the multi-user path).
 - Reading the definition needs **Read + Write** permission on the model; system-generated "Usage Metrics" models are not supported.
-- Prep for AI settings (AI schema, verified answers, instructions) may not be exposed by the definition or MCP; those items are then reported as `manual` rather than `fail`.
+- **Local edition:** the shared guidance still tells the agent that Prep for AI settings (AI schema, verified answers, instructions) may not be visible and to answer `manual`. They are in the definition (`Copilot/` parts), and the Foundry edition reads them: see [`docs/foundry-rayfin.md`](docs/foundry-rayfin.md#prep-for-ai-settings-read-from-the-definition-not-guessed).
 - First-time GitHub account setup and new-tenant administrator consent are not proven by reusing an existing account. Automated sign-in tests use mocked transports; the normal Microsoft app sign-in was separately verified with the test user's existing account.
 - The Docker image has not been built here.
 

@@ -10,7 +10,7 @@ This Skill is running inside a Microsoft Copilot harness agent, not the develope
 
 # Semantic model review (TMDL) - how to find evidence
 
-Files: `definition/model.tmdl`, `definition/relationships.tmdl`, `definition/tables/<Table>.tmdl`, `definition/cultures/*.tmdl` (synonyms), `definition.pbism`, `definition/expressions.tmdl`, optional Copilot / Prep for AI files.
+Files: `definition/model.tmdl`, `definition/relationships.tmdl`, `definition/tables/<Table>.tmdl`, `definition/cultures/*.tmdl` (synonyms), `definition.pbism`, `definition/expressions.tmdl`, and the `Copilot/` parts (Prep for AI).
 
 | Need | Where / regex (use search_model) |
 |---|---|
@@ -25,7 +25,7 @@ Files: `definition/model.tmdl`, `definition/relationships.tmdl`, `definition/tab
 | Measures | `^\s*measure ` ; explicit vs implicit (columns with `summarizeBy: sum` and no measure) ; duplicates = same expression or near-identical names |
 | Calculation groups / field parameters / UDFs | `calculationGroup`, `NAMEOF(`, `function ` |
 | Storage mode / Direct Lake | `mode: directLake|import|directQuery` in partitions |
-| Prep for AI | files or annotations containing `Copilot`, `AIInstructions`, `VerifiedAnswers`, `PBI_` ; if absent say "not visible in the definition" -> manual, never fail |
+| Prep for AI | the `Copilot/` parts of the definition, which Fabric returns with the TMDL: `Copilot/Instructions/instructions.md` (AI instructions, 10,000 character limit), `Copilot/VerifiedAnswers/definitions/<id>/definition.json` (trigger questions), `filters.json` and `visualSource.json` (filters, visual type and fields), `Copilot/schema.json` (AI data schema: visibility Visible/Hidden/Auto and synonyms), `Copilot/examplePrompts.json`, `Copilot/settings.json`, and `definition.pbism` `settings.qnaEnabled` (Q&A must be on to author verified answers and instructions). The task summarises them. A part that does not exist = NOT configured: judge whether the model needs it (fail or warn with a draft, or not_applicable); never call it "not visible" |
 | Unused columns | columns not referenced in any measure/relationship/hierarchy/sort-by (search the column name) |
 
 Rules: cite concrete object names and counts; quote little; never invent.

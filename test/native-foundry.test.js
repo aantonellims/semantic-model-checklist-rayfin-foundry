@@ -87,6 +87,20 @@ test('the review Skill carries its DAX and question procedures inline and no Ski
   for (const name of manifest.skills) assert.doesNotMatch(skillText(name), /Use attached Skills and filesystem_read/, name);
 });
 
+test('no agent instruction or Skill claims Prep for AI settings cannot be seen: Fabric returns the Copilot/ parts with the definition', () => {
+  const stale = /often NOT exposed|cannot prove they are missing|"not visible in the definition" -> manual|Never mark an item `fail` for something you could not see/;
+  const { definitions } = buildNativeProject(skills);
+  for (const agent of manifest.agents) assert.doesNotMatch(definitions[agent.name].instructions, stale, agent.key);
+  const agents = path.join(base, '..', 'agents');
+  for (const name of fs.readdirSync(agents).filter((file) => file.endsWith('.md'))) assert.doesNotMatch(fs.readFileSync(path.join(agents, name), 'utf8'), stale, name);
+  const review = fs.readFileSync(path.join(base, manifest.projectDirectory, 'skills', 'semantic-model-review', 'SKILL.md'), 'utf8');
+  assert.doesNotMatch(review, stale);
+  assert.match(review, /Copilot\/Instructions\/instructions\.md/);
+  assert.match(review, /A part that does not exist = NOT configured/);
+  assert.match(definitions['smc-native-prepai-reviewer'].instructions, /A part that does not exist means that setting is NOT configured/);
+  assert.match(definitions['smc-native-model-reviewer'].instructions, /Copilot\/schema\.json/);
+});
+
 test('the Learn Skill inlines the grounding policy the app enforces, and every agent is told to keep MCP requests out of application-tool steps', () => {
   const skillDir = path.join(base, manifest.projectDirectory, 'skills', 'microsoft-learn-semantic-models');
   const policy = JSON.parse(fs.readFileSync(path.join(skillDir, 'references', 'grounding.json'), 'utf8'));
