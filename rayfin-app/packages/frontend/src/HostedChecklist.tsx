@@ -14,6 +14,9 @@ import { useUserSession } from '@/use-user-session';
 
 type Client = Awaited<ReturnType<typeof getRayfinClient>>;
 
+// One shared object, so "nothing chosen" is the same value on every render.
+const NOTHING_CHOSEN: Selection = {};
+
 /** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
 function startedOn(createdAt?: string): string {
   const date = createdAt ? new Date(createdAt) : undefined;
@@ -40,7 +43,6 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [health, setHealth] = useState<FoundryHealth>();
   const [authSettings, setAuthSettings] = useState<AuthSettings | null>();
   const [userAuth, setUserAuth] = useState<UserAuth>();
-  const [selection, setSelection] = useState<Selection>({});
   const [changing, setChanging] = useState(false);
   const [loaded, setLoaded] = useState<{ modelUrl: string; dataAgentUrl: string }>();
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -62,6 +64,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const currentRun = useRef<string | undefined>(undefined);
   const session = useUserSession(userAuth, authSettings, signInHint);
   const { account, withToken } = session;
+  // The chosen workspace and model belong to the account that chose them, so another account always starts from an empty choice.
+  const [picked, setPicked] = useState<{ accountId?: string; selection: Selection }>({ selection: NOTHING_CHOSEN });
+  const selection = picked.accountId === account?.id ? picked.selection : NOTHING_CHOSEN;
+  const setSelection = useCallback((next: Selection) => setPicked({ accountId: account?.id, selection: next }), [account?.id]);
   useEffect(() => { currentRun.current = run?.id; }, [run?.id]);
   const foundryReady = health?.ready === true;
   const modelUrl = modelUrlOf(selection);
@@ -382,18 +388,6 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
-  async function signIn() {
-    const before = account?.id;
-    const next = await session.signIn();
-    // Lists belong to one account, so choosing another account starts from an empty choice.
-    if (next && next.id !== before) setSelection({});
-  }
-
-  async function signOut() {
-    await session.signOut();
-    setSelection({});
-  }
-
   const total = sections.reduce((count, section) => count + section.items.length, 0);
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
@@ -413,7 +407,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         </section>
         <section className="space-y-3 rounded border bg-white p-4" aria-label="Semantic model">
           <SignInBar configured={!!authSettings} account={account} restoring={session.restoring} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
-            hint={signInHint} disabled={!!busy} onSignIn={() => void signIn()} onSignOut={() => void signOut()} />
+            hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
           {showPickers ? (
             <>
               {loaders && !!authSettings && <ModelPickers accountId={account?.id} pending={session.restoring || session.signingIn} selection={selection} disabled={!!busy} loaders={loaders} onChange={setSelection} />}
@@ -456,7 +450,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           <span>{assessed.length} / {total} checks assessed</span>
           {['pass', 'warn', 'fail', 'manual', 'not_applicable', 'error'].map((status) => <span className="rounded border bg-white px-2 py-1 text-xs" key={status}>{status}: {results.filter((result) => result.status === status).length}</span>)}
         </div>
-        {!!run && !!authSettings && !account && <p className="text-sm">Sign in with Microsoft to run checks with your own access.</p>}
+        {!!run && !!authSettings && !account && <p className="text-sm">Finish the Microsoft sign-in above to run checks with your own access.</p>}
         <progress aria-label="Checklist progress" className="h-2 w-full" value={assessed.length} max={total || 1} />
         {approval && !!results.length && <RemediationSummary approval={approval} />}
         {sections.map((section) => (

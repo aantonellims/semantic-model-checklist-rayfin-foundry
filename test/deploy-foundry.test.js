@@ -90,7 +90,7 @@ const POWER_BI = '00000009-0000-0000-c000-000000000000';
 const WANTED_SCOPES = ['Workspace.Read.All', 'Item.Read.All', 'SemanticModel.ReadWrite.All', 'Dataset.Read.All', 'Item.ReadWrite.All', 'Dataset.ReadWrite.All'];
 const HOSTING = 'https://example-app-0000000000-westus3.webapp.fabricapps.net';
 const LOCAL_URIS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-// Each origin is registered as is and with the MSAL pop-up redirect page the frontend serves (/redirect.html).
+// Each origin is registered as is (where a full-page sign-in returns) and with the redirect page the frontend serves (/redirect.html).
 const spaUris = (origin) => [origin, ...LOCAL_URIS].flatMap((base) => [base, `${base}/redirect.html`]);
 const TENANT = '11111111-2222-4333-8444-555555555555';
 const SECRET = 'FAKE-CLIENT-SECRET-DO-NOT-LOG';

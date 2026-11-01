@@ -13,7 +13,8 @@ const SIGN_IN_AGAIN = /sign in again/i;
  * it is never kept in React state, so it cannot outlive the call or be rendered.
  *
  * `hint` is the e-mail of the Fabric account already signed in to the app. While it is known the session signs that person in
- * by itself, so the user is only asked to act when Microsoft really needs it (consent, or a browser that blocks the hidden request).
+ * by itself (silently, or by sending the page to Microsoft and back), so the user is only asked to act when that cannot work:
+ * inside a frame that needs a one-time approval, or after Microsoft refused.
  */
 export function useUserSession(auth: UserAuth | undefined, settings: AuthSettings | null | undefined, hint?: string) {
   const [restored, setRestored] = useState<UserAccount>();
@@ -35,35 +36,19 @@ export function useUserSession(auth: UserAuth | undefined, settings: AuthSetting
   // True from the first render with a sign-in configured until the automatic sign-in has answered for this person.
   const restoring = !!auth && !(settled && settled.auth === auth && settled.hint === hint);
 
-  const signIn = useCallback(async (): Promise<UserAccount | undefined> => {
-    if (!auth) return undefined;
+  // Sends the page to Microsoft and back; it only returns, with a problem to show, when that could not happen.
+  const signIn = useCallback(async () => {
+    if (!auth) return;
     setSigningIn(true);
     setProblem('');
     try {
-      const account = await auth.signIn(hint);
-      setRestored(account);
-      setExpired(false);
-      refreshNext.current = false;
-      return account;
+      await auth.signIn(hint);
     } catch (failure) {
       setProblem(message(failure));
-      return undefined;
     } finally {
       setSigningIn(false);
     }
   }, [auth, hint]);
-
-  const signOut = useCallback(async () => {
-    if (!auth) return;
-    setProblem('');
-    try {
-      await auth.signOut();
-    } catch (failure) {
-      setProblem(message(failure));
-    }
-    setRestored(auth.account());
-    setExpired(false);
-  }, [auth]);
 
   const withToken = useCallback(async <T>(needs: TokenNeeds, work: (userToken: string) => Promise<T>): Promise<T> => {
     if (!auth || !settings) throw new Error(SIGN_IN_NOT_CONFIGURED);
@@ -87,5 +72,5 @@ export function useUserSession(auth: UserAuth | undefined, settings: AuthSetting
     }
   }, [auth, settings]);
 
-  return { account: auth && !restoring ? restored : undefined, restoring, signingIn, problem, expired, signIn, signOut, withToken };
+  return { account: auth && !restoring ? restored : undefined, restoring, signingIn, problem, expired, signIn, withToken };
 }

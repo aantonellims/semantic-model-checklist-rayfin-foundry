@@ -312,13 +312,15 @@ async function deployRayfin(options, state) {
 // ---------- 4. Entra: user sign-in (SPA) app registration ----------
 // The browser signs each user in with MSAL.js (authorization code + PKCE) and the app then calls Power BI and Fabric with
 // that user's own delegated token. The registration is a public client: no secret and no implicit grant. This script never
-// grants consent: users consent on first sign-in, and a tenant administrator may optionally approve for everyone.
+// grants consent unless asked (--grant-admin-consent): otherwise each user consents on first sign-in, and a tenant administrator
+// may approve for everyone.
 export const POWER_BI_RESOURCE_APP_ID = '00000009-0000-0000-c000-000000000000';
 // Scope ids are never hard-coded: they are resolved from the tenant's Power BI Service principal at deploy time.
 export const SIGNIN_SCOPES = ['Workspace.Read.All', 'Item.Read.All', 'SemanticModel.ReadWrite.All', 'Dataset.Read.All', 'Item.ReadWrite.All', 'Dataset.ReadWrite.All'];
 export const SIGNIN_LOCAL_REDIRECT_URIS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-// Entra matches a redirect URI on its exact path, and the MSAL pop-up flow returns to the frontend's redirect page
-// (REDIRECT_PATH in rayfin-app/packages/frontend/src/auth.ts), so each origin is registered as is and with that page.
+// Entra matches a redirect URI on its exact path. The origin itself is where a full-page sign-in returns (the app finishes it there),
+// and the frontend's redirect page (REDIRECT_PATH in rayfin-app/packages/frontend/src/auth.ts) is where the hidden silent sign-in
+// returns, so each origin is registered as is and with that page.
 export const SIGNIN_REDIRECT_PATHS = ['', '/redirect.html'];
 const GRAPH_URL = 'https://graph.microsoft.com/v1.0';
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -537,7 +539,7 @@ export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
     const outcome = grantTenantConsent(graph, record.clientId, record.scopes, say);
     say(`  Tenant-wide consent ${outcome}: users are no longer asked to consent, and the app signs them in silently.`);
   } else {
-    say('  No admin consent was granted. Each user is asked to consent the first time they sign in (the app then shows one "Continue as ..." button).');
+    say('  No admin consent was granted. Until someone consents, the app cannot sign users in silently: each user is sent to Microsoft to approve it the first time (inside Fabric, the app asks them to open it in its own tab).');
     say('  To remove that prompt for everyone, rerun with --grant-admin-consent, or have a tenant administrator approve once:');
     say(`    ${adminConsentUrl(tenantId, record.clientId)}`);
   }

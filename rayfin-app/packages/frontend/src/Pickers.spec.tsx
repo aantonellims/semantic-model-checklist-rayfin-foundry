@@ -32,7 +32,7 @@ describe('Microsoft sign-in', () => {
     render(<App />);
     expect(await screen.findByText('Microsoft sign-in is not configured for this deployment. Redeploy with the sign-in registration (see README).')).toBeVisible();
     expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull();
-    expect(screen.queryByText('Complete the Microsoft sign-in above to choose a workspace and a semantic model.')).toBeNull();
+    expect(screen.queryByText('Finish the Microsoft sign-in above to choose a workspace and a semantic model.')).toBeNull();
     await resumeLastReview();
     expect(await screen.findByText('Finding for i01')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Open full report' })).toBeEnabled();
@@ -44,43 +44,41 @@ describe('Microsoft sign-in', () => {
     expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
   });
 
-  it('offers a Microsoft sign-in when signed out, and shows the account and a sign-out once signed in', async () => {
+  it('offers a Microsoft sign-in only when there is no Fabric account to sign in, and sends the page to Microsoft when it is used', async () => {
     store.user = undefined;
     render(<App />);
     const signIn = await screen.findByRole('button', { name: 'Sign in with Microsoft' });
     expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
-    expect(screen.getByText('Complete the Microsoft sign-in above to choose a workspace and a semantic model.')).toBeVisible();
+    expect(screen.getByText('Finish the Microsoft sign-in above to choose a workspace and a semantic model.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
     expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
     fireEvent.click(signIn);
-    expect(await screen.findByText('Test User')).toBeVisible();
+    expect(await screen.findByText('Taking you to Microsoft to finish signing in...')).toBeVisible();
     expect(userAuth.signIn).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled();
-    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(userAuth.signIn).toHaveBeenCalledWith(undefined);
     expect(screen.queryByRole('button', { name: 'Sign in with Microsoft' })).toBeNull();
   });
 
-  it('signs out, hides the lists and does not keep the previous selection', async () => {
-    render(<App />);
+  it('starts from an empty choice when another account is signed in, and never offers a sign-out', async () => {
+    const view = renderSignedInToFabric();
     await chooseModel(guid(1), guid(11));
     expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    expect(await screen.findByRole('button', { name: 'Sign in with Microsoft' })).toBeVisible();
-    expect(userAuth.signOut).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    userAuth.restore.mockImplementation(async () => ({ ...account, id: 'another-account', name: 'Other User', username: 'other.user@example.com' }));
+    view.rerender(<AuthContext.Provider value={fabricSession('other.user@example.com')}><App /></AuthContext.Provider>);
+    expect(await screen.findByText('Other User')).toBeVisible();
     expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(userAuth.restore).toHaveBeenLastCalledWith('other.user@example.com');
     expect(screen.queryByText(/^Selected:/)).toBeNull();
     expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
   });
 
-  it('keeps the sign-in button and shows the reason when signing in fails', async () => {
+  it('keeps the sign-in button and shows the reason when the page could not go to Microsoft', async () => {
     store.user = undefined;
-    userAuth.signIn.mockRejectedValueOnce(new Error('Microsoft sign-in was cancelled.'));
+    userAuth.signIn.mockRejectedValueOnce(new Error('The browser did not go to Microsoft sign-in. Try again, or open this app in its own browser tab.'));
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Microsoft' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Microsoft sign-in was cancelled.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The browser did not go to Microsoft sign-in.');
     expect(screen.getByRole('button', { name: 'Sign in with Microsoft' })).toBeEnabled();
     expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
   });
@@ -91,7 +89,8 @@ describe('Microsoft sign-in', () => {
     expect(userAuth.restore).toHaveBeenCalledWith(account.username);
     expect(userAuth.signIn).not.toHaveBeenCalled();
     expect(screen.getByText('Test User')).toBeVisible();
-    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Continue as/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Try again|Sign out/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Open the app in its own tab' })).toBeNull();
     expect(api.listWorkspaces.invoke).toHaveBeenCalledWith({ userToken: tokenPattern }, expect.anything());
   });
 
@@ -100,7 +99,7 @@ describe('Microsoft sign-in', () => {
     userAuth.restore.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
     renderSignedInToFabric();
     expect(await screen.findByText('Signing you in with your Microsoft account...')).toBeVisible();
-    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Continue as/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Try again/ })).toBeNull();
     expect(screen.getByText('Your workspaces and semantic models appear here as soon as you are signed in.')).toBeVisible();
     expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
     await act(async () => answer(account));
@@ -108,38 +107,40 @@ describe('Microsoft sign-in', () => {
     expect(screen.queryByText('Signing you in with your Microsoft account...')).toBeNull();
   });
 
-  it('asks for a single click that names the Fabric account when Microsoft needs a confirmation', async () => {
+  it('offers to try again, naming no account to pick, when the automatic sign-in could not finish', async () => {
     store.user = undefined;
     renderSignedInToFabric();
-    const proceed = await screen.findByRole('button', { name: 'Continue as test.user@example.com' });
-    expect(screen.getByText(/Microsoft needs one confirmation/)).toBeVisible();
+    const again = await screen.findByRole('button', { name: 'Try again' });
     expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
-    fireEvent.click(proceed);
-    expect(await screen.findByText('Test User')).toBeVisible();
+    fireEvent.click(again);
+    expect(await screen.findByText('Taking you to Microsoft to finish signing in...')).toBeVisible();
     expect(userAuth.signIn).toHaveBeenCalledWith(account.username);
-    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
-  it('shows the sign-in button after a deliberate sign-out instead of signing straight back in', async () => {
+  it('shows why Microsoft refused, and offers to try again', async () => {
+    userAuth.restore.mockRejectedValueOnce(new Error('The permissions this app needs were declined. Try again and approve them, or ask your Microsoft Entra administrator to grant them.'));
     renderSignedInToFabric();
-    fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
-    expect(await screen.findByRole('button', { name: 'Continue as test.user@example.com' })).toBeVisible();
-    expect(userAuth.restore).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('alert')).toHaveTextContent('The permissions this app needs were declined.');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
   });
 
-  it('points to the app\'s own tab when sign-in is needed inside the Fabric frame, and only then', async () => {
+  it('points to the app\'s own tab, instead of a button, when Microsoft needs a page inside the Fabric frame, and only then', async () => {
     store.user = undefined;
     const alone = renderSignedInToFabric();
-    await screen.findByRole('button', { name: 'Continue as test.user@example.com' });
+    await screen.findByRole('button', { name: 'Try again' });
     expect(screen.queryByRole('link', { name: 'Open the app in its own tab' })).toBeNull();
     alone.unmount();
     vi.stubGlobal('top', {});
     try {
       renderSignedInToFabric();
       const link = await screen.findByRole('link', { name: 'Open the app in its own tab' });
+      expect(screen.getByText(/one-time approval that cannot be shown inside Fabric/)).toBeVisible();
       expect(link).toHaveAttribute('href', `${window.location.origin}/`);
       expect(link).toHaveAttribute('target', '_blank');
       expect(link).toHaveAttribute('rel', expect.stringContaining('noopener'));
+      expect(screen.queryByRole('button', { name: /Try again|Sign in with Microsoft/ })).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -159,33 +160,27 @@ describe('Microsoft sign-in', () => {
     expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull();
   });
 
-  it('signs in again through the sign-in popup after an expired sign-in', async () => {
+  it('sends the page to Microsoft when the user chooses to sign in again after an expired sign-in', async () => {
     api.listWorkspaces.invoke.mockRejectedValueOnce(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
-    render(<App />);
+    renderSignedInToFabric();
     expect(await screen.findByText(/Your Microsoft sign-in expired/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
     await waitFor(() => expect(userAuth.signIn).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull());
+    expect(userAuth.signIn).toHaveBeenCalledWith(account.username);
+    expect(screen.getByRole('button', { name: 'Sign in again' })).toBeDisabled();
   });
 
-  it('keeps the choice when the same account signs in again, and starts empty when another account does', async () => {
-    api.prepareReview.invoke.mockRejectedValue(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
-    render(<App />);
-    await chooseModel(guid(1), guid(11));
-    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Sign in again' }));
-    await waitFor(() => expect(userAuth.signIn).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.queryByText(/Your Microsoft sign-in expired/)).toBeNull());
-    expect(screen.getByRole('button', { name: 'Load model' })).toBeEnabled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Load model' }));
-    const again = await screen.findByRole('button', { name: 'Sign in again' });
-    userAuth.signIn.mockImplementationOnce(async () => ({ ...account, id: 'another-account', name: 'Other User' }));
-    fireEvent.click(again);
-    expect(await screen.findByText('Other User')).toBeVisible();
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled());
-    expect(screen.queryByText(/^Selected:/)).toBeNull();
-    expect(api.listWorkspaces.invoke).toHaveBeenCalledTimes(2);
+  it('points to the app\'s own tab instead of offering to sign in again from inside the Fabric frame', async () => {
+    api.listWorkspaces.invoke.mockRejectedValueOnce(new Error('Sign in again: your Microsoft sign-in is missing, expired or not valid for this app.'));
+    vi.stubGlobal('top', {});
+    try {
+      renderSignedInToFabric();
+      expect(await screen.findByText(/Your Microsoft sign-in expired/)).toBeVisible();
+      expect(screen.getByRole('link', { name: 'Open the app in its own tab' })).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Sign in again' })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -367,17 +362,24 @@ describe('user tokens', () => {
     expect(userAuth.getToken).toHaveBeenLastCalledWith([...authSettings.scopes, ...authSettings.dataAgentScopes], undefined);
   });
 
-  it('refuses to run checks until the user is signed in, then runs with the signed-in user', async () => {
+  it('refuses to run checks until the user is signed in, then runs with the signed-in user once Microsoft sends the page back', async () => {
     store.user = undefined;
     api.getHostedState.invoke.mockImplementation(async () => ({ sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
-    render(<App />);
+    const leaving = render(<App />);
     await resumeLastReview();
-    expect(await screen.findByText('Sign in with Microsoft to run checks with your own access.')).toBeVisible();
+    expect(await screen.findByText('Finish the Microsoft sign-in above to run checks with your own access.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    expect(await screen.findByText('Taking you to Microsoft to finish signing in...')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    // Signing in sends the whole page to Microsoft; it comes back signed in and starts again.
+    leaving.unmount();
+    store.user = account;
+    render(<App />);
+    await resumeLastReview();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
-    expect(screen.queryByText('Sign in with Microsoft to run checks with your own access.')).toBeNull();
+    expect(screen.queryByText('Finish the Microsoft sign-in above to run checks with your own access.')).toBeNull();
   });
 
   it('never renders, logs, stores or puts the token in the URL', async () => {

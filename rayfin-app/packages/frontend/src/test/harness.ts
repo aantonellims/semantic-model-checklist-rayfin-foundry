@@ -104,7 +104,7 @@ export function seed(update: Partial<Saved> = {}) {
 }
 
 export const userAuth = {
-  restore: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), account: vi.fn(), getToken: vi.fn(),
+  restore: vi.fn(), signIn: vi.fn(), account: vi.fn(), getToken: vi.fn(),
 };
 
 /** Tokens requested for anything except listing workspaces, which the pickers do as soon as a user is signed in. */
@@ -136,8 +136,8 @@ export function resetHarness() {
   getClient.mockResolvedValue({ functions: api });
   createUserAuth.mockReturnValue(userAuth);
   userAuth.restore.mockImplementation(async () => store.user);
-  userAuth.signIn.mockImplementation(async () => { store.user = account; return account; });
-  userAuth.signOut.mockImplementation(async () => { store.user = undefined; });
+  // Signing in sends the page to Microsoft, so the call never returns normally: it only rejects when the page could not leave.
+  userAuth.signIn.mockImplementation(() => new Promise<never>(() => undefined));
   userAuth.account.mockImplementation(() => store.user);
   userAuth.getToken.mockImplementation(async () => `test-token-${++store.tokens}`);
 

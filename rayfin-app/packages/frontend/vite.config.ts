@@ -70,11 +70,10 @@ export default defineConfig({
       include: [/node_modules/],
     },
     rollupOptions: {
-      // redirect.html is the Microsoft sign-in redirect URI and relay.html the page that opens it from inside Fabric; both ship next to index.html.
+      // redirect.html is the page Microsoft's hidden sign-in request returns to; it ships next to index.html.
       input: {
         main: resolve(projectRoot, 'index.html'),
         redirect: resolve(projectRoot, 'redirect.html'),
-        relay: resolve(projectRoot, 'relay.html'),
       },
       plugins: [
         license({

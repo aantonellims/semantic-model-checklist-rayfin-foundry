@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { api, authSettings, finding, gate, resetHarness, resumeLastReview, reviewJson, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
+import { account, api, authSettings, finding, gate, resetHarness, resumeLastReview, reviewJson, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
@@ -384,14 +384,21 @@ describe('final approval panel', () => {
     store.user = undefined;
     seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
     api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
-    render(<App />);
+    const leaving = render(<App />);
     await resumeLastReview();
-    expect(await screen.findByText('Sign in with Microsoft to record an approval.')).toBeVisible();
-    const panel = within(finalApproval());
-    for (const button of [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })]) {
+    expect(await screen.findByText('Finish the Microsoft sign-in above to record an approval.')).toBeVisible();
+    const disabled = within(finalApproval());
+    for (const button of [...disabled.getAllByRole('button', { name: 'I enabled this setting' }), disabled.getByRole('button', { name: 'Apply automatically (experimental)' })]) {
       expect(button).toBeDisabled();
     }
     fireEvent.click(screen.getByRole('button', { name: 'Sign in with Microsoft' }));
+    expect(await screen.findByText('Taking you to Microsoft to finish signing in...')).toBeVisible();
+    // Signing in sends the whole page to Microsoft; it comes back signed in and starts again.
+    leaving.unmount();
+    store.user = account;
+    render(<App />);
+    await resumeLastReview();
+    const panel = within(await screen.findByRole('region', { name: 'Final approval – Copilot readiness' }));
     await waitFor(() => expect(panel.getByRole('button', { name: 'Apply automatically (experimental)' })).toBeEnabled());
   });
 

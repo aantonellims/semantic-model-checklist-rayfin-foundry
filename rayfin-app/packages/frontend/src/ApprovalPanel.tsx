@@ -198,7 +198,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
             </label>
           </div>
         )}
-        {approval.ready && !signedIn && <p>Sign in with Microsoft to record an approval.</p>}
+        {approval.ready && !signedIn && <p>Finish the Microsoft sign-in above to record an approval.</p>}
       </div>
       <div className="grid gap-4 md:grid-cols-2">
         <SettingCard title={LABELS.approvedForCopilot} who={who} setting={approval.settings.approvedForCopilot}
