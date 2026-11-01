@@ -8,7 +8,32 @@ import { fileURLToPath } from 'node:url';
 import {
   parseArgs, buildAgentDefinitions, ensureServicePrincipal, ensureUserSignIn, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
+  grantTenantConsent,
 } from '../scripts/deploy-foundry.mjs';
+
+test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
+  assert.equal(parseArgs([]).grantAdminConsent, undefined);
+  assert.equal(parseArgs(['--grant-admin-consent']).grantAdminConsent, true);
+  const ids = { 'app-client': '11111111-1111-4111-8111-111111111111', [POWER_BI_RESOURCE_APP_ID]: '22222222-2222-4222-8222-222222222222' };
+  let grants = [];
+  const calls = [];
+  const graph = (method, route, body) => {
+    calls.push({ method, route, body });
+    if (route.startsWith('/servicePrincipals?')) return { value: [{ id: ids[/'([^']+)'/.exec(route)[1]] }] };
+    if (route.startsWith('/oauth2PermissionGrants?')) return { value: grants };
+    if (method === 'POST') { grants = [{ id: 'grant-1', consentType: body.consentType, scope: body.scope }]; return grants[0]; }
+    if (method === 'PATCH') { grants[0].scope = body.scope; return null; }
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  const say = () => {};
+  assert.equal(grantTenantConsent(graph, 'app-client', ['Workspace.Read.All', 'Item.Read.All'], say), 'granted');
+  const post = calls.find((call) => call.method === 'POST');
+  assert.deepEqual(post.body, { clientId: ids['app-client'], consentType: 'AllPrincipals', resourceId: ids[POWER_BI_RESOURCE_APP_ID], scope: 'Workspace.Read.All Item.Read.All' });
+  assert.equal(grantTenantConsent(graph, 'app-client', ['Item.Read.All'], say), 'already in place');
+  assert.equal(grantTenantConsent(graph, 'app-client', ['Dataset.Read.All'], say), 'updated');
+  assert.equal(grants[0].scope, 'Workspace.Read.All Item.Read.All Dataset.Read.All');
+  assert.throws(() => grantTenantConsent(() => ({ value: [] }), 'app-client', ['Item.Read.All'], say), /Could not find the enterprise applications/);
+});
 
 test('deployment arguments reject typos and incomplete inputs', () => {
   assert.throws(() => parseArgs(['--skip-agent']), /Unknown option/);
@@ -334,7 +359,7 @@ test('a first run creates the app registration and its enterprise application, r
   assert.ok(h.logs.every((line) => !line.includes(SECRET)));
   assert.ok(h.calls.every((call) => !/oauth2PermissionGrants|addPassword|appRoleAssignment|adminconsent|keyCredentials/i.test(call.route + JSON.stringify(call.body ?? ''))));
   assert.ok(h.logs.some((line) => line.includes(adminConsentUrl(TENANT, app.appId))));
-  assert.ok(h.logs.some((line) => /grants no admin consent/.test(line)));
+  assert.ok(h.logs.some((line) => /No admin consent was granted/.test(line)));
 });
 
 test('a rerun changes nothing; the app is found by its recorded client id or, without state, by its exact name', async () => {

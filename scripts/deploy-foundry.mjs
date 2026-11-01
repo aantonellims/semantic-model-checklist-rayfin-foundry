@@ -33,13 +33,16 @@ Options
   --skip-azure | --skip-agents | --skip-rayfin   Skip a phase.
   --skip-signin              Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).
                              It is also skipped, with a warning, when --skip-rayfin is used.
+  --grant-admin-consent      Opt in: approve the sign-in app's delegated Power BI scopes once for the whole tenant, so no user is
+                             ever shown a Microsoft consent prompt and the app signs users in silently. Needs a Global Administrator,
+                             Privileged Role Administrator or Cloud Application Administrator. Never done unless you pass this flag.
   --use-azure-cli-token      Authenticate the Rayfin CLI with your Azure CLI sign-in (CI or cache problems).
   --what-if                  Preview the Azure deployment only.
 `;
 
 export function parseArgs(argv) {
   const options = { environment: 'smchecklist', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
-  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'use-azure-cli-token', 'what-if', 'help']);
+  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'grant-admin-consent', 'use-azure-cli-token', 'what-if', 'help']);
   const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -445,6 +448,27 @@ async function ensureSignInServicePrincipal(graph, clientId, say, wait) {
   }
 }
 
+// Tenant-wide (AllPrincipals) delegated consent: one oauth2PermissionGrant from the sign-in app to the Power BI Service. It only
+// pre-approves the listed scopes; every user still gets just their own access. Idempotent: an existing grant is widened, never narrowed.
+export function grantTenantConsent(graph, clientAppId, scopeValues, say = log) {
+  const servicePrincipal = (appId) => graph('GET', `/servicePrincipals?$filter=appId eq ${odataString(appId)}&$select=id`)?.value?.[0]?.id;
+  const clientId = servicePrincipal(clientAppId);
+  const resourceId = servicePrincipal(POWER_BI_RESOURCE_APP_ID);
+  if (!GUID.test(String(clientId)) || !GUID.test(String(resourceId))) throw new Error('Could not find the enterprise applications needed to grant consent. Run the step again in a minute.');
+  const grants = graph('GET', `/oauth2PermissionGrants?$filter=clientId eq '${clientId}' and resourceId eq '${resourceId}'`)?.value ?? [];
+  const existing = grants.find((grant) => grant.consentType === 'AllPrincipals');
+  const wanted = new Set(scopeValues);
+  if (existing) {
+    const merged = new Set([...String(existing.scope ?? '').split(/\s+/).filter(Boolean), ...wanted]);
+    if (merged.size === String(existing.scope ?? '').split(/\s+/).filter(Boolean).length) return 'already in place';
+    graph('PATCH', `/oauth2PermissionGrants/${existing.id}`, { scope: [...merged].join(' ') });
+    say('  Existing tenant-wide grant widened to include the sign-in scopes.');
+    return 'updated';
+  }
+  graph('POST', '/oauth2PermissionGrants', { clientId, consentType: 'AllPrincipals', resourceId, scope: [...wanted].join(' ') });
+  return 'granted';
+}
+
 // Idempotent: reuses the app recorded in state (or found by its exact name), patches only what drifted, never writes
 // a secret and never grants consent. deps replaces the Graph transport, state persistence, logging and waiting (tests).
 export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
@@ -508,10 +532,15 @@ export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
   say(`User sign-in app "${record.displayName}" (client id ${record.clientId}): ${action}${servicePrincipalCreated ? '; enterprise application created' : ''}.`);
   say(`  SPA redirect URIs: ${record.redirectUris.join(', ')}`);
   say(`  Delegated Power BI scopes: ${record.scopes.join(', ')}`);
-  say('  No client secret or implicit grant is configured, and this script grants no admin consent and creates no permission grant.');
-  say('  Each user is asked to consent to these permissions the first time they sign in.');
-  say('  Optional, e.g. if your tenant does not let users consent on their own: a tenant administrator can approve once for everyone:');
-  say(`    ${adminConsentUrl(tenantId, record.clientId)}`);
+  say('  No client secret or implicit grant is configured.');
+  if (options.grantAdminConsent) {
+    const outcome = grantTenantConsent(graph, record.clientId, record.scopes, say);
+    say(`  Tenant-wide consent ${outcome}: users are no longer asked to consent, and the app signs them in silently.`);
+  } else {
+    say('  No admin consent was granted. Each user is asked to consent the first time they sign in (the app then shows one "Continue as ..." button).');
+    say('  To remove that prompt for everyone, rerun with --grant-admin-consent, or have a tenant administrator approve once:');
+    say(`    ${adminConsentUrl(tenantId, record.clientId)}`);
+  }
   return { ...record, tenantId, action };
 }
 
