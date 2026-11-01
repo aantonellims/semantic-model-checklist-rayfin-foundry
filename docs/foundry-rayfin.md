@@ -4,7 +4,7 @@ The `feat/rayfin-foundry` branch hosts the checklist app entirely in Fabric, wit
 
 The local Copilot edition remains on `main`. The local screenshots in the repository README illustrate the shared checklist, details, diff and report workflow; they are not screenshots proving this Foundry deployment.
 
-**Status:** the Rayfin app runs on the native Copilot-harness agents. Sign-in is per user: the workspace and model pickers, model reads, read-only DAX and the optional approval write all use the signed-in user's own Microsoft Entra token, never the app owner's. See [Validation evidence](#validation-evidence-2026-10-31) for exactly what was and was not exercised live; the interactive browser sign-in and consent flow could not be driven in the authoring session and is listed as unverified.
+**Status:** the Rayfin app runs on the native Copilot-harness agents. Sign-in is per user: the workspace and model pickers, model reads, read-only DAX and the optional approval write all use the signed-in user's own Microsoft Entra token, never the app owner's. The app signs that user in to Microsoft by itself with the Fabric account already in use (no second account prompt; see [One sign-in, not two](#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval)), and it always opens on the pickers. See [Validation evidence](#validation-evidence-2026-10-31) for exactly what was and was not exercised live; the hand-back of the Microsoft sign-in after the one-time consent could not be completed in the authoring session and is listed as unverified.
 
 ## Architecture and identity boundary
 
@@ -106,9 +106,21 @@ The harness is a preview and misbehaves in ways a client must tolerate. These we
 | A Data Agent is selected | `Item.ReadWrite.All` | Fabric requires item read/write to export a definition; the app only reads. |
 | The user starts the approval request | `Dataset.ReadWrite.All` | Only for the optional settings request. |
 
-Users consent on first sign-in; a tenant administrator can pre-approve for everyone with the admin-consent URL the deployment prints. The script never grants consent. Each function validates the token's audience, tenant, client id (must be this sign-in app), expiry and that it is a delegated user token, then forwards it only to Fabric/Power BI. The token is not stored, logged or returned. (Signature verification is left to Fabric/Power BI, which enforce the user's permissions; the app's checks stop tokens issued to other apps being used here.) A review is bound to the Microsoft account that loaded it and cannot continue under another identity.
+**One sign-in, not two.** Opening the app in Fabric already signs you in to Rayfin, and that session is the identity the app trusts. The Rayfin session is an opaque, Rayfin-issued token, functions only receive the *app's* own tokens in `ctx.Tokens`, and the platform's delegated `fabric-semanticmodel` connector is bound to one model fixed in `rayfin.yml`, so none of them can list or read an arbitrary model *as the user*. The app therefore needs a Microsoft Entra token for the signed-in user, and it obtains it without asking you to choose an account:
 
-**Pickers.** After sign-in the user picks a workspace (searchable; only workspaces visible to that user), then a semantic model, and optionally a Data Agent (default **None**; its workspace defaults to the model's). Lists come from Fabric with the user's token, paginated up to 1,000 entries per list with a visible "truncated" notice. Changing a workspace clears dependent selections.
+1. The Fabric account's e-mail (from the Rayfin session) is handed to MSAL as the `login_hint`.
+2. The app asks Microsoft for a token with a hidden request (`ssoSilent`, `prompt=none`). With an existing Microsoft session in the browser and the one-time consent given, this finishes in about a second: no window, no account chooser, and your workspaces are listed straight away.
+3. Only when Microsoft cannot answer silently does the page show one **Continue as &lt;your e-mail&gt;** button, which opens the Microsoft window with that account preselected. That happens the first time (nobody has consented yet), when the browser blocks the hidden request (third-party-cookie blocking, some private windows) or when conditional access wants interaction.
+4. A Microsoft account cached in the tab is reused only for the same Fabric user (the e-mail it was signed in for is kept in `sessionStorage` next to MSAL's cache); if another person signs in to Fabric in that tab, the cached tokens are discarded first. **Sign out** removes this app's tokens and keeps the app from signing you straight back in for the rest of that tab session.
+5. Inside the Fabric portal frame a browser keeps a frame's storage apart from a pop-up's, so MSAL's popup relay is used: the app opens its own `/relay.html` page (one **Continue** click), which opens the Microsoft window and hands the answer back. A link offers the app in its own tab as the fallback.
+
+**Consent.** Nobody has consented to the sign-in app until someone does: after deployment, Microsoft Graph lists no permission grant for it (read on 2026-11-01), so the first sign-in shows Microsoft's *Permissions requested* screen. It was seen live: it lists *View all workspaces*, *Make API calls that require read permissions on all Fabric items*, *Read and write semantic models*, *View all datasets*, *View your basic profile* and *Maintain access to data you have given it access to*. Each user approves once. A tenant administrator can tick **Consent on behalf of your organisation** on that screen, open the admin-consent URL the deployment prints, or run `az ad app permission admin-consent --id <sign-in client id>`; after that nobody in the tenant is asked again. The deployment script never grants consent itself.
+
+Each function validates the token's audience, tenant, client id (must be this sign-in app), expiry and that it is a delegated user token, then forwards it only to Fabric/Power BI. The token is not stored, logged or returned. (Signature verification is left to Fabric/Power BI, which enforce the user's permissions; the app's checks stop tokens issued to other apps being used here.) A review is bound to the Microsoft account that loaded it and cannot continue under another identity.
+
+**Pickers.** The app always opens on the pickers; nothing is preloaded. As soon as the Microsoft token is available (normally with no click) the user's workspaces load automatically: searchable, and only the workspaces visible to that user. The user then picks a semantic model and optionally a Data Agent (default **None**; its workspace defaults to the model's). Lists come from Fabric with the user's token, paginated up to 1,000 entries per list with a visible "truncated" notice. Changing a workspace clears dependent selections.
+
+**Resuming.** The server offers the account's latest review only when it can be continued: it finished loading (not `preparing` or `error`) and it recorded the Microsoft account that started it. A review saved before per-user sign-in has no recorded account, so it is never offered. An offered review appears as **Last review: &lt;model&gt; · started &lt;date&gt; [Resume last review]** under the pickers; it is only loaded when the user chooses it, and loading another model drops the offer.
 
 **Remediation sign-off.** Items whose latest finding is `warn`, `fail` or `manual` get a **Done** checkbox, stored per user, run and item. A tick is the user's own confirmation, never evidence: if the latest automated result is still `warn`/`fail` the item is flagged **not re-verified**. Items with `error` must be re-run first. Ticks, progress and the approval trail are included in the exported report.
 
@@ -121,7 +133,7 @@ The setting is documented in [Use Copilot with semantic models](https://learn.mi
 
 **What the sign-off and audit data do and do not prove.** Before recording an attestation or sending an approval request, the function asks Power BI to read the model with the user's token. A forged, expired or revoked token fails there, and a user who lost access cannot record an approval. The run-to-account binding (`run-identity`) is a consistency check that stops a review from silently continuing under another account; it is **not** an authorization boundary. Sign-offs, findings and the run record are rows the signed-in user owns and could edit through the app's data API. Approval rows are declared create-and-read only in the data model, so the app's data API offers no update or delete on them (deployment accepted that configuration; it was not exercised with a signed-in session). Neither the ticks nor the audit rows replace the real control: Power BI itself decides whether a person may change a model's settings, and the actual setting must still be confirmed in the model's settings page.
 
-**Not verified in this work:** the interactive Microsoft popup/consent flow in a browser; that the hosted Power BI MCP accepts the granular delegated scopes for DAX (read-only DAX was verified with a broader Azure CLI `user_impersonation` token); that Power BI accepts the approval request with a granular SPA token; and whether the Rayfin platform itself logs function arguments (the app never does).
+**Not verified in this work:** the hand-back of the Microsoft sign-in after the consent is approved (the pop-up and the consent screen were seen live, but approving needs a person); that the hosted Power BI MCP accepts the granular delegated scopes for DAX (read-only DAX was verified with a broader Azure CLI `user_impersonation` token); that Power BI accepts the approval request with a granular SPA token; and whether the Rayfin platform itself logs function arguments (the app never does).
 
 ### Prompt, reasoning and cost optimization gate
 
@@ -224,9 +236,9 @@ Verify the deployment from `rayfin-app` using `npx rayfin up status --json` with
 
 ## Use the app
 
-1. Open the **hosting URL emitted by deployment** in its own browser tab (not inside the Fabric portal frame: Microsoft's sign-in pop-up cannot open from an embedded frame) and sign in to the Rayfin app.
+1. Open the **hosting URL emitted by deployment** (or **Open** the app in Fabric) and sign in to the Rayfin app. In its own tab is the most reliable; inside the Fabric portal frame the Microsoft window opens through the app's relay page (see [One sign-in, not two](#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval)).
 2. Wait for **Microsoft Foundry agents ready**, the configured model deployment, and five agents.
-3. Select **Sign in with Microsoft** and approve the permission request the first time. Choose a **workspace**, then a **semantic model** (use the search boxes), and optionally a **Data Agent** (default *No Data Agent*; its workspace defaults to the model's). You only see what your own account can see. Select **Load model**.
+3. The app signs you in to Microsoft with the Fabric account you are already using and lists your workspaces; there is nothing to type or choose. If it shows **Continue as &lt;your e-mail&gt;** instead, select it once and approve the permission request the first time. Choose a **workspace**, then a **semantic model** (use the search boxes), and optionally a **Data Agent** (default *No Data Agent*; its workspace defaults to the model's). You only see what your own account can see. Select **Load model**. To carry on with an earlier review, use **Resume last review** under the pickers instead.
 4. Run one row, a selection, a section, or **Run full checklist**. Without a Data Agent, there are **57 applicable checks**; the two Data-Agent-only sections are excluded.
 5. Open findings for **What to do** and technical evidence. **Open full report** offers HTML and Markdown downloads, now including the remediation and approval trail.
 6. On supported findings, **Preview fix** generates a diff on a copy. Download the patch and model-copy ZIP for independent review. **Nothing is applied to the live model.**
@@ -253,7 +265,7 @@ Question preparation (`i70`) runs first and saves the exact questions and DAX. C
 - `error` means the execution did not finish. It is **not** counted as a manual or completed assessment, and an executive summary cannot claim completion while errors remain.
 - **Resume remaining checks** skips successful saved assessments. **Retry failed checks** targets execution errors.
 - **Stop after current batch** preserves completed findings. **Generate summary** retries only the summary if the checks completed but summary generation failed.
-- Reloading restores the signed-in user's saved review. **Reload app** also retries initialization/health failures. Changing a model or Data Agent URL disables execution until **Load model** is used again.
+- Reloading the app starts on the pickers again. Choose **Resume last review** to restore the signed-in user's saved review. **Reload app** also retries initialization/health failures and keeps a review that is already open. Changing a model or Data Agent URL disables execution until **Load model** is used again.
 
 Some checklist items are genuinely manual: report-scoped measures, team processes and Prep for AI settings not exposed by APIs. The app must say **not visible / needs verification**, not invent a failure or a successful check. Analyzer procedures have the coverage boundaries described above; registration alone does not execute the upstream notebooks.
 
@@ -262,11 +274,12 @@ Some checklist items are genuinely manual: report-scoped measures, team processe
 | Symptom | Action |
 |---|---|
 | "Microsoft sign-in is not configured for this deployment" | The `USER_AUTH_CLIENT_ID` secret or the sign-in app registration is missing. Redeploy without `--skip-signin` (and without `--skip-rayfin`). |
-| Sign-in asks for consent / fails with AADSTS65001, AADSTS90094 or AADSTS90095 | Your tenant needs user consent for the sign-in app's delegated Power BI permissions. Approve in the pop-up, or have a tenant administrator approve once with the admin-consent URL the deployment printed. |
+| Sign-in asks for consent / fails with AADSTS65001, AADSTS90094 or AADSTS90095 | Your tenant needs user consent for the sign-in app's delegated Power BI permissions. Approve in the pop-up, or have a tenant administrator approve once (tick **Consent on behalf of your organisation**, or use the admin-consent URL the deployment printed). |
+| The page shows **Continue as &lt;your e-mail&gt;** instead of signing in by itself | Expected the first time (nobody has consented yet), when the browser blocks the hidden sign-in request (third-party-cookie blocking, some private windows) or when conditional access needs interaction. Select it once; after a tenant-wide consent it should not appear in a normal browser window. |
 | Sign-in fails with AADSTS50011 | The redirect URI is not registered: rerun the deployment so the sign-in app lists the current hosting origin and `/redirect.html`. |
-| Pop-up blocked, or "cannot open from inside an embedded frame" | Allow pop-ups for the site and open the hosting URL in its own tab instead of the Fabric portal frame. |
-| "Sign in again" from a function | The Microsoft token expired or was issued to another app/tenant. Use **Sign in with Microsoft** again. |
-| "started before per-user sign-in" / "different Microsoft account" | A review is bound to the account that loaded it. Load the model again (or sign in with the original account). |
+| Pop-up blocked, or "cannot open from inside an embedded frame" / "did not finish from inside Fabric" | Allow pop-ups for the site. Inside the Fabric portal frame the Microsoft window answers through the app's `/relay.html` page; if that page or `/redirect.html` shows an error page, open the app in its own tab with the link under the sign-in button. |
+| "Sign in again" from a function | The Microsoft token expired or was issued to another app/tenant. Use **Sign in again** (or **Continue as …**). |
+| "started before per-user sign-in" / "different Microsoft account" | A review is bound to the account that loaded it. Load the model again (or sign in with the original account). A review saved before per-user sign-in is no longer offered for resuming. |
 | Workspace/model not listed, or "does not have access" | Fabric filters lists to your own permissions. Ask for access; loading also needs Read + Write on the model. |
 | Foundry credentials/model/agents not ready | Inspect the named configuration error, Azure AI User assignment and deployed `FOUNDRY_*` secrets. Rerun the appropriate deployment phase. Never paste secrets into chat or logs. |
 | "The agent stopped responding" / checks end as `error` | The preview harness stalled or lost tool-call ids more often than the restarts could absorb. Use **Retry failed checks**; completed findings stay saved. Avoid running large parallel stress tests against the same project, and do not edit agent instructions or prompts to make agents read Skill files or request MCP tools in the same step as application tools: the preview harness hangs on both (see [Reliability](#reliability-of-the-preview-harness)). |
@@ -317,7 +330,21 @@ Measured on the deployment described in this guide, against one sample semantic 
 
 ### Automated tests
 
-- **Frontend 171, functions 87, shared/deployment 49 tests pass.** Type checking, production build, lint and the function-contract validator also pass. They cover user-token validation, the pickers, sign-off, the approval gate and its audit rows, native conversation handling and restart logic, the time-bounded model search, agent/Skill definition checks (no harness built-in enabled, Learn policy in sync) and the deployment script's safety checks.
+- **Frontend 205, functions 88, shared/deployment 49 tests pass.** Type checking, production build, lint and the function-contract validator also pass. They cover user-token validation, the silent Microsoft sign-in with the Fabric account as hint (including cross-user protection, deliberate sign-out and blocked storage), the relay page, the pickers, resuming, sign-off, the approval gate and its audit rows, native conversation handling and restart logic, the time-bounded model search, agent/Skill definition checks (no harness built-in enabled, Learn policy in sync) and the deployment script's safety checks.
+
+### Sign-in and resume update (2026-11-01)
+
+Why a second sign-in was shown and a model was already loaded, and what changed:
+
+- **Second sign-in.** The Rayfin session cannot read Power BI as the user (see [One sign-in, not two](#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval)), and the app's own Microsoft sign-in only asked for a click and an account every time, with no silent attempt. It now reuses the Fabric account's e-mail as the login hint and signs in silently.
+- **Why it still asks once.** Microsoft Graph listed **no permission grant** for the sign-in app, so Microsoft could never answer silently: the first sign-in needs a consent (per user, or once for the tenant).
+- **Preloaded model.** The page restored the account's latest saved review on every start. That review (`ManufacturingOps`) had been loaded before per-user sign-in and recorded no account, so it could not even be continued. The app now starts on the pickers, and only offers a review that can be continued as **Resume last review**.
+
+Live checks on the redeployed app in Edge (standalone hosting URL, signed in to Fabric as the test administrator):
+
+- The page opened with no model loaded, the checklist showed "Not run", and no review was offered (the old one has no recorded account).
+- It tried to sign in silently, ended without an error message, and showed a single button, **Continue as &lt;the Fabric account's e-mail&gt;**, with the explanation that Microsoft needs one confirmation.
+- Selecting it opened the Microsoft window directly on the *Permissions requested* screen for the sign-in app with that account already chosen (no account chooser, no password). The consent was **not** approved and no permission was granted.
 
 ### Live engine runs against a real model
 
@@ -337,8 +364,8 @@ These runs use the compiled engine, the five published agents, the nine Skills a
 
 ### Not verified
 
-- **The interactive part of the sign-in flow**: the Microsoft pop-up, consent, and a signed-in session using the app in a browser. The deployment, health and function contract are verified; a person must complete a first sign-in.
-- Whether the protected static hosting serves `/redirect.html` to the sign-in pop-up, and pop-ups opened from inside the Fabric portal frame (open the app in its own tab).
+- **The hand-back of the Microsoft sign-in after the consent is approved**: the app's sign-in window and the consent screen were seen live (see below), but approving the consent is a permission grant that needs a person, so a signed-in session in the browser was not obtained. The silent sign-in that follows a granted consent is covered by unit tests only.
+- Whether the protected static hosting serves `/redirect.html` and `/relay.html` to the sign-in pop-up when Microsoft redirects to them, and the relay path inside the Fabric portal frame (the fallback is the app in its own tab).
 - Whether the hosted Power BI MCP and Power BI's settings endpoint accept the granular delegated scopes issued to the sign-in app (they were verified with a broader Azure CLI token).
 - Whether the Rayfin platform itself logs function arguments (the app never does), and the append-only behavior of approval rows (declared in the data model; deployment accepted it).
 - A complete signed-in end-to-end review inside the deployed app, and the browser screenshots of the finished flow (the screenshots in this guide use sample data and a stand-in sign-in).

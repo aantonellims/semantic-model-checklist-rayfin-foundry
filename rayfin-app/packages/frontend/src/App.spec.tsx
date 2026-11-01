@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import {
-  api, authSettings, chooseModel, finding, getClient, guid, health, loadChosenModel, portal, resetHarness, reviewJson, run, sections, store, userAuth,
+  api, authSettings, chooseModel, finding, getClient, guid, health, loadChosenModel, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -15,6 +15,7 @@ beforeEach(resetHarness);
 
 async function openSavedReview() {
   render(<App />);
+  await resumeLastReview();
   await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
 }
 
@@ -37,6 +38,7 @@ describe('Foundry-backed Fabric checklist', () => {
     render(<App />);
     expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
     fireEvent.click(screen.getByRole('button', { name: 'Reload app' }));
+    await resumeLastReview();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -53,6 +55,7 @@ describe('Foundry-backed Fabric checklist', () => {
     store.saved.results = [finding('i01')];
     api.foundryStatus.invoke.mockRejectedValue(new Error('Foundry permission denied'));
     render(<App />);
+    await resumeLastReview();
     expect(await screen.findByText('Finding for i01')).toBeVisible();
     expect(screen.getByRole('alert')).toHaveTextContent('Foundry permission denied');
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
@@ -185,7 +188,7 @@ describe('Foundry-backed Fabric checklist', () => {
     await waitFor(() => expect(screen.getByRole('listbox', { name: 'Semantic model' })).toBeEnabled());
   });
 
-  it('shows a restored model by name and lets the user keep it or change it', async () => {
+  it('shows a resumed model by name and lets the user keep it or change it', async () => {
     await openSavedReview();
     expect(screen.getByText('Sample model')).toBeVisible();
     expect(screen.queryByRole('listbox', { name: 'Workspace' })).toBeNull();
@@ -207,8 +210,7 @@ describe('Foundry-backed Fabric checklist', () => {
   it('does not tell the user to reload when the review belongs to an earlier sign-in and must be loaded again', async () => {
     store.saved.results = [];
     api.runReviewItems.invoke.mockRejectedValueOnce(new Error('This review was started before per-user sign-in. Load the model again to start a new review under your own access.'));
-    render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    await openSavedReview();
     fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Load the model again to start a new review under your own access.');
@@ -217,17 +219,85 @@ describe('Foundry-backed Fabric checklist', () => {
 
   it('still tells the user that completed findings were saved when a run fails for another reason', async () => {
     api.runReviewItems.invoke.mockRejectedValueOnce(new Error('Foundry is busy.'));
-    render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    await openSavedReview();
     fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app to restore them and resume.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app and choose Resume last review to continue.');
   });
 
   it('rejects duplicate or out-of-scope findings rather than displaying misleading counters', async () => {
     store.saved.results = [finding('unknown')];
     render(<App />);
+    await resumeLastReview();
     expect(await screen.findByRole('alert')).toHaveTextContent('saved findings do not match');
     expect(screen.getByText('0 / 1 checks assessed')).toBeVisible();
+  });
+
+  it('starts on the pickers and offers the last review for resuming instead of showing it as loaded', async () => {
+    store.saved.results = [finding('i01')];
+    render(<App />);
+    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Last review' })).toHaveTextContent('Last review: Sample model');
+    expect(screen.queryByText(/^Loaded:/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Change model' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load model' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    expect(screen.queryByText('Finding for i01')).toBeNull();
+    expect(api.reviewState.invoke).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume last review' }));
+    expect(await screen.findByText('Finding for i01')).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenCalledWith({ runId: run.id }, { timeoutMs: 60_000 });
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Change model' })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+  });
+
+  it('offers nothing to resume when the server has no review this account can continue', async () => {
+    api.getHostedState.invoke.mockResolvedValue({ sections, run: null, auth: authSettings });
+    render(<App />);
+    await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+  });
+
+  it('does not offer a review that is still being prepared or ended in an error', async () => {
+    for (const status of ['preparing', 'error']) {
+      api.getHostedState.invoke.mockResolvedValue({ sections, run: { ...run, status }, auth: authSettings });
+      const view = render(<App />);
+      await screen.findByRole('listbox', { name: 'Workspace' });
+      expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('says when the last review was started, and drops the offer once another model is loaded', async () => {
+    store.saved.run = { ...store.saved.run, createdAt: '2026-11-01T09:12:00.000Z' };
+    render(<App />);
+    expect(await screen.findByRole('group', { name: 'Last review' })).toHaveTextContent(/Sample model · started .*2026/);
+    await loadChosenModel(guid(1), guid(11));
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(api.reviewState.invoke).not.toHaveBeenCalledWith({ runId: run.id }, expect.anything());
+  });
+
+  it('keeps offering the review when it cannot be restored, and says why', async () => {
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('Data service unavailable'));
+    render(<App />);
+    await resumeLastReview();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
+    expect(screen.getByRole('button', { name: 'Resume last review' })).toBeEnabled();
+    await resumeLastReview();
+    expect(await screen.findByRole('button', { name: 'Change model' })).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps the loaded review when the app is reloaded, rather than offering it again', async () => {
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Reload app' }));
+    await waitFor(() => expect(api.getHostedState.invoke).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Reload app' })).toBeEnabled());
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(screen.getByText('Sample model')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
   });
 
   it('accepts JSON-encoded outputs as well as decoded outputs and survives Strict Mode initialization', async () => {

@@ -25,6 +25,11 @@ async function readRunIdentity(ctx: StoreContext, runId: string): Promise<RunIde
   return typeof oid === 'string' && typeof tid === 'string' && typeof fingerprint === 'string' ? { oid, tid, fingerprint } : undefined;
 }
 
+/** Whether the review records the Microsoft account that loaded the model; reviews from before per-user sign-in cannot be continued. */
+export async function hasRunIdentity(ctx: StoreContext, runId: string): Promise<boolean> {
+  return (await readRunIdentity(ctx, runId)) !== undefined;
+}
+
 export async function requireRunIdentity(ctx: StoreContext, runId: string, identity: UserIdentity): Promise<RunIdentity> {
   const stored = await readRunIdentity(ctx, runId);
   if (!stored) throw new Error('This review was started before per-user sign-in. Load the model again to start a new review under your own access.');

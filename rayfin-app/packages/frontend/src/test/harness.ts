@@ -107,6 +107,14 @@ export const userAuth = {
   restore: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), account: vi.fn(), getToken: vi.fn(),
 };
 
+/** Tokens requested for anything except listing workspaces, which the pickers do as soon as a user is signed in. */
+export const tokensBeyondLists = () => userAuth.getToken.mock.calls.length - api.listWorkspaces.invoke.mock.calls.length;
+
+/** The app opens on the pickers; this opens the review the backend offers for resuming, as a user does with one click. */
+export async function resumeLastReview() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume last review' }));
+}
+
 /** Picks a workspace and a semantic model in the pickers, waiting for each list to load. */
 export async function chooseModel(workspaceId = guid(1), modelId = guid(11)) {
   fireEvent.change(await screen.findByRole('listbox', { name: 'Workspace' }), { target: { value: workspaceId } });

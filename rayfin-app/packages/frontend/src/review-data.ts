@@ -3,7 +3,7 @@ import type { AuthSettings } from '@/auth';
 export type Item = { id: string; text: string; critical: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
 export type Finding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean };
-export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string };
+export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
 export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
 export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
 
@@ -86,6 +86,7 @@ export function runFrom(value: unknown): Run {
   return {
     id: string(run.id), displayName: string(run.displayName), modelUrl: string(run.modelUrl),
     dataAgentUrl: string(run.dataAgentUrl), agentModel: typeof run.agentModel === 'string' ? run.agentModel : '', status: string(run.status),
+    ...(typeof run.createdAt === 'string' && run.createdAt ? { createdAt: run.createdAt } : {}),
   };
 }
 export function healthFrom(value: unknown): FoundryHealth {

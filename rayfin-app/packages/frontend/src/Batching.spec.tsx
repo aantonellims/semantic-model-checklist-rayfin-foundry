@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import type { Finding, Section } from '@/review-data';
-import { api, authSettings, finding, guid, portal, resetHarness, reviewJson, run, sections, store, userAuth } from '@/test/harness';
+import { api, authSettings, finding, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
@@ -52,6 +52,7 @@ function latch() {
 
 async function openSavedReview() {
   render(<App />);
+  await resumeLastReview();
   await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
 }
 
@@ -169,8 +170,10 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(requested()).toEqual([['i01', 'i02'], ['i02']]);
     expect(tokens().every((token) => /^test-token-\d+$/.test(token))).toBe(true);
     expect(new Set(tokens()).size).toBe(2);
-    expect(userAuth.getToken).toHaveBeenCalledTimes(2);
-    for (const [scopes] of userAuth.getToken.mock.calls) expect(scopes).toEqual([...authSettings.scopes, ...authSettings.dataAgentScopes]);
+    expect(tokensBeyondLists()).toBe(2);
+    const withAgent = userAuth.getToken.mock.calls.filter(([scopes]) => scopes.includes(authSettings.dataAgentScopes[0]));
+    expect(withAgent).toHaveLength(2);
+    for (const [scopes] of withAgent) expect(scopes).toEqual([...authSettings.scopes, ...authSettings.dataAgentScopes]);
   });
 
   it('reports a failing single-item retry like any other failed call and keeps what was saved', async () => {
@@ -181,7 +184,7 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     });
     await openSavedReview();
     press('Run full checklist');
-    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app to restore them and resume.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app and choose Resume last review to continue.');
     expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
     expect(screen.getByText('2 / 3 checks assessed')).toBeVisible();
   });

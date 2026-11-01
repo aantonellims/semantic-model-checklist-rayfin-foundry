@@ -11,9 +11,13 @@ const SIGN_IN_AGAIN = /sign in again/i;
 /**
  * The signed-in user's Microsoft session. A token is requested for every call and handed straight to it:
  * it is never kept in React state, so it cannot outlive the call or be rendered.
+ *
+ * `hint` is the e-mail of the Fabric account already signed in to the app. While it is known the session signs that person in
+ * by itself, so the user is only asked to act when Microsoft really needs it (consent, or a browser that blocks the hidden request).
  */
-export function useUserSession(auth: UserAuth | undefined, settings: AuthSettings | null | undefined) {
+export function useUserSession(auth: UserAuth | undefined, settings: AuthSettings | null | undefined, hint?: string) {
   const [restored, setRestored] = useState<UserAccount>();
+  const [settled, setSettled] = useState<{ auth: UserAuth; hint?: string }>();
   const [signingIn, setSigningIn] = useState(false);
   const [problem, setProblem] = useState('');
   const [expired, setExpired] = useState(false);
@@ -22,19 +26,21 @@ export function useUserSession(auth: UserAuth | undefined, settings: AuthSetting
   useEffect(() => {
     if (!auth) return;
     let active = true;
-    auth.restore().then(
-      (account) => { if (active) setRestored(account); },
-      (failure: unknown) => { if (active) setProblem(message(failure)); },
+    auth.restore(hint).then(
+      (account) => { if (active) { setRestored(account); setSettled({ auth, hint }); } },
+      (failure: unknown) => { if (active) { setProblem(message(failure)); setSettled({ auth, hint }); } },
     );
     return () => { active = false; };
-  }, [auth]);
+  }, [auth, hint]);
+  // True from the first render with a sign-in configured until the automatic sign-in has answered for this person.
+  const restoring = !!auth && !(settled && settled.auth === auth && settled.hint === hint);
 
   const signIn = useCallback(async (): Promise<UserAccount | undefined> => {
     if (!auth) return undefined;
     setSigningIn(true);
     setProblem('');
     try {
-      const account = await auth.signIn();
+      const account = await auth.signIn(hint);
       setRestored(account);
       setExpired(false);
       refreshNext.current = false;
@@ -45,7 +51,7 @@ export function useUserSession(auth: UserAuth | undefined, settings: AuthSetting
     } finally {
       setSigningIn(false);
     }
-  }, [auth]);
+  }, [auth, hint]);
 
   const signOut = useCallback(async () => {
     if (!auth) return;
@@ -81,5 +87,5 @@ export function useUserSession(auth: UserAuth | undefined, settings: AuthSetting
     }
   }, [auth, settings]);
 
-  return { account: auth ? restored : undefined, signingIn, problem, expired, signIn, signOut, withToken };
+  return { account: auth && !restoring ? restored : undefined, restoring, signingIn, problem, expired, signIn, signOut, withToken };
 }

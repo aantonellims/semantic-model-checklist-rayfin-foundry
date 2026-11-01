@@ -1,15 +1,18 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { UserAccount } from '@/auth';
+import { inFrame } from '@/frame';
 import { message, type Choice, type Listing, type Selection } from '@/review-data';
 import { button, field, primary } from '@/ui';
 import { SIGN_IN_NOT_CONFIGURED } from '@/use-user-session';
 
 type SignInProps = {
-  configured: boolean; account?: UserAccount; signingIn: boolean; problem: string; expired: boolean; disabled: boolean;
+  configured: boolean; account?: UserAccount; restoring: boolean; signingIn: boolean; problem: string; expired: boolean; disabled: boolean;
+  /** The Fabric account already signed in to the app; the Microsoft window preselects it so nothing has to be typed. */
+  hint?: string;
   onSignIn: () => void; onSignOut: () => void;
 };
 
-export function SignInBar({ configured, account, signingIn, problem, expired, disabled, onSignIn, onSignOut }: SignInProps) {
+export function SignInBar({ configured, account, restoring, signingIn, problem, expired, disabled, hint, onSignIn, onSignOut }: SignInProps) {
   if (!configured) {
     return <p role="status" className="rounded border border-amber-500 bg-amber-50 p-3 text-sm">{SIGN_IN_NOT_CONFIGURED}</p>;
   }
@@ -20,12 +23,21 @@ export function SignInBar({ configured, account, signingIn, problem, expired, di
           <p>Signed in as <strong>{account.name}</strong></p>
           <button type="button" className={button} disabled={disabled || signingIn} onClick={onSignOut}>Sign out</button>
         </div>
+      ) : restoring ? (
+        <p role="status" className="text-sm text-slate-600">Signing you in with your Microsoft account...</p>
       ) : (
-        <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className={primary} disabled={disabled || signingIn} onClick={onSignIn}>Sign in with Microsoft</button>
-          <p aria-live="polite" className="text-sm text-slate-600">
-            {signingIn ? 'Waiting for the Microsoft sign-in window...' : 'Your own Microsoft access is used to list workspaces, read the model and run the checks.'}
-          </p>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className={primary} disabled={disabled || signingIn} onClick={onSignIn}>{hint ? `Continue as ${hint}` : 'Sign in with Microsoft'}</button>
+            <p aria-live="polite" className="text-sm text-slate-600">
+              {signingIn ? 'Waiting for the Microsoft sign-in window...' : 'Microsoft needs one confirmation before the app can use your own access to list workspaces, read the model and run the checks.'}
+            </p>
+          </div>
+          {inFrame() && (
+            <p className="text-xs text-slate-600">
+              Sign-in not working inside Fabric? <a className="underline" href={`${window.location.origin}/`} target="_blank" rel="noopener noreferrer">Open the app in its own tab</a>.
+            </p>
+          )}
         </div>
       )}
       {account && expired && (
@@ -154,15 +166,21 @@ function DataAgentPicker({ selection, workspaces, agents, disabled, onChange }: 
 type PickersProps = {
   /** Set while a user is signed in; lists belong to that account and are never shown for another. */
   accountId?: string; selection: Selection; disabled: boolean; loaders: ListLoaders; onChange: (selection: Selection) => void;
+  /** The Microsoft sign-in is still in progress, so the lists are about to load. */
+  pending?: boolean;
 };
 
-export function ModelPickers({ accountId, selection, disabled, loaders, onChange }: PickersProps) {
+export function ModelPickers({ accountId, selection, disabled, loaders, onChange, pending = false }: PickersProps) {
   const workspaceId = selection.workspace?.id ?? '';
   const agentWorkspaceId = selection.agentWorkspace?.id ?? workspaceId;
   const workspaces = useListing(accountId ? `${accountId}:workspaces` : undefined, () => loaders.workspaces());
   const models = useListing(accountId && workspaceId ? `${accountId}:models:${workspaceId}` : undefined, () => loaders.models(workspaceId));
   const agents = useListing(accountId && selection.model && agentWorkspaceId ? `${accountId}:agents:${agentWorkspaceId}` : undefined, () => loaders.dataAgents(agentWorkspaceId));
-  if (!accountId) return <p className="text-sm text-slate-600">Sign in with Microsoft to choose a workspace and a semantic model.</p>;
+  if (!accountId) {
+    return pending
+      ? <p role="status" className="text-sm text-slate-600">Your workspaces and semantic models appear here as soon as you are signed in.</p>
+      : <p className="text-sm text-slate-600">Complete the Microsoft sign-in above to choose a workspace and a semantic model.</p>;
+  }
   return (
     <div className="space-y-4">
       <div className="grid gap-4 md:grid-cols-2">

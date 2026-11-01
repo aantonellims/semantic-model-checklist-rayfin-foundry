@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createUserAuth, type AuthSettings } from '@/auth';
 
 // These run against the real @azure/msal-browser (nothing is mocked) to prove the wrapper's configuration and calls are accepted.
@@ -16,6 +16,17 @@ describe('wrapper with the real MSAL library', () => {
     await expect(auth.getToken(settings.scopes)).rejects.toMatchObject({ message: 'Sign in with Microsoft first.' });
     await expect(auth.signOut()).resolves.toBeUndefined();
     expect(auth.account()).toBeUndefined();
+  });
+
+  it('accepts the popup relay page configuration when the app is shown inside a frame', async () => {
+    vi.stubGlobal('top', {});
+    try {
+      const auth = createUserAuth(settings);
+      await expect(auth.restore()).resolves.toBeUndefined();
+      await expect(auth.getToken(settings.scopes)).rejects.toMatchObject({ message: 'Sign in with Microsoft first.' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('shows the fallback message on the redirect page when no sign-in response is present', async () => {

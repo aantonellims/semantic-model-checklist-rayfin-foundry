@@ -74,6 +74,35 @@ test('a missing Foundry secret is a health failure without hiding the saved app 
   assert.match(health.message, /FOUNDRY_MODEL_DEPLOYMENT.*missing/);
 });
 
+test('the app is only offered a last review that this account can continue', async () => {
+  const { ctx, rows } = testStore();
+  assert.equal(JSON.parse(await hostedState(ctx)).run, null);
+
+  // A review from before per-user sign-in records no account, so it can never be continued and must not look loaded.
+  rows.ReviewRun.push({
+    id: 'legacy', owner_id: 'test-owner', modelUrl: url, dataAgentUrl: '', agentModel: 'test-deployment',
+    displayName: 'Old model', status: 'ready', createdAt: new Date('2020-01-01T00:00:00Z'),
+  });
+  assert.equal(JSON.parse(await hostedState(ctx)).run, null);
+
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const offered = JSON.parse(await hostedState(ctx)).run;
+  assert.equal(offered.id, run.id);
+  assert.equal(offered.displayName, 'Test model');
+  assert.equal(offered.status, 'ready');
+  assert.ok(!Number.isNaN(new Date(offered.createdAt).getTime()), 'the app shows when the review was started');
+
+  const stored = rows.ReviewRun.find((row) => row.id === run.id);
+  for (const status of ['preparing', 'error']) {
+    stored.status = status;
+    assert.equal(JSON.parse(await hostedState(ctx)).run, null, `a ${status} review is not offered`);
+  }
+  for (const status of ['partial', 'complete']) {
+    stored.status = status;
+    assert.equal(JSON.parse(await hostedState(ctx)).run.status, status);
+  }
+});
+
 test('model preparation validates and normalizes inputs and the user token before reading or storing anything', async () => {
   const { ctx, rows } = testStore();
   await assert.rejects(prepareReview(ctx, null, '', token), /Select a semantic model/);

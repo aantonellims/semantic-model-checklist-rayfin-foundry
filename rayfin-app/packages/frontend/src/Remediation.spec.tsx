@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { api, authSettings, finding, gate, resetHarness, reviewJson, seed, store, userAuth } from '@/test/harness';
+import { api, authSettings, finding, gate, resetHarness, resumeLastReview, reviewJson, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
@@ -20,6 +20,7 @@ function seedReview(statuses: Record<string, string>, done: string[] = []) {
 }
 async function openReview() {
   render(<App />);
+  await resumeLastReview();
   await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
 }
 const finalApproval = () => screen.getByRole('region', { name: 'Final approval – Copilot readiness' });
@@ -192,8 +193,7 @@ describe('remediation sign-off', () => {
 describe('final approval panel', () => {
   it('appears only once at least one finding exists', async () => {
     seed();
-    render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    await openReview();
     expect(screen.queryByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeNull();
     expect(screen.queryByText(/^Remediation:/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
@@ -279,7 +279,7 @@ describe('final approval panel', () => {
     fireEvent.keyDown(await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' }), { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: /Confirm/ })).toBeNull();
     expect(api.applyCopilotApproval.invoke).not.toHaveBeenCalled();
-    expect(userAuth.getToken).not.toHaveBeenCalled();
+    expect(tokensBeyondLists()).toBe(0);
     expect(nativeConfirm).not.toHaveBeenCalled();
   });
 
@@ -311,7 +311,7 @@ describe('final approval panel', () => {
     expect(dialog).toHaveTextContent('undocumented Power BI endpoint');
     expect(dialog).toHaveTextContent('extra permission (Dataset.ReadWrite.All)');
     expect(dialog).toHaveTextContent('recorded with your Microsoft identity (Test User)');
-    expect(userAuth.getToken).not.toHaveBeenCalled();
+    expect(tokensBeyondLists()).toBe(0);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledWith({
       runId: 'run-id', setting: 'copilotMcpAccess', method: 'api', userToken: tokenPattern,
@@ -385,6 +385,7 @@ describe('final approval panel', () => {
     seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
     api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
     render(<App />);
+    await resumeLastReview();
     expect(await screen.findByText('Sign in with Microsoft to record an approval.')).toBeVisible();
     const panel = within(finalApproval());
     for (const button of [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })]) {

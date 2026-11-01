@@ -14,6 +14,12 @@ import { useUserSession } from '@/use-user-session';
 
 type Client = Awaited<ReturnType<typeof getRayfinClient>>;
 
+/** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
+function startedOn(createdAt?: string): string {
+  const date = createdAt ? new Date(createdAt) : undefined;
+  return date && !Number.isNaN(date.getTime()) ? ` · started ${date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : '';
+}
+
 function download(content: BlobPart, type: string, name: string) {
   const url = URL.createObjectURL(new Blob([content], { type }));
   const link = document.createElement('a');
@@ -23,10 +29,11 @@ function download(content: BlobPart, type: string, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-export default function HostedChecklist() {
+export default function HostedChecklist({ signInHint }: { signInHint?: string }) {
   const [client, setClient] = useState<Client>();
   const [sections, setSections] = useState<Section[]>([]);
   const [run, setRun] = useState<Run>();
+  const [resumable, setResumable] = useState<Run>();
   const [results, setResults] = useState<Finding[]>([]);
   const [signoffs, setSignoffs] = useState<Signoffs>({});
   const [approval, setApproval] = useState<Approval>();
@@ -53,13 +60,13 @@ export default function HostedChecklist() {
   const unsaved = useRef(new Map<string, Signoff>());
   const signoffQueue = useRef<Promise<void>>(Promise.resolve());
   const currentRun = useRef<string | undefined>(undefined);
-  const session = useUserSession(userAuth, authSettings);
+  const session = useUserSession(userAuth, authSettings, signInHint);
   const { account, withToken } = session;
   useEffect(() => { currentRun.current = run?.id; }, [run?.id]);
   const foundryReady = health?.ready === true;
   const modelUrl = modelUrlOf(selection);
   const dataAgentUrl = dataAgentUrlOf(selection);
-  // A restored review hides the pickers until the user asks to change it; a model loaded through the pickers keeps them visible.
+  // A review resumed from an earlier visit hides the pickers until the user asks to change it; a model loaded through the pickers keeps them visible.
   const showPickers = !run || changing;
   const staleInputs = !!run && showPickers && (!loaded || loaded.modelUrl !== modelUrl || loaded.dataAgentUrl !== dataAgentUrl);
   const canRun = !!run && foundryReady && !busy && !staleInputs && !!account;
@@ -106,19 +113,10 @@ export default function HostedChecklist() {
         } else {
           setUserAuth(undefined);
         }
-        if (state.run) {
-          const previous = runFrom(state.run);
-          if (!['preparing', 'error'].includes(previous.status)) {
-            const restored = await api.functions.reviewState.invoke({ runId: previous.id }, { timeoutMs: 60_000 });
-            if (active) {
-              applyReview(restored);
-              // A restored review was not loaded through the pickers in this session, so changing it starts from an empty choice.
-              setLoaded(undefined);
-              setChanging(false);
-              setSelection({});
-            }
-          }
-        }
+        // The app opens on the pickers. The server only sends a review this account can continue, and it is offered for resuming
+        // rather than loaded, so a model chosen in an earlier visit never shows up as if it had just been picked.
+        const previous = state.run ? runFrom(state.run) : undefined;
+        setResumable(previous && !['preparing', 'error'].includes(previous.status) && !currentRun.current ? previous : undefined);
       } catch (failure) {
         if (active) {
           setError(`Could not initialize the hosted app: ${message(failure)}`);
@@ -129,7 +127,7 @@ export default function HostedChecklist() {
       }
     })();
     return () => { active = false; };
-  }, [reload, applyReview]);
+  }, [reload]);
 
   // Listing data agents only needs the sign-in scopes; the extra Data Agent scopes are for reading a Data Agent definition.
   const loaders = useMemo<ListLoaders | undefined>(() => client && {
@@ -140,6 +138,31 @@ export default function HostedChecklist() {
     dataAgents: (workspaceId) => withToken({}, async (userToken) => listingFrom(functionOutput(
       await client.functions.listDataAgents.invoke({ workspaceId, userToken }, { timeoutMs: 60_000 })))),
   }, [client, withToken]);
+
+  async function resumeReview() {
+    if (!client || !resumable || busy || operation.current) return;
+    operation.current = true;
+    setError('');
+    setNotice('');
+    setDetail(undefined);
+    setFix(undefined);
+    setReport(undefined);
+    setBusy('Restoring your last review...');
+    try {
+      applyReview(await client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs: 60_000 }));
+      // A resumed review was not loaded through the pickers in this visit, so changing it starts from an empty choice.
+      setResumable(undefined);
+      setLoaded(undefined);
+      setChanging(false);
+      setSelection({});
+      setSelected(new Set());
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      operation.current = false;
+      setBusy('');
+    }
+  }
 
   async function loadModel() {
     if (!client || !account || busy || operation.current || !modelUrl) return;
@@ -154,6 +177,7 @@ export default function HostedChecklist() {
       applyReview(await withToken({ dataAgent: !!dataAgentUrl }, (userToken) => client.functions.prepareReview.invoke({
         modelUrl, dataAgentUrl, userToken,
       }, { timeoutMs: 240_000 })));
+      setResumable(undefined);
       setLoaded({ modelUrl, dataAgentUrl });
       setChanging(true);
       setSelected(new Set());
@@ -228,7 +252,7 @@ export default function HostedChecklist() {
     } catch (failure) {
       const reason = message(failure);
       // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
-      const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app to restore them and resume.';
+      const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';
       setError(`${reason}${advice}`);
     } finally {
       operation.current = false;
@@ -388,17 +412,23 @@ export default function HostedChecklist() {
           <p className="mt-2 text-xs text-slate-600">No GitHub account or Copilot subscription is needed. The agents, model, and skills are provisioned by the deployment.</p>
         </section>
         <section className="space-y-3 rounded border bg-white p-4" aria-label="Semantic model">
-          <SignInBar configured={!!authSettings} account={account} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
-            disabled={!!busy} onSignIn={() => void signIn()} onSignOut={() => void signOut()} />
+          <SignInBar configured={!!authSettings} account={account} restoring={session.restoring} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+            hint={signInHint} disabled={!!busy} onSignIn={() => void signIn()} onSignOut={() => void signOut()} />
           {showPickers ? (
             <>
-              {loaders && !!authSettings && <ModelPickers accountId={account?.id} selection={selection} disabled={!!busy} loaders={loaders} onChange={setSelection} />}
+              {loaders && !!authSettings && <ModelPickers accountId={account?.id} pending={session.restoring || session.signingIn} selection={selection} disabled={!!busy} loaders={loaders} onChange={setSelection} />}
               <div className="flex flex-wrap items-center gap-3">
                 <button type="button" className={primary} disabled={!client || !account || !!busy || !modelUrl} onClick={() => void loadModel()}>Load model</button>
                 {staleInputs && <button type="button" className={button} disabled={!!busy} onClick={() => { setChanging(false); setSelection({}); }}>Keep current model</button>}
               </div>
               {run && <p>Loaded: <strong>{run.displayName}</strong></p>}
               {staleInputs && <p className="text-sm">{modelUrl ? 'Inputs changed. Load model again to start a review with these settings.' : 'Choose a workspace and a semantic model, then load it to start a new review.'}</p>}
+              {!run && resumable && (
+                <div role="group" aria-label="Last review" className="flex flex-wrap items-center gap-3 rounded border bg-slate-50 p-3 text-sm">
+                  <p>Last review: <strong>{resumable.displayName}</strong>{startedOn(resumable.createdAt)}</p>
+                  <button type="button" className={button} disabled={!!busy} onClick={() => void resumeReview()}>Resume last review</button>
+                </div>
+              )}
             </>
           ) : (
             <div className="flex flex-wrap items-center gap-3">

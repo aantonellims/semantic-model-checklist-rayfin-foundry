@@ -2,6 +2,7 @@ import {
   InteractionRequiredAuthError, PublicClientApplication,
   type AccountInfo, type AuthenticationResult, type SilentRequest,
 } from '@azure/msal-browser';
+import { inFrame } from '@/frame';
 
 /** What `getHostedState` returns when Microsoft sign-in is configured for the deployment. */
 export type AuthSettings = {
@@ -12,9 +13,15 @@ export type UserAccount = { id: string; name: string; username: string };
 export type TokenOptions = { forceRefresh?: boolean };
 
 export interface UserAuth {
-  /** Starts MSAL once and returns the account cached for this browser tab, if any. */
-  restore(): Promise<UserAccount | undefined>;
-  signIn(): Promise<UserAccount>;
+  /**
+   * Starts MSAL once and returns the Microsoft account to use in this browser tab.
+   * `hint` is the e-mail of the Fabric account already signed in to the app. An account cached for that same person is reused;
+   * otherwise Microsoft is asked, without opening any window, to sign that person in. It resolves to nothing when one click is
+   * still needed: no Microsoft session in this browser, the app not yet approved, or a browser that blocks the hidden request.
+   */
+  restore(hint?: string): Promise<UserAccount | undefined>;
+  /** Opens the Microsoft sign-in window. With a `hint` that account is preselected, so nothing has to be typed or chosen. */
+  signIn(hint?: string): Promise<UserAccount>;
   /** Removes this app's Microsoft tokens from the browser; the Microsoft session itself is not ended. */
   signOut(): Promise<void>;
   account(): UserAccount | undefined;
@@ -24,6 +31,13 @@ export interface UserAuth {
 
 /** The page MSAL returns the sign-in popup to; it only relays the response to this window (see redirect.html). */
 export const REDIRECT_PATH = '/redirect.html';
+/** The first-party page that opens the Microsoft window for an app embedded in a frame (see relay.html). */
+export const RELAY_PATH = '/relay.html';
+
+// Both markers live in this tab's session storage, next to MSAL's own cache, and are never read as credentials.
+const OWNER_KEY = 'smc.signin.owner';
+const SIGNED_OUT_KEY = 'smc.signin.signed-out';
+const POPUP_WAIT_MS = 5 * 60_000;
 
 const SIGN_IN_FIRST = 'Sign in with Microsoft first.';
 const DIFFERENT_ACCOUNT = 'That Microsoft sign-in used a different account than the one signed in here. Sign out, then sign in with the account you want to use.';
@@ -31,6 +45,7 @@ const POPUP_BLOCKED = 'The Microsoft sign-in window was blocked. Allow pop-ups f
 const STILL_OPEN = 'Another Microsoft sign-in window is still open. Finish or close it, then try again.';
 const NOT_FINISHED = 'Microsoft sign-in did not finish. Close any open sign-in window and try again. If it keeps happening, ask the app owner to check the sign-in app registration and its redirect URI.';
 const IN_A_FRAME = 'Microsoft sign-in cannot open from inside an embedded frame. Open this app in its own browser tab and try again.';
+const FRAME_NOT_FINISHED = 'Microsoft sign-in did not finish from inside Fabric. Allow pop-ups for this site and try again, or open this app in its own browser tab.';
 const ADMIN_CONSENT = 'Your Microsoft Entra administrator must approve this app before you can sign in. Ask them to grant consent for the sign-in app.';
 const CHECK_REGISTRATION = 'Ask the app owner to check the sign-in app registration.';
 
@@ -44,6 +59,7 @@ const CODE_MESSAGES: Record<string, string> = {
   redirect_bridge_empty_response: NOT_FINISHED,
   block_nested_popups: IN_A_FRAME,
   redirect_in_iframe: IN_A_FRAME,
+  popup_relay_unsupported_flow: IN_A_FRAME,
   no_network_connectivity: 'Microsoft sign-in could not reach Microsoft. Check your network connection and try again.',
 };
 const DIRECTORY_MESSAGES: Record<string, string> = {
@@ -70,38 +86,60 @@ function describe(error: unknown): string {
   if (directory && DIRECTORY_MESSAGES[directory]) return DIRECTORY_MESSAGES[directory];
   const code = typeof fields.errorCode === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(fields.errorCode) ? fields.errorCode : '';
   if (code && CODE_MESSAGES[code]) {
-    // Browsers partition storage inside a cross-site frame, so a sign-in window opened from one cannot answer the app.
-    return CODE_MESSAGES[code] === NOT_FINISHED && embedded() ? IN_A_FRAME : CODE_MESSAGES[code];
+    // Inside a cross-site frame the sign-in window answers through a relay page; when it never answers, the window was most likely blocked.
+    return CODE_MESSAGES[code] === NOT_FINISHED && inFrame() ? FRAME_NOT_FINISHED : CODE_MESSAGES[code];
   }
   const detail = [directory, code].filter(Boolean).join(', ');
   return `Microsoft sign-in failed${detail ? ` (${detail})` : ''}. Try again. ${CHECK_REGISTRATION}`;
 }
 const asProblem = (error: unknown) => error instanceof AuthProblem ? error : new AuthProblem(describe(error));
-const embedded = () => {
-  try {
-    return window.self !== window.top;
-  } catch {
-    return true;
-  }
-};
 
 const toAccount = (info: AccountInfo): UserAccount => ({
   id: info.homeAccountId, name: info.name?.trim() || info.username, username: info.username,
 });
 
+const normalized = (value?: string) => value?.trim().toLowerCase() || undefined;
+
+/** Whether the cached account is the person the hint names, whichever of their sign-in names the hint uses. */
+function isPerson(info: AccountInfo, hint: string): boolean {
+  const claims = (info.idTokenClaims ?? {}) as Record<string, unknown>;
+  return [info.username, claims.email, claims.preferred_username, claims.upn].some((name) => typeof name === 'string' && normalized(name) === hint);
+}
+
+function remembered(key: string): string | undefined {
+  try {
+    return window.sessionStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+function remember(key: string, value: string | undefined) {
+  try {
+    if (value === undefined) window.sessionStorage.removeItem(key); else window.sessionStorage.setItem(key, value);
+  } catch {
+    // Storage can be blocked inside a frame; the account then only lasts for this page load.
+  }
+}
+
 /**
  * Wraps MSAL so the rest of the app never touches tokens except to pass one to a function call.
  * Tokens live only in MSAL's own session-storage cache: they are never logged, stored or put in URLs.
  */
-export function createUserAuth(settings: AuthSettings, options: { redirectUri?: string } = {}): UserAuth {
+export function createUserAuth(settings: AuthSettings, options: { redirectUri?: string; relayUri?: string } = {}): UserAuth {
   const redirectUri = options.redirectUri ?? `${window.location.origin}${REDIRECT_PATH}`;
   const pca = new PublicClientApplication({
-    auth: { clientId: settings.clientId, authority: settings.authority, redirectUri },
+    auth: {
+      clientId: settings.clientId, authority: settings.authority, redirectUri,
+      // The browser keeps a frame's storage apart from a pop-up's, so inside Fabric the pop-up answers through a page of this app instead.
+      ...(inFrame() ? { popupRelayUri: options.relayUri ?? RELAY_PATH } : {}),
+    },
     cache: { cacheLocation: 'sessionStorage' },
-    system: { loggerOptions: { loggerCallback: () => undefined, piiLoggingEnabled: false } },
+    // First-time consent and multi-factor prompts take longer than MSAL's default minute, and a timeout closes the window mid-sign-in.
+    system: { popupBridgeTimeout: POPUP_WAIT_MS, loggerOptions: { loggerCallback: () => undefined, piiLoggingEnabled: false } },
   });
   let started: Promise<void> | undefined;
   let current: UserAccount | undefined;
+  let quiet: { hint: string; result: Promise<UserAccount | undefined> } | undefined;
   let queue: Promise<void> = Promise.resolve();
   let ahead = 0;
 
@@ -109,14 +147,34 @@ export function createUserAuth(settings: AuthSettings, options: { redirectUri?: 
     started ??= (async () => {
       await pca.initialize();
       await pca.handleRedirectPromise({ navigateToLoginRequestUrl: false });
-      const cached = pca.getActiveAccount() ?? pca.getAllAccounts()[0] ?? null;
-      if (cached) pca.setActiveAccount(cached);
-      current = cached ? toAccount(cached) : undefined;
     })().catch((error: unknown) => {
       started = undefined;
       throw error;
     });
     return started;
+  }
+
+  function adopt(info: AccountInfo, hint: string | undefined): UserAccount {
+    pca.setActiveAccount(info);
+    current = toAccount(info);
+    remember(SIGNED_OUT_KEY, undefined);
+    remember(OWNER_KEY, hint);
+    return current;
+  }
+
+  // One hidden Microsoft request per person: a failure is not retried until the user acts, and it never shows an error,
+  // because "no Microsoft session / not yet approved" is expected and answered by the sign-in button.
+  function signInQuietly(hint: string) {
+    if (quiet?.hint !== hint) {
+      quiet = {
+        hint,
+        result: Promise.resolve().then(() => pca.ssoSilent({ scopes: settings.scopes, loginHint: hint })).then(
+          (result) => adopt(result.account, hint),
+          () => undefined,
+        ),
+      };
+    }
+    return quiet.result;
   }
 
   // Browsers allow one MSAL pop-up at a time, so interactive requests run in turn.
@@ -130,21 +188,36 @@ export function createUserAuth(settings: AuthSettings, options: { redirectUri?: 
   }
 
   return {
-    async restore() {
+    async restore(hint) {
       try {
         await start();
+        const person = normalized(hint);
+        const cached = pca.getActiveAccount() ?? pca.getAllAccounts()[0] ?? null;
+        if (cached) {
+          const owner = remembered(OWNER_KEY);
+          if (!person || (owner ? owner === person : isPerson(cached, person))) {
+            current = adopt(cached, person ?? owner);
+            return current;
+          }
+          // Another Fabric user is signed in now: the previous person's Microsoft tokens must not be used for them.
+          await pca.clearCache({ account: cached });
+          pca.setActiveAccount(null);
+          remember(OWNER_KEY, undefined);
+        }
+        current = undefined;
+        if (!person || remembered(SIGNED_OUT_KEY)) return undefined;
+        current = await signInQuietly(person);
         return current;
       } catch (error) {
         throw asProblem(error);
       }
     },
-    async signIn() {
+    async signIn(hint) {
       try {
         await start();
-        const result = await exclusive(() => pca.loginPopup({ scopes: settings.scopes, prompt: 'select_account' }));
-        pca.setActiveAccount(result.account);
-        current = toAccount(result.account);
-        return current;
+        const person = normalized(hint);
+        const result = await exclusive(() => pca.loginPopup({ scopes: settings.scopes, ...(person ? { loginHint: person } : { prompt: 'select_account' }) }));
+        return adopt(result.account, person);
       } catch (error) {
         throw asProblem(error);
       }
@@ -156,6 +229,10 @@ export function createUserAuth(settings: AuthSettings, options: { redirectUri?: 
         if (active) await pca.clearCache({ account: active });
         pca.setActiveAccount(null);
         current = undefined;
+        quiet = undefined;
+        remember(OWNER_KEY, undefined);
+        // A deliberate sign-out must not be undone by the next automatic sign-in in this tab.
+        remember(SIGNED_OUT_KEY, '1');
       } catch (error) {
         throw asProblem(error);
       }

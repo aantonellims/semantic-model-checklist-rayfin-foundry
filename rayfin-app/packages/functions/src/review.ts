@@ -11,7 +11,7 @@ import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, 
 import { PowerBiQueries } from './powerbi.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
-import { invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
+import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
 
@@ -39,7 +39,10 @@ const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODE
 export async function hostedState(ctx: StoreContext): Promise<string> {
   const runs = await ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
     .orderBy({ createdAt: 'desc' }).first(1).execute();
-  return JSON.stringify({ sections: checklist(), run: runs[0] ?? null, owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
+  const latest = runs[0];
+  // The app offers the last review for resuming only when it can be continued: it finished loading and records who started it.
+  const resumable = !!latest && latest.status !== 'preparing' && latest.status !== 'error' && await hasRunIdentity(ctx, latest.id);
+  return JSON.stringify({ sections: checklist(), run: resumable ? latest : null, owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
 }
 
 /** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential. */

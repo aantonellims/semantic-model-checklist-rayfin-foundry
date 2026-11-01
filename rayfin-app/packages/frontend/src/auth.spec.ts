@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createUserAuth, REDIRECT_PATH, type AuthSettings } from '@/auth';
+import { createUserAuth, REDIRECT_PATH, RELAY_PATH, type AuthSettings } from '@/auth';
 
 const msal = vi.hoisted(() => {
   class InteractionRequiredAuthError extends Error {
@@ -9,7 +9,7 @@ const msal = vi.hoisted(() => {
     configs: [] as unknown[],
     InteractionRequiredAuthError,
     instance: {
-      initialize: vi.fn(), handleRedirectPromise: vi.fn(), loginPopup: vi.fn(), acquireTokenSilent: vi.fn(), acquireTokenPopup: vi.fn(),
+      initialize: vi.fn(), handleRedirectPromise: vi.fn(), loginPopup: vi.fn(), acquireTokenSilent: vi.fn(), acquireTokenPopup: vi.fn(), ssoSilent: vi.fn(),
       getActiveAccount: vi.fn(), getAllAccounts: vi.fn(), setActiveAccount: vi.fn(), clearCache: vi.fn(),
     },
   };
@@ -38,12 +38,14 @@ const failure = (errorCode: string, errorMessage = '') => Object.assign(new Erro
 
 beforeEach(() => {
   vi.resetAllMocks();
+  window.sessionStorage.clear();
   msal.configs.length = 0;
   msal.instance.initialize.mockResolvedValue(undefined);
   msal.instance.handleRedirectPromise.mockResolvedValue(null);
   msal.instance.getActiveAccount.mockReturnValue(info);
   msal.instance.getAllAccounts.mockReturnValue([info]);
   msal.instance.loginPopup.mockResolvedValue({ account: info, accessToken: jwt });
+  msal.instance.ssoSilent.mockResolvedValue({ account: info, accessToken: jwt });
   msal.instance.acquireTokenSilent.mockResolvedValue({ account: info, accessToken: 'silent-token' });
   msal.instance.acquireTokenPopup.mockResolvedValue({ account: info, accessToken: 'popup-token' });
   msal.instance.clearCache.mockResolvedValue(undefined);
@@ -58,7 +60,7 @@ describe('Microsoft sign-in wrapper', () => {
     expect(msal.configs[0]).toEqual({
       auth: { clientId: settings.clientId, authority: settings.authority, redirectUri: `${window.location.origin}${REDIRECT_PATH}` },
       cache: { cacheLocation: 'sessionStorage' },
-      system: { loggerOptions: { loggerCallback: expect.any(Function), piiLoggingEnabled: false } },
+      system: { popupBridgeTimeout: 300_000, loggerOptions: { loggerCallback: expect.any(Function), piiLoggingEnabled: false } },
     });
     expect(REDIRECT_PATH).toBe('/redirect.html');
   });
@@ -198,17 +200,39 @@ describe('Microsoft sign-in wrapper', () => {
     expect((error as Error).message).not.toContain('eyJ');
   });
 
-  it('points to a separate browser tab when the sign-in window cannot answer from inside an embedded frame', async () => {
+  it('explains that the sign-in window may be blocked when it never answers from inside an embedded frame', async () => {
     vi.stubGlobal('top', {});
     try {
       expect(window.self).not.toBe(window.top);
       msal.instance.loginPopup.mockRejectedValue(failure('timed_out'));
       await expect(createUserAuth(settings).signIn()).rejects.toMatchObject({
-        message: 'Microsoft sign-in cannot open from inside an embedded frame. Open this app in its own browser tab and try again.',
+        message: 'Microsoft sign-in did not finish from inside Fabric. Allow pop-ups for this site and try again, or open this app in its own browser tab.',
       });
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('points to a separate browser tab when the sign-in window cannot be opened from a frame at all', async () => {
+    msal.instance.loginPopup.mockRejectedValue(failure('popup_relay_unsupported_flow'));
+    await expect(createUserAuth(settings).signIn()).rejects.toMatchObject({
+      message: 'Microsoft sign-in cannot open from inside an embedded frame. Open this app in its own browser tab and try again.',
+    });
+  });
+
+  it('lets the sign-in window answer through this app\'s own relay page, only when the app is shown inside a frame', async () => {
+    createUserAuth(settings);
+    expect(msal.configs[0]).not.toHaveProperty('auth.popupRelayUri');
+    vi.stubGlobal('top', {});
+    try {
+      createUserAuth(settings);
+      createUserAuth(settings, { relayUri: '/other-relay.html' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(RELAY_PATH).toBe('/relay.html');
+    expect(msal.configs[1]).toMatchObject({ auth: { popupRelayUri: '/relay.html', redirectUri: `${window.location.origin}${REDIRECT_PATH}` } });
+    expect(msal.configs[2]).toMatchObject({ auth: { popupRelayUri: '/other-relay.html' } });
   });
 
   it('removes only this app\'s tokens when signing out, and does not end the Microsoft session', async () => {
@@ -231,5 +255,151 @@ describe('Microsoft sign-in wrapper', () => {
     await auth.signIn().catch(() => undefined);
     expect(JSON.stringify(spies.flatMap((spy) => spy.mock.calls))).not.toContain('eyJ');
     expect(JSON.stringify(spies.flatMap((spy) => spy.mock.calls))).not.toContain('silent-token');
+  });
+});
+
+describe('automatic sign-in as the Fabric account', () => {
+  const owner = 'smc.signin.owner';
+  const signedOut = 'smc.signin.signed-out';
+  const fabricUser = 'Test.User@Example.com';
+  const nothingCached = () => {
+    msal.instance.getActiveAccount.mockReturnValue(null);
+    msal.instance.getAllAccounts.mockReturnValue([]);
+  };
+
+  it('asks Microsoft, without a window, to sign in the hinted person when nothing is cached, and remembers who it was for', async () => {
+    nothingCached();
+    const auth = createUserAuth(settings);
+    await expect(auth.restore(` ${fabricUser} `)).resolves.toEqual({ id: 'home-1', name: 'Test User', username: 'test.user@example.com' });
+    expect(msal.instance.ssoSilent).toHaveBeenCalledWith({ scopes: settings.scopes, loginHint: 'test.user@example.com' });
+    expect(msal.instance.loginPopup).not.toHaveBeenCalled();
+    expect(msal.instance.setActiveAccount).toHaveBeenCalledWith(info);
+    expect(window.sessionStorage.getItem(owner)).toBe('test.user@example.com');
+    expect(auth.account()?.name).toBe('Test User');
+  });
+
+  it('reuses the account cached for the same person without contacting Microsoft', async () => {
+    window.sessionStorage.setItem(owner, 'test.user@example.com');
+    const auth = createUserAuth(settings);
+    await expect(auth.restore(fabricUser)).resolves.toMatchObject({ id: 'home-1' });
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+    expect(msal.instance.clearCache).not.toHaveBeenCalled();
+  });
+
+  it('recognizes the cached person by any of their sign-in names when it was cached before the hint was recorded', async () => {
+    const byEmail = { ...info, username: 'test.user_example.com#EXT#@tenant.onmicrosoft.com', idTokenClaims: { email: 'Test.User@example.com' } };
+    msal.instance.getActiveAccount.mockReturnValue(byEmail);
+    const auth = createUserAuth(settings);
+    await expect(auth.restore(fabricUser)).resolves.toMatchObject({ id: 'home-1' });
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(owner)).toBe('test.user@example.com');
+  });
+
+  it('trusts the person it was signed in for even when the Fabric e-mail is not one of the account names', async () => {
+    window.sessionStorage.setItem(owner, 'alias@example.com');
+    const auth = createUserAuth(settings);
+    await expect(auth.restore('ALIAS@example.com')).resolves.toMatchObject({ id: 'home-1' });
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+  });
+
+  it('never reuses another Fabric user\'s Microsoft account: it clears it and signs the new person in', async () => {
+    window.sessionStorage.setItem(owner, 'previous.user@example.com');
+    const next = { homeAccountId: 'home-2', name: 'Next User', username: 'next.user@example.com' };
+    msal.instance.ssoSilent.mockResolvedValue({ account: next, accessToken: jwt });
+    const auth = createUserAuth(settings);
+    await expect(auth.restore('next.user@example.com')).resolves.toEqual({ id: 'home-2', name: 'Next User', username: 'next.user@example.com' });
+    expect(msal.instance.clearCache).toHaveBeenCalledWith({ account: info });
+    expect(msal.instance.ssoSilent).toHaveBeenCalledWith({ scopes: settings.scopes, loginHint: 'next.user@example.com' });
+    expect(window.sessionStorage.getItem(owner)).toBe('next.user@example.com');
+  });
+
+  it('clears an account cached before the hint was recorded when it is not the hinted person', async () => {
+    msal.instance.ssoSilent.mockRejectedValue(interaction());
+    const auth = createUserAuth(settings);
+    await expect(auth.restore('someone.else@example.com')).resolves.toBeUndefined();
+    expect(msal.instance.clearCache).toHaveBeenCalledWith({ account: info });
+    expect(msal.instance.setActiveAccount).toHaveBeenCalledWith(null);
+    expect(auth.account()).toBeUndefined();
+  });
+
+  it('keeps the cached account when the app knows no Fabric account to compare it with', async () => {
+    const auth = createUserAuth(settings);
+    await expect(auth.restore()).resolves.toMatchObject({ id: 'home-1' });
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+    expect(msal.instance.clearCache).not.toHaveBeenCalled();
+  });
+
+  it('never guesses an account when there is no hint', async () => {
+    nothingCached();
+    await expect(createUserAuth(settings).restore()).resolves.toBeUndefined();
+    await expect(createUserAuth(settings).restore('   ')).resolves.toBeUndefined();
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['needs consent', () => interaction()],
+    ['has no Microsoft session', () => failure('login_required')],
+    ['is blocked by the browser', () => failure('timed_out')],
+    ['fails in a way MSAL has no code for', () => new Error(`${jwt} should never be shown`)],
+  ])('resolves to nothing, without an error, when the hidden request %s', async (_reason, error) => {
+    nothingCached();
+    msal.instance.ssoSilent.mockRejectedValue(error());
+    const auth = createUserAuth(settings);
+    await expect(auth.restore(fabricUser)).resolves.toBeUndefined();
+    expect(auth.account()).toBeUndefined();
+    expect(window.sessionStorage.getItem(owner)).toBeNull();
+    expect(msal.instance.setActiveAccount).not.toHaveBeenCalled();
+  });
+
+  it('asks Microsoft only once per person, however often the app asks again', async () => {
+    nothingCached();
+    msal.instance.ssoSilent.mockRejectedValue(interaction());
+    const auth = createUserAuth(settings);
+    await Promise.all([auth.restore(fabricUser), auth.restore(fabricUser)]);
+    await auth.restore(fabricUser);
+    expect(msal.instance.ssoSilent).toHaveBeenCalledTimes(1);
+    await auth.restore('another.person@example.com');
+    expect(msal.instance.ssoSilent).toHaveBeenCalledTimes(2);
+  });
+
+  it('survives a hidden request that fails before it even starts', async () => {
+    nothingCached();
+    msal.instance.ssoSilent.mockImplementation(() => { throw failure('silent_sso_error'); });
+    await expect(createUserAuth(settings).restore(fabricUser)).resolves.toBeUndefined();
+  });
+
+  it('signs in with a pop-up that already knows the account, so nothing has to be typed or chosen', async () => {
+    const auth = createUserAuth(settings);
+    await auth.signIn(` ${fabricUser}`);
+    expect(msal.instance.loginPopup).toHaveBeenCalledWith({ scopes: settings.scopes, loginHint: 'test.user@example.com' });
+    expect(window.sessionStorage.getItem(owner)).toBe('test.user@example.com');
+  });
+
+  it('does not sign the user straight back in after a deliberate sign-out, until they sign in again', async () => {
+    const auth = createUserAuth(settings);
+    await auth.restore(fabricUser);
+    await auth.signOut();
+    expect(window.sessionStorage.getItem(signedOut)).toBe('1');
+    expect(window.sessionStorage.getItem(owner)).toBeNull();
+    nothingCached();
+    await expect(auth.restore(fabricUser)).resolves.toBeUndefined();
+    await expect(createUserAuth(settings).restore(fabricUser)).resolves.toBeUndefined();
+    expect(msal.instance.ssoSilent).not.toHaveBeenCalled();
+    await auth.signIn(fabricUser);
+    expect(window.sessionStorage.getItem(signedOut)).toBeNull();
+  });
+
+  it('keeps working when the browser blocks session storage inside a frame', async () => {
+    nothingCached();
+    const blocked = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new DOMException('blocked', 'SecurityError'); });
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('blocked', 'SecurityError'); });
+    try {
+      const auth = createUserAuth(settings);
+      await expect(auth.restore(fabricUser)).resolves.toMatchObject({ id: 'home-1' });
+      await expect(auth.signIn(fabricUser)).resolves.toMatchObject({ id: 'home-1' });
+    } finally {
+      blocked.mockRestore();
+      write.mockRestore();
+    }
   });
 });
