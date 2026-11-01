@@ -46,6 +46,14 @@ export function parseChecklist(markdown) {
   return sections.filter((s) => s.items.length > 0);
 }
 
+/**
+ * Critical items start with a warning sign in the checklist source, without a space; reports show exactly one, followed by a space.
+ * @param {{text: string, critical?: boolean}} item
+ */
+export function itemTitle(item) {
+  return item.critical ? `⚠️ ${item.text.replace(/^(?:\s|\u26A0\uFE0F?)+/u, '')}` : item.text;
+}
+
 // Upstream checklist plus this tool's extra sections, shown right after "Semantic Model Optimization".
 const EXTRA_ORDER = [/^DAX Best Practices/i, /^Question-to-DAX/i];
 

@@ -61,6 +61,34 @@ test('html report renders markdown and neutralizes raw HTML', async () => {
   assert.ok(html.includes('<strong>a</strong>') && html.includes('<pre>') && html.includes('<h3>Sum</h3>'));
 });
 
+test('reports show one warning sign, followed by a space, on critical checks', async () => {
+  const { renderReportHtml } = await import('../src/reportHtml.js');
+  const { renderReport } = await import('../src/reportMarkdown.js');
+  const sections = [{ id: 's1', title: 'S', notes: [], items: [
+    { id: 'i01', text: '⚠️Critical check', critical: true },
+    { id: 'i02', text: 'Plain check', critical: false },
+    { id: 'i03', text: '⚠️Critical check not run', critical: true },
+    { id: 'i04', text: '🚫DO NOT critical', critical: true },
+  ] }];
+  const results = {
+    i01: { itemId: 'i01', status: 'pass', headline: 'H' },
+    i02: { itemId: 'i02', status: 'pass', headline: 'H' },
+    i04: { itemId: 'i04', status: 'warn', headline: 'H' },
+  };
+  const html = renderReportHtml({ sections, results, info: { displayName: 'M' }, summary: '' });
+  assert.ok(html.includes('<b>⚠️ Critical check</b>'));
+  assert.ok(html.includes('<b>Plain check</b>'));
+  assert.ok(html.includes('<b>⏳ ⚠️ Critical check not run</b>'));
+  assert.ok(html.includes('<b>⚠️ 🚫DO NOT critical</b>'));
+  assert.equal(html.match(/\u26A0/g).length, 3);
+  const markdown = renderReport({ sections, results, info: { displayName: 'M' }, summary: '' });
+  assert.ok(markdown.includes('#### ✅ ⚠️ Critical check\n'));
+  assert.ok(markdown.includes('#### ✅ Plain check\n'));
+  assert.ok(markdown.includes('#### ⚠️ Critical check not run\n'));
+  assert.ok(markdown.includes('#### 🟡 ⚠️ 🚫DO NOT critical\n'));
+  assert.equal(markdown.match(/\u26A0/g).length, 3);
+});
+
 test('finding markdown rejects executable links and remote image loads', async () => {
   const { md } = await import('../src/reportHtml.js');
   const rendered = md('[bad](javascript:alert%281%29) [also bad](data:text/html,hi) ![tracking](https://example.com/image) [Learn](https://learn.microsoft.com/)');

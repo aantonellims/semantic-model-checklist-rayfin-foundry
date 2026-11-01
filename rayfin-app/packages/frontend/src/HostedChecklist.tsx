@@ -426,7 +426,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <p className="mt-0.5 text-sm text-slate-500">Only the workspaces and models your own account can open are listed.</p>
               </div>
             </div>
-            <SignInBar configured={!!authSettings} account={account} restoring={session.restoring} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+            <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
               hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
           </div>
           <div className="space-y-5 px-6 py-5">

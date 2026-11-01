@@ -1,3 +1,5 @@
+import { itemTitle } from './checklist.js';
+
 // Markdown rendering of a finished (or partial) review. Shared by the local app and the Rayfin/Foundry app.
 export function renderReport({ sections, results, info, summary }) {
   const icon = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖', error: '❗' };
@@ -12,10 +14,10 @@ export function renderReport({ sections, results, info, summary }) {
     for (const i of s.items) {
       const r = results[i.id];
       if (!r) {
-        out.push(`#### ${i.text}`, '', 'Not run yet.', '');
+        out.push(`#### ${itemTitle(i)}`, '', 'Not run yet.', '');
         continue;
       }
-      out.push(`#### ${icon[r.status]} ${i.text}`, '', r.headline || '', '');
+      out.push(`#### ${icon[r.status]} ${itemTitle(i)}`, '', r.headline || '', '');
       if (r.recommendation) out.push('**What to do**', '', r.recommendation, '');
       if (r.evidence) out.push('**Technical evidence**', '', r.evidence, '');
     }

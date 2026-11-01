@@ -1,4 +1,5 @@
 import { Marked } from 'marked';
+import { itemTitle } from './checklist.js';
 
 const ICON = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖', error: '❗' };
 const LABEL = { pass: 'Pass', warn: 'Warning', fail: 'Fail', manual: 'Manual', not_applicable: 'N/A', error: 'Execution error' };
@@ -37,9 +38,9 @@ export function renderReportHtml({ sections, results, info, summary }) {
   const toc = sections.map((s) => `<a href="#${s.id}">${esc(s.title)}</a>`).join('');
   const body = sections.map((s) => `<section id="${s.id}"><h2>${esc(s.title)}</h2>` + s.items.map((i) => {
     const r = results[i.id];
-    if (!r) return `<div class="item pending"><b>⏳ ${esc(i.text)}</b><div class="head">Not run yet</div></div>`;
+    if (!r) return `<div class="item pending"><b>⏳ ${esc(itemTitle(i))}</b><div class="head">Not run yet</div></div>`;
     return `<details class="item ${esc(r.status)}" id="${i.id}" ${r.status === 'fail' ? 'open' : ''}>
-<summary><span class="st">${ICON[r.status]}</span> <b>${i.critical ? '⚠ ' : ''}${esc(i.text)}</b><div class="head">${esc(r.headline)}</div></summary>
+<summary><span class="st">${ICON[r.status]}</span> <b>${esc(itemTitle(i))}</b><div class="head">${esc(r.headline)}</div></summary>
 ${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}</details>`;
   }).join('') + '</section>').join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>

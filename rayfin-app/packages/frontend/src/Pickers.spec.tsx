@@ -44,6 +44,29 @@ describe('Microsoft sign-in', () => {
     expect(api.listWorkspaces.invoke).not.toHaveBeenCalled();
   });
 
+  it('does not claim the sign-in is missing, or offer a button, while the app is still reading its configuration', async () => {
+    let answer!: (value: unknown) => void;
+    api.getHostedState.invoke.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    renderSignedInToFabric();
+    expect(await screen.findByText('Signing you in with your Microsoft account...')).toBeVisible();
+    expect(screen.queryByText(/sign-in is not configured/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Try again/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Open the app in its own tab' })).toBeNull();
+    await act(async () => answer({ sections, run: null, owner: 'owner', auth: authSettings }));
+    expect(await screen.findByRole('listbox', { name: 'Workspace' })).toBeVisible();
+    expect(screen.queryByText(/sign-in is not configured/)).toBeNull();
+    expect(screen.queryByText('Signing you in with your Microsoft account...')).toBeNull();
+  });
+
+  it('shows no sign-in message at all when the app could not read its configuration, leaving the error to explain', async () => {
+    api.getHostedState.invoke.mockRejectedValueOnce(new Error('Data service unavailable'));
+    renderSignedInToFabric();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
+    expect(screen.queryByText(/sign-in is not configured/)).toBeNull();
+    expect(screen.queryByText('Signing you in with your Microsoft account...')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sign in with Microsoft|Try again/ })).toBeNull();
+  });
+
   it('offers a Microsoft sign-in only when there is no Fabric account to sign in, and sends the page to Microsoft when it is used', async () => {
     store.user = undefined;
     render(<App />);

@@ -7,7 +7,9 @@ import { button, callout, field, iconTile, primary, selectField } from '@/ui';
 import { SIGN_IN_NOT_CONFIGURED } from '@/use-user-session';
 
 type SignInProps = {
-  configured: boolean; account?: UserAccount; restoring: boolean; signingIn: boolean; problem: string; expired: boolean; disabled: boolean;
+  /** False when the deployment has no sign-in registration; undefined while the app has not read its configuration yet, or could not. */
+  configured: boolean | undefined;
+  account?: UserAccount; restoring: boolean; signingIn: boolean; problem: string; expired: boolean; disabled: boolean;
   /** The Fabric account already signed in to the app; Microsoft signs that same person in, so nothing has to be typed or chosen. */
   hint?: string;
   onSignIn: () => void;
@@ -35,7 +37,9 @@ function OwnTab() {
 
 // The sign-in is automatic, so this bar only reports it. A person is asked to act only when Microsoft refused or needs a page of its own.
 export function SignInBar({ configured, account, restoring, signingIn, problem, expired, disabled, hint, onSignIn }: SignInProps) {
-  if (!configured) {
+  // Until the configuration is known the sign-in is neither missing nor ready; if it could not be read at all, the page already says why.
+  if (configured === undefined && !restoring) return null;
+  if (configured === false) {
     return (
       <p role="status" className={`${callout.warn} max-w-md`}>
         <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
