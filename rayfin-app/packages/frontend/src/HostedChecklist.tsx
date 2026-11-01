@@ -24,6 +24,9 @@ type Client = Awaited<ReturnType<typeof getRayfinClient>>;
 // One shared object, so "nothing chosen" is the same value on every render.
 const NOTHING_CHOSEN: Selection = {};
 
+/** The check that reads the definitions of the workspace's reports to find report-level measures. */
+const REPORT_SCAN_ITEM = 'i14';
+
 /** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
 function startedOn(createdAt?: string): string {
   const date = createdAt ? new Date(createdAt) : undefined;
@@ -259,7 +262,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
       const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
         setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
-        const response = object(functionOutput(await withToken({ dataAgent: !!run.dataAgentUrl }, (userToken) => client.functions.runReviewItems.invoke({
+        // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
+        const exportsDefinitions = !!run.dataAgentUrl || batch.some((item) => item.id === REPORT_SCAN_ITEM);
+        const response = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
           runId: run.id, itemIds: batch.map((item) => item.id), userToken,
         }, { timeoutMs: 245_000 }))));
         latest = validateResults(response.results, sections);
@@ -291,7 +296,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
       applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
-      if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; execution errors are not manual assessments.');
+      if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
     } catch (failure) {
       const reason = message(failure);
       if (isSessionLost(failure)) {
@@ -549,7 +554,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               ))}
             </div>
             <div className="flex flex-wrap gap-2">
-              {STATUSES.map((status) => (
+              {STATUSES.filter((status) => status !== 'manual' || countOf(status) > 0).map((status) => (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700" key={status}>
                   <span className={`size-2 rounded-full ${toneOf(status).dot}`} aria-hidden />
                   {toneOf(status).label}: {countOf(status)}

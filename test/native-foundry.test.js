@@ -101,6 +101,20 @@ test('no agent instruction or Skill claims Prep for AI settings cannot be seen: 
   assert.match(definitions['smc-native-model-reviewer'].instructions, /Copilot\/schema\.json/);
 });
 
+test('no agent is offered the manual status: the record function lists the four statuses and every reviewer is told it executes each check itself', () => {
+  const tools = JSON.parse(fs.readFileSync(path.join(base, '..', 'agents', 'tools.json'), 'utf8'));
+  const record = tools.record.find((tool) => tool.name === 'record_item_result');
+  assert.deepEqual(record.parameters.properties.status.enum, ['pass', 'warn', 'fail', 'not_applicable']);
+  const { definitions } = buildNativeProject(skills);
+  for (const agent of manifest.agents) {
+    assert.doesNotMatch(definitions[agent.name].instructions, /record manual|answer manual|use `manual`|`manual` (means|=|stays)/i, agent.key);
+    if (agent.key !== 'summary') assert.match(definitions[agent.name].instructions, /There is no `manual` status: you execute every check yourself/, agent.key);
+  }
+  for (const name of fs.readdirSync(path.join(base, '..', 'agents')).filter((file) => file.endsWith('.md'))) {
+    assert.doesNotMatch(fs.readFileSync(path.join(base, '..', 'agents', name), 'utf8'), /record manual|answer manual|use `manual`|`manual` (means|=|stays)/i, name);
+  }
+});
+
 test('the Learn Skill inlines the grounding policy the app enforces, and every agent is told to keep MCP requests out of application-tool steps', () => {
   const skillDir = path.join(base, manifest.projectDirectory, 'skills', 'microsoft-learn-semantic-models');
   const policy = JSON.parse(fs.readFileSync(path.join(skillDir, 'references', 'grounding.json'), 'utf8'));

@@ -247,6 +247,18 @@ describe('checks that run live queries get a backend step of their own', () => {
     await screen.findByText(done);
     expect(requested()).toEqual([['i70'], ['i72', 'i75'], ['i71'], ['i73'], ['i74']]);
   });
+
+  it('asks for the item read/write permission only for the check that reads report definitions', async () => {
+    store.saved.sections = [heavySection(['i13', 'i14'], ['i14'])];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i13'], ['i14']]);
+    const withDefinitions = userAuth.getToken.mock.calls.filter(([scopes]) => scopes.includes(authSettings.dataAgentScopes[0]));
+    expect(withDefinitions).toHaveLength(1);
+    expect(withDefinitions[0][0]).toEqual([...authSettings.scopes, ...authSettings.dataAgentScopes]);
+  });
 });
 
 describe('stopping after the current batch', () => {

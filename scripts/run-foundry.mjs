@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
 if (!url || !itemList) {
-  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
+  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
   process.exit(1);
 }
 const environment = rest.includes('--environment') ? rest[rest.indexOf('--environment') + 1] : 'smchecklist';
@@ -20,7 +20,7 @@ const dist = path.join(root, 'rayfin-app', 'packages', 'functions');
 const load = (name) => import(pathToFileURL(path.join(dist, 'dist', name)).href);
 const engine = await load('engine.js');
 const { PowerBiQueries } = await load('powerbi.js');
-const { SemanticModelClient, parseModelUrl } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'fabric.js')).href);
+const { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'fabric.js')).href);
 const { loadChecklist } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'checklist.js')).href);
 
 const tokens = new Map();
@@ -33,6 +33,8 @@ const az = (resource) => {
 };
 const { foundryClient, AGENT_NAMES } = await load('foundry.js');
 const { HEAVY_ITEMS } = await load('foundryGuidance.js');
+const { scanReportMeasures } = await load('reports.js');
+const { readGitConnection } = await load('evidence.js');
 const stepSeconds = rest.includes('--step-seconds') ? Number(rest[rest.indexOf('--step-seconds') + 1]) : 190;
 const client = rest.includes('--foundry-service-principal') ? foundryClient({ Secrets: {
   FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
@@ -47,10 +49,23 @@ const queries = new PowerBiQueries({
   getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
 });
 model.executeDax = (query, maxRows, signal) => queries.execute(query, maxRows, signal);
-const sections = loadChecklist(path.join(dist, 'resources', 'checklist.md'), path.join(dist, 'resources', 'checklist-extra.md')).filter((section) => section.scope === 'model');
+const dataAgentUrl = rest.includes('--data-agent') ? rest[rest.indexOf('--data-agent') + 1] : undefined;
+// Mirrors the app: with a Data Agent the Data Agent sections are in scope, and its definition is read with the signed-in user's access.
+const dataAgent = dataAgentUrl ? await (async () => {
+  const target = parseDataAgentUrl(dataAgentUrl);
+  return { url: target.url, workspaceId: target.workspaceId, files: await fetchItemDefinition({ ...target, getToken: async (resource) => az(resource) }) };
+})() : undefined;
+const sections = loadChecklist(path.join(dist, 'resources', 'checklist.md'), path.join(dist, 'resources', 'checklist-extra.md')).filter((section) => section.scope === 'model' || !!dataAgent);
 const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
 const wanted = itemList === 'all' ? [...valid] : itemList.split(',');
-if (wanted.some((id) => !valid.has(id))) throw new Error('Unknown or Data-Agent-only item ID. This harness supports the model checklist; use the app for existing Data Agent reviews.');
+if (wanted.some((id) => !valid.has(id))) throw new Error('Unknown item ID, or a Data Agent item without --data-agent.');
+// Mirrors the app: the reports connected to the model are scanned with the signed-in user's access and handed to the report-measure check.
+const reportScan = wanted.includes('i14') ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: az('https://api.fabric.microsoft.com') }) : undefined;
+if (reportScan) console.log(`Report scan: ${reportScan.inspected} of ${reportScan.total} reports inspected, ${reportScan.connected} connected, ${reportScan.reports.flatMap((report) => report.measures).length} report-level measures${reportScan.error ? `, error: ${reportScan.error}` : ''}`);
+const git = wanted.includes('i54') ? await Promise.all([
+  ...(dataAgent ? [readGitConnection(az('https://api.fabric.microsoft.com'), dataAgent.workspaceId, 'Data Agent')] : []),
+  ...(dataAgent?.workspaceId.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [readGitConnection(az('https://api.fabric.microsoft.com'), model.workspaceId, 'Semantic model')]),
+]) : undefined;
 const fingerprint = (files) => createHash('sha256').update(JSON.stringify([...files].sort(([a], [b]) => a.localeCompare(b)))).digest('hex');
 const before = fingerprint(await model.loadDefinition());
 const startedAt = new Date();
@@ -72,7 +87,11 @@ try {
     for (const id of heavy) batches.push([id]);
     const runBatch = async (batch) => {
       const started = Date.now();
-      const result = await engine.reviewSection(client, { section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: stepSeconds * 1000, questions });
+      const result = await engine.reviewSection(client, {
+        section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: stepSeconds * 1000, questions, reportScan, git,
+        dataAgent: dataAgent ? { url: dataAgent.url, files: dataAgent.files } : undefined,
+        findings: [...findings].map(([itemId, finding]) => ({ itemId, status: finding.status, headline: finding.headline })),
+      });
       if (result.questions) questions = result.questions;
       Object.assign(conversations, result.conversations);
       toolCalls.push(...result.toolCalls);

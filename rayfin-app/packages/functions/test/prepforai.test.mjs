@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects } from '../dist/prepForAi.js';
+import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects, triggerOverlaps } from '../dist/prepForAi.js';
 import { FOUNDRY_OVERRIDES, foundryGuidance } from '../dist/foundryGuidance.js';
 import { reviewPrompt, reviewSection } from '../dist/engine.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -161,6 +161,28 @@ test('verified answers are listed with their trigger questions, filters and fiel
   assert.doesNotMatch(problems, /Date\[Year\]/);
 });
 
+test('a verified answer shows what its visual queries, and trigger questions that would collide are found exactly', () => {
+  assert.match(describePrepForAi(configured), /Trigger overlaps: none found among 5 questions/);
+  assert.match(describePrepForAi(configured), /Query of the visual: Category: Lines\[Manufacturer\]; Category: Lines\[Ghost\]; Y: Date\[Year\] \(aggregated\); Y: Business Measures\[Scrap Rate %\]; sorted by Business Measures\[Scrap Rate %\] Descending/);
+  const second = 'Copilot/VerifiedAnswers/definitions/bbbbbbbb-0000-0000-0000-000000000000';
+  const files = new Map(configured);
+  files.set(`${second}/definition.json`, json({ triggerPrompts: [
+    { prompt: 'which machines have the highest SCRAP rate' },
+    { prompt: 'Distribution of scrap rate by each machine' },
+    { prompt: 'How many plants do we have?' },
+    { prompt: 'How many plants do we have?' },
+  ] }));
+  files.set(`${second}/visualSource.json`, json({ visualType: 'card', query: { queryState: { Values: { projections: [{ field: { Aggregation: { Expression: field('Column', 'Lines', 'LineID'), Function: 5 } } }] } } } }));
+  const digest = describePrepForAi(files);
+  assert.match(digest, /Query of the visual: Values: Lines\[LineID\] \(aggregated\)/);
+  const overlaps = /Trigger overlaps: (.*)/.exec(digest)?.[1] ?? '';
+  assert.match(overlaps, /same question in answers 1 and 2: "Which machines have the highest scrap rate\?"/);
+  assert.match(overlaps, /near-identical questions in answers 1 and 2: "Distribution of scrap rate by machine" \/ "Distribution of scrap rate by each machine"/);
+  assert.match(overlaps, /same question in answer 2 twice: "How many plants do we have\?"/);
+  assert.doesNotMatch(overlaps, /average scrap rate/);
+  assert.deepEqual(triggerOverlaps(readPrepForAi(configured).verifiedAnswers), ['none found among 5 questions']);
+});
+
 test('the AI schema is summarised with its exclusions, synonym coverage and the model-hidden fields it still exposes', () => {
   const digest = describePrepForAi(configured);
   assert.match(digest, /3 tables listed\. Tables 3 \(Visible 3, Hidden 0, Auto 0\); columns 3 \(Visible 3, Hidden 0, Auto 0\); measures 3 \(Visible 1, Hidden 1, Auto 1\)/);
@@ -220,24 +242,24 @@ test('a large schema stays within the digest limit', () => {
   assert.match(digest, /\.\.\. \(shortened|and 240 more tables/);
 });
 
-test('the Prep for AI items are restated for Foundry: nothing in them calls the configuration invisible, and only the UI-only checks stay manual', () => {
+test('the Prep for AI items are restated for Foundry: nothing in them calls the configuration invisible, and none of them is left to a person', () => {
   const ids = loadChecklist(join(resourceDir(), 'checklist.md'), join(resourceDir(), 'checklist-extra.md')).flatMap((section) => section.items.map((item) => item.id));
   for (const id of PREP_FOR_AI_ITEMS) assert.ok(ids.includes(id), `${id} is not a checklist item`);
   for (const id of ['i10', 'i17', ...Array.from({ length: 19 }, (_, index) => `i${21 + index}`)]) {
     const { how, manual } = foundryGuidance(id);
     assert.ok(FOUNDRY_OVERRIDES[id], `${id} has no Foundry override`);
     assert.doesNotMatch(how, /not in TMDL|invisible|not visible|if absent say/i, `${id}: ${how.slice(0, 80)}`);
-    assert.equal(manual === true, id === 'i22', `${id} manual flag`);
+    assert.notEqual(manual, true, `${id} manual flag`);
   }
   assert.match(foundryGuidance('i24').how, /None configured = fail/);
-  assert.match(foundryGuidance('i29').how, /No verified answers = not_applicable\. Otherwise answer manual/);
-  assert.match(foundryGuidance('i22').how, /Answer manual/);
+  assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers = not_applicable\./);
+  assert.match(foundryGuidance('i22').how, /no Data Agent was supplied for this review: record not_applicable/);
   // Checks that only add a step keep the restated shared text.
   assert.match(foundryGuidance('i18').how, /^RUN dependency tracing:.*via run_dax.*Then compare with the AI data schema/s);
   assert.ok(foundryGuidance('i19').how.startsWith(guidanceFor('i19').how));
   assert.match(foundryGuidance('i19').how, /still selected \(Visible\)/);
-  assert.equal(foundryGuidance('i16').how, guidanceFor('i16').how, 'process items outside Prep for AI are unchanged');
-  assert.equal(foundryGuidance('i40').manual, true);
+  assert.match(foundryGuidance('i16').how, /^Check that the scope of this model for Copilot and Data Agents is documented/);
+  assert.doesNotMatch(foundryGuidance('i40').how, /\bmanual\b/i);
 });
 
 const info = { id: 'model', displayName: 'Plant ops' };

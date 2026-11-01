@@ -153,7 +153,7 @@ test('late in a step the status line asks the agent to wrap up, and the verdict 
   assert.ok(result.findings.get('i01').evidence.startsWith(finding.evidence));
 });
 
-test('in the final window the evidence tools refuse, so recording the verdicts is all that is left', async () => {
+test('in the final window the evidence tools refuse, and a check that gathered nothing before that is reported as not finished', async () => {
   let executed = 0;
   const outputs = [];
   let responses = 0;
@@ -173,6 +173,28 @@ test('in the final window the evidence tools refuse, so recording the verdicts i
     assert.match(output, /^Time is up for investigating: call record_item_result now for i01 using the evidence you already have/);
     assert.match(output, /Final call: in your next response call record_item_result for every remaining item/);
   }
+  assert.equal(result.findings.has('i01'), false, 'a verdict with no evidence behind it is not kept');
+  assert.match(result.failures.get('i01'), /ran out of time before the agent could gather any evidence/);
+});
+
+test('a verdict that rests on evidence gathered before the final window is kept and marked as time-limited', async (t) => {
+  const realNow = Date.now;
+  let skew = 0;
+  t.mock.method(Date, 'now', () => realNow() + skew);
+  const outputs = [];
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    responses++;
+    return respond(responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')]
+      : responses === 2 ? [tool('read_model_file', { path: 'definition/tables/A.tmdl' }, 'file')] : [tool('record_item_result', finding)]);
+  };
+  const slow = { ...model, executeDax: async () => { skew = 45_000; return { rowCount: 1, rows: [{ value: 1 }] }; } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model: slow, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 100_000 });
+  assert.match(outputs[0], /"rowCount":1/);
+  assert.match(outputs[1], /^Time is up for investigating/);
   assert.equal(result.failures.size, 0);
   assert.match(result.findings.get('i01').evidence, /Concluded under time pressure/);
 });
@@ -183,7 +205,7 @@ test('the time-limit note never pushes a verdict past the evidence limit', async
   globalThis.fetch = async (url) => String(url).includes('/conversations?')
     ? new Response(JSON.stringify({ id: 'native-conversation' }))
     : respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', { ...finding, evidence: long })]);
-  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 70_000 });
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 100_000 });
   const evidence = result.findings.get('i01').evidence;
   assert.equal(evidence.length, 4000);
   assert.match(evidence, /…\n\n_Concluded under time pressure/);

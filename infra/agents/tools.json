@@ -87,7 +87,7 @@
         "type": "object",
         "properties": {
           "item_id": { "type": "string" },
-          "status": { "type": "string", "enum": ["pass", "warn", "fail", "manual", "not_applicable"] },
+          "status": { "type": "string", "enum": ["pass", "warn", "fail", "not_applicable"], "description": "pass = verified OK; warn = improvement advised, or something that could not be verified (say exactly what and why); fail = clearly not met; not_applicable = does not apply to this model. There is no manual status: you execute every check yourself." },
           "headline": { "type": "string", "description": "One-line finding in plain language, max 120 chars, no markdown" },
           "fixable": { "type": "boolean", "description": "true ONLY if the recommendation can be implemented by editing the model definition (TMDL). false for process/UI/Power Query/source/service-setting actions." },
           "evidence": { "type": "string", "description": "Technical details as structured markdown: short bullets with bold labels, and a table when listing more than 4 objects. No paragraphs." },

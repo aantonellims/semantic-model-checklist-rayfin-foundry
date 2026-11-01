@@ -11,8 +11,11 @@ export type Visibility = 'Visible' | 'Hidden' | 'Auto';
 export interface SchemaObject { id?: string; name: string; visibility: Visibility; synonyms: number }
 export interface SchemaTable extends SchemaObject { columns: SchemaObject[]; measures: SchemaObject[]; hierarchies: SchemaObject[] }
 export interface FieldRef { table: string; name: string; kind: 'column' | 'measure' }
+export interface AnswerRole { role: string; field: FieldRef; aggregated: boolean }
 export interface VerifiedAnswer {
   id: string; title?: string; visualType?: string; triggerPrompts: string[]; fields: FieldRef[];
+  /** What the visual shows: each field with the role it plays (Category, Y, Values...), and how the visual is sorted. */
+  roles: AnswerRole[]; sort: { field: FieldRef; direction: string }[];
   filters: { name: string; field?: FieldRef; type?: string }[]; problems: string[];
 }
 export interface PrepForAiConfig {
@@ -148,6 +151,21 @@ function visualTitle(visual: unknown): string | undefined {
   return literal ? literal.replace(/^'([\s\S]*)'$/, '$1').replace(/''/g, "'") : undefined;
 }
 
+function answerRoles(queryState: unknown): AnswerRole[] {
+  if (!isObject(queryState)) return [];
+  return Object.entries(queryState).flatMap(([role, value]) => list(pick(value, 'projections')).flatMap((projection) => {
+    const [field] = fieldsOf(pick(projection, 'field'));
+    return field ? [{ role, field, aggregated: isObject(pick(projection, 'field', 'Aggregation')) }] : [];
+  }));
+}
+
+function answerSort(visual: unknown): VerifiedAnswer['sort'] {
+  return list(pick(visual, 'query', 'sortDefinition', 'sort')).flatMap((entry) => {
+    const [field] = fieldsOf(pick(entry, 'field'));
+    return field ? [{ field, direction: word(pick(entry, 'direction')) || 'Ascending' }] : [];
+  });
+}
+
 function readVerifiedAnswers(parts: Map<string, Part>, problems: string[]): VerifiedAnswer[] {
   const groups = new Map<string, Map<string, Part>>();
   const unrecognised: string[] = [];
@@ -178,7 +196,7 @@ function readVerifiedAnswers(parts: Map<string, Part>, problems: string[]): Veri
     return {
       id, title: visualTitle(visual), visualType: word(pick(visual, 'visualType')) || undefined,
       triggerPrompts: list(pick(definition, 'triggerPrompts')).map((entry) => word(pick(entry, 'prompt')) || word(entry)).filter(Boolean),
-      fields: [...fields.values()], filters, problems: answerProblems,
+      fields: [...fields.values()], roles: answerRoles(pick(visual, 'query', 'queryState')), sort: answerSort(visual), filters, problems: answerProblems,
     };
   });
 }
@@ -364,16 +382,45 @@ function describeAnswers(config: PrepForAiConfig, objects: ModelObjects, schema:
   const lines = [`- Verified answers: ${config.verifiedAnswers.length} configured.`];
   config.verifiedAnswers.slice(0, 12).forEach((answer, index) => {
     const problems = [...answer.problems, ...answer.fields.flatMap((field) => fieldProblems(field, objects, schema))];
+    const query = answer.roles.length ? answer.roles.map((entry) => `${entry.role}: ${label(entry.field)}${entry.aggregated ? ' (aggregated)' : ''}`).join('; ') : 'no projections found';
     lines.push(
       `  ${index + 1}. ${answer.title ? quoted(answer.title, 80) : '(no title)'}${answer.visualType ? `, visual ${answer.visualType}` : ''} [${answer.id.slice(0, 8)}]`,
       `     Trigger questions (${answer.triggerPrompts.length}): ${answer.triggerPrompts.length ? answer.triggerPrompts.slice(0, 10).map((prompt) => quoted(prompt)).join('; ') : 'none'}`,
       `     Filters (${answer.filters.length}): ${answer.filters.length ? answer.filters.map((filter) => filter.field ? `${label(filter.field)}${filter.type ? ` (${filter.type})` : ''}` : filter.name).join(', ') : 'none'}`,
       `     Fields: ${answer.fields.length ? names(answer.fields.map(label), 14) : 'none found'}`,
+      `     Query of the visual: ${query}${answer.sort.length ? `; sorted by ${answer.sort.map((entry) => `${label(entry.field)} ${entry.direction}`).join(', ')}` : ''}`,
     );
     if (problems.length) lines.push(`     Field problems: ${names(problems, 6)}`);
   });
   if (config.verifiedAnswers.length > 12) lines.push(`  ... and ${config.verifiedAnswers.length - 12} more verified answers.`);
+  lines.push(`  Trigger overlaps: ${names(triggerOverlaps(config.verifiedAnswers), 8)}`);
   return lines;
+}
+
+const normalWords = (text: string) => lower(text).replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+
+/**
+ * Trigger questions that would send two verified answers (or one twice) to the same place: the same question after case and punctuation are
+ * ignored, or two questions that share at least 80% of their words. The Copilot matcher itself cannot be called, so this is the part of
+ * "test the trigger questions" that can be decided exactly.
+ */
+export function triggerOverlaps(answers: VerifiedAnswer[]): string[] {
+  const entries = answers.flatMap((answer, index) => answer.triggerPrompts.map((prompt) => ({ answer: index + 1, prompt, words: normalWords(prompt) })));
+  const found: string[] = [];
+  for (let first = 0; first < entries.length; first += 1) {
+    for (let second = first + 1; second < entries.length; second += 1) {
+      const a = entries[first];
+      const b = entries[second];
+      if (!a.words.length || !b.words.length) continue;
+      const exact = a.words.join(' ') === b.words.join(' ');
+      const shared = new Set(a.words.filter((value) => b.words.includes(value))).size;
+      const union = new Set([...a.words, ...b.words]).size;
+      if (!exact && (a.answer === b.answer || shared / union < 0.8)) continue;
+      const where = a.answer === b.answer ? `answer ${a.answer} twice` : `answers ${a.answer} and ${b.answer}`;
+      found.push(`${exact ? 'same question' : 'near-identical questions'} in ${where}: ${quoted(a.prompt, 70)}${exact ? '' : ` / ${quoted(b.prompt, 70)}`}`);
+    }
+  }
+  return found.length ? found : [`none found among ${entries.length} questions`];
 }
 
 function describeSchema(tables: SchemaTable[], objects: ModelObjects): string[] {
@@ -426,6 +473,39 @@ function describeSchema(tables: SchemaTable[], objects: ModelObjects): string[] 
   }
   if (tables.length > 60) lines.push(`  ... and ${tables.length - 60} more tables.`);
   return lines;
+}
+
+/** One table of the AI data schema, by the names the model has now: which of its columns and measures are excluded. Keys are lower case. */
+export interface AiSchemaTable { name: string; excluded: boolean; columns: Map<string, { name: string; excluded: boolean }>; measures: Map<string, { name: string; excluded: boolean }> }
+
+/**
+ * What the AI data schema leaves available, by the model's current names, for comparing it with another selection (a Data Agent's).
+ * When no selection was saved the schema does not restrict anything: every object that is not hidden in the model is available.
+ */
+export function aiSchemaSelection(files: Map<string, string>): { saved: boolean; tables: Map<string, AiSchemaTable> } {
+  const config = readPrepForAi(files);
+  const objects = scanModelObjects(files);
+  const tables = new Map<string, AiSchemaTable>();
+  if (!config.schema) {
+    for (const table of objects.tables.values()) {
+      tables.set(lower(table.name), {
+        name: table.name, excluded: table.hidden,
+        columns: new Map([...table.columns.values()].map((column) => [lower(column.name), { name: column.name, excluded: column.hidden }])),
+        measures: new Map([...table.measures.values()].map((measure) => [lower(measure.name), { name: measure.name, excluded: measure.hidden }])),
+      });
+    }
+    return { saved: false, tables };
+  }
+  for (const table of config.schema) {
+    const own = locate('table', table, table, objects);
+    const side = (kind: 'column' | 'measure', items: SchemaObject[]) => new Map(items.map((object): [string, { name: string; excluded: boolean }] => {
+      const name = locate(kind, table, object, objects)?.name ?? object.name;
+      return [lower(name), { name, excluded: object.visibility === 'Hidden' }];
+    }));
+    const name = own?.name ?? table.name;
+    tables.set(lower(name), { name, excluded: table.visibility === 'Hidden', columns: side('column', table.columns), measures: side('measure', table.measures) });
+  }
+  return { saved: true, tables };
 }
 
 function describeInstructions(instructions: string | undefined): string[] {

@@ -20,6 +20,7 @@ const cases = Array.from({ length: 8 }, (_, index) => ({ id: `q${index + 1}`, qu
 let output;
 let requests;
 let modelAccess;
+const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
 beforeEach(() => {
   output = [];
   requests = [];
@@ -286,4 +287,75 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);
   assert.match(modelText, /summarizeBy: sum/);
   assert.ok(requests.every(({ target }) => !/updateDefinition|refresh|refreshes/.test(target)));
+});
+
+test('the report-level measures of the connected reports are collected before the agent starts and reach the prompt of i14 only', async () => {
+  const { ctx } = testStore();
+  const reportId = '00000000-0000-0000-0000-0000000000aa';
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64');
+  const base = globalThis.fetch;
+  globalThis.fetch = async (target, init = {}) => {
+    const text = String(target);
+    if (text.includes('/items?type=Report')) return new Response(JSON.stringify({ value: [{ id: reportId, displayName: 'Plant dashboard' }] }));
+    if (text.endsWith(`/items/${reportId}/getDefinition`)) {
+      return new Response(JSON.stringify({ definition: { parts: [
+        { path: 'definition.pbir', payloadType: 'InlineBase64', payload: encode({ datasetReference: { byConnection: { connectionString: 'Data Source=x;semanticmodelid=00000000-0000-0000-0000-000000000002' } } }) },
+        { path: 'definition/reportExtensions.json', payloadType: 'InlineBase64', payload: encode({ entities: [{ name: 'A', measures: [{ name: 'Report Only Margin', dataType: 'Double', expression: 'SUM(A[ID])' }] }] }) },
+      ] } }));
+    }
+    return base(target, init);
+  };
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i14', 'fail')];
+  const result = JSON.parse(await runReviewItems(ctx, run.id, ['i14'], token));
+  assert.equal(result.results.find((entry) => entry.itemId === 'i14').status, 'fail');
+  assert.match(lastPrompt(), /Report Only Margin/);
+  assert.match(lastPrompt(), /Plant dashboard/);
+  output = [verdict('i13', 'warn')];
+  await runReviewItems(ctx, run.id, ['i13'], token);
+  assert.ok(!lastPrompt().includes('Report Only Margin'), 'only the check that needs the scan carries it');
+});
+
+test('the Git connection and the findings recorded so far are collected for the Data Agent checks that need them', async () => {
+  const { ctx } = testStore();
+  const agentId = '00000000-0000-0000-0000-0000000000dd';
+  const agentUrl = `https://app.fabric.microsoft.com/groups/00000000-0000-0000-0000-000000000001/aiskills/${agentId}`;
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64');
+  const gitCalls = [];
+  const base = globalThis.fetch;
+  globalThis.fetch = async (target, init = {}) => {
+    const text = String(target);
+    if (text.endsWith(`/items/${agentId}/getDefinition`)) {
+      return new Response(JSON.stringify({ definition: { parts: [
+        { path: 'Files/Config/data_agent.json', payloadType: 'InlineBase64', payload: encode({ schema: 'dataAgent' }) },
+        { path: 'Files/Config/draft/stage_config.json', payloadType: 'InlineBase64', payload: encode({ aiInstructions: 'Answer in short sentences.' }) },
+      ] } }));
+    }
+    if (text.endsWith('/git/connection')) {
+      gitCalls.push(text);
+      return new Response(JSON.stringify({
+        gitConnectionState: 'ConnectedAndInitialized',
+        gitProviderDetails: { gitProviderType: 'AzureDevOps', organizationName: 'contoso', projectName: 'bi', repositoryName: 'models', branchName: 'main' },
+      }));
+    }
+    return base(target, init);
+  };
+  const { run, sections } = JSON.parse(await prepareReview(ctx, url, agentUrl, token));
+  assert.ok(sections.flatMap((section) => section.items).some((item) => item.id === 'i54'), 'a Data Agent adds its checks to the review');
+
+  output = [verdict('i54', 'pass')];
+  await runReviewItems(ctx, run.id, ['i54'], token);
+  assert.deepEqual(gitCalls, ['https://api.fabric.microsoft.com/v1/workspaces/00000000-0000-0000-0000-000000000001/git/connection'], 'one workspace is read once');
+  assert.match(lastPrompt(), /AzureDevOps, contoso\/bi\/models, branch main/);
+  assert.match(lastPrompt(), /Deployment pipelines: not readable/);
+
+  output = [verdict('i40', 'fail')];
+  await runReviewItems(ctx, run.id, ['i40'], token);
+  assert.ok(!/AzureDevOps/.test(lastPrompt()), 'the Git connection is only read for the check that needs it');
+  assert.equal(gitCalls.length, 1);
+
+  output = [verdict('i47', 'pass')];
+  await runReviewItems(ctx, run.id, ['i47'], token);
+  assert.match(lastPrompt(), /i40 fail: Finding i40/);
+  assert.match(lastPrompt(), /2 checks recorded: 1 pass, 0 warn, 1 fail/);
 });

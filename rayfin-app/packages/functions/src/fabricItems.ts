@@ -69,3 +69,49 @@ export const listSemanticModels = async (token: string, workspaceId: string, sig
   await pagedList(token, `/workspaces/${requireGuid(workspaceId, 'The workspace')}/semanticModels`, 'semantic models in this workspace', signal);
 export const listDataAgents = async (token: string, workspaceId: string, signal?: AbortSignal) =>
   await pagedList(token, `/workspaces/${requireGuid(workspaceId, 'The workspace')}/items?type=DataAgent`, 'Data Agents in this workspace', signal);
+export const listReports = async (token: string, workspaceId: string, signal?: AbortSignal) =>
+  await pagedList(token, `/workspaces/${requireGuid(workspaceId, 'The workspace')}/items?type=Report`, 'reports in this workspace', signal);
+
+/** Fabric answers long-running reads with a Location on its own hosts; the caller's token is never sent anywhere else. */
+const FABRIC_HOSTS = /(^|\.)(analysis\.windows\.net|fabric\.microsoft\.com|powerbi\.com)$/i;
+
+function definitionFailure(status: number): Error {
+  if (status === 401) return new Error(SIGN_IN_AGAIN);
+  if (status === 403) return new Error('no permission to read its definition (Read and Write are needed)');
+  if (status === 404) return new Error('it was not found or is not visible to you');
+  if (status === 429) return new Error('Fabric is throttling requests');
+  return new Error(`Fabric could not return its definition (HTTP ${status})`);
+}
+
+/**
+ * Reads an item definition with the caller's token. Fabric asks clients to wait 20 s before the first poll, but the operation is usually
+ * finished within 2 s (measured on report definitions), so this polls every second instead of sleeping for the advertised delay.
+ */
+export async function getItemDefinition(token: string, workspaceId: string, itemId: string, signal: AbortSignal): Promise<Map<string, string>> {
+  const base = `${FABRIC_API}/workspaces/${requireGuid(workspaceId, 'The workspace')}/items/${requireGuid(itemId, 'The item')}`;
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+  let response = await fetch(`${base}/getDefinition`, { method: 'POST', headers, signal });
+  if (response.status === 202) {
+    const location = response.headers.get('location') ?? '';
+    let host = '';
+    try { host = new URL(location).hostname; } catch { /* rejected below */ }
+    if (!FABRIC_HOSTS.test(host)) throw new Error('Fabric returned an unexpected operation location');
+    for (let attempt = 0; attempt < 120; attempt++) {
+      await sleep(1000, undefined, { signal });
+      const poll = await fetch(location, { headers, signal });
+      if (!poll.ok) throw definitionFailure(poll.status);
+      const state = await poll.json().catch(() => ({})) as { status?: string; definition?: unknown };
+      if (state.definition) { response = new Response(JSON.stringify(state), { status: 200 }); break; }
+      if (state.status === 'Failed') throw new Error('Fabric could not produce its definition');
+      if (state.status === 'Succeeded') {
+        response = await fetch(`${location}/result`, { headers, signal });
+        break;
+      }
+    }
+  }
+  if (!response.ok) throw definitionFailure(response.status);
+  const body = await response.json().catch(() => undefined) as { definition?: { parts?: { path?: unknown; payload?: unknown; payloadType?: unknown }[] } } | undefined;
+  const parts = Array.isArray(body?.definition?.parts) ? body.definition.parts : [];
+  return new Map(parts.flatMap((part) => part.payloadType === 'InlineBase64' && typeof part.path === 'string' && typeof part.payload === 'string'
+    ? [[part.path, Buffer.from(part.payload, 'base64').toString('utf8')] as [string, string]] : []));
+}

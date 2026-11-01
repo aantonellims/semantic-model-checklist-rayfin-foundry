@@ -8,7 +8,7 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const fullScopes = (names: string[]) => names.map((name) => `${SCOPE_PREFIX}${name}`);
 /** Requested when the user signs in: list workspaces/models, read a model definition, run read-only DAX. */
 export const BASE_SCOPES = fullScopes(['Workspace.Read.All', 'Item.Read.All', 'SemanticModel.ReadWrite.All', 'Dataset.Read.All']);
-/** Added only when a Data Agent definition is read (Fabric requires item read/write to export a definition). */
+/** Added only when a Data Agent definition or a report definition is read (Fabric requires item read/write to export a definition). */
 export const DATA_AGENT_SCOPES = fullScopes(['Item.ReadWrite.All']);
 /** Added only for the final approval action that changes model settings. */
 export const APPROVAL_SCOPES = fullScopes(['Dataset.ReadWrite.All']);

@@ -83,9 +83,15 @@ describe('Foundry-backed Fabric checklist', () => {
     expect(await screen.findByText('Finding for i01')).toBeVisible();
     expect(screen.getByText('1 / 1 checks assessed')).toBeVisible();
     expect(screen.getByText('warn: 1')).toBeVisible();
-    expect(screen.getByText('manual: 0')).toBeVisible();
+    expect(screen.queryByText(/^manual:/)).toBeNull();
     expect(screen.getByRole('progressbar', { name: 'Checklist progress' })).toHaveAttribute('value', '1');
     await screen.findByText('Done. Open a finding or the full report.');
+  });
+
+  it('keeps a manual counter only for a legacy saved review that still contains a manual finding', async () => {
+    store.saved.results = [{ ...finding('i01'), status: 'manual' }];
+    await openSavedReview();
+    expect(await screen.findByText('manual: 1')).toBeVisible();
   });
 
   it('runs batches of at most three in order, and summarizes only after every check is assessed', async () => {
@@ -111,7 +117,7 @@ describe('Foundry-backed Fabric checklist', () => {
     expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
   });
 
-  it('does not count execution errors as manual or completed, and can retry just those checks', async () => {
+  it('does not count execution errors as completed assessments, and can retry just those checks', async () => {
     api.runReviewItems.invoke.mockImplementationOnce(async () => {
       store.saved = { ...store.saved, results: [{ ...finding('i01'), status: 'error', fixable: false }], run: { ...run, status: 'partial' } };
       return reviewJson(store.saved);
@@ -122,7 +128,7 @@ describe('Foundry-backed Fabric checklist', () => {
     await waitFor(() => expect(retry).toBeEnabled());
     expect(screen.getByText('0 / 1 checks assessed')).toBeVisible();
     expect(screen.getByText('error: 1')).toBeVisible();
-    expect(screen.getByText('manual: 0')).toBeVisible();
+    expect(screen.queryByText(/^manual:/)).toBeNull();
     expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
     fireEvent.click(retry);
     await screen.findByText('Done. Open a finding or the full report.');

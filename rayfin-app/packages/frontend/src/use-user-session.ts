@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AuthSettings, UserAccount, UserAuth } from '@/auth';
 import { message } from '@/review-data';
 
-/** Extra Microsoft permissions a call needs beyond the sign-in scopes; they are requested only when needed. */
+/** Extra Microsoft permissions a call needs beyond the sign-in scopes; they are requested only when needed. `dataAgent` is the item read/write permission that exports a Data Agent or report definition. */
 export type TokenNeeds = { dataAgent?: boolean; approval?: boolean };
 
 export const SIGN_IN_NOT_CONFIGURED = 'Microsoft sign-in is not configured for this deployment. Redeploy with the sign-in registration (see README).';

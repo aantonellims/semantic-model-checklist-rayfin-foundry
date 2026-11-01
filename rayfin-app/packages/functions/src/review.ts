@@ -8,6 +8,8 @@ import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
 import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, type Finding, type QuestionCase, type Status } from './engine.js';
+import { scanReportMeasures, type ReportScan } from './reports.js';
+import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
@@ -19,6 +21,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
 
 // One function invocation must finish inside Fabric's 250 s ceiling, including the database writes.
 const REVIEW_TIMEOUT_MS = 190_000;
+/** The Data Agent testing checks that run queries and use the saved question set when there is one. */
+const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52)$/;
 const FIX_TIMEOUT_MS = 190_000;
 const SUMMARY_TIMEOUT_MS = 150_000;
 
@@ -158,6 +162,9 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
       throw new Error('Run question preparation (i70) before the validation checks.');
     }
     questions = questionCases(JSON.parse(await readArtifact(ctx, id, 'validation-questions')));
+  } else if (itemIds.some((item) => TESTING_ITEMS.test(item))) {
+    // The Data Agent testing checks use the saved question set when the review has one, and write their own questions otherwise.
+    questions = await readArtifact(ctx, id, 'validation-questions').then((saved) => questionCases(JSON.parse(saved))).catch(() => undefined);
   }
   let dataAgent: { url: string; files: Map<string, string> } | undefined;
   if (run.dataAgentUrl) {
@@ -165,11 +172,22 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
   }
   const data = ctx.getDataClient();
   await data.ReviewRun.update({ id }, { status: 'partial' });
+  // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the step.
+  const evidenceStarted = Date.now();
+  const reportScan = itemIds.includes('i14') ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
+    .catch((): ReportScan => ({ workspaceId: model.workspaceId, total: 0, inspected: 0, connected: 0, unreadable: 0, truncated: false, timedOut: false, reports: [], error: 'the scan failed unexpectedly' })) : undefined;
+  let git: GitState[] | undefined;
+  if (itemIds.includes('i54')) {
+    const agentWorkspace = run.dataAgentUrl ? parseDataAgentUrl(run.dataAgentUrl).workspaceId : undefined;
+    const workspaces = [...(agentWorkspace ? [{ id: agentWorkspace, label: 'Data Agent' }] : []), ...(agentWorkspace?.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [{ id: model.workspaceId, label: 'Semantic model' }])];
+    git = await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
+  }
+  const savedFindings = itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await findings(ctx, id)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined;
   const result = await (async () => {
     try {
       return await reviewSection(foundryClient(ctx), {
         section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
-        timeoutMs: REVIEW_TIMEOUT_MS, dataAgent, questions,
+        timeoutMs: REVIEW_TIMEOUT_MS - (Date.now() - evidenceStarted), dataAgent, questions, reportScan, git, findings: savedFindings,
       });
     } finally {
       await queries.close();
@@ -192,7 +210,7 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
       itemId, status: 'error', fixable: false,
       headline: 'The agent could not complete this check.',
       evidence: `- **Reason:** ${(result.failures.get(itemId) ?? 'no verdict was returned within the time available').slice(0, 300)}`,
-      recommendation: '- **Run this check again** with the Re-run button; if it keeps failing, review it manually.',
+      recommendation: '- **Run this check again** with the Re-run button. An execution error is not an assessment: the review is complete only when this check has a verdict.',
     };
     const findingId = deterministicId(`${id}:${itemId}`);
     const fields = {
