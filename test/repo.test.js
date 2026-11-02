@@ -1,0 +1,132 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { parseArgs } from '../scripts/deploy.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const read = (file) => readFileSync(join(root, file), 'utf8');
+const functions = 'rayfin-app/packages/functions';
+
+const DOCS = ['README.md', ...readdirSync(join(root, 'docs')).filter((name) => name.endsWith('.md')).map((name) => `docs/${name}`)];
+
+// GitHub's heading ids: lower case, formatting and punctuation removed, spaces to hyphens, repeats numbered.
+function headingIds(markdown) {
+  const ids = new Set();
+  const seen = new Map();
+  let fence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^```/.test(line)) fence = !fence;
+    const match = !fence && /^#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
+    if (!match) continue;
+    const base = match[1].replace(/[`*]/g, '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '').replace(/ /g, '-');
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    ids.add(count ? `${base}-${count}` : base);
+  }
+  return ids;
+}
+
+function linksOf(markdown) {
+  const links = [];
+  let fence = false;
+  for (const [index, line] of markdown.split(/\r?\n/).entries()) {
+    if (/^```/.test(line)) { fence = !fence; continue; }
+    if (fence) continue;
+    for (const match of line.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) links.push({ target: match[1], line: index + 1 });
+  }
+  return links;
+}
+
+test('the link checker itself understands headings, repeated headings and links outside code blocks', () => {
+  assert.deepEqual([...headingIds('# A b\n## `c_d` (x, y)\n# A b\n```\n# not a heading\n```\n')], ['a-b', 'c_d-x-y', 'a-b-1']);
+  const links = linksOf('See [one](a.md#b "title") and ![two](img/p.png).\n```\n[three](nope.md)\n```\n[four](https://example.com)');
+  assert.deepEqual(links.map((link) => link.target), ['a.md#b', 'img/p.png', 'https://example.com']);
+});
+
+test('every relative link and anchor in the README and the guides points at something that exists', () => {
+  const problems = [];
+  for (const doc of DOCS) {
+    const text = read(doc);
+    for (const { target, line } of linksOf(text)) {
+      if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+      const [path, fragment] = target.split('#');
+      const file = path ? resolve(root, dirname(doc), decodeURIComponent(path)) : join(root, doc);
+      if (!existsSync(file)) { problems.push(`${doc}:${line} -> ${target} (no such file)`); continue; }
+      if (fragment && file.endsWith('.md') && !headingIds(readFileSync(file, 'utf8')).has(fragment)) problems.push(`${doc}:${line} -> ${target} (no such heading)`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('the guides name only scripts that exist, and none of the names this repository used before it was split', () => {
+  const missing = [];
+  for (const doc of DOCS) {
+    for (const match of read(doc).matchAll(/scripts[\\/]+([A-Za-z0-9._-]+\.mjs)/g)) {
+      if (!existsSync(join(root, 'scripts', match[1]))) missing.push(`${doc}: scripts/${match[1]}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+  const stale = /deploy-foundry|deploy-native-foundry|run-foundry|feat\/rayfin-foundry/i;
+  for (const doc of DOCS) assert.doesNotMatch(read(doc), stale, doc);
+  for (const file of ['scripts/deploy.mjs', 'scripts/deploy-agents.mjs', 'scripts/teardown.mjs', 'scripts/preflight.mjs', 'scripts/review.mjs', 'package.json']) {
+    assert.doesNotMatch(read(file), stale, file);
+  }
+});
+
+test('every option in the deployment guide table is accepted by the deployment script, and every accepted option is in the table', () => {
+  const guide = read('docs/deployment.md');
+  const table = guide.slice(guide.indexOf('### Options'), guide.indexOf('### What each phase does'));
+  const documented = new Set([...table.matchAll(/`(--[a-z-]+)(?: [^`]*)?`/g)].map((match) => match[1]));
+  assert.ok(documented.size >= 15, `found ${documented.size} documented options`);
+  for (const option of documented) {
+    const accepted = (() => { try { parseArgs([option]); return true; } catch (error) { return !/Unknown option/.test(error.message); } })();
+    assert.ok(accepted, `${option} is documented but not accepted by scripts/deploy.mjs`);
+  }
+  const source = read('scripts/deploy.mjs');
+  const accepted = ['flags', 'values'].flatMap((name) => [...new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`).exec(source)[1].matchAll(/'([a-z-]+)'/g)].map((match) => `--${match[1]}`));
+  // --help is not an option to deploy with, and --use-azure-cli-token is only still accepted for scripts written before it became the default.
+  for (const option of accepted.filter((name) => !['--help', '--use-azure-cli-token'].includes(name))) assert.ok(documented.has(option), `${option} is accepted but missing from docs/deployment.md`);
+});
+
+test('the Rayfin secrets in the guide are the ones the app declares and the deployment sets', () => {
+  const declared = [...read('rayfin-app/rayfin/rayfin.yml').matchAll(/^\s*- name: ([A-Z_]+)$/gm)].map((match) => match[1]);
+  assert.deepEqual(declared, ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET', 'USER_AUTH_CLIENT_ID']);
+  const guide = read('docs/deployment.md');
+  const script = read('scripts/deploy.mjs');
+  for (const name of declared) {
+    assert.ok(guide.includes(name), `${name} is missing from docs/deployment.md`);
+    assert.ok(script.includes(name), `${name} is not set by scripts/deploy.mjs`);
+  }
+});
+
+test('the bundled checklist has the 75 checks the README and the guides state: 57 for any model and 18 that need a Data Agent', async () => {
+  const { loadChecklist } = await import(pathToFileURL(join(root, functions, 'src/core/checklist.js')).href);
+  const sections = loadChecklist(join(root, functions, 'resources/checklist.md'), join(root, functions, 'resources/checklist-extra.md'));
+  const count = (scope) => sections.filter((section) => section.scope === scope).reduce((total, section) => total + section.items.length, 0);
+  assert.deepEqual([count('model'), count('dataagent')], [57, 18]);
+  assert.match(read('README.md'), /\b75 checks\b/);
+  assert.match(read('README.md'), /57 checks apply to any model; 18 more/);
+});
+
+test('the shared engine code and the bundled resources are tracked files of the app, not copies made at build time', () => {
+  for (const file of ['prompts', 'fixes', 'fabric', 'checklist', 'reportHtml', 'reportMarkdown']) assert.ok(existsSync(join(root, functions, 'src/core', `${file}.js`)), `core/${file}.js`);
+  for (const file of ['checklist.md', 'checklist-extra.md', 'skills/semantic-model-review/SKILL.md']) assert.ok(existsSync(join(root, functions, 'resources', file)), `resources/${file}`);
+  const git = spawnSync('git', ['--version'], { encoding: 'utf8' });
+  if (git.status !== 0 || !existsSync(join(root, '.git'))) return;
+  const ignored = (path) => spawnSync('git', ['check-ignore', '-q', path], { cwd: root }).status === 0;
+  for (const path of ['infra/.deployment/envx/state.json', 'infra/.deployment/azd/config.json', 'rayfin-app/rayfin/.deployments.json', 'rayfin-app/packages/frontend/.env.local', `${functions}/src/resources.generated.ts`, 'infra/foundry-native/smc-native-model-reviewer/.azure/envx-native/.env']) {
+    assert.ok(ignored(path), `${path} must be ignored: it is per-deployment state`);
+  }
+  for (const path of [`${functions}/src/core/prompts.js`, `${functions}/resources/checklist.md`, `${functions}/resources/skills/semantic-model-review/SKILL.md`, 'infra/main.bicep']) {
+    assert.ok(!ignored(path), `${path} must be tracked`);
+  }
+});
+
+test('the repository carries a license and normalises line endings, which keeps Skill hashes the same on every platform', () => {
+  assert.match(read('LICENSE'), /^MIT License/);
+  assert.match(read('.gitattributes'), /^\* text=auto eol=lf$/m);
+  assert.equal(JSON.parse(read('package.json')).license, 'MIT');
+});
