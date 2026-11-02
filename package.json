@@ -1,27 +1,20 @@
 {
-  "name": "checklist-agent",
+  "name": "semantic-model-checklist-rayfin-foundry",
   "version": "1.0.0",
   "private": true,
-  "description": "Semantic model readiness checklist agent powered by the GitHub Copilot SDK",
+  "description": "Semantic model readiness checklist for Fabric Apps (Rayfin), run by Microsoft Foundry agents",
   "type": "module",
-  "scripts": {
-    "start": "node src/server.js",
-    "rayfin:sync": "node scripts/sync-rayfin-ui.js",
-    "deploy": "node scripts/deploy.js",
-    "test": "node --test \"test/*.test.js\""
-  },
   "license": "MIT",
-  "dependencies": {
-    "@azure/identity": "^4.14.0",
-    "@github/copilot": "^1.0.105",
-    "@github/copilot-sdk": "^1.0.26",
-    "diff": "^9.0.0",
-    "express": "^5.3.0",
-    "fflate": "^0.8.3",
-    "marked": "^18.1.1"
+  "engines": {
+    "node": ">=20.0.0 <21.0.0 || >=22.0.0 <23.0.0 || >=24.0.0 <25.0.0"
   },
-  "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "playwright-core": "^1.64.1"
+  "scripts": {
+    "preflight": "node scripts/preflight.mjs",
+    "deploy": "node scripts/deploy.mjs",
+    "teardown": "node scripts/teardown.mjs",
+    "review": "node scripts/review.mjs",
+    "install:app": "npm ci --prefix rayfin-app",
+    "test": "node --test \"test/*.test.js\"",
+    "test:app": "npm test --prefix rayfin-app"
   }
 }

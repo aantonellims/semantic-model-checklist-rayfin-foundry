@@ -1,26 +1,29 @@
 node_modules/
 .env
-.copilot-home/
-.hosting-url
-rayfin-app/rayfin/.deployments.json
-rayfin-app/rayfin/.temp/
-rayfin-app/packages/frontend/.env.local
 *.log
-report*.md
 *.tsbuildinfo
-.tsbuildinfo
 dist/
+.vscode/
 local.settings.json
 deploymetadata.json
 runtimemetadata.json
-.vscode/
 .native-functions/
 rayfin-app/.native-functions/
-rayfin-app/packages/functions/src/core/
-rayfin-app/packages/functions/resources/
-# Generated per-deployment infrastructure outputs and service-principal state
+
+# Rayfin per-deployment state and local environment files
+rayfin-app/rayfin/.deployments.json
+rayfin-app/rayfin/.temp/
+rayfin-app/rayfin/.env
+rayfin-app/packages/frontend/.env.local
+
+# Generated at build time from rayfin-app/packages/functions/resources
+rayfin-app/packages/functions/src/resources.generated.ts
+
+# Per-deployment state: contains the Foundry service principal secret, never commit it
 infra/.deployment/
 infra/foundry-native/.azure/
 infra/foundry-native/**/.azure/
 infra/**/*.parameters.local.json
-rayfin-app/packages/functions/src/resources.generated.ts
+
+# Output of scripts/review.mjs
+reports/

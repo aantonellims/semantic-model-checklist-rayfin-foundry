@@ -1,17 +1,10 @@
-import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const functions = path.join(root, 'rayfin-app', 'packages', 'functions');
-await mkdir(path.join(functions, 'src', 'core'), { recursive: true });
-for (const name of ['prompts', 'fixes', 'fabric', 'checklist', 'reportHtml', 'reportMarkdown']) {
-  await cp(path.join(root, 'src', `${name}.js`), path.join(functions, 'src', 'core', `${name}.js`));
-}
-await mkdir(path.join(functions, 'resources'), { recursive: true });
-for (const name of ['checklist.md', 'checklist-extra.md', 'skills']) {
-  await cp(path.join(root, name), path.join(functions, 'resources', name), { recursive: true });
-}
+const resources = path.join(functions, 'resources');
 
 // Deployed functions are bundled into one file, so the read-only resources are embedded in a module.
 const embedded = {};
@@ -23,8 +16,8 @@ async function collect(dir, prefix) {
     else if (entry.isFile()) embedded[name] = await readFile(full, 'utf8');
   }
 }
-for (const name of ['checklist.md', 'checklist-extra.md']) embedded[name] = await readFile(path.join(root, name), 'utf8');
-await collect(path.join(root, 'skills'), 'skills');
+for (const name of ['checklist.md', 'checklist-extra.md']) embedded[name] = await readFile(path.join(resources, name), 'utf8');
+await collect(path.join(resources, 'skills'), 'skills');
 const learnPolicy = JSON.parse(await readFile(path.join(root, 'infra', 'foundry-native', 'smc-native-model-reviewer', 'skills', 'microsoft-learn-semantic-models', 'references', 'grounding.json'), 'utf8'));
 await writeFile(
   path.join(functions, 'src', 'resources.generated.ts'),
