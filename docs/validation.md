@@ -36,6 +36,27 @@ The harness uses the same compiled engine, native agents, registered Skills and 
 
 Before calling a deployment end-to-end verified, test in the actual app: sign-in, model load, all applicable checks, matching counters/rows, reload persistence, executive summary, both report formats, and a real copy-only patch/ZIP. Verify the source definition is unchanged. Record permission/sign-in blockers rather than claiming that mocks or a management health check prove this flow.
 
+## Deployment from a fresh clone (2026-11-02)
+
+The deployment path of this repository was exercised for real, from a fresh `git clone`, into a new environment (`smcverify`, a new Fabric workspace on an existing
+capacity, model capacity 100), with Node.js 26 (the default Windows install, `C:\Program Files\nodejs`), Azure CLI 2.91, azd 1.37.2 passed with `--azd-path`, and nothing but the commands in the README.
+
+| Step | Result |
+|---|---|
+| `node scripts/preflight.mjs` | Passed; reported Node.js 26 as a warning (newer than the Rayfin CLI declares) and picked the only active Fabric capacity. |
+| `node scripts/deploy.mjs` | Created the resource group, Foundry account, project and model deployment, both Entra app registrations, nine Skills, the MCP connection, five Copilot-harness agents (each verified after publishing), the Fabric workspace, the Rayfin app (UI, SQL database, user data functions) and the six secrets. It needed several runs: the first attempts stopped at defects found by this test (below), and each rerun resumed from the recorded state. |
+| What was checked afterwards | Resource group tags; Foundry account (Entra-only); model deployment; role assignments (`Foundry User` for the service principal and the deployer); both app registrations (the sign-in app is a secretless public SPA with the six redirect URIs including the hosting origin, no implicit grant, six Power BI scopes); the four Fabric items; the protected hosting URL answers 401; the nine Skills and the connection in the Foundry project. |
+| Two real checks through the new agents | `node scripts/review.mjs … i01,i09 --foundry-service-principal` against a sample model: both recorded verdicts in 77 s with the app's own service principal, and the source model's definition was unchanged. |
+| A rerun with the stored secret removed | Reused the recorded workspace, found the agents unchanged and did not publish them again, appended a new client secret to the same app registration, left the sign-in app untouched ("already up to date"), set the secrets, and left the working tree clean. |
+| `node scripts/teardown.mjs` | The preview deleted nothing. Deleting only the Fabric app removed its database and functions items with it. The full run (`--yes --delete-workspace`, 3.5 minutes) removed the workspace, the resource group, purged the soft-deleted Foundry account, deleted both app registrations and removed the local state. Afterwards no resource group, soft-deleted account, app registration or workspace of that environment was left, the model quota was back to what it had been, and the other deployment in the tenant was untouched. |
+
+Defects this test found, all fixed with tests: the command was not quoted when its path contains a space (every default Windows install of Node.js); `azd env new` needs an azd project and a fresh
+clone has none; azd prints `null` for an empty list; a credential or network hiccup on the first Foundry calls; an unexplained `fetch failed` on a Fabric read; `rayfin up` leaving a modified tracked file;
+and agents being published again on every rerun.
+
+**Not verified in this run:** a browser session on the new environment (sign-in, a review in the UI); Node.js 20, 22 and 24 on a fresh machine (24 was used for the earlier deployment of the same code, and the app builds and
+tests run on 24 in CI); a macOS or Linux machine; a deployment by a user who is not an Owner of the subscription; and a tenant where Fabric Apps (Rayfin) is not available.
+
 ## Validation evidence (2026-10-31)
 
 Measured on the deployment described in this guide, against one sample semantic model (13 tables, 29 measures). Treat the numbers as results from a preview platform whose behavior changed several times during this work, not as guarantees.

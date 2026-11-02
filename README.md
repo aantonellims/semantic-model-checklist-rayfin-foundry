@@ -46,7 +46,7 @@ One script creates everything. It is safe to run again: every step is idempotent
 
 | | Requirement |
 |---|---|
-| **Tools** | [Node.js](https://nodejs.org) 20, 22 or 24 LTS · [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+ · [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) **1.37 or newer** · Git |
+| **Tools** | [Node.js](https://nodejs.org) 20, 22 or 24 LTS (a newer one works, with a warning) · [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+ · [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) **1.37 or newer** · Git |
 | **Azure** | A subscription where you are **Owner** (or Contributor plus User Access Administrator): the deployment creates a resource group, a Foundry account, a model deployment and role assignments. |
 | **Model quota** | About 500 (thousand tokens per minute) of `gpt-5.4` **GlobalStandard** in the region (default Sweden Central). Check with `az cognitiveservices usage list --location swedencentral -o table`. |
 | **Microsoft Entra** | Permission to create app registrations (for example the *Application Developer* role). Two are created. You do not need to be an administrator to deploy; step 4 covers the one approval that does need one. |
@@ -73,7 +73,8 @@ node scripts/deploy.mjs    --subscription <subscription-id>     # runs the same 
 more than one active capacity, add `--capacity-id <guid>`; to use a workspace you already have, add `--workspace-id <guid>`.
 If the `azd` on your PATH is older than 1.37, add `--azd-path <path to a newer azd>`.
 
-The script runs these phases and prints what it does. The first run takes roughly **TIME_PLACEHOLDER**.
+The script runs these phases and prints what it does. On a clean machine the first run takes about **20 minutes** (Azure and Entra 3, Foundry
+Skills and agents 7, app dependencies and the Rayfin deployment 7, plus the preflight); a rerun that changes nothing takes a few minutes.
 
 | Phase | What is created |
 |---|---|

@@ -80,7 +80,7 @@ export function planTeardown(state, options) {
       if (rayfin.itemName) {
         // Rayfin creates the app's database and functions as items of their own, named like the app.
         steps.push({
-          id: 'fabric-related', label: `The SQL database and functions items named "${rayfin.itemName}" that Rayfin created next to the app`,
+          id: 'fabric-related', label: `Any SQL database or functions item named "${rayfin.itemName}" still beside the app (Rayfin normally removes them with the app)`,
           run: async ({ fabric: request }) => {
             const found = await relatedItems(request, rayfin.workspaceId, rayfin.itemName, rayfin.itemId);
             if (!found.length) return 'none left';

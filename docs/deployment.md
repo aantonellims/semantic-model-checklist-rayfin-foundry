@@ -102,10 +102,11 @@ prints the command that fixes it. `--what-if` previews the Azure part only (no E
 
 ### Re-running
 
-Every phase is idempotent, and state is reused: run the same command again to update. A recorded environment cannot be reused with another subscription. To change code
+Every phase is idempotent, and state is reused: run the same command again to update. Without `--workspace-id` or `--capacity-id`, a rerun uses the workspace recorded for the environment. A recorded environment cannot be reused with another subscription.
+`rayfin up` adds the app's hosting URL to `allowedRedirectUris` in the tracked `rayfin-app/rayfin/rayfin.yml`; the script puts that file back afterwards, so your working tree stays clean (the next deployment adds the URL again). To change code
 only: `--skip-azure --skip-agents`. To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
 `--skip-skills` to reuse registered Skill versions, `--republish` to publish agents whose definition did not change, `--render-only` to regenerate the local declarations without cloud writes).
-An agent whose rendered definition is unchanged is not published again (every publication makes a new immutable version); the published agent is still verified.
+An agent whose rendered definition is unchanged is not published again (publishing takes about a minute per agent); the published agent is still verified.
 
 ### Where state lives
 
@@ -166,7 +167,8 @@ node scripts/teardown.mjs --environment <environment> --yes    # delete
 | `--skip-azure`, `--skip-entra`, `--skip-fabric` | Keep that part. The local state is then kept too. |
 | `--keep-state` | Keep the local state (it holds the client secret) even after a full teardown. |
 
-Order: the Fabric app item (and workspace), the Azure resource group followed by the purge of the soft-deleted Foundry account (it keeps its name and quota otherwise), then both app registrations.
+Order: the Fabric app item (Rayfin removes the app's SQL database and functions items with it; any item with the same name and one of those types that is still left is deleted too), then the workspace when asked,
+the Azure resource group followed by the purge of the soft-deleted Foundry account (it keeps its name and quota otherwise), then both app registrations.
 Before each deletion the resource is checked against what the deployment recorded (resource group tags, app registration names); a mismatch is refused. A resource that is already gone counts as done, so a failed
 teardown can simply be run again. The local state is removed only after a complete, successful teardown.
 

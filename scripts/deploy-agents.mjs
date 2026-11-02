@@ -288,7 +288,7 @@ export function deployNative(args = process.argv.slice(2)) {
     for (const agent of manifest.agents.filter((agent) => !options.agent || [agent.key, agent.name].includes(options.agent))) {
       const hash = definitionHash(rendered.definitions[agent.name]);
       if (!options.republish && nativeState.agents[agent.key]?.definitionHash === hash) {
-        // Publishing makes a new immutable version every time, so an agent whose rendered definition has not changed is left alone,
+        // Publishing an agent takes about a minute, so one whose rendered definition has not changed is left alone,
         // after checking that what is published still has the harness, the pinned Skills and the MCP policy.
         try {
           const current = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
