@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+// Removes what scripts/deploy.mjs created for one environment. Without --yes it only shows what it would delete.
+//   node scripts/teardown.mjs --environment smchecklist            (preview)
+//   node scripts/teardown.mjs --environment smchecklist --yes      (delete)
+// Everything is read from infra/.deployment/<environment>/state.json, and every resource is checked against what the deployment
+// recorded before it is deleted, so a stale or edited state file cannot make this delete something else.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { az, azureToken, fabric, loadState, log, root, statePaths } from './lib/cli.mjs';
+
+const HELP = `Usage: node scripts/teardown.mjs --environment <name> [--yes] [options]
+
+Deletes what the deployment of that environment created. Without --yes nothing is deleted: the plan is printed and the script stops.
+
+  --environment <name>   The environment to remove (default "smchecklist").
+  --yes                  Actually delete.
+  --delete-workspace     Also delete the Fabric workspace, when the deployment created it. By default only the app item inside it is
+                         deleted, because other items you added to that workspace would be lost with it.
+  --skip-azure           Keep the resource group (Foundry account, project, model deployment, agents and Skills).
+  --skip-entra           Keep the two Microsoft Entra app registrations.
+  --skip-fabric          Keep the Rayfin app in Fabric.
+  --keep-state           Keep the local deployment state afterwards (it contains the service principal secret).
+
+Never deleted: your semantic models and workspaces other than the one the deployment created, Fabric capacities, and the Azure subscription.
+`;
+
+export function parseTeardownArgs(argv) {
+  const options = { environment: 'smchecklist' };
+  const flags = new Set(['yes', 'delete-workspace', 'skip-azure', 'skip-entra', 'skip-fabric', 'keep-state', 'help']);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
+    const key = arg.slice(2);
+    const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    if (flags.has(key)) options[camel] = true;
+    else if (key === 'environment') {
+      const value = argv[++i];
+      if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${arg}`);
+      options.environment = value;
+    } else throw new Error(`Unknown option: ${arg}`);
+  }
+  if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
+  return options;
+}
+
+const first = (result) => (result.stderr || result.stdout || '').replace(/\r/g, '').split('\n').filter((line) => line && !/^WARNING/.test(line)).pop() ?? '';
+const gone = (result) => /ResourceGroupNotFound|could not be found|does not exist|NotFound|Request_ResourceNotFound/i.test(`${result.stderr}${result.stdout}`);
+
+// What will be deleted, in the order it is deleted, as {id, label, run}. run(deps) returns a short outcome or throws.
+export function planTeardown(state, options) {
+  const steps = [];
+  const rayfin = state.rayfin;
+  if (!options.skipFabric && rayfin?.workspaceId) {
+    if (rayfin.itemId) {
+      steps.push({
+        id: 'fabric-item', label: `Rayfin app "${rayfin.itemName ?? 'app'}" (${rayfin.itemId}) in Fabric workspace ${rayfin.workspaceId}`,
+        run: async ({ fabric: request }) => {
+          const result = await request('DELETE', `/workspaces/${rayfin.workspaceId}/items/${rayfin.itemId}`);
+          if (result.status === 404) return 'already gone';
+          if (result.status >= 300) throw new Error(`Fabric refused to delete the item (HTTP ${result.status}). Delete it in the Fabric portal, or use --delete-workspace.`);
+          return 'deleted';
+        },
+      });
+    }
+    if (rayfin.workspaceCreated && options.deleteWorkspace) {
+      steps.push({
+        id: 'fabric-workspace', label: `Fabric workspace ${rayfin.workspaceId} (created by the deployment) and everything in it`,
+        run: async ({ fabric: request }) => {
+          const result = await request('DELETE', `/workspaces/${rayfin.workspaceId}`);
+          if (result.status === 404) return 'already gone';
+          if (result.status >= 300) throw new Error(`Fabric refused to delete the workspace (HTTP ${result.status}).`);
+          return 'deleted';
+        },
+      });
+    }
+  }
+  if (!options.skipAzure && state.azure?.resourceGroupName) {
+    const { resourceGroupName: group, subscription, accountName, location } = state.azure;
+    steps.push({
+      id: 'azure', label: `Azure resource group ${group} (Foundry account ${accountName ?? '?'}, project, model deployment, agents, Skills) in subscription ${subscription}`,
+      run: async ({ az: run, say }) => {
+        const shown = run(['group', 'show', '--name', group, '--subscription', subscription, '-o', 'json']);
+        if (shown.status !== 0) {
+          if (gone(shown)) return 'already gone';
+          throw new Error(`Could not read the resource group: ${first(shown)}`);
+        }
+        const tags = JSON.parse(shown.stdout || '{}').tags ?? {};
+        if (tags.workload !== 'semantic-model-checklist' || tags.environment !== options.environment) {
+          throw new Error(`The resource group ${group} is not tagged as this deployment's (workload=semantic-model-checklist, environment=${options.environment}), so it is not deleted. Delete it yourself if you are sure.`);
+        }
+        say('  deleting the resource group (this takes a few minutes)...');
+        const removed = run(['group', 'delete', '--name', group, '--subscription', subscription, '--yes']);
+        if (removed.status !== 0 && !gone(removed)) throw new Error(`Deleting the resource group failed: ${first(removed)}`);
+        // A deleted Foundry account stays soft-deleted, holding its name and model quota, until it is purged.
+        if (accountName && location) {
+          const deleted = run(['cognitiveservices', 'account', 'list-deleted', '--subscription', subscription, '-o', 'json']);
+          const match = deleted.status === 0 ? (JSON.parse(deleted.stdout || '[]')).find((account) => account.name === accountName) : undefined;
+          if (match) {
+            const purged = run(['cognitiveservices', 'account', 'purge', '--name', accountName, '--resource-group', group, '--location', location, '--subscription', subscription]);
+            if (purged.status !== 0) return `deleted; purging the soft-deleted account failed (${first(purged)}): az cognitiveservices account purge --name ${accountName} --resource-group ${group} --location ${location}`;
+            return 'deleted and purged';
+          }
+        }
+        return 'deleted';
+      },
+    });
+  }
+  if (!options.skipEntra) {
+    for (const [role, app] of [['sign-in app', state.userSignIn], ['Foundry service principal app', state.servicePrincipal]]) {
+      if (!app?.clientId) continue;
+      steps.push({
+        id: role === 'sign-in app' ? 'entra-signin' : 'entra-foundry', label: `Microsoft Entra app registration "${app.displayName ?? '?'}" (${role}, client id ${app.clientId})`,
+        run: async ({ az: run }) => {
+          const shown = run(['ad', 'app', 'show', '--id', app.clientId, '--query', 'displayName', '-o', 'tsv']);
+          if (shown.status !== 0) {
+            if (gone(shown)) return 'already gone';
+            throw new Error(`Could not read the app registration: ${first(shown)}`);
+          }
+          if (app.displayName && shown.stdout.trim() !== app.displayName) {
+            throw new Error(`The app registration ${app.clientId} is now called "${shown.stdout.trim()}", not "${app.displayName}", so it is not deleted.`);
+          }
+          const removed = run(['ad', 'app', 'delete', '--id', app.clientId]);
+          if (removed.status !== 0 && !gone(removed)) throw new Error(`Deleting the app registration failed: ${first(removed)}`);
+          return 'deleted';
+        },
+      });
+    }
+  }
+  return steps;
+}
+
+// Rayfin remembers the last deployment in the project; once its item is gone that record only misleads the next `rayfin up`.
+export function forgetRayfinRecord(itemId, file = path.join(root, 'rayfin-app', 'rayfin', '.deployments.json')) {
+  if (!itemId || !fs.existsSync(file)) return false;
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const kept = Object.fromEntries(Object.entries(record.deployments ?? {}).filter(([, deployment]) => deployment.fabricItemId !== itemId));
+  if (Object.keys(kept).length === Object.keys(record.deployments ?? {}).length) return false;
+  if (Object.keys(kept).length) fs.writeFileSync(file, JSON.stringify({ ...record, deployments: kept, active: kept[record.active] ? record.active : Object.keys(kept)[0] }, null, 2));
+  else fs.rmSync(file, { force: true });
+  return true;
+}
+
+export async function teardown(options, deps = {}) {
+  const say = deps.log ?? log;
+  const state = deps.state ?? loadState(options.environment);
+  if (!state.azure && !state.servicePrincipal && !state.userSignIn && !state.rayfin) {
+    say(`No deployment state was found for the environment "${options.environment}" (${statePaths(options.environment).file}). Nothing to remove.`);
+    return { ok: true, results: [] };
+  }
+  const steps = planTeardown(state, options);
+  say(`Environment "${options.environment}" will be removed as follows:`);
+  for (const [index, planned] of steps.entries()) say(`  ${index + 1}. ${planned.label}`);
+  if (state.rayfin?.workspaceCreated && !options.deleteWorkspace && !options.skipFabric) say(`  (the Fabric workspace ${state.rayfin.workspaceId} was created by the deployment and is kept: add --delete-workspace to delete it too)`);
+  if (!steps.length) say('  nothing recorded to delete.');
+  if (!options.yes) {
+    say('\nNothing was deleted. Run again with --yes to delete the resources above.');
+    return { ok: true, results: [], dryRun: true };
+  }
+  const run = deps.az ?? ((args) => az(args, { allowFailure: true }));
+  const request = deps.fabric ?? ((method, route) => fabric(method, route, undefined, { token: azureToken('https://api.fabric.microsoft.com') }));
+  const results = [];
+  for (const planned of steps) {
+    say(`\n==> ${planned.label}`);
+    try {
+      const outcome = await planned.run({ az: run, fabric: request, say });
+      results.push({ id: planned.id, ok: true, outcome });
+      say(`  ${outcome}`);
+    } catch (error) {
+      results.push({ id: planned.id, ok: false, outcome: error instanceof Error ? error.message : String(error) });
+      say(`  FAILED: ${results.at(-1).outcome}`);
+    }
+  }
+  const ok = results.every((result) => result.ok);
+  const complete = ok && !options.skipAzure && !options.skipEntra && !options.skipFabric;
+  if (ok && !options.keepState) {
+    if (complete) {
+      forgetRayfinRecord(state.rayfin?.itemId, deps.rayfinRecord);
+      (deps.removeState ?? removeLocalState)(options.environment);
+      say(`\nRemoved the local deployment state of "${options.environment}".`);
+    } else {
+      say('\nSome parts were kept (--skip-*), so the local deployment state was kept too.');
+    }
+  } else if (!ok) {
+    say('\nSome steps failed. The local deployment state was kept so that you can run this again: every step is idempotent.');
+  }
+  return { ok, results };
+}
+
+function removeLocalState(environment) {
+  fs.rmSync(statePaths(environment).dir, { recursive: true, force: true });
+  fs.rmSync(path.join(root, 'infra', 'foundry-native', 'smc-native-model-reviewer', '.azure', `${environment}-native`), { recursive: true, force: true });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  (async () => {
+    const options = parseTeardownArgs(process.argv.slice(2));
+    if (options.help) { console.log(HELP); return; }
+    const { ok } = await teardown(options);
+    process.exitCode = ok ? 0 : 1;
+  })().catch((error) => { console.error(error instanceof Error ? error.message : 'Teardown failed.'); process.exitCode = 1; });
+}

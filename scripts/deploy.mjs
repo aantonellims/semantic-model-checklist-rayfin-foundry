@@ -1,49 +1,56 @@
 #!/usr/bin/env node
 // End-to-end deployment of the Foundry-backed Semantic Model Checklist on Rayfin:
+//   0. Preflight: tools, sign-ins, quota and Fabric capacity are checked before anything is created (scripts/preflight.mjs)
 //   1. Azure: resource group, Microsoft Foundry account + project + model deployment (infra/main.bicep)
 //   2. Entra: service principal the Rayfin function uses to call the Foundry agents
-//   3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents
+//   3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents (scripts/deploy-agents.mjs)
 //   4. Fabric: workspace on your capacity, then the Rayfin app (UI, database, functions)
 //   5. Entra: user sign-in (SPA) app registration for the deployed origin, so each user signs in with their own identity
 //   6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed)
 // Every step is idempotent: run it again to update.
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { az, azJson, azTsv, azureToken, exec, fabric, GUID, loadState, log, odataString, root, saveState, sleep, step } from './lib/cli.mjs';
+import { discoverCapacity, formatChecks, runPreflight } from './preflight.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const appDir = path.join(root, 'rayfin-app');
+export const DEFAULT_ITEM_NAME = 'semantic-model-checklist-foundry';
 
-const HELP = `Usage: node scripts/deploy-foundry.mjs --subscription <id> --capacity-id <guid> [options]
+const HELP = `Usage: node scripts/deploy.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]
+       npm run deploy -- --subscription <id> [options]
 
 Required
   --subscription <id>        Azure subscription that will host the Foundry resources.
-  --capacity-id <guid>       Fabric capacity (F2+/trial) for the new workspace; or use --workspace-id.
+
+Fabric target (one of; with neither, the only active Fabric capacity you can use is picked)
+  --capacity-id <guid>       Fabric capacity (F2+/trial) on which a new workspace is created.
+  --workspace-id <guid>      Deploy into an existing Fabric workspace instead of creating one.
 
 Options
-  --workspace-id <guid>      Deploy into an existing Fabric workspace instead of creating one.
   --workspace-name <name>    Name of the workspace to create/reuse (default "Semantic Model Checklist").
-  --environment <name>       Resource name prefix, 3-20 chars (default "smchecklist").
+  --item-name <name>         Name of the Rayfin app item in the workspace (default "${DEFAULT_ITEM_NAME}", or the one recorded for the environment).
+  --environment <name>       Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.
   --location <region>        Azure region (default "swedencentral").
-  --model <name>             Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity.
+  --model <name>             Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).
   --service-principal <name> Entra app registration name (default "sp-<environment>-rayfin"); the sign-in app is "<name>-signin".
-  --azd-path <path>          Compatible azd executable (1.37+), if not on PATH.
+  --azd-path <path>          azd executable (1.37+), if the one on PATH is older.
   --skip-azure | --skip-agents | --skip-rayfin   Skip a phase.
   --skip-signin              Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).
                              It is also skipped, with a warning, when --skip-rayfin is used.
   --grant-admin-consent      Opt in: approve the sign-in app's delegated Power BI scopes once for the whole tenant, so no user is
                              ever shown a Microsoft consent prompt and the app signs users in silently. Needs a Global Administrator,
                              Privileged Role Administrator or Cloud Application Administrator. Never done unless you pass this flag.
-  --use-azure-cli-token      Authenticate the Rayfin CLI with your Azure CLI sign-in (CI or cache problems).
+  --rayfin-login             Use your own "rayfin login" session instead of authenticating the Rayfin CLI with your Azure CLI sign-in.
+  --skip-preflight           Do not run the prerequisite checks first (npm run preflight runs them on their own).
   --what-if                  Preview the Azure deployment only.
 `;
 
 export function parseArgs(argv) {
   const options = { environment: 'smchecklist', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
-  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'grant-admin-consent', 'use-azure-cli-token', 'what-if', 'help']);
-  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
+  // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
+  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
+  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -58,47 +65,6 @@ export function parseArgs(argv) {
     }
   }
   return options;
-}
-
-// Parentheses must be quoted too: az.cmd expands %* inside an IF (...) block, where an unquoted ")" ends the block early.
-const quote = (value) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
-function exec(command, args, { cwd = root, input, env, capture = true, allowFailure = false } = {}) {
-  const windows = process.platform === 'win32';
-  const result = spawnSync(windows ? [command, ...args.map(quote)].join(' ') : command, windows ? [] : args, {
-    cwd, input, env: { ...process.env, ...env }, encoding: 'utf8', shell: windows,
-    stdio: [input === undefined ? 'inherit' : 'pipe', capture ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit'],
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0 && !allowFailure) {
-    throw new Error(`${command} ${args.slice(0, 3).join(' ')} failed (exit ${result.status}).\n${(result.stderr || '').replace(/\r/g, '').split('\n').filter((l) => l && !/^WARNING/.test(l)).slice(-12).join('\n')}`);
-  }
-  return result;
-}
-const az = (args, options) => exec('az', args, options);
-const azJson = (args, options) => JSON.parse(az([...args, '-o', 'json'], options).stdout || 'null');
-const azTsv = (args) => az([...args, '-o', 'tsv']).stdout.trim();
-const log = (message) => console.log(message);
-const step = (message) => log(`\n==> ${message}`);
-// OData string literal for $filter expressions (single quotes are doubled).
-const odataString = (value) => `'${String(value).replace(/'/g, "''")}'`;
-
-async function sleep(ms) { await new Promise((resolve) => setTimeout(resolve, ms)); }
-function azureToken(resource) { return azTsv(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']); }
-
-// ---------- state (git-ignored) ----------
-function statePaths(environment) {
-  const dir = path.join(root, 'infra', '.deployment', environment);
-  return { dir, file: path.join(dir, 'state.json') };
-}
-function loadState(environment) {
-  const { file } = statePaths(environment);
-  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-}
-function saveState(environment, state) {
-  const { dir, file } = statePaths(environment);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
 // ---------- 1. Azure + Entra ----------
@@ -161,101 +127,40 @@ function deployAzure(options, state) {
   return values;
 }
 
-// ---------- 2. Foundry agents ----------
-function skillCatalog() {
-  const directory = path.join(root, 'skills');
-  return fs.readdirSync(directory, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => {
-    const text = fs.readFileSync(path.join(directory, e.name, 'SKILL.md'), 'utf8');
-    return { name: e.name, description: /^description:\s*(.+)$/m.exec(text)?.[1].replace(/^['"]|['"]$/g, '') ?? '' };
-  });
-}
-
-export function buildAgentDefinitions(modelDeployment) {
-  const dir = path.join(root, 'infra', 'agents');
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'agents.json'), 'utf8'));
-  const tools = JSON.parse(fs.readFileSync(path.join(dir, 'tools.json'), 'utf8'));
-  const catalog = skillCatalog();
-  const skillText = `\n\n## Available skills\n${catalog.map((s) => `- \`${s.name}\`: ${s.description}`).join('\n')}\n`;
-  const reviewSkill = fs.readFileSync(path.join(root, 'skills', 'semantic-model-review', 'SKILL.md'), 'utf8').replace(/^---[\s\S]*?---\s*/, '');
-  const embedded = `\n\n## Skill: semantic-model-review (already loaded)\n${reviewSkill.trim()}\n`;
-  return manifest.agents.map((agent) => {
-    const usesSkills = agent.toolSets.includes('skills');
-    const reviews = agent.toolSets.includes('record');
-    const instructions = agent.instructions.map((file) => fs.readFileSync(path.join(dir, file), 'utf8').trim()).join('\n\n') + (usesSkills ? skillText : '') + (reviews ? embedded : '');
-    const definition = {
-      kind: 'prompt', model: modelDeployment, instructions,
-      tools: agent.toolSets.flatMap((set) => tools[set] ?? (() => { throw new Error(`Unknown tool set ${set}`); })()),
-      ...(agent.reasoningEffort ?? manifest.reasoningEffort ? { reasoning: { effort: agent.reasoningEffort ?? manifest.reasoningEffort } } : {}),
-    };
-    return { name: agent.name, description: agent.description, definition, hash: createHash('sha256').update(JSON.stringify(definition)).digest('hex') };
-  });
-}
-
-async function foundryRequest(method, endpoint, route, body) {
-  const response = await fetch(`${endpoint}${route}`, {
-    method, headers: { Authorization: `Bearer ${azureToken('https://ai.azure.com')}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60_000),
-  });
-  const text = await response.text();
-  let json; try { json = JSON.parse(text); } catch { json = text; }
-  return { status: response.status, json };
-}
-
-async function deployAgents(endpoint, modelDeployment) {
-  step('Creating the Foundry agents');
-  for (const agent of buildAgentDefinitions(modelDeployment)) {
-    const existing = await foundryRequest('GET', endpoint, `/agents/${agent.name}?api-version=v1`);
-    const latest = existing.status === 200 ? existing.json?.versions?.latest : undefined;
-    if (latest?.metadata?.definition_hash === agent.hash) {
-      log(`  ${agent.name}: unchanged (version ${latest.version})`);
-      continue;
-    }
-    const deadline = Date.now() + 6 * 60_000;
-    for (; ;) {
-      const created = await foundryRequest('POST', endpoint, `/agents/${agent.name}/versions?api-version=v1`, {
-        description: agent.description, metadata: { definition_hash: agent.hash, source: 'semantic-model-checklist' }, definition: agent.definition,
-      });
-      if (created.status < 300) { log(`  ${agent.name}: created version ${created.json?.version}`); break; }
-      // Role assignments can take a few minutes to propagate to the Foundry data plane.
-      if ((created.status === 401 || created.status === 403) && Date.now() < deadline) {
-        log('  waiting for the Azure AI User role assignment to propagate...');
-        await sleep(20_000);
-        continue;
-      }
-      throw new Error(`Creating agent ${agent.name} failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 500)}`);
-    }
-  }
-}
-
-// ---------- 3. Fabric workspace + Rayfin ----------
-async function fabric(method, route, body) {
-  const response = await fetch(`https://api.fabric.microsoft.com/v1${route}`, {
-    method, headers: { Authorization: `Bearer ${azureToken('https://api.fabric.microsoft.com')}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60_000),
-  });
-  const text = await response.text();
-  let json; try { json = JSON.parse(text); } catch { json = text; }
-  return { status: response.status, json };
-}
-
-async function ensureWorkspace(options) {
-  if (options.workspaceId) return options.workspaceId;
-  if (!options.capacityId) throw new Error('Provide --capacity-id (to create a workspace) or --workspace-id.');
+// ---------- 2. Fabric workspace + Rayfin ----------
+async function workspacesNamed(request, name) {
   const matches = [];
   let continuation;
   do {
-    const list = await fabric('GET', `/workspaces${continuation ? `?continuationToken=${encodeURIComponent(continuation)}` : ''}`);
+    const list = await request('GET', `/workspaces${continuation ? `?continuationToken=${encodeURIComponent(continuation)}` : ''}`);
     if (list.status !== 200 || !Array.isArray(list.json?.value)) throw new Error(`Could not list Fabric workspaces (HTTP ${list.status}).`);
-    matches.push(...list.json.value.filter((workspace) => workspace.displayName === options.workspaceName));
+    matches.push(...list.json.value.filter((workspace) => workspace.displayName === name));
     continuation = list.json.continuationToken;
   } while (continuation);
+  return matches;
+}
+
+// Returns the workspace to deploy into and whether this run created it (teardown only deletes a workspace the deployment created).
+// Without --workspace-id the workspace is looked up by name and created on the capacity (--capacity-id, or the only active one you can use).
+export async function ensureWorkspace(options, deps = {}) {
+  const request = deps.fabric ?? fabric;
+  const say = deps.log ?? log;
+  if (options.workspaceId) return { id: options.workspaceId, created: false };
+  let capacityId = options.capacityId;
+  if (!capacityId) {
+    const picked = await discoverCapacity({ fabric: request });
+    if (!picked.capacity) throw new Error(`${picked.reason}\nPass --capacity-id <id> (to create a workspace) or --workspace-id <id>.`);
+    capacityId = picked.capacity.id;
+    say(`Using the Fabric capacity "${picked.capacity.displayName}" (${picked.capacity.sku}, ${picked.capacity.region}).`);
+  }
+  const matches = await workspacesNamed(request, options.workspaceName);
   if (matches.length > 1) throw new Error('More than one workspace has this name. Select the intended target with --workspace-id.');
   const found = matches[0];
-  if (found) { log(`Using the existing Fabric workspace "${found.displayName}" (${found.id}).`); return found.id; }
-  const created = await fabric('POST', '/workspaces', { displayName: options.workspaceName, capacityId: options.capacityId });
+  if (found) { say(`Using the existing Fabric workspace "${found.displayName}" (${found.id}).`); return { id: found.id, name: found.displayName, created: false }; }
+  const created = await request('POST', '/workspaces', { displayName: options.workspaceName, capacityId });
   if (created.status >= 300) throw new Error(`Creating the Fabric workspace failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 400)}`);
-  log(`Created the Fabric workspace "${options.workspaceName}" (${created.json.id}).`);
-  return created.json.id;
+  say(`Created the Fabric workspace "${options.workspaceName}" (${created.json.id}).`);
+  return { id: created.json.id, name: options.workspaceName, created: true };
 }
 
 function rayfinCli() {
@@ -267,20 +172,41 @@ function rayfinCli() {
   return path.join(appDir, 'node_modules', '@microsoft', 'rayfin-cli', manifest.bin.rayfin);
 }
 
+// The Rayfin CLI is authenticated with the Azure CLI sign-in, the account that creates everything else, unless --rayfin-login is used.
 function rayfinEnv(options) {
-  return options.useAzureCliToken ? { RAYFIN_TOKEN: azureToken('https://api.fabric.microsoft.com') } : {};
+  return options.rayfinLogin ? {} : { RAYFIN_TOKEN: azureToken('https://api.fabric.microsoft.com') };
+}
+
+// The Rayfin receipt names the item it created; older CLI output only has it in the project's deployment record.
+export function receiptItemId(receipt, itemName, readRecord = () => JSON.parse(fs.readFileSync(path.join(appDir, 'rayfin', '.deployments.json'), 'utf8'))) {
+  const direct = receipt?.deployment?.fabricItemId ?? receipt?.deployment?.itemId;
+  if (GUID.test(String(direct))) return direct;
+  try {
+    const match = Object.values(readRecord().deployments ?? {}).find((deployment) => deployment.itemName === itemName);
+    if (GUID.test(String(match?.fabricItemId))) return match.fabricItemId;
+  } catch { /* the record is optional */ }
+  return undefined;
 }
 
 async function deployRayfin(options, state) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
-  const workspaceId = await ensureWorkspace(options);
+  const workspace = await ensureWorkspace(options);
+  const workspaceId = workspace.id;
+  const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
   const cli = rayfinCli();
   const env = rayfinEnv(options);
   step('Deploying the Rayfin app (UI, database, authentication, functions)');
-  exec(process.execPath, [cli, 'up', '--dry-run', '--json', '--workspace-id', workspaceId, '--item-name', 'semantic-model-checklist-foundry'], { cwd: appDir, env });
-  const out = exec(process.execPath, [cli, 'up', '--yes', '--json', '--workspace-id', workspaceId, '--item-name', 'semantic-model-checklist-foundry'], { cwd: appDir, env }).stdout;
+  exec(process.execPath, [cli, 'up', '--dry-run', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env });
+  const out = exec(process.execPath, [cli, 'up', '--yes', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env }).stdout;
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
+  // Recorded before the later steps so that teardown can find the app even if one of them fails.
+  const recorded = state.rayfin?.workspaceId === workspaceId ? state.rayfin : undefined;
+  state.rayfin = {
+    workspaceId, workspaceCreated: Boolean(recorded?.workspaceCreated || workspace.created), itemId: receiptItemId(receipt, itemName), itemName,
+    portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl,
+  };
+  saveState(options.environment, state);
 
   // The sign-in redirect URI is the hosting origin, which is only known once the app has been deployed.
   let signIn;
@@ -304,8 +230,6 @@ async function deployRayfin(options, state) {
     exec(process.execPath, [cli, 'secret', 'set', name, '--stdin'], { cwd: appDir, env, input: value });
     log(`  ${name}: set`);
   }
-  state.rayfin = { workspaceId, portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl };
-  saveState(options.environment, state);
   return { ...state.rayfin, signIn };
 }
 
@@ -323,7 +247,6 @@ export const SIGNIN_LOCAL_REDIRECT_URIS = ['http://localhost:5173', 'http://127.
 // returns, so each origin is registered as is and with that page.
 export const SIGNIN_REDIRECT_PATHS = ['', '/redirect.html'];
 const GRAPH_URL = 'https://graph.microsoft.com/v1.0';
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function userSignInDisplayName(options) {
   const name = `${options.servicePrincipal ?? `sp-${options.environment}-rayfin`}-signin`;
@@ -585,7 +508,18 @@ async function main() {
   if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
     throw new Error('This environment belongs to a different subscription. Choose another --environment rather than overwriting its deployment state.');
   }
+  // A rerun updates the workspace the environment was deployed into, unless another target is named.
+  if (!options.workspaceId && !options.capacityId && state.rayfin?.workspaceId) {
+    options.workspaceId = state.rayfin.workspaceId;
+    log(`Reusing the Fabric workspace recorded for this environment (${options.workspaceId}).`);
+  }
   azTsv(['account', 'show', '--query', 'id']);
+  if (!options.skipPreflight) {
+    step('Checking prerequisites');
+    const preflight = await runPreflight(options, { state });
+    log(formatChecks(preflight.checks));
+    if (!preflight.ok) throw new Error('The prerequisite checks found problems that would stop the deployment (above). Fix them and run again, or pass --skip-preflight to continue anyway.');
+  }
   exec('az', ['account', 'set', '--subscription', options.subscription]);
 
   if (!options.skipAzure) {
@@ -597,7 +531,7 @@ async function main() {
   if (!options.skipAgents) {
     step('Deploying versioned native Skills, authenticated MCP and Microsoft Copilot harness agents');
     exec(process.execPath, [
-      path.join(root, 'scripts', 'deploy-native-foundry.mjs'), '--environment', options.environment,
+      path.join(root, 'scripts', 'deploy-agents.mjs'), '--environment', options.environment,
       ...(options.azdPath ? ['--azd', options.azdPath] : []),
     ], { capture: false });
     state.native = loadState(options.environment).native;
@@ -606,6 +540,7 @@ async function main() {
     const result = await deployRayfin(options, state);
     log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
     if (result.signIn) for (const line of signInInstructions(result.signIn)) log(line);
+    log(`\nTo remove everything this deployment created later:\n  node scripts/teardown.mjs --environment ${options.environment} --yes`);
   } else {
     if (!options.skipSignin) log('\nWARNING: the user sign-in app registration was skipped because the Rayfin deployment was skipped; its redirect URI is the hosting origin, which is only known after "rayfin up". Run again without --skip-rayfin to configure it.');
     log('\nDone (Rayfin deployment skipped).');

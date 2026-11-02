@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  parseArgs, buildAgentDefinitions, ensureServicePrincipal, ensureUserSignIn, normalizeHostingOrigin, resolveSignInScopes,
+  parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent,
-} from '../scripts/deploy-foundry.mjs';
+} from '../scripts/deploy.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
   assert.equal(parseArgs([]).grantAdminConsent, undefined);
@@ -41,17 +41,6 @@ test('deployment arguments reject typos and incomplete inputs', () => {
   assert.equal(parseArgs(['--model-capacity', '500']).modelCapacity, '500');
 });
 
-test('every reviewer has skills, bounded read-only tools, and the DAX reviewer can prepare shared validation cases', () => {
-  const agents = buildAgentDefinitions('test-deployment');
-  assert.equal(agents.length, 5);
-  const dax = agents.find((agent) => agent.name === 'smc-dax-reviewer');
-  assert.ok(dax.definition.tools.some((tool) => tool.name === 'record_validation_questions'));
-  for (const agent of agents.filter((agent) => /reviewer/.test(agent.name))) {
-    assert.match(agent.definition.instructions, /Skill: semantic-model-review/);
-    assert.ok(agent.definition.tools.every((tool) => !/replace|delete|update|refresh/i.test(tool.name)));
-  }
-});
-
 test('Azure what-if never creates an app registration, a credential, or any cloud resource', () => {
   const dir = mkdtempSync(join(tmpdir(), 'smc-deploy-preview-'));
   const calls = join(dir, 'calls.jsonl');
@@ -71,8 +60,8 @@ test('Azure what-if never creates an app registration, a credential, or any clou
     ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
     : `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
   try {
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy-foundry.mjs', import.meta.url)),
-      '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'previewtest', '--what-if'], {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy.mjs', import.meta.url)),
+      '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'previewtest', '--what-if', '--skip-preflight'], {
       cwd: new URL('..', import.meta.url),
       env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` },
       encoding: 'utf8',
@@ -195,7 +184,7 @@ test('--skip-signin is a plain flag that is documented in the help text', () => 
   assert.deepEqual([options.skipSignin, options.skipRayfin, options.subscription], [true, true, 'sub']);
   assert.throws(() => parseArgs(['--skip-sign-in']), /Unknown option/);
   assert.throws(() => parseArgs(['--skip-signin', 'yes']), /Unexpected argument/);
-  const help = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy-foundry.mjs', import.meta.url)), '--help'], { encoding: 'utf8' });
+  const help = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy.mjs', import.meta.url)), '--help'], { encoding: 'utf8' });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /--skip-signin\s[^\n]*USER_AUTH_CLIENT_ID/);
   assert.match(help.stdout, /--skip-rayfin/);
@@ -252,7 +241,7 @@ test('Power BI scope ids come from the tenant, are never hard-coded, and the req
   assert.deepEqual(resolved.map((scope) => scope.id), SCOPE_IDS);
   const shifted = powerBiScopes().map((scope) => ({ ...scope, id: scope.id.replace('aaaaaaaa', 'cccccccc').toUpperCase() }));
   assert.ok(resolveSignInScopes(shifted).every((scope) => /^cccccccc-/.test(scope.id)), 'ids are taken as given (lower-cased), not looked up in a table');
-  const source = readFileSync(new URL('../scripts/deploy-foundry.mjs', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../scripts/deploy.mjs', import.meta.url), 'utf8');
   assert.deepEqual([...new Set(source.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi))], [POWER_BI]);
 });
 
@@ -307,7 +296,7 @@ test('the redirect page registered for MSAL is the one the frontend hands to it'
   if (!existsSync(file)) return t.skip('the frontend sign-in module is not in this checkout');
   const declared = /export const REDIRECT_PATH = '([^']+)'/.exec(readFileSync(file, 'utf8'))?.[1];
   if (!declared) return t.skip('REDIRECT_PATH was not found in the frontend sign-in module');
-  assert.ok(SIGNIN_REDIRECT_PATHS.includes(declared), `the frontend redirects MSAL to ${declared}, so SIGNIN_REDIRECT_PATHS in scripts/deploy-foundry.mjs must register it`);
+  assert.ok(SIGNIN_REDIRECT_PATHS.includes(declared), `the frontend redirects MSAL to ${declared}, so SIGNIN_REDIRECT_PATHS in scripts/deploy.mjs must register it`);
   return undefined;
 });
 
@@ -562,6 +551,7 @@ const fakeAzScript = () => `
   if (args[0] === '--fake-probe') { console.log('FAKE-AZ'); process.exit(0); }
   fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'az', args }) + '\\n');
   if (args[0] === 'account' && args[1] === 'show') { console.log(process.env.FAKE_SUBSCRIPTION); process.exit(0); }
+  if (args[0] === 'account' && args[1] === 'get-access-token') { console.log('fake-token'); process.exit(0); }
   if (args[0] === 'account' && args[1] === 'set') process.exit(0);
   if (args[0] === 'rest') {
     const option = (name) => args[args.indexOf(name) + 1];
@@ -585,14 +575,14 @@ const fakeRayfinScript = `
   const args = process.argv.slice(2);
   const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'rayfin', ...entry }) + '\\n');
   if (args[0] === 'up') {
-    log({ args });
-    console.log(args.includes('--dry-run') ? '{"status":"dry-run"}' : JSON.stringify({ status: 'success', deployment: { fabricPortalUrl: 'https://app.fabric.microsoft.com/groups/g/appbackends/b', hostingUrl: process.env.FAKE_HOSTING_URL } }));
+    log({ args, token: process.env.RAYFIN_TOKEN });
+    console.log(args.includes('--dry-run') ? '{"status":"dry-run"}' : JSON.stringify({ status: 'success', deployment: { fabricItemId: '00000000-0000-4000-8000-0000000000cc', fabricPortalUrl: 'https://app.fabric.microsoft.com/groups/g/appbackends/b', hostingUrl: process.env.FAKE_HOSTING_URL } }));
     process.exit(0);
   }
   if (args[0] === 'secret' && args[1] === 'set') {
     let value = '';
     try { value = fs.readFileSync(0, 'utf8'); } catch {}
-    log({ args, value });
+    log({ args, value, token: process.env.RAYFIN_TOKEN });
     process.exit(0);
   }
   console.error('Unexpected rayfin call: ' + args.join(' '));
@@ -628,7 +618,8 @@ function makeSandbox({ tenant = newTenant() } = {}) {
   for (const folder of [box.bin, box.config, join(box.repo, 'scripts'), stateDir, cliDir]) mkdirSync(folder, { recursive: true });
   box.stateFile = join(stateDir, 'state.json');
   // The copy resolves its repo root from its own location, so it reads and writes only the state inside the sandbox.
-  copyFileSync(fileURLToPath(new URL('../scripts/deploy-foundry.mjs', import.meta.url)), join(box.repo, 'scripts', 'deploy-foundry.mjs'));
+  mkdirSync(join(box.repo, 'scripts', 'lib'), { recursive: true });
+  for (const file of ['deploy.mjs', 'preflight.mjs', join('lib', 'cli.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
   writeFileSync(box.stateFile, JSON.stringify({
     azure: { subscription: SUBSCRIPTION, projectEndpoint: 'https://example.invalid/api/projects/p', modelDeploymentName: 'model' },
     servicePrincipal: { displayName: 'sp-signin-rayfin', tenantId: TENANT, clientId: 'foundry-app', objectId: 'foundry-object', clientSecret: SECRET },
@@ -645,7 +636,7 @@ function makeSandbox({ tenant = newTenant() } = {}) {
 
 function runDeploy(box, args = [], extra = {}) {
   return spawnSync(process.execPath, [
-    join(box.repo, 'scripts', 'deploy-foundry.mjs'), '--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--workspace-id', WORKSPACE, ...args,
+    join(box.repo, 'scripts', 'deploy.mjs'), '--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--skip-preflight', '--workspace-id', WORKSPACE, ...args,
   ], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
 }
 
@@ -845,4 +836,103 @@ test('the Foundry service principal is looked up by its exact name, so the sign-
     assert.ok(calls.some((args) => args.slice(0, 3).join(' ') === 'ad sp create-for-rbac' && args.includes('sp-envx-rayfin')));
     assert.ok(calls.every((args) => !args.includes('reset')), 'no credential was added to the sign-in app');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- Fabric workspace, Rayfin authentication and the recorded deployment ----------
+test('the new options are plain flags and values, and the old token flag is still accepted', () => {
+  const options = parseArgs(['--item-name', 'my-app', '--rayfin-login', '--skip-preflight', '--use-azure-cli-token']);
+  assert.deepEqual([options.itemName, options.rayfinLogin, options.skipPreflight, options.useAzureCliToken], ['my-app', true, true, true]);
+  assert.equal(parseArgs([]).itemName, undefined, 'the default name is applied at deployment time, so a recorded name can win');
+  assert.throws(() => parseArgs(['--item-name']), /Missing value/);
+  assert.equal(DEFAULT_ITEM_NAME, 'semantic-model-checklist-foundry');
+});
+
+const fabricFake = ({ workspaces = [], capacities = [], created = { status: 201, json: { id: '00000000-0000-4000-8000-0000000000dd' } } } = {}) => {
+  const calls = [];
+  const request = async (method, route, body) => {
+    calls.push({ method, route, body });
+    if (method === 'GET' && route.startsWith('/workspaces')) return { status: 200, json: { value: workspaces } };
+    if (method === 'GET' && route.startsWith('/capacities')) return { status: 200, json: { value: capacities } };
+    if (method === 'POST' && route === '/workspaces') return created;
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  return { request, calls };
+};
+const quietLog = () => {};
+const activeCapacity = { id: '00000000-0000-4000-8000-000000000a01', displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3' };
+
+test('an explicit workspace is used as is, without a call to Fabric', async () => {
+  const fake = fabricFake();
+  const workspace = await ensureWorkspace({ workspaceId: WORKSPACE }, { fabric: fake.request, log: quietLog });
+  assert.deepEqual(workspace, { id: WORKSPACE, created: false });
+  assert.deepEqual(fake.calls, []);
+});
+
+test('a workspace is created on the given capacity, and an existing one with the same name is reused, not created', async () => {
+  const options = { capacityId: activeCapacity.id, workspaceName: 'Semantic Model Checklist' };
+  const fresh = fabricFake();
+  assert.deepEqual(await ensureWorkspace(options, { fabric: fresh.request, log: quietLog }), { id: '00000000-0000-4000-8000-0000000000dd', name: 'Semantic Model Checklist', created: true });
+  assert.deepEqual(fresh.calls.at(-1), { method: 'POST', route: '/workspaces', body: { displayName: 'Semantic Model Checklist', capacityId: activeCapacity.id } });
+
+  const reuse = fabricFake({ workspaces: [{ id: WORKSPACE, displayName: 'Semantic Model Checklist' }, { id: 'other', displayName: 'Other' }] });
+  assert.deepEqual(await ensureWorkspace(options, { fabric: reuse.request, log: quietLog }), { id: WORKSPACE, name: 'Semantic Model Checklist', created: false });
+  assert.ok(reuse.calls.every((call) => call.method === 'GET'), 'nothing was created');
+
+  const twins = fabricFake({ workspaces: [{ id: 'a', displayName: 'Semantic Model Checklist' }, { id: 'b', displayName: 'Semantic Model Checklist' }] });
+  await assert.rejects(ensureWorkspace(options, { fabric: twins.request, log: quietLog }), /More than one workspace has this name/);
+
+  const refused = fabricFake({ created: { status: 403, json: { errorCode: 'Forbidden' } } });
+  await assert.rejects(ensureWorkspace(options, { fabric: refused.request, log: quietLog }), /Creating the Fabric workspace failed \(HTTP 403\)/);
+});
+
+test('without --capacity-id the only active capacity is used, and an ambiguous or empty choice stops with what to do', async () => {
+  const messages = [];
+  const one = fabricFake({ capacities: [activeCapacity, { ...activeCapacity, id: 'paused', state: 'Inactive' }] });
+  const workspace = await ensureWorkspace({ workspaceName: 'W' }, { fabric: one.request, log: (message) => messages.push(message) });
+  assert.equal(workspace.created, true);
+  assert.equal(one.calls.find((call) => call.method === 'POST').body.capacityId, activeCapacity.id);
+  assert.match(messages[0], /Using the Fabric capacity "cap-one" \(F8, West US 3\)/);
+
+  const two = fabricFake({ capacities: [activeCapacity, { ...activeCapacity, id: 'b' }] });
+  await assert.rejects(ensureWorkspace({ workspaceName: 'W' }, { fabric: two.request, log: quietLog }), /More than one Fabric capacity[^]*--capacity-id/);
+  assert.equal(two.calls.some((call) => call.method === 'POST'), false, 'nothing was created');
+  await assert.rejects(ensureWorkspace({ workspaceName: 'W' }, { fabric: fabricFake().request, log: quietLog }), /No Fabric capacity[^]*--workspace-id/);
+});
+
+test('the item id comes from the Rayfin receipt, or from the project deployment record when the receipt lacks it', () => {
+  const id = '00000000-0000-4000-8000-0000000000cc';
+  assert.equal(receiptItemId({ deployment: { fabricItemId: id } }, 'app', () => { throw new Error('not read'); }), id);
+  const record = () => ({ deployments: { first: { itemName: 'other', fabricItemId: '00000000-0000-4000-8000-0000000000ee' }, second: { itemName: 'app', fabricItemId: id } } });
+  assert.equal(receiptItemId({ deployment: {} }, 'app', record), id);
+  assert.equal(receiptItemId({}, 'missing', record), undefined);
+  assert.equal(receiptItemId({}, 'app', () => { throw new Error('no record'); }), undefined);
+  assert.equal(receiptItemId({ deployment: { fabricItemId: 'not-a-guid' } }, 'app', () => ({})), undefined);
+});
+
+test('end to end (sandbox): Rayfin is authenticated with the Azure CLI sign-in by default, and the deployment is recorded for teardown', () => {
+  const box = makeSandbox();
+  try {
+    const result = runDeploy(box);
+    assert.equal(result.status, 0, result.stderr);
+    const rayfin = takeCalls(box).filter((entry) => entry.tool === 'rayfin');
+    assert.ok(rayfin.length >= 4 && rayfin.every((entry) => entry.token === 'fake-token'), 'every Rayfin call carries the Azure CLI token');
+    assert.ok(!result.stdout.includes('fake-token') && !result.stderr.includes('fake-token'), 'the token is never printed');
+    assert.deepEqual(rayfin.find((entry) => entry.args.includes('--yes')).args.slice(-4), ['--workspace-id', WORKSPACE, '--item-name', DEFAULT_ITEM_NAME]);
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    assert.equal(state.rayfin.workspaceId, WORKSPACE);
+    assert.equal(state.rayfin.workspaceCreated, false, 'a workspace that was given is never marked for deletion');
+    assert.equal(state.rayfin.itemId, '00000000-0000-4000-8000-0000000000cc');
+    assert.equal(state.rayfin.itemName, DEFAULT_ITEM_NAME);
+    assert.match(result.stdout, /node scripts\/teardown\.mjs --environment signin --yes/);
+
+    const own = runDeploy(box, ['--rayfin-login', '--item-name', 'custom-app']);
+    assert.equal(own.status, 0, own.stderr);
+    const ownCalls = takeCalls(box).filter((entry) => entry.tool === 'rayfin');
+    assert.ok(ownCalls.every((entry) => entry.token === undefined), 'with --rayfin-login the Rayfin session is used');
+    assert.ok(ownCalls.find((entry) => entry.args.includes('--yes')).args.includes('custom-app'));
+
+    const again = runDeploy(box);
+    assert.equal(again.status, 0, again.stderr);
+    assert.ok(takeCalls(box).find((entry) => entry.tool === 'rayfin' && entry.args.includes('--yes')).args.includes('custom-app'), 'the recorded item name wins over the default');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });

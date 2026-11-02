@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { buildNativeProject, parseNativeArgs, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-native-foundry.mjs';
+import { buildNativeProject, parseNativeArgs, prepareAzd, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
@@ -140,5 +140,36 @@ test('Skill validation accepts Windows newlines but rejects escaped or missing r
       fs.writeFileSync(path.join(directory, 'SKILL.md'), `${source}\r\n[Reference](${target})`);
       assert.throws(() => validateSkillPackage('test-skill', directory), /missing or out-of-package/);
     }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the DAX reviewer can prepare the shared validation question set and no reviewer can change the source model', () => {
+  const { definitions } = buildNativeProject(skills);
+  const dax = definitions['smc-native-dax-reviewer'];
+  assert.ok(dax.tools.some((tool) => tool.name === 'record_validation_questions'));
+  for (const agent of manifest.agents.filter((candidate) => /reviewer/.test(candidate.name))) {
+    assert.ok(definitions[agent.name].tools.every((tool) => !/replace|delete|update|refresh/i.test(tool.name ?? '')), agent.name);
+  }
+});
+
+test('azd gets its own profile: signed in with the Azure CLI account, with only the missing extensions installed', () => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), 'smc-azd-profile-'));
+  const profile = path.join(directory, 'nested', 'azd');
+  const run = (listing) => {
+    const calls = [];
+    prepareAzd((args) => { calls.push(args.join(' ')); return args[0] === 'extension' && args[1] === 'list' ? listing : ''; }, profile);
+    return calls;
+  };
+  try {
+    const fresh = run('WARNING: No extensions installed.\n');
+    assert.deepEqual(fresh, [
+      'config set auth.useAzCliAuth true', 'extension list --installed',
+      'extension install azure.ai.agents --no-prompt', 'extension install azure.ai.skills --no-prompt',
+    ]);
+    assert.ok(fs.existsSync(profile), 'the profile folder is created');
+    const partial = run('ID  NAME  STATUS\nazure.ai.agents   Foundry agents (Beta)   Up to date   1.0.0-beta.23   1.0.0-beta.23   azd\nazure.ai.agentsx  something else\n');
+    assert.deepEqual(partial.slice(2), ['extension install azure.ai.skills --no-prompt'], 'a similarly named extension does not count');
+    const complete = run('azure.ai.agents  A  Up to date\nazure.ai.skills  B  Up to date\n');
+    assert.deepEqual(complete, ['config set auth.useAzCliAuth true', 'extension list --installed']);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

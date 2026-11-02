@@ -137,10 +137,25 @@ export function verifyNativeDefinition(definition, agent, skillVersions) {
   }
 }
 
+export const AZD_EXTENSIONS = ['azure.ai.agents', 'azure.ai.skills'];
+
+// Signs azd in with the Azure CLI account (the one that created the Azure resources and runs the rest of the deployment)
+// and installs the extensions the Foundry commands come from. Both are idempotent and only touch the azd profile directory.
+export function prepareAzd(command, profileDir) {
+  fs.mkdirSync(profileDir, { recursive: true });
+  command(['config', 'set', 'auth.useAzCliAuth', 'true']);
+  const installed = command(['extension', 'list', '--installed']);
+  for (const extension of AZD_EXTENSIONS) {
+    if (new RegExp(`^\\s*${extension.replace(/\./g, '\\.')}\\s`, 'm').test(installed)) continue;
+    console.log(`Installing the azd extension ${extension}...`);
+    command(['extension', 'install', extension, '--no-prompt']);
+  }
+}
+
 export function deployNative(args = process.argv.slice(2)) {
   const options = parseNativeArgs(args);
   if (options.help) {
-    console.log('Usage: node scripts/deploy-native-foundry.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--render-only]');
+    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--render-only]');
     return;
   }
   const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');
@@ -156,10 +171,12 @@ export function deployNative(args = process.argv.slice(2)) {
     state.native = nativeState;
     fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
   };
+  // azd keeps its own profile for this deployment, so the operator's global azd configuration is never changed.
+  const azdConfigDir = process.env.AZD_CONFIG_DIR || path.join(root, 'infra', '.deployment', 'azd');
   function command(commandArgs, capture = true) {
     const result = spawnSync(options.azd, commandArgs, {
       cwd: project, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env, AZD_ALPHA_ENABLE_AGENTS_MANAGED_HARNESS: 'true' },
+      env: { ...process.env, AZD_CONFIG_DIR: azdConfigDir, AZD_ALPHA_ENABLE_AGENTS_MANAGED_HARNESS: 'true' },
       stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
     if (result.error) throw result.error;
@@ -173,6 +190,7 @@ export function deployNative(args = process.argv.slice(2)) {
     if (!version || Number(version[1]) < 1 || (Number(version[1]) === 1 && Number(version[2]) < 37)) {
       throw new Error('Native harness deployment requires azd 1.37+ and current microsoft.foundry extensions. Use --azd to select a compatible CLI.');
     }
+    prepareAzd(command, azdConfigDir);
     if (!fs.existsSync(path.join(project, '.azure', nativeEnvironment, '.env'))) {
       command(['env', 'new', nativeEnvironment, '--subscription', state.azure.subscription, '--no-prompt']);
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs checklist items through the deployed Foundry agents from your machine, using your Azure CLI sign-in.
-// Useful to debug agents without Rayfin:  node scripts/run-foundry.mjs "<model url>" i09,i13 [--environment smchecklist]
+// Useful to debug agents without Rayfin:  node scripts/review.mjs "<model url>" i09,i13 [--environment smchecklist]
 // Requires: `npm run functions:build` in rayfin-app (compiled engine) and Azure AI User on the Foundry project.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
 if (!url || !itemList) {
-  console.error('Usage: node scripts/run-foundry.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
+  console.error('Usage: node scripts/review.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
   process.exit(1);
 }
 const environment = rest.includes('--environment') ? rest[rest.indexOf('--environment') + 1] : 'smchecklist';
