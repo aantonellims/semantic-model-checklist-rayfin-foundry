@@ -31,18 +31,46 @@ export const step = (message) => log(`\n==> ${message}`);
 // OData string literal for $filter expressions (single quotes are doubled).
 export const odataString = (value) => `'${String(value).replace(/'/g, "''")}'`;
 export const sleep = async (ms) => { await new Promise((resolve) => setTimeout(resolve, ms)); };
-export const azureToken = (resource) => azTsv(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']);
+const blockingSleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// A token request can fail for a moment (another az process holding the token cache, a network blip); a few attempts hide that.
+export function azureToken(resource, { attempts = 3, wait = blockingSleep, read = azTsv } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return read(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']);
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      wait(2000 * attempt);
+    }
+  }
+}
 export const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ---------- Fabric REST ----------
-export async function fabric(method, route, body, { token = azureToken('https://api.fabric.microsoft.com'), signal = AbortSignal.timeout(60_000) } = {}) {
-  const response = await fetch(`https://api.fabric.microsoft.com/v1${route}`, {
-    method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined, signal,
-  });
-  const text = await response.text();
-  let json; try { json = JSON.parse(text); } catch { json = text; }
-  return { status: response.status, json };
+// Reads and deletes are repeated when the network drops or Fabric asks to wait (429, 503, 504); a request that creates something is not,
+// because it may have succeeded: the deployment finds what it created by name when it is run again.
+const REPEATABLE = new Set(['GET', 'HEAD', 'DELETE']);
+export async function fabric(method, route, body, { token = azureToken('https://api.fabric.microsoft.com'), attempts = 3, wait = sleep, timeoutMs = 60_000 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const repeat = REPEATABLE.has(method) && attempt < attempts;
+    let response;
+    try {
+      response = await fetch(`https://api.fabric.microsoft.com/v1${route}`, {
+        method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      if (repeat) { await wait(2000 * attempt); continue; }
+      throw new Error(`Fabric ${method} ${route} got no answer (${error?.cause?.code ?? error?.cause?.message ?? error?.message}).`);
+    }
+    if (repeat && [429, 503, 504].includes(response.status)) {
+      await wait(Math.min(30, Number(response.headers.get('retry-after')) || 2 * attempt) * 1000);
+      continue;
+    }
+    const text = await response.text();
+    let json; try { json = JSON.parse(text); } catch { json = text; }
+    return { status: response.status, json };
+  }
 }
 
 // ---------- state (git-ignored) ----------
