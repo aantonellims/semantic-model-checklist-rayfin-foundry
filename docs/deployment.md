@@ -168,9 +168,13 @@ The approval pre-authorises the listed scopes; each user still has exactly their
 
 ### Verify
 
+After step 1, before the app exists: the resource group `rg-<environment>-foundry` in the Azure portal has the Foundry account and project, and the Foundry portal shows the five `smc-native-*` agents
+with the *Microsoft Copilot harness*. A check of the agents without the app: `node scripts/review.mjs "<semantic model URL>" i01,i09 --foundry-service-principal --environment <environment>` (see [validation](validation.md)).
+
+After step 2:
+
 1. Open the link the script printed. You should see **Microsoft Foundry agents ready**, the model deployment name and five agents.
 2. Pick a model you can edit, **Load model**, and run a few checks (select rows, then **Run selected**). Findings should appear within a couple of minutes.
-3. In the Azure portal, the resource group `rg-<environment>-foundry` has the Foundry account and project; in the Foundry portal the project shows the `smc-native-*` agents with the *Microsoft Copilot harness*.
 
 ## Operations
 

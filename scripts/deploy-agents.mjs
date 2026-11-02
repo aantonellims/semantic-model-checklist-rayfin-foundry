@@ -161,11 +161,12 @@ export function asList(value, label) {
 }
 const REFUSED = /\b(401|403)\b|Forbidden|Unauthorized|PermissionDenied|not authorized|AuthorizationFailed/i;
 const TRANSIENT = /AzureDeveloperCLICredential|AzureCLICredential|ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporarily unavailable|\b(429|502|503|504)\b/i;
+const FOUNDRY_SCOPE = 'https://ai.azure.com/.default';
 
 // The first Foundry calls after the Azure phase can fail for reasons that clear by themselves. A role assignment made moments ago takes a
-// few minutes to reach Foundry, so a refusal (401/403) is waited for at length; a credential or network hiccup is retried a couple of
+// few minutes to reach Foundry, so a refusal (401/403) is waited for at length; a credential or network hiccup is retried a few
 // times. Every other error is reported at once.
-export function retryTransient(run, { refusedAttempts = 24, transientAttempts = 3, waitMs = 20_000, transientWaitMs = 10_000, say = console.log, sleep = blockingSleep } = {}) {
+export function retryTransient(run, { refusedAttempts = 24, transientAttempts = 5, waitMs = 20_000, transientWaitMs = 15_000, say = console.log, sleep = blockingSleep } = {}) {
   let refused = 0;
   let transient = 0;
   for (; ;) {
@@ -182,6 +183,28 @@ export function retryTransient(run, { refusedAttempts = 24, transientAttempts = 
       } else throw error;
     }
   }
+}
+
+// The Foundry extensions get their tokens by running `azd auth token` themselves, with ten seconds to answer. The first run for a
+// subscription has to find the subscription's tenant, which azd then remembers in its profile (subscriptions.cache). On a slow machine that
+// first run takes longer than ten seconds, is cut off before it can remember anything, and fails again every time (on Windows as
+// "AzureDeveloperCLICredential: exit status 1"). The same request is made once here, with no time limit, before the first Foundry call.
+export function warmAzdToken(command, scope = FOUNDRY_SCOPE) {
+  try {
+    command(['auth', 'token', '--scope', scope, '--output', 'json', '--no-prompt']);
+    return true;
+  } catch {
+    return false; // a real credential problem is reported, with its cause, by the Foundry call that follows
+  }
+}
+
+// The extensions run whichever `azd` comes first on PATH to get that token, so when a particular azd was chosen (--azd, for a PATH that
+// only has an older one) it is put first there too: the version this script checked is then the one that signs the extensions in.
+export function withAzdOnPath(env, azd) {
+  if (!/[\\/]/.test(azd)) return env;
+  const key = Object.keys(env).find((name) => name.toLowerCase() === 'path') ?? 'PATH';
+  const directory = path.resolve(path.dirname(azd));
+  return { ...env, [key]: [directory, ...String(env[key] ?? '').split(path.delimiter).filter((entry) => entry && entry !== directory)].join(path.delimiter) };
 }
 
 // Signs azd in with the Azure CLI account (the one that created the Azure resources and runs the rest of the deployment)
@@ -218,10 +241,10 @@ export function deployNative(args = process.argv.slice(2)) {
   };
   // azd keeps its own profile for this deployment, so the operator's global azd configuration is never changed.
   const azdConfigDir = process.env.AZD_CONFIG_DIR || path.join(root, 'infra', '.deployment', 'azd');
-  function command(commandArgs, capture = true) {
+  function command(commandArgs, capture = true, extraEnv = {}) {
     const result = spawnSync(options.azd, commandArgs, {
       cwd: project, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env, AZD_CONFIG_DIR: azdConfigDir, AZD_ALPHA_ENABLE_AGENTS_MANAGED_HARNESS: 'true' },
+      env: withAzdOnPath({ ...process.env, AZD_CONFIG_DIR: azdConfigDir, AZD_ALPHA_ENABLE_AGENTS_MANAGED_HARNESS: 'true', ...extraEnv }, options.azd),
       stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
     if (result.error) throw result.error;
@@ -248,6 +271,10 @@ export function deployNative(args = process.argv.slice(2)) {
       AZURE_SUBSCRIPTION_ID: state.azure.subscription,
       AZURE_TENANT_ID: state.servicePrincipal.tenantId,
     })) command(['env', 'set', name, value, '--environment', nativeEnvironment]);
+    // The environment the extensions run in, so that the token request below resolves the same subscription and tenant they will.
+    warmAzdToken((args) => command(args, true, {
+      AZURE_SUBSCRIPTION_ID: state.azure.subscription, AZURE_TENANT_ID: state.servicePrincipal.tenantId, AZURE_ENV_NAME: nativeEnvironment,
+    }));
     const current = retryTransient(() => json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]));
     const parents = asList(current, 'native Skill list');
     for (const name of manifest.skills) {

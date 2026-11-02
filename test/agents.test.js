@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
+import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition, warmAzdToken, withAzdOnPath } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
@@ -231,4 +231,31 @@ test('the first Foundry calls wait for a role assignment that has not arrived, r
   let broken = 0;
   assert.throws(() => retryTransient(() => { broken++; throw new Error('AzureDeveloperCLICredential: exit status 1'); }, options), /AzureDeveloperCLICredential/);
   assert.equal(broken, 3, 'a credential that stays broken is reported after the last attempt');
+
+  // Left to its defaults, a credential hiccup is given five attempts, a quarter of a minute apart.
+  let byDefault = 0;
+  const defaultWaits = [];
+  assert.throws(() => retryTransient(() => { byDefault++; throw new Error('AzureDeveloperCLICredential: exit status 1'); }, { say: () => {}, sleep: (ms) => defaultWaits.push(ms) }), /AzureDeveloperCLICredential/);
+  assert.equal(byDefault, 5);
+  assert.deepEqual(defaultWaits, [15_000, 15_000, 15_000, 15_000]);
+});
+
+test('the azd token request the Foundry extensions make is made once first, without their ten-second limit, and a failure of it is left to the Foundry call', () => {
+  const calls = [];
+  assert.equal(warmAzdToken((args) => { calls.push(args); return '{"token":"not printed"}'; }), true);
+  assert.deepEqual(calls, [['auth', 'token', '--scope', 'https://ai.azure.com/.default', '--output', 'json', '--no-prompt']]);
+  assert.equal(warmAzdToken(() => { throw new Error('azd auth token failed'); }), false, 'it never stops the deployment');
+});
+
+test('a chosen azd is put first on PATH for the extensions, which run whichever azd they find there', () => {
+  const chosen = path.resolve('tools', 'azd', 'azd.exe');
+  const directory = path.dirname(chosen);
+  const env = { Path: ['old-dir', directory, 'other-dir'].join(path.delimiter), KEEP: '1' };
+  const result = withAzdOnPath(env, chosen);
+  assert.deepEqual(result.Path.split(path.delimiter), [directory, 'old-dir', 'other-dir'], 'first, and not twice');
+  assert.equal(result.KEEP, '1');
+  assert.deepEqual(Object.keys(result).sort(), ['KEEP', 'Path'], 'the existing spelling of PATH is kept, so the process does not get two');
+  assert.equal(withAzdOnPath(env, 'azd'), env, 'an azd found on PATH is left alone');
+  assert.equal(withAzdOnPath(env, 'azd.exe'), env);
+  assert.equal(withAzdOnPath({ OTHER: '1' }, chosen).PATH, directory, 'without a PATH one is created');
 });
