@@ -201,6 +201,54 @@ test('the token window is read from the claims the token declares, and never fro
   assert.ok(!describeTokenWindow(token({ iat: 1000, exp: 4600 })).includes('the-signature'));
 });
 
+test('a heartbeat that comes late says that the function itself did not run, and the trace is kept', async () => {
+  const { ctx } = testStore();
+  const trace = startStepTrace(ctx, RUN, ['i02'], { heartbeatMs: 20, lateMs: 60 });
+  await sleep(40);
+  const until = Date.now() + 250;
+  while (Date.now() < until) { /* hold the thread, as a paused or blocked function would */ }
+  await sleep(60);
+  assert.match(trace.recent(8), /the function did not run for about \d+s \(a late heartbeat\)/);
+  await trace.finish('answered');
+  const kept = JSON.parse(await readArtifact(ctx, RUN, 'step-trace-i02'));
+  assert.equal(kept.state, 'finished');
+  assert.match(kept.events.join('\n'), /a late heartbeat/);
+});
+
+test('the trace of a step is kept under a name of its own only when the step went wrong or noted something unusual', async () => {
+  const kept = async (ctx, name) => readArtifact(ctx, RUN, name).then((value) => JSON.parse(value), () => undefined);
+  const clean = testStore().ctx;
+  const quiet = startStepTrace(clean, RUN, ['i01', 'i04'], { heartbeatMs: 1_000_000 });
+  quiet.note('round 1: asking the agent');
+  await quiet.finish('answered');
+  assert.equal(await kept(clean, 'step-trace-i01-i04'), undefined, 'an ordinary step leaves nothing behind but the shared record');
+
+  const wrong = testStore().ctx;
+  const failed = startStepTrace(wrong, RUN, ['i01', 'i04'], { heartbeatMs: 1_000_000 });
+  await failed.finish('answered', { problem: true });
+  assert.deepEqual((await kept(wrong, 'step-trace-i01-i04')).items, ['i01', 'i04']);
+
+  const unusual = testStore().ctx;
+  const slow = startStepTrace(unusual, RUN, ['i07'], { heartbeatMs: 1_000_000 });
+  slow.note('round 4: Foundry took 118s to accept the request', true);
+  await slow.finish('answered');
+  assert.match((await kept(unusual, 'step-trace-i07')).events.join('\n'), /Foundry took 118s/);
+
+  // The next step replaces the shared record, not the kept one.
+  const next = startStepTrace(unusual, RUN, ['i08'], { heartbeatMs: 1_000_000 });
+  await next.finish('answered');
+  assert.deepEqual(JSON.parse(await readArtifact(unusual, RUN, STEP_TRACE_ARTIFACT)).items, ['i08']);
+  assert.deepEqual((await kept(unusual, 'step-trace-i07')).items, ['i07']);
+});
+
+test('the name under which a trace is kept is made of letters and digits only, however odd the ids it was given', async () => {
+  const { ctx } = testStore();
+  const trace = startStepTrace(ctx, RUN, ['i02', `x${'y'.repeat(300)}`, '../../etc/passwd'], { heartbeatMs: 1_000_000 });
+  await trace.finish('failed', { problem: true });
+  const stored = JSON.parse(await readArtifact(ctx, RUN, 'step-trace-i02-xyyyyyyy-etcpassw'));
+  assert.equal(stored.state, 'finished');
+});
+
 test('the agent gets what is left of the invocation, never more than a step and never less than half a minute', () => {
   assert.equal(agentBudget(1_000, 1_000), 190_000);
   assert.equal(agentBudget(0, 5_000), 190_000);

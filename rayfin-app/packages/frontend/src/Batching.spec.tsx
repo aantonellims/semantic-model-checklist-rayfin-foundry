@@ -126,13 +126,14 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Some checks could not finish');
   });
 
-  it('does not retry a batch of one automatically', async () => {
+  it('retries a batch of one once, on its own, and then reports it', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
     answerWith((ids) => ids.filter((id) => id === 'i04'));
     await openSavedReview();
     press('Run full checklist');
     expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
-    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i04']]);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i04'], ['i04']]);
+    expect(screen.getByText('error: 1')).toBeVisible();
   });
 
   it('keeps i70 a solo batch, never retries it automatically and skips the checks that need its questions', async () => {
@@ -225,14 +226,59 @@ describe('checks that run live queries get a backend step of their own', () => {
     await screen.findByText(done);
   });
 
-  it('does not retry a heavy check that failed on its own, and leaves that to an explicit retry', async () => {
+  it('retries a heavy check that failed on its own once, then leaves further attempts to an explicit retry', async () => {
     store.saved.sections = [heavySection(['i01', 'i02', 'i03'], ['i02'])];
     answerWith((ids) => ids.filter((id) => id === 'i02'));
     await openSavedReview();
     press('Run full checklist');
     expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
-    expect(requested()).toEqual([['i01', 'i03'], ['i02']]);
+    expect(requested()).toEqual([['i01', 'i03'], ['i02'], ['i02']]);
     expect(screen.getByText('2 / 3 checks assessed')).toBeVisible();
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+  });
+
+  it('finishes the review when a heavy check only failed once, because the service was slow that one time', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02', 'i03'], ['i02'])];
+    const retried = latch();
+    answerWith(async (ids, call) => {
+      if (call === 3) await retried.opened;
+      return ids.includes('i02') && call === 2 ? ['i02'] : [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByText(`Foundry agent re-checking ${title}: i02 on its own...`)).toBeVisible();
+    expect(screen.getByText('error: 1')).toBeVisible();
+    await act(async () => { retried.open(); });
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i03'], ['i02'], ['i02']]);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not add a second automatic retry when failed checks are retried on request', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02', 'i03'], ['i02'])];
+    answerWith((ids) => ids.filter((id) => id === 'i02'));
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
+    expect(requested()).toEqual([['i01', 'i03'], ['i02'], ['i02']]);
+    press('Retry failed checks');
+    await waitFor(() => expect(requested()).toHaveLength(4));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(requested()).toEqual([['i01', 'i03'], ['i02'], ['i02'], ['i02']]);
+  });
+
+  it('does not retry a heavy check again after the recovery of a lost step has already repeated it', async () => {
+    store.saved.sections = [heavySection(['i01', 'i02'], ['i02'])];
+    answerWith((_ids, call) => {
+      if (call === 2) throw new Error('Request timed out after 245000ms');
+      return call === 3 ? ['i02'] : [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
+    expect(requested()).toEqual([['i01'], ['i02'], ['i02']]);
   });
 
   it('still retries a cheap check that failed inside a shared step, and leaves the heavy checks alone', async () => {

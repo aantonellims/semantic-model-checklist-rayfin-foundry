@@ -213,7 +213,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
   section: Section; itemIds: string[]; model: ModelAccess; info: { id: string; displayName: string };
   skillsDir: string; timeoutMs: number; dataAgent?: { url: string; files: Map<string, string> }; questions?: QuestionCase[];
   /** Told what the agent loop is doing, for the step trace. */
-  onProgress?: (event: string) => void;
+  onProgress?: (event: string, unusual?: boolean) => void;
 }): Promise<{ findings: Map<string, Finding>; failures: Map<string, string>; toolCalls: string[]; text: string; questions?: QuestionCase[]; conversations: Record<string, string> }> {
   const { section, model, info } = options;
   const files = await model.loadDefinition();

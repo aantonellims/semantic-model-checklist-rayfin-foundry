@@ -118,21 +118,24 @@ describe('Foundry-backed Fabric checklist', () => {
   });
 
   it('does not count execution errors as completed assessments, and can retry just those checks', async () => {
-    api.runReviewItems.invoke.mockImplementationOnce(async () => {
+    // The check fails, the page retries it once on its own, and it fails again: what is left is for the user to retry.
+    const failing = async () => {
       store.saved = { ...store.saved, results: [{ ...finding('i01'), status: 'error', fixable: false }], run: { ...run, status: 'partial' } };
       return reviewJson(store.saved);
-    });
+    };
+    api.runReviewItems.invoke.mockImplementationOnce(failing).mockImplementationOnce(failing);
     await openSavedReview();
     fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
     const retry = await screen.findByRole('button', { name: 'Retry failed checks' });
     await waitFor(() => expect(retry).toBeEnabled());
+    expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(2);
     expect(screen.getByText('0 / 1 checks assessed')).toBeVisible();
     expect(screen.getByText('error: 1')).toBeVisible();
     expect(screen.queryByText(/^manual:/)).toBeNull();
     expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
     fireEvent.click(retry);
     await screen.findByText('Done. Open a finding or the full report.');
-    expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(2);
+    expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(3);
     expect(screen.getByText('error: 0')).toBeVisible();
   });
 

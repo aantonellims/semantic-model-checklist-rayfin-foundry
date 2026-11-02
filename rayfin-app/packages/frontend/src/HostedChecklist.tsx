@@ -259,6 +259,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     try {
       let latest = results;
       let prepared = questionsReady;
+      // Checks the recovery of a lost step has already repeated on their own in this run.
+      const repeated = new Set<string>();
       // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again.
       const settle = async (answer: Record<string, unknown>, batch: Item[]) => {
         if (answer.unsaved !== undefined) {
@@ -316,6 +318,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           if (stopped()) return;
           if (dependent(item) && !prepared) continue;
           setBusy(`Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
+          repeated.add(item.id);
           try {
             await callStep([item]);
           } catch (again) {
@@ -343,7 +346,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           if (batch.some(dependent) && !prepared) continue;
           await check(batch, section.title, 'Foundry agent checking');
           // Checks that shared a backend step may have run out of time together: each one that failed gets a single retry with a whole step to itself.
-          if (batch.length < 2) continue;
+          // A check that already had a step to itself gets the same single retry when it ends in an execution error, because a one-off delay of the
+          // service can use up a whole step. Not when failed checks are being retried on request (they already are alone), not i70 (the checks that
+          // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
+          if (batch.length < 2 && (batchSize === 1 || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
           for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && result.status === 'error'))) {
             if (stopped()) return;
             if (dependent(item) && !prepared) continue;

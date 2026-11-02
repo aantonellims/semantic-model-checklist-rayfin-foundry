@@ -260,6 +260,107 @@ test('a failed or cancelled native response is reported, never treated as an ans
   await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 5_000 }), /failed: model overloaded/);
 });
 
+/** A request the service never answers: it only ends when the caller gives up on it, as a real connection does. */
+const silent = (init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+
+test('a request the service does not answer in time is asked again, in the same conversation, and the step carries on', async () => {
+  const submissions = [];
+  const events = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    submissions.push(JSON.parse(init.body));
+    return submissions.length === 1 ? silent(init) : reply(complete([message]));
+  };
+  const started = Date.now();
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000, requestMs: 40, onProgress: (event, unusual) => events.push([event, unusual === true]),
+  });
+  assert.equal(result.text, 'Finished.');
+  assert.deepEqual(submissions.map((body) => body.conversation), ['conversation', 'conversation']);
+  assert.ok(Date.now() - started < 5_000, 'the step did not wait for the silent request');
+  assert.deepEqual(events.find(([event]) => /no answer within/.test(event)), ['round 1: no answer within 40 ms, asking again', true]);
+  assert.deepEqual(events.find(([event]) => /asking the agent/.test(event)), ['round 1: asking the agent', false]);
+});
+
+test('a service that never answers a request ends the step with a clear message, or restarts in a fresh conversation when there is time for it', async () => {
+  let conversations = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    return conversations === 1 ? silent(init) : reply(complete([message]));
+  };
+  const options = { agent: AGENT_NAMES.model, input: 'Review', requestMs: 30, maxRestarts: 1, restartInput: () => 'Review again' };
+  const refused = /Foundry did not answer the request within 30 ms, even when it was repeated\. Completed results are saved; run the check again\./;
+  // With less than 100 s left a fresh conversation cannot repeat the whole check: the step ends and the check is run again from the start.
+  await assert.rejects(runAgent(client, { ...options, timeoutMs: 90_000 }), refused);
+  assert.equal(conversations, 1);
+  conversations = 0;
+  const result = await runAgent(client, { ...options, timeoutMs: 150_000 });
+  assert.equal(result.conversationId, 'conversation-2');
+  assert.ok(result.toolCalls.includes('restart:stalled-response'));
+  conversations = 0;
+  await assert.rejects(runAgent(client, { ...options, timeoutMs: 150_000, maxRestarts: 0 }), refused);
+});
+
+test('a failure of the connection itself is reported as it is, not repeated like a request that was not answered', async () => {
+  let submissions = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    submissions++;
+    throw new TypeError('fetch failed');
+  };
+  await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000, requestMs: 40 }), /fetch failed/);
+  assert.equal(submissions, 1);
+});
+
+test('a service that asks to be left alone for longer than a step can spare is reported at once, and a short wait is spent and reported', async () => {
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    calls++;
+    return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429, headers: { 'retry-after': '60' } });
+  };
+  const started = Date.now();
+  await assert.rejects(
+    runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 150_000 }),
+    /Foundry is temporarily unavailable \(HTTP 429, asked to wait 60 s\)\. Retry the unfinished check/,
+  );
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - started < 2_000, 'the step did not sit through the wait');
+  const events = [];
+  calls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    return ++calls === 1 ? new Response('{}', { status: 429, headers: { 'retry-after': '0' } }) : reply(complete([message]));
+  };
+  await runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000, onProgress: (event, unusual) => events.push([event, unusual === true]) });
+  assert.deepEqual(events.find(([event]) => /HTTP 429/.test(event)), ['round 1: Foundry answered HTTP 429, trying again in 0s', true]);
+});
+
+test('a request that was accepted slowly is reported, and one that was not is not', async () => {
+  const events = [];
+  let delay = 60;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return reply(complete([message]));
+  };
+  const options = { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000, slowRequestMs: 30, onProgress: (event, unusual) => events.push([event, unusual === true]) };
+  await runAgent(client, options);
+  assert.ok(events.some(([event, unusual]) => /^round 1: Foundry took \d+s to accept the request$/.test(event) && unusual));
+  events.length = 0;
+  delay = 0;
+  await runAgent(client, options);
+  assert.ok(!events.some(([event]) => /took/.test(event)));
+});
+
+test('a step that runs out of time says what it was doing at that moment', async () => {
+  globalThis.fetch = async (url, init) => (String(url).includes('/conversations?') ? reply({ id: 'conversation' }) : silent(init));
+  await assert.rejects(
+    runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 150, requestMs: 100_000 }),
+    /This step timed out \(last activity: round 1: asking the agent\)\. Saved results are safe; retry the unfinished check\./,
+  );
+});
+
 test('native MCP approval is limited to explicit Help, never model access, mutation or cache clearing', () => {
   const approval = (name, operation, label = 'powerbi_modeling') => nativeMcpApproval({
     name, server_label: label, arguments: JSON.stringify({ request: { operation } }),

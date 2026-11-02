@@ -395,6 +395,34 @@ test('a step that cannot finish answers before the platform gives up: with its v
   assert.match(trace.events.at(-1), /failed: The step did not finish in time/);
 });
 
+test('the trace of a step that ended with an execution error is kept under a name of its own, and a clean step leaves none', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const keptRows = () => rows.AgentArtifact.filter((row) => /^step-trace-/.test(row.name));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(keptRows().length, 0, 'a clean step leaves only the shared record');
+
+  output = [];
+  const failed = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02'], token));
+  assert.deepEqual(failed.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:error', 'i02:error']);
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01-i02'));
+  assert.deepEqual(kept.items, ['i01', 'i02']);
+  assert.equal(kept.state, 'finished');
+  assert.match(kept.events.join('\n'), /agent finished: 0 of 2 verdicts, 2 without one/);
+
+  // The next step replaces the shared record and leaves the kept one for whoever has to find out what went wrong.
+  output = [verdict('i03', 'pass')];
+  await runReviewItems(ctx, run.id, ['i03'], token);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).items, ['i03']);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01-i02')).items, ['i01', 'i02']);
+
+  // A step that fails outright keeps its trace too.
+  modelAccess = 403;
+  await assert.rejects(runReviewItems(ctx, run.id, ['i04'], token), /does not have access to this semantic model/);
+  assert.match((JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i04'))).events.at(-1), /failed: Your Microsoft account does not have access/);
+});
+
 test('the trace says how long the session token of the call still had, and nothing else about it', async () => {
   const { ctx } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));

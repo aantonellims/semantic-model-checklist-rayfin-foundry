@@ -154,8 +154,8 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
 }
 
-/** What one invocation shares with the function that wraps it: when it began, its trace once the caller is known to own the run, and the verdicts once the agent has given them. */
-interface StepState { startedAt: number; trace?: StepTrace; pending?: PendingVerdicts }
+/** What one invocation shares with the function that wraps it: when it began, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
+interface StepState { startedAt: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean }
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
 interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[] }
 
@@ -170,6 +170,7 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
   const deadline = new Promise<string>((resolve, reject) => {
     timer = setTimeout(() => {
       // Past the agent's run the verdicts exist, so they go back to the page rather than being lost with the step.
+      step.problem = true;
       if (step.pending) {
         try {
           resolve(unsavedAnswer(ctx, id, step, step.pending, new Error('the step ran out of time before its results were saved')));
@@ -183,10 +184,10 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
   });
   try {
     const answer = await Promise.race([runStep(ctx, id, itemIds, userToken, step), deadline]);
-    await step.trace?.finish('answered');
+    await step.trace?.finish('answered', { problem: step.problem });
     return answer;
   } catch (error) {
-    await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`);
+    await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`, { problem: true });
     throw error;
   } finally {
     clearTimeout(timer);
@@ -207,7 +208,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   await requireRunIdentity(ctx, id, validateUserToken(userToken, requiredUserAuth(ctx)));
   // Only a caller that owns the run gets a trace, and the trace is the one place that shows where a step that disappeared stopped.
   step.trace = startStepTrace(ctx, id, itemIds, { opening: [describeTokenWindow(ctx.accessToken)] });
-  const note = (event: string) => step.trace?.note(event);
+  const note = (event: string, unusual?: boolean) => step.trace?.note(event, unusual);
   // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model.
   const target = parseModelUrl((await loadRun(ctx, id)).modelUrl);
   await verifyModelAccess(userToken, target.workspaceId, target.modelId);
@@ -272,6 +273,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     }
   }
   const verdicts = itemIds.map((itemId) => result.findings.get(itemId) ?? failedVerdict(itemId, result.failures.get(itemId)));
+  // The trace of a step with an execution error is kept: the next step replaces the record that shows what went wrong.
+  step.problem = verdicts.some((verdict) => verdict.status === 'error');
   // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
   // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
@@ -281,7 +284,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     changed.push(...await saveVerdicts(ctx, id, verdicts));
   } catch (error) {
     if (!pending) throw error;
-    note(`the verdicts were not saved: ${publicError(error)}`);
+    step.problem = true;
+    note(`the verdicts were not saved: ${publicError(error)}`, true);
     try {
       return unsavedAnswer(ctx, id, step, pending, error);
     } catch {

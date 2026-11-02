@@ -9,13 +9,14 @@ export function within<T>(ms: number, work: Promise<T>, fallback: T): Promise<T>
 export async function withinDeadline<T>(
   timeoutMs: number,
   work: (signal: AbortSignal) => Promise<T>,
-  message = 'This step timed out. Saved results are safe; retry the unfinished check.',
+  /** Said when time runs out; a function lets the message name what the step was doing at that moment. */
+  message: string | (() => string) = 'This step timed out. Saved results are safe; retry the unfinished check.',
 ): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      const error = new Error(message);
+      const error = new Error(typeof message === 'function' ? message() : message);
       controller.abort(error);
       reject(error);
     }, timeoutMs);

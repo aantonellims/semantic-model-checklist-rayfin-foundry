@@ -107,24 +107,62 @@ function messageFrom(body: unknown, status: number): string {
   return `HTTP ${status}`;
 }
 
-async function post(client: FoundryClient, path: string, payload: unknown, deadline: number, signal: AbortSignal): Promise<Record<string, unknown>> {
+/** A healthy request is answered in about a second. One that has not been answered after this long is given up on and asked again. */
+const REQUEST_MS = 30_000;
+/** A request that took longer than this to be accepted is reported in the step trace, so that a service that is slow to take work shows up there. */
+const SLOW_REQUEST_MS = 10_000;
+/** The longest a step waits when the service asks it to come back later; a longer wait is reported at once rather than spent. */
+const MAX_RETRY_WAIT_MS = 45_000;
+/** A fresh conversation after a silent service needs time to do the whole check again; with less left the step ends and the check is run again from the start. */
+const MIN_RESTART_AFTER_SILENCE_MS = 100_000;
+
+/** Tuning and reporting for the requests that start a conversation or a round. */
+interface RequestOptions {
+  requestMs?: number;
+  slowMs?: number;
+  /** Told when a request is slow, repeated or refused, for the step trace. */
+  notify?: (event: string) => void;
+}
+
+/** A request the service did not answer in time, even when it was repeated: this conversation cannot be relied on. */
+class RequestTimedOutError extends Error {}
+
+async function post(client: FoundryClient, path: string, payload: unknown, deadline: number, signal: AbortSignal, options: RequestOptions = {}): Promise<Record<string, unknown>> {
   const token = await client.getToken();
+  const requestMs = options.requestMs ?? REQUEST_MS;
+  const began = Date.now();
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.');
     if (process.env.SMC_TRACE) console.log(`  Foundry POST ${path} attempt ${attempt + 1}`);
-    const response = await fetch(`${client.endpoint}${path}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(client.runtime === 'copilot' ? { 'Foundry-Features': 'MicrosoftCopilot=V1Preview' } : {}) },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    // A request has a limit of its own: the step's deadline alone let one that was never answered use up the whole step.
+    const attemptLimit = AbortSignal.timeout(requestMs);
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(`${client.endpoint}${path}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(client.runtime === 'copilot' ? { 'Foundry-Features': 'MicrosoftCopilot=V1Preview' } : {}) },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.any([signal, attemptLimit]),
+      });
+      text = await response.text();
+    } catch (error) {
+      signal.throwIfAborted();
+      // Only a request that ran into its own limit is asked again; any other failure is reported as it is.
+      if (!attemptLimit.aborted) throw error;
+      const limit = requestMs < 1000 ? `${requestMs} ms` : `${Math.round(requestMs / 1000)} s`;
+      if (attempt >= 1) throw new RequestTimedOutError(`Foundry did not answer the request within ${limit}, even when it was repeated. Completed results are saved; run the check again.`);
+      options.notify?.(`no answer within ${limit}, asking again`);
+      continue;
+    }
     if (process.env.SMC_TRACE) console.log(`  Foundry HTTP ${response.status} ${path}`);
-    const text = await response.text();
     let body: unknown;
     try { body = JSON.parse(text); } catch { body = undefined; }
     if (response.ok) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Foundry returned an invalid response.');
+      const took = Date.now() - began;
+      if (took >= (options.slowMs ?? SLOW_REQUEST_MS)) options.notify?.(`Foundry took ${Math.round(took / 1000)}s to accept the request`);
       return body as Record<string, unknown>;
     }
     const transient = response.status === 429 || response.status >= 500;
@@ -133,9 +171,10 @@ async function post(client: FoundryClient, path: string, payload: unknown, deadl
       const wait = retryAfter
         ? Math.max(0, Number.isFinite(Number(retryAfter)) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now())
         : 1500 * 2 ** attempt;
-      if (!Number.isFinite(wait) || wait + 3000 >= deadline - Date.now()) {
-        throw new Error(`Foundry is temporarily unavailable (HTTP ${response.status}). Retry the unfinished check after the service recovers.`);
+      if (!Number.isFinite(wait) || wait > MAX_RETRY_WAIT_MS || wait + 3000 >= deadline - Date.now()) {
+        throw new Error(`Foundry is temporarily unavailable (HTTP ${response.status}${Number.isFinite(wait) ? `, asked to wait ${Math.round(wait / 1000)} s` : ''}). Retry the unfinished check after the service recovers.`);
       }
+      options.notify?.(`Foundry answered HTTP ${response.status}, trying again in ${Math.round(wait / 1000)}s`);
       await sleep(wait, undefined, { signal });
       continue;
     }
@@ -250,8 +289,11 @@ export async function runAgent(client: FoundryClient, options: {
   /** Native runtime only: tuning hooks for how long one response may stay in progress and how often it is polled. */
   stallMs?: number;
   pollMs?: number;
-  /** Native runtime only: told what the loop is doing (a round asked, answered, tools running), for the step trace. */
-  onProgress?: (event: string) => void;
+  /** Native runtime only: told what the loop is doing (a round asked, answered, tools running), for the step trace; `unusual` marks a repeated request or a restart. */
+  onProgress?: (event: string, unusual?: boolean) => void;
+  /** Native runtime only: how long a request may go unanswered before it is asked again, and how long one may take before it is reported. */
+  requestMs?: number;
+  slowRequestMs?: number;
 }): Promise<RunResult> {
   if (client.runtime === 'copilot') return await runCopilotAgent(client, options);
   return await withinDeadline(options.timeoutMs, async (signal) => {
@@ -377,17 +419,25 @@ async function runCopilotAgent(client: FoundryClient, options: {
   agent: string; input: string; tools?: Record<string, ToolHandler>; timeoutMs: number; maxRounds?: number; stopWhen?: () => boolean;
   /** Fresh conversations allowed after a stalled response; the replacement prompt comes from restartInput. */
   maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number; statusLine?: () => string;
-  onProgress?: (event: string) => void;
+  onProgress?: (event: string, unusual?: boolean) => void;
+  /** Tuning hooks for how long a request may go unanswered and when a slow one is reported. */
+  requestMs?: number; slowRequestMs?: number;
 }): Promise<RunResult> {
+  // What the step was last seen doing, so that running out of time can say where it was.
+  let lastActivity = 'starting';
   return await withinDeadline(options.timeoutMs, async (signal) => {
     const deadline = Date.now() + options.timeoutMs;
     const base = `/agents/${encodeURIComponent(options.agent)}/endpoint/protocols/openai`;
     // Progress reports feed the step trace; they must never be able to fail a round.
-    const progress = (event: string) => {
-      try { options.onProgress?.(event); } catch { /* tracing is best effort */ }
+    const progress = (event: string, unusual = false) => {
+      lastActivity = event;
+      try { options.onProgress?.(event, unusual); } catch { /* tracing is best effort */ }
     };
+    const requests = (prefix: string): RequestOptions => ({
+      requestMs: options.requestMs, slowMs: options.slowRequestMs, notify: (event) => progress(`${prefix}: ${event}`, true),
+    });
     const startConversation = async (): Promise<string> => {
-      const conversation = await post(client, `${base}/conversations?api-version=v1`, {}, deadline, signal);
+      const conversation = await post(client, `${base}/conversations?api-version=v1`, {}, deadline, signal, requests('conversation'));
       if (typeof conversation.id !== 'string' || !conversation.id) throw new Error('The Copilot harness returned no conversation ID.');
       return conversation.id;
     };
@@ -403,19 +453,22 @@ async function runCopilotAgent(client: FoundryClient, options: {
         progress(`round ${round}: asking the agent`);
         const submitted = await post(client, `${base}/responses?api-version=v1`, {
           conversation: conversationId, store: true, background: true, input,
-        }, deadline, signal);
+        }, deadline, signal, requests(`round ${round}`));
         response = await settleResponse(client, base, submitted, deadline, signal, { stallMs: options.stallMs ?? STALL_MS, pollMs: options.pollMs });
       } catch (error) {
         // The preview sometimes reports tool-call ids it never stored; like a stalled response, only a fresh conversation recovers.
-        const recoverable = error instanceof StalledResponseError || (error instanceof Error && /unknown call ids/i.test(error.message));
+        // So does a service that did not answer a request even when it was repeated.
+        const silent = error instanceof RequestTimedOutError;
+        const recoverable = silent || error instanceof StalledResponseError || (error instanceof Error && /unknown call ids/i.test(error.message));
         if (!recoverable) throw error;
-        if (restarts >= (options.maxRestarts ?? 0) || deadline - Date.now() < MIN_RESTART_MS) {
-          throw new Error('The agent stopped responding. Completed results are saved; run the check again.');
+        if (restarts >= (options.maxRestarts ?? 0) || deadline - Date.now() < (silent ? MIN_RESTART_AFTER_SILENCE_MS : MIN_RESTART_MS)) {
+          throw silent ? error : new Error('The agent stopped responding. Completed results are saved; run the check again.');
         }
         restarts++;
-        progress(`restart ${restarts}: ${error instanceof StalledResponseError ? 'the response stalled' : 'tool-call ids were lost'}`);
+        const reason = silent ? 'Foundry did not answer a request' : error instanceof StalledResponseError ? 'the response stalled' : 'tool-call ids were lost';
+        progress(`restart ${restarts}: ${reason}`, true);
         toolCalls.push('restart:stalled-response');
-        if (process.env.SMC_TRACE) console.log(`  native round ${round}: ${error instanceof StalledResponseError ? 'stalled' : 'tool-call ids lost'} after ${((Date.now() - roundStarted) / 1000).toFixed(0)}s; restarting in a new conversation (${restarts})`);
+        if (process.env.SMC_TRACE) console.log(`  native round ${round}: ${reason} after ${((Date.now() - roundStarted) / 1000).toFixed(0)}s; restarting in a new conversation (${restarts})`);
         conversationId = await startConversation();
         input = options.restartInput ? options.restartInput() : options.input;
         continue;
@@ -469,5 +522,5 @@ async function runCopilotAgent(client: FoundryClient, options: {
       ];
     }
     throw new Error('The Copilot harness used too many application tool rounds without finishing.');
-  });
+  }, () => `This step timed out (last activity: ${lastActivity}). Saved results are safe; retry the unfinished check.`);
 }
