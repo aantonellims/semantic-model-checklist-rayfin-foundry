@@ -86,7 +86,7 @@ Each script runs the prerequisite checks of its own half first and stops before 
   If your Fabric account can use more than one active capacity, add `--capacity-id <guid>`; to use a workspace you already have, add `--workspace-id <guid>`.
 - **One command instead of two:** `node scripts/deploy.mjs --subscription <id>` takes the options of both steps and runs them in order.
 
-On a clean machine step 1 takes about **10 minutes** (Azure and Entra 3, Foundry Skills and agents 7) and step 2 about **7** (the app's dependencies and the
+On a clean machine step 1 takes about **12 minutes** (Azure and Entra 3, Foundry Skills and agents 9) and step 2 about **5** (the app's dependencies and the
 Rayfin deployment); a rerun that changes nothing takes a few minutes. Each script prints what it does.
 
 | Step | Phase | What is created |
