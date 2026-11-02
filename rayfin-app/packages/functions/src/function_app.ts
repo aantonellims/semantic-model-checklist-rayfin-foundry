@@ -4,7 +4,7 @@ import { publicError } from './errors.js';
 import { dataAgentChoices, semanticModelChoices, workspaceChoices } from './pickers.js';
 import {
   foundryStatus, hostedState, itemDetails, prepareReview, previewReviewFix, reviewReport, reviewState,
-  runReviewItems, summarizeReview,
+  runReviewItems, saveReviewFindings, summarizeReview,
 } from './review.js';
 import { applyCopilotApproval, approvalState, setItemSignoff } from './remediation.js';
 
@@ -30,6 +30,7 @@ udf.func('listDataAgents', async (workspaceId: string, userToken: string, ctx: R
 udf.func('prepareReview', async (modelUrl: string, dataAgentUrl: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => prepareReview(ctx, modelUrl, dataAgentUrl, userToken)), []);
 udf.func('reviewState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewState(ctx, runId)), []);
 udf.func('runReviewItems', async (runId: string, itemIds: string[], userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => runReviewItems(ctx, runId, itemIds, userToken)), []);
+udf.func('saveReviewFindings', async (runId: string, payload: string, seal: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => saveReviewFindings(ctx, runId, payload, seal)), []);
 udf.func('itemDetails', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => itemDetails(ctx, runId, itemId)), []);
 udf.func('summarizeReview', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => summarizeReview(ctx, runId)), []);
 udf.func('reviewReport', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewReport(ctx, runId)), []);

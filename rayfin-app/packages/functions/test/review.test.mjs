@@ -4,7 +4,8 @@ import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
-import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { sealVerdicts } from '../dist/verdicts.js';
 import { setItemSignoff } from '../dist/remediation.js';
 
 const originalFetch = globalThis.fetch;
@@ -260,6 +261,153 @@ test('withdrawing a tick or saving a conversation reference can never cost a rec
   const result = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02', 'i03'], token));
   assert.deepEqual(result.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:fail', 'i03:pass']);
   assert.equal(rows.ReviewFinding.length, 3);
+});
+
+/** Makes the database refuse (or never answer) selected calls, the way an ended session or a service that went quiet does. */
+function failing(ctx, { onFindingSelect, onRunUpdate, onFullFindingSelect }) {
+  const data = ctx.getDataClient();
+  ctx.getDataClient = () => ({
+    ...data,
+    ReviewFinding: { ...data.ReviewFinding, select: (fields) => {
+      const refusal = fields.length === 1 ? onFindingSelect?.() : onFullFindingSelect?.();
+      if (refusal) return refusal();
+      return data.ReviewFinding.select(fields);
+    } },
+    ReviewRun: { ...data.ReviewRun, update: (...args) => (onRunUpdate ? onRunUpdate() : data.ReviewRun.update(...args)) },
+  });
+}
+/** A query that can be chained as the data client's can, and ends in whatever `execute` does. */
+const chain = (execute) => ({ where() { return this; }, first() { return this; }, orderBy() { return this; }, execute });
+const refuses = (message) => () => () => { throw new Error(message); };
+const hangs = () => () => chain(() => new Promise(() => undefined));
+
+test('verdicts the database refuses after the agent finished travel back sealed, and one more call saves them without running the check again', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  let refusing = true;
+  failing(ctx, { onFindingSelect: () => (refusing ? refuses('HTTP Error 401')() : undefined) });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(rows.ReviewFinding.length, 0, 'nothing could be written');
+  assert.match(answer.saveError, /HTTP Error 401/);
+  assert.match(answer.unsaved.seal, /^[0-9a-f]{64}$/);
+  assert.deepEqual(JSON.parse(answer.unsaved.payload).verdicts.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:warn']);
+  assert.equal(answer.results, undefined, 'there is no state to show while the database refuses');
+  assert.ok(Array.isArray(answer.tools));
+  const trace = JSON.parse(await readArtifact(ctx, run.id, 'step-trace'));
+  assert.match(trace.events.join('\n'), /the verdicts were not saved: HTTP Error 401/);
+  assert.match(trace.events.at(-1), /answered$/);
+
+  refusing = false;
+  const asked = requests.length;
+  // The step could not write its own trace to the database that refused it: it travels with the verdicts and is left by the call that saves them.
+  const handed = JSON.parse(answer.unsaved.payload).diagnostics;
+  assert.equal(handed.saveError, 'HTTP Error 401');
+  assert.match(handed.events.join('\n'), /session token/);
+  assert.match(handed.events.join('\n'), /the verdicts were not saved: HTTP Error 401/);
+  const saved = JSON.parse(await saveReviewFindings(ctx, run.id, answer.unsaved.payload, answer.unsaved.seal));
+  const left = JSON.parse(await readArtifact(ctx, run.id, 'step-trace'));
+  assert.equal(left.state, 'saved by the page');
+  assert.equal(left.saveError, 'HTTP Error 401');
+  assert.deepEqual(left.items, ['i01']);
+  assert.deepEqual(saved.results.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:warn']);
+  assert.equal(requests.length, asked, 'the check was not run again');
+  await saveReviewFindings(ctx, run.id, answer.unsaved.payload, answer.unsaved.seal);
+  assert.equal(rows.ReviewFinding.length, 1, 'saving the same verdicts again only replaces them');
+});
+
+test('verdicts that come back are saved only when this server sealed them for this run and this user, and only for checks of the review', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const mine = [{ itemId: 'i01', status: 'warn', headline: 'Finding', evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true }];
+  const sealed = sealVerdicts(ctx, run.id, mine);
+  const refused = /do not come from this review/;
+  await assert.rejects(saveReviewFindings(ctx, run.id, sealed.payload.replace('warn', 'pass'), sealed.seal), refused, 'edited verdicts');
+  await assert.rejects(saveReviewFindings(ctx, run.id, sealed.payload, '0'.repeat(64)), refused, 'a seal that was not made by this server');
+  await assert.rejects(saveReviewFindings(ctx, run.id, sealed.payload, 'not-a-seal'), refused);
+  await assert.rejects(saveReviewFindings(ctx, run.id, 5, sealed.seal), refused);
+  await assert.rejects(saveReviewFindings(ctx, '99999999-9999-4999-8999-999999999999', sealed.payload, sealed.seal), refused, 'verdicts of another run');
+  const stranger = testStore().ctx;
+  stranger.accessToken = `x.${Buffer.from(JSON.stringify({ sub: '/tenants/test/users/someone-else', idtyp: 'fmi' })).toString('base64url')}.x`;
+  await assert.rejects(saveReviewFindings(stranger, run.id, sealed.payload, sealed.seal), refused, 'verdicts sealed for another user');
+  const tooMany = sealVerdicts(ctx, run.id, ['i01', 'i04', 'i05', 'i06'].map((itemId) => ({ ...mine[0], itemId })));
+  await assert.rejects(saveReviewFindings(ctx, run.id, tooMany.payload, tooMany.seal), refused, 'a step never has more than three checks');
+  const odd = sealVerdicts(ctx, run.id, [{ ...mine[0], status: 'excellent' }]);
+  await assert.rejects(saveReviewFindings(ctx, run.id, odd.payload, odd.seal), refused, 'an unknown status');
+  const outside = sealVerdicts(ctx, run.id, [{ ...mine[0], itemId: 'i99' }]);
+  await assert.rejects(saveReviewFindings(ctx, run.id, outside.payload, outside.seal), /out-of-scope/);
+  const dataAgentCheck = sealVerdicts(ctx, run.id, [{ ...mine[0], itemId: 'i51' }]);
+  await assert.rejects(saveReviewFindings(ctx, run.id, dataAgentCheck.payload, dataAgentCheck.seal), /out-of-scope/, 'a Data Agent check of a review without one');
+  assert.equal(rows.ReviewFinding.length, 0, 'nothing was saved by any of these');
+  const state = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.equal(state.results[0].status, 'warn');
+});
+
+test('saving a verdict that the step wrote a moment ago replaces it instead of failing, and a withdrawn tick stays withdrawn', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await setItemSignoff(ctx, run.id, 'i01', true);
+  const sealed = sealVerdicts(ctx, run.id, [{ itemId: 'i01', status: 'fail', headline: 'Now failing', evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true }]);
+  // The read that precedes the write finds nothing although the row exists: the create then collides and must fall back to replacing it.
+  let first = true;
+  failing(ctx, { onFindingSelect: () => { if (!first) return undefined; first = false; return () => chain(async () => []); } });
+  const state = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.equal(rows.ReviewFinding.length, 1);
+  assert.equal(state.results[0].status, 'fail');
+  assert.equal(rows.ReviewSignoff[0].done, false, 'a tick made against the older verdict is withdrawn here too');
+});
+
+test('verdicts that are saved keep the step a success when the review cannot be read back; the page asks for the state itself', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  failing(ctx, { onFullFindingSelect: refuses('HTTP Error 401') });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.stateUnavailable, true);
+  assert.equal(answer.unsaved, undefined);
+  assert.equal(rows.ReviewFinding.length, 1);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the review could not be read back: HTTP Error 401/);
+});
+
+test('a step that cannot finish answers before the platform gives up: with its verdicts when the agent is done, with the stages it reached when it is not', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  failing(ctx, { onFindingSelect: hangs });
+  const kept = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { deadlineMs: 1_500 }));
+  assert.match(kept.saveError, /ran out of time before its results were saved/);
+  assert.equal(JSON.parse(kept.unsaved.payload).verdicts[0].itemId, 'i01');
+  assert.equal(rows.ReviewFinding.length, 0);
+
+  const second = testStore();
+  const prepared = JSON.parse(await prepareReview(second.ctx, url, '', token));
+  failing(second.ctx, { onRunUpdate: () => new Promise(() => undefined) });
+  const started = Date.now();
+  await assert.rejects(runReviewItems(second.ctx, prepared.run.id, ['i01'], token, { deadlineMs: 1_500 }), (error) => {
+    assert.match(error.message, new RegExp(`^${STEP_TIMED_OUT} \\(.*model loaded\\)\\. Whatever it saved is kept\\.$`));
+    return true;
+  });
+  assert.ok(Date.now() - started < 5_000);
+  const trace = JSON.parse(await readArtifact(second.ctx, prepared.run.id, 'step-trace'));
+  assert.equal(trace.state, 'finished');
+  assert.match(trace.events.at(-1), /failed: The step did not finish in time/);
+});
+
+test('the trace says how long the session token of the call still had, and nothing else about it', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { sub: '/tenants/test/users/test-owner', idtyp: 'fmi', iat: now - 3000, exp: now + 600 };
+  const secret = 'signature-that-must-never-be-recorded';
+  ctx.accessToken = `x.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${secret}`;
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const trace = JSON.parse(await readArtifact(ctx, run.id, 'step-trace'));
+  const event = trace.events.find((entry) => /session token/.test(entry));
+  assert.match(event, /session token: (59\d|600) ?s left of 3600s/);
+  assert.ok(!JSON.stringify(trace).includes(secret));
 });
 
 test('rejects invalid batches and never validates questions against an unsaved or different set', async () => {

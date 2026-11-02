@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { isSessionLost, isStepLost, peekInterruptedReview, rememberInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import { isSessionLost, isStepLost, LostStepError, peekInterruptedReview, rememberInterruptedReview, reloadApp, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { api, finding, resetHarness, resumeLastReview, run, seed, store } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -41,6 +41,18 @@ describe('recognising a step that never answered', () => {
     ]) expect(isStepLost(new Error(text)), text).toBe(true);
   });
 
+  it('treats the server\'s own report that a step ran out of time as a lost step, but not the other answers it gives about time', () => {
+    for (const text of [
+      'The step did not finish in time (+0s started; +9s model loaded). Whatever it saved is kept.',
+      'UserThrown: The step did not finish in time (it had not started yet). Whatever it saved is kept.',
+    ]) expect(isStepLost(new Error(text)), text).toBe(true);
+  });
+
+  it('does not treat the page\'s own explanations as a lost step, even when they quote one', () => {
+    expect(isStepLost(new LostStepError('Request timed out after 245000ms. The server did not answer for i01, even when it ran on its own.'))).toBe(false);
+    expect(isStepLost(new UnsavedVerdictsError('i01 finished, but the results could not be saved (Request timed out after 60000ms).'))).toBe(false);
+  });
+
   it('does not mistake a lost session, or an answer the app itself gave, for one', () => {
     expect(isStepLost(unauthorized())).toBe(false);
     expect(isStepLost(new Error('UserThrown: HTTP Error 401'))).toBe(false);
@@ -52,6 +64,46 @@ describe('recognising a step that never answered', () => {
     ]) expect(isStepLost(new Error(text)), text).toBe(false);
     expect(isStepLost('Request timed out after 245000ms')).toBe(false);
     expect(isStepLost(undefined)).toBe(false);
+  });
+});
+
+describe('renewing a session that would end during a step', () => {
+  const minutes = (count: number) => count * 60_000;
+  const session = (expiresIn: number | string | undefined, options: { refreshToken?: boolean; refresh?: () => Promise<unknown> } = {}) => {
+    const refresh = vi.fn(options.refresh ?? (async () => undefined));
+    const expiresAt = typeof expiresIn === 'number' ? new Date(NOW + expiresIn) : expiresIn;
+    return { refresh, auth: { getSession: () => ({ expiresAt }), hasRefreshToken: () => options.refreshToken ?? true, refreshSession: refresh } };
+  };
+  const NOW = Date.parse('2026-11-02T10:00:00Z');
+
+  it('renews it when it ends within five minutes, and only then', async () => {
+    for (const [expiresIn, renewed] of [[minutes(1), true], [-minutes(1), true], [minutes(4) + 59_000, true], [minutes(5), false], [minutes(50), false]] as const) {
+      const { auth, refresh } = session(expiresIn);
+      await renewSessionBeforeLongCall(auth, NOW);
+      expect(refresh, `${expiresIn} ms left`).toHaveBeenCalledTimes(renewed ? 1 : 0);
+    }
+  });
+
+  it('reads an expiry that was stored as text, and leaves a session alone whose expiry or refresh token is unknown', async () => {
+    const stored = session(new Date(NOW + minutes(1)).toISOString());
+    await renewSessionBeforeLongCall(stored.auth, NOW);
+    expect(stored.refresh).toHaveBeenCalledTimes(1);
+    for (const unknown of [session(undefined), session('not a date'), session(minutes(1), { refreshToken: false })]) {
+      await renewSessionBeforeLongCall(unknown.auth, NOW);
+      expect(unknown.refresh).not.toHaveBeenCalled();
+    }
+    await expect(renewSessionBeforeLongCall(undefined, NOW)).resolves.toBeUndefined();
+  });
+
+  it('never fails or holds the step back: a renewal that is refused or never answers is left to the call that follows', async () => {
+    const refused = session(minutes(1), { refresh: async () => { throw new Error('REFRESH_BACKOFF'); } });
+    await expect(renewSessionBeforeLongCall(refused.auth, NOW)).resolves.toBeUndefined();
+    const stuck = session(minutes(1), { refresh: () => new Promise(() => undefined) });
+    const started = Date.now();
+    await renewSessionBeforeLongCall(stuck.auth, NOW, 30);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    const broken = { getSession: () => { throw new Error('no session'); }, hasRefreshToken: () => true, refreshSession: async () => undefined };
+    await expect(renewSessionBeforeLongCall(broken, NOW)).resolves.toBeUndefined();
   });
 });
 

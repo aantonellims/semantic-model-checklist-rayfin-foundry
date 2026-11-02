@@ -1,15 +1,38 @@
 import { join } from 'node:path';
 import { loadChecklist } from './core/checklist.js';
 import { HEAVY_ITEMS } from './foundryGuidance.js';
-import type { Section } from './engine.js';
+import type { Item, Section } from './engine.js';
 import { resourceDir } from './resources.js';
 import type { StoreContext } from './store.js';
+
+/**
+ * A few rows of the published checklist tell a person to open a notebook, use a desktop tool or download a log. In this edition an agent
+ * executes every row, so these say what the agent does. A row is reworded only while its published text still matches, so a checklist
+ * update that moves the ids can never put the wrong wording on another row.
+ */
+export const AGENT_WORDING: readonly { id: string; published: RegExp; text: string }[] = [
+  { id: 'i02', published: /Best Practice Analyzer in a Fabric notebook/i, text: 'Assess the model against Best Practice Analyzer rules (run by the agent on live queries, no notebook needed)' },
+  { id: 'i03', published: /Memory Analyzer in a Fabric notebook/i, text: 'Analyze model size and memory as the Semantic Model Memory Analyzer does (run by the agent on live storage metadata)' },
+  { id: 'i07', published: /^\W*Use Performance Analyzer to test query performance/i, text: 'Test query performance of the measures in the AI data schema (the agent times them, as Performance Analyzer would)' },
+  { id: 'i51', published: /Data Agent Python SDK for automated evaluation/i, text: 'Evaluate the Data Agent against ground truth (the agent runs the few-shot examples itself; the Python SDK is not used)' },
+  { id: 'i52', published: /download and review the diagnostics logs/i, text: 'Debug failing or wrong Data Agent answers (the agent reproduces them; the diagnostics logs are not available to this app)' },
+];
+
+export const withAgentWording = (item: Item): Item => {
+  const wording = AGENT_WORDING.find((candidate) => candidate.id === item.id && candidate.published.test(item.text));
+  if (!wording) return item;
+  // The checklist marks critical rows with a warning sign in front of the text; it stays where it was.
+  const marker = /^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u.exec(item.text)?.[0] ?? '';
+  return { ...item, text: `${marker}${wording.text}` };
+};
 
 export const checklist = (): Section[] => {
   const dir = resourceDir();
   const sections = loadChecklist(join(dir, 'checklist.md'), join(dir, 'checklist-extra.md')) as Section[];
   // The app sizes its backend steps from this flag, so the knowledge of which checks are expensive stays next to their guidance.
-  return sections.map((section) => ({ ...section, items: section.items.map((item) => HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item) }));
+  return sections.map((section) => ({
+    ...section, items: section.items.map((item) => withAgentWording(HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item)),
+  }));
 };
 /** Data Agent checks are only in scope when the review was started with a Data Agent. */
 export const scoped = (url: string) => checklist().filter((section) => section.scope !== 'dataagent' || !!url);

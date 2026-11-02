@@ -49,6 +49,10 @@ export type AppFunctionsSchema = {
     input: { runId: string; itemIds: string[]; userToken: string };
     output: string;
   };
+  saveReviewFindings: {
+    input: { runId: string; payload: string; seal: string };
+    output: string;
+  };
   itemDetails: {
     input: { runId: string; itemId: string };
     output: string;

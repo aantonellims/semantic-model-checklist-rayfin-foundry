@@ -21,7 +21,6 @@ const load = (name) => import(pathToFileURL(path.join(dist, 'dist', name)).href)
 const engine = await load('engine.js');
 const { PowerBiQueries } = await load('powerbi.js');
 const { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'fabric.js')).href);
-const { loadChecklist } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'checklist.js')).href);
 
 const tokens = new Map();
 const az = (resource) => {
@@ -55,7 +54,9 @@ const dataAgent = dataAgentUrl ? await (async () => {
   const target = parseDataAgentUrl(dataAgentUrl);
   return { url: target.url, workspaceId: target.workspaceId, files: await fetchItemDefinition({ ...target, getToken: async (resource) => az(resource) }) };
 })() : undefined;
-const sections = loadChecklist(path.join(dist, 'resources', 'checklist.md'), path.join(dist, 'resources', 'checklist-extra.md')).filter((section) => section.scope === 'model' || !!dataAgent);
+// The sections come from the same function as the app's, so the agents see the same wording of every row.
+const { scoped } = await load('runs.js');
+const sections = scoped(dataAgent?.url ?? '');
 const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
 const wanted = itemList === 'all' ? [...valid] : itemList.split(',');
 if (wanted.some((id) => !valid.has(id))) throw new Error('Unknown item ID, or a Data Agent item without --data-agent.');

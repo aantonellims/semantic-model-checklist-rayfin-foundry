@@ -16,13 +16,16 @@ export function isSessionLost(error: unknown): boolean {
 }
 
 /**
- * A step the server never answered: the browser gave up waiting, the connection dropped or the gateway failed. Nothing says whether the
- * step ran, so the page asks the server what it saved before it decides what to repeat. A lost session is a different problem.
+ * A step the server never answered: the browser gave up waiting, the connection dropped or the gateway failed, or the server itself
+ * reports that the step ran out of time before it could answer. Nothing says whether the step ran, so the page asks the server what
+ * it saved before it decides what to repeat. A lost session is a different problem.
  */
 export function isStepLost(error: unknown): boolean {
-  if (!(error instanceof Error) || isSessionLost(error)) return false;
+  // The page's own explanations quote the reason of an earlier failure, which can read like a lost step; they are final.
+  if (!(error instanceof Error) || error instanceof LostStepError || error instanceof UnsavedVerdictsError || isSessionLost(error)) return false;
   const text = error.message.replace(/^UserThrown:\s*/, '').trim();
   return /\btimed out after \d+\s*ms\b/i.test(text)
+    || /^The step did not finish in time\b/.test(text)
     || /^(?:TypeError:\s*)?(?:failed to fetch|load failed|network request failed|networkerror when attempting to fetch resource\.?)$/i.test(text)
     || /^HTTP Error (?:408|500|502|503|504)$/.test(text);
 }
@@ -32,6 +35,41 @@ export const LOST_STEP_PAUSE_MS = 15_000;
 
 /** A check whose step did not answer even when repeated on its own; the message already says what to do next. */
 export class LostStepError extends Error {}
+
+/** A step that finished its checks but whose results could not be saved, not even by the page; the message already says what to do next. */
+export class UnsavedVerdictsError extends Error {}
+
+/** How long the page waits before it tries once more to save the results that a step handed back. */
+export const SAVE_RETRY_PAUSE_MS = 2_000;
+
+/** A step is sent with the session as it is when the call is made, and the server cannot renew it: it must outlast the longest step. */
+const SESSION_MARGIN_MS = 5 * 60_000;
+const RENEWAL_WAIT_MS = 10_000;
+
+interface RenewableSession {
+  getSession(): { expiresAt?: Date | string | number };
+  hasRefreshToken(): boolean;
+  refreshSession(): Promise<unknown>;
+}
+
+/**
+ * Renews the Rayfin session before a long call when it would end during it. A step that outlasts the session it was sent with loses its
+ * access to the database part-way through, and nothing on the server can renew it. A renewal that fails or is slow is not reported
+ * here: the call that follows reports a session that really ended.
+ */
+export async function renewSessionBeforeLongCall(auth: RenewableSession | undefined, now = Date.now(), waitMs = RENEWAL_WAIT_MS): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expiresAt = auth?.getSession().expiresAt;
+    const expires = expiresAt === undefined ? Number.NaN : new Date(expiresAt).getTime();
+    if (!auth || !(expires - now < SESSION_MARGIN_MS) || !auth.hasRefreshToken()) return;
+    await Promise.race([auth.refreshSession(), new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+  } catch {
+    // The call that follows says whether the session is really gone.
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function rememberInterruptedReview(runId: string, now = Date.now()): void {
   try {

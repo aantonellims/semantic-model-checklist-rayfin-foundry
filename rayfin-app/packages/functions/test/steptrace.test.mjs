@@ -6,6 +6,7 @@ import { startStepTrace, STEP_TRACE_ARTIFACT } from '../dist/stepTrace.js';
 import { boundWorkspaceName } from '../dist/workspaceName.js';
 import { within } from '../dist/deadline.js';
 import { agentBudget } from '../dist/review.js';
+import { describeTokenWindow, tokenWindow } from '../dist/sessionToken.js';
 
 const RUN = 'fa000002-0000-4000-8000-00000000e001';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,6 +141,64 @@ test('the workspace name is looked up within a bound, and only a real name is re
   assert.equal(await model.getWorkspaceName(), 'Lab workspace');
   assert.equal(calls.length, 3, 'once known, the name is not asked for again');
   assert.ok(calls.every((caller) => caller === model), 'the original lookup keeps its receiver');
+});
+
+test('the opening notes are part of the very first write', async () => {
+  const { ctx } = testStore();
+  const trace = startStepTrace(ctx, RUN, ['i01'], { heartbeatMs: 1_000_000, opening: ['session token: 600s left of 3600s'] });
+  const seen = await until(() => read(ctx), 'the first write');
+  assert.match(seen.events[0], /^\+0s started$/);
+  assert.match(seen.events[1], /^\+0s session token: 600s left of 3600s$/);
+  await trace.finish('answered');
+});
+
+test('writes the database refuses are counted in memory and written out once it answers again', async () => {
+  const { ctx } = testStore();
+  const data = ctx.getDataClient();
+  let down = true;
+  const flaky = { ...ctx, getDataClient: () => ({ AgentArtifact: { ...data.AgentArtifact, select: (fields) => {
+    if (down) throw new Error('HTTP Error 401');
+    return data.AgentArtifact.select(fields);
+  } } }) };
+  const trace = startStepTrace(flaky, RUN, ['i01'], { heartbeatMs: 10 });
+  trace.note('the agent is working');
+  await until(async () => trace.failures().count >= 3, 'the refused writes to be counted');
+  assert.equal(trace.failures().last, 'HTTP Error 401');
+  assert.match(trace.recent(), /started; \+\d+s the agent is working$/);
+  down = false;
+  const seen = await until(async () => { const value = await read(ctx); return value.writesFailed >= 3 && value; }, 'the failures to be written once the database answers');
+  assert.equal(seen.lastWriteFailure, 'HTTP Error 401');
+  await trace.finish('answered');
+  assert.equal((await read(ctx)).state, 'finished');
+});
+
+test('a write that never answers is given up on, so the heartbeat that follows is still written', async () => {
+  const { ctx } = testStore();
+  const data = ctx.getDataClient();
+  let first = true;
+  const quiet = { ...ctx, getDataClient: () => ({ AgentArtifact: { ...data.AgentArtifact, select: (fields) => {
+    if (!first) return data.AgentArtifact.select(fields);
+    first = false;
+    return { where() { return this; }, first() { return this; }, execute: () => new Promise(() => undefined) };
+  } } }) };
+  const trace = startStepTrace(quiet, RUN, ['i01'], { heartbeatMs: 20, writeMs: 150 });
+  const seen = await until(async () => { const value = await read(ctx); return value.writesFailed === 1 && value; }, 'the heartbeat after the abandoned write', 5_000);
+  assert.match(seen.lastWriteFailure, /^no answer within 150 ms$/);
+  await trace.finish('answered');
+});
+
+test('the token window is read from the claims the token declares, and never from or about anything else', () => {
+  const token = (claims) => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.the-signature`;
+  assert.deepEqual(tokenWindow(token({ iat: 1000, exp: 4600 })), { issuedAt: 1000, expiresAt: 4600 });
+  assert.deepEqual(tokenWindow(token({ exp: '4600', iat: null })), { issuedAt: undefined, expiresAt: undefined });
+  for (const unreadable of ['', 'plain', 'a.b.c', 'a..c', `a.${Buffer.from('[1]').toString('base64url')}.c`]) {
+    assert.deepEqual(tokenWindow(unreadable), {}, unreadable);
+  }
+  assert.equal(describeTokenWindow(token({ iat: 1000, exp: 4600 }), 4_000_000), 'session token: 600s left of 3600s');
+  assert.equal(describeTokenWindow(token({ exp: 4600 }), 4_000_000), 'session token: 600s left');
+  assert.equal(describeTokenWindow(token({ iat: 1000, exp: 4600 }), 4_700_000), 'session token: -100s left of 3600s', 'a token that has already ended says so');
+  assert.equal(describeTokenWindow('garbage'), 'session token: no expiry declared');
+  assert.ok(!describeTokenWindow(token({ iat: 1000, exp: 4600 })).includes('the-signature'));
 });
 
 test('the agent gets what is left of the invocation, never more than a step and never less than half a minute', () => {

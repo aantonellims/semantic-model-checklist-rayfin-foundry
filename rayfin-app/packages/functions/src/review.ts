@@ -11,7 +11,10 @@ import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, 
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
-import { startStepTrace, type StepTrace } from './stepTrace.js';
+import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
+import { within } from './deadline.js';
+import { describeTokenWindow } from './sessionToken.js';
+import { failedVerdict, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
@@ -151,19 +154,50 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
 }
 
-/** What one invocation shares with the function that wraps it: when it began, and its trace once the caller is known to own the run. */
-interface StepState { startedAt: number; trace?: StepTrace }
+/** What one invocation shares with the function that wraps it: when it began, its trace once the caller is known to own the run, and the verdicts once the agent has given them. */
+interface StepState { startedAt: number; trace?: StepTrace; pending?: PendingVerdicts }
+/** The agent's work as it exists between the end of its run and the moment it is saved. */
+interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[] }
 
-export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string): Promise<string> {
+/** The platform ends an invocation at 250 s and the page stops waiting at 245 s: a step answers before either, so one that is stuck can still say where. */
+const STEP_DEADLINE_MS = 230_000;
+/** How the page recognises a step that ran out of time, wherever it was; it matches this wording. */
+export const STEP_TIMED_OUT = 'The step did not finish in time';
+
+export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number } = {}): Promise<string> {
   const step: StepState = { startedAt: Date.now() };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<string>((resolve, reject) => {
+    timer = setTimeout(() => {
+      // Past the agent's run the verdicts exist, so they go back to the page rather than being lost with the step.
+      if (step.pending) {
+        try {
+          resolve(unsavedAnswer(ctx, id, step, step.pending, new Error('the step ran out of time before its results were saved')));
+          return;
+        } catch {
+          // Without the seal the step can only report that it ran out of time.
+        }
+      }
+      reject(new Error(`${STEP_TIMED_OUT} (${step.trace?.recent(4) || 'it had not started yet'}). Whatever it saved is kept.`));
+    }, options.deadlineMs ?? STEP_DEADLINE_MS);
+  });
   try {
-    const answer = await runStep(ctx, id, itemIds, userToken, step);
+    const answer = await Promise.race([runStep(ctx, id, itemIds, userToken, step), deadline]);
     await step.trace?.finish('answered');
     return answer;
   } catch (error) {
     await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`);
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function unsavedAnswer(ctx: StoreContext, id: string, step: StepState, pending: PendingVerdicts, error: unknown): string {
+  const saveError = publicError(error).slice(0, 300);
+  return JSON.stringify({
+    unsaved: sealVerdicts(ctx, id, pending.verdicts, { ...step.trace?.describe(), saveError }), saveError, errors: pending.errors, tools: pending.tools,
+  });
 }
 
 async function runStep(ctx: StoreContext, id: string, itemIds: string[], userToken: string, step: StepState): Promise<string> {
@@ -172,7 +206,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   }
   await requireRunIdentity(ctx, id, validateUserToken(userToken, requiredUserAuth(ctx)));
   // Only a caller that owns the run gets a trace, and the trace is the one place that shows where a step that disappeared stopped.
-  step.trace = startStepTrace(ctx, id, itemIds);
+  step.trace = startStepTrace(ctx, id, itemIds, { opening: [describeTokenWindow(ctx.accessToken)] });
   const note = (event: string) => step.trace?.note(event);
   // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model.
   const target = parseModelUrl((await loadRun(ctx, id)).modelUrl);
@@ -237,35 +271,81 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
       changed.push({ itemId: previous.itemId, status: 'error' });
     }
   }
-  for (const itemId of itemIds) {
-    const finding = result.findings.get(itemId) ?? {
-      itemId, status: 'error', fixable: false,
-      headline: 'The agent could not complete this check.',
-      evidence: `- **Reason:** ${(result.failures.get(itemId) ?? 'no verdict was returned within the time available').slice(0, 300)}`,
-      recommendation: '- **Run this check again** with the Re-run button. An execution error is not an assessment: the review is complete only when this check has a verdict.',
-    };
-    const findingId = deterministicId(`${id}:${itemId}`);
+  const verdicts = itemIds.map((itemId) => result.findings.get(itemId) ?? failedVerdict(itemId, result.failures.get(itemId)));
+  // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
+  // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
+  // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
+  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) };
+  step.pending = pending;
+  try {
+    changed.push(...await saveVerdicts(ctx, id, verdicts));
+  } catch (error) {
+    if (!pending) throw error;
+    note(`the verdicts were not saved: ${publicError(error)}`);
+    try {
+      return unsavedAnswer(ctx, id, step, pending, error);
+    } catch {
+      throw error;
+    }
+  }
+  await withdrawStaleSignoffs(ctx, id, changed);
+  for (const [itemId, conversationId] of Object.entries(result.conversations)) {
+    await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
+      .catch(() => console.error('Could not save a conversation reference.'));
+  }
+  note('verdicts saved');
+  // The verdicts are saved: failing to read the review back must not turn the step into a failure, the page asks for the state itself.
+  const state = await reviewState(ctx, id).then((value) => JSON.parse(value) as Record<string, unknown>, (error: unknown) => {
+    note(`the review could not be read back: ${publicError(error)}`);
+    return undefined;
+  });
+  return JSON.stringify({ ...(state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
+}
+
+/** Writes each verdict as the one row of its check (the id is derived from run and check, so writing again only replaces it). */
+export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verdict[]): Promise<{ itemId: string; status: string }[]> {
+  const data = ctx.getDataClient();
+  const changed: { itemId: string; status: string }[] = [];
+  for (const finding of verdicts) {
+    const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
       status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
       recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
     };
     const existing = await data.ReviewFinding.select(['id']).where({ id: { eq: findingId } }).first(1).execute();
     if (existing.length) await data.ReviewFinding.update({ id: findingId }, fields);
-    else await data.ReviewFinding.create({ id: findingId, owner_id: ownerId(ctx), runId: id, itemId, ...fields });
-    changed.push({ itemId, status: finding.status });
+    else {
+      try {
+        await data.ReviewFinding.create({ id: findingId, owner_id: ownerId(ctx), runId: id, itemId: finding.itemId, ...fields });
+      } catch (error) {
+        // The same verdict may have been written a moment ago by the step that handed it back: then replacing it is all that is left to do.
+        await data.ReviewFinding.update({ id: findingId }, fields).catch(() => { throw error; });
+      }
+    }
+    changed.push({ itemId: finding.itemId, status: finding.status });
   }
-  // Everything below is secondary to the verdicts saved above and must never cost one. A tick made against an older verdict
-  // is withdrawn here (reads already ignore it) and the conversation ids are only an audit trail.
+  return changed;
+}
+
+/** A tick made against an older verdict is withdrawn (reads already ignore it). This is secondary to the verdicts and must never cost one. */
+async function withdrawStaleSignoffs(ctx: StoreContext, id: string, changed: { itemId: string; status: string }[]): Promise<void> {
   for (const { itemId, status } of changed) {
     await invalidateStaleSignoff(ctx, id, itemId, status).catch(() => console.error('Could not withdraw an outdated sign-off.'));
   }
-  for (const [itemId, conversationId] of Object.entries(result.conversations)) {
-    await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
-      .catch(() => console.error('Could not save a conversation reference.'));
+}
+
+/** Saves the verdicts a step handed back because it could not save them itself, then returns the review as `reviewState` does. */
+export async function saveReviewFindings(ctx: StoreContext, id: string, payload: string, seal: string): Promise<string> {
+  const { verdicts, diagnostics } = openVerdicts(ctx, id, payload, seal);
+  const run = await loadRun(ctx, id);
+  const inScope = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
+  if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+  await withdrawStaleSignoffs(ctx, id, await saveVerdicts(ctx, id, verdicts));
+  // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
+  if (Object.keys(diagnostics).length) {
+    await within(5_000, writeArtifact(ctx, id, STEP_TRACE_ARTIFACT, JSON.stringify({ ...diagnostics, state: 'saved by the page', savedAt: new Date().toISOString() })), undefined);
   }
-  note('verdicts saved');
-  const state = JSON.parse(await reviewState(ctx, id)) as Record<string, unknown>;
-  return JSON.stringify({ ...state, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
+  return reviewState(ctx, id);
 }
 
 export async function itemDetails(ctx: StoreContext, id: string, itemId: string): Promise<string> {

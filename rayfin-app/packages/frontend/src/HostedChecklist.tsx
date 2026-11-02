@@ -12,7 +12,7 @@ import {
   sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, reloadApp, rememberInterruptedReview, SESSION_ENDED } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { StatusBadge } from '@/status';
 import { toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -259,13 +259,42 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     try {
       let latest = results;
       let prepared = questionsReady;
+      // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again.
+      const settle = async (answer: Record<string, unknown>, batch: Item[]) => {
+        if (answer.unsaved !== undefined) {
+          const { payload, seal } = object(answer.unsaved);
+          for (let attempt = 1; ; attempt++) {
+            try {
+              return object(functionOutput(await client.functions.saveReviewFindings.invoke({
+                runId: run.id, payload: string(payload), seal: string(seal),
+              }, { timeoutMs: 60_000 })));
+            } catch (failure) {
+              if (attempt < 2 && !isSessionLost(failure)) {
+                await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_PAUSE_MS));
+                continue;
+              }
+              // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
+              const lost = isSessionLost(failure);
+              if (lost) rememberInterruptedReview(run.id);
+              const next = lost ? 'Choose Reconnect and resume to run the remaining checks again.' : 'Run the remaining checks again with Resume remaining checks.';
+              throw new UnsavedVerdictsError(`${batch.map((item) => item.id).join(', ')} finished, but their results could not be saved. ${message(failure).replace(/[.\s]*$/, '.')} Everything checked before is saved. ${next}`);
+            }
+          }
+        }
+        // The results are saved but the step could not read the review back: the page asks for it.
+        if (!Array.isArray(answer.results)) return object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+        return answer;
+      };
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
       const callStep = async (batch: Item[]) => {
+        // The step is sent with the Rayfin session as it is now and the server cannot renew it: a session that would end during the step is renewed first.
+        await renewSessionBeforeLongCall(client.auth);
         // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
         const exportsDefinitions = !!run.dataAgentUrl || batch.some((item) => item.id === REPORT_SCAN_ITEM);
-        const response = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
+        const answer = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
           runId: run.id, itemIds: batch.map((item) => item.id), userToken,
         }, { timeoutMs: 245_000 }))));
+        const response = await settle(answer, batch);
         latest = validateResults(response.results, sections);
         prepared = response.questionsReady === true;
         applyReview(response);
@@ -336,7 +365,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         // Everything already checked is saved. Remember the review, so that once the session is back it is restored and carries on.
         rememberInterruptedReview(run.id);
         setError(`${reason} Completed findings have been saved. Choose Reconnect and resume to carry on where it stopped.`);
-      } else if (failure instanceof LostStepError) {
+      } else if (failure instanceof LostStepError || failure instanceof UnsavedVerdictsError) {
         setError(reason);
       } else {
         // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.

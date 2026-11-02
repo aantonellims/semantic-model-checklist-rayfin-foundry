@@ -9,7 +9,12 @@ interface Guidance { how: string; manual?: boolean }
  * its agents cannot open Skill files, so the affected phrases are restated here without changing the shared text.
  */
 export const FOUNDRY_REWRITES: Record<string, [from: string, to: string][]> = {
-  i02: [['against the live model via MCP', 'against the model files (TMDL) and, where a rule needs live metadata, INFO queries through run_dax that project only the columns that rule needs']],
+  i02: [
+    ['against the live model via MCP', 'against the model files (TMDL) and, where a rule needs live metadata, INFO queries through run_dax that project only the columns that rule needs'],
+    // The assessment is the agent's own, not the output of a fixed rule engine, so the finding says which rules it covered.
+    ['evidence = a markdown table with columns Severity', 'evidence = first one line "**Rules assessed:** <the rule families you checked, with how many rules each; any you could not check and why>", then a markdown table with columns Severity'],
+    ['one row per violated rule, no prose.', 'one row per violated rule, no other prose. The assessment is your own, made on the live model: never present it as the output of the Best Practice Analyzer notebook or of Tabular Editor.'],
+  ],
   i03: [['via dax_query_operations', 'via run_dax: use the memory queries of the metadata reference (total, per table, per column) together in one round, and state sizes in MB (bytes / 1048576)']],
   i04: [['(partition_operations List or TMDL)', '(the partition definitions in the TMDL files)']],
   i07: [

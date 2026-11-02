@@ -16,6 +16,7 @@ export const api = {
   prepareReview: { invoke: vi.fn() },
   reviewState: { invoke: vi.fn() },
   runReviewItems: { invoke: vi.fn() },
+  saveReviewFindings: { invoke: vi.fn() },
   summarizeReview: { invoke: vi.fn() },
   itemDetails: { invoke: vi.fn() },
   reviewReport: { invoke: vi.fn() },

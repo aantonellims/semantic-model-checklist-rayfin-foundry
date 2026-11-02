@@ -2,17 +2,21 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import type { Finding, Section } from '@/review-data';
-import { api, authSettings, finding, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
+import { peekInterruptedReview } from '@/session-recovery';
+import { api, authSettings, finding, getClient, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
-vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0 }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, SAVE_RETRY_PAUSE_MS: 0 }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 const title = sections[0].title;
 const done = 'Done. Open a finding or the full report.';
 
-beforeEach(resetHarness);
+beforeEach(() => {
+  resetHarness();
+  sessionStorage.clear();
+});
 
 const sectionOf = (ids: string[], id = 's1', name = title): Section => ({
   ...sections[0], id, title: name, items: ids.map((itemId) => ({ id: itemId, text: `Check ${itemId}`, critical: false })),
@@ -365,6 +369,136 @@ describe('a step that never answers', () => {
     press('Run full checklist');
     await screen.findByText(done);
     expect(requested()).toEqual([['i01'], ['i02'], ['i02']]);
+  });
+  it('treats the server\'s own report that the step ran out of time as a step that never answered', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw new Error('UserThrown: The step did not finish in time (+0s started; +0s model loaded). Whatever it saved is kept.');
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02'], ['i01'], ['i02']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('a step whose results could not be saved by the server', () => {
+  const sealed = 'ab'.repeat(32);
+  const handedBack = (ids: string[]) => ({ unsaved: { payload: JSON.stringify(ids.map((itemId) => ({ itemId }))), seal: sealed }, saveError: 'HTTP Error 401', errors: {}, tools: [] });
+  const savingPasses = () => api.saveReviewFindings.invoke.mockImplementation(async () => {
+    store.saved = { ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: store.saved.sections.flatMap((section) => section.items).map((item) => finding(item.id, 'pass')) };
+    return reviewJson(store.saved);
+  });
+
+  it('saves the results it handed back with one more call, and does not run the checks again', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    savingPasses();
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledWith({ runId: run.id, payload: JSON.stringify([{ itemId: 'i01' }, { itemId: 'i02' }, { itemId: 'i03' }]), seal: sealed }, { timeoutMs: 60_000 });
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('tries once more when the save fails, and then carries on', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    savingPasses();
+    const saving = api.saveReviewFindings.invoke.getMockImplementation()!;
+    api.saveReviewFindings.invoke.mockRejectedValueOnce(new Error('Failed to fetch')).mockImplementation(saving);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(2);
+    expect(requested()).toEqual([['i01']]);
+  });
+
+  it('stops with a clear message that keeps what was saved when the results cannot be saved either', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    store.saved.results = [finding('i04', 'pass')];
+    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('Request timed out after 60000ms'));
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('i01, i02, i03 finished, but their results could not be saved. Request timed out after 60000ms. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.');
+    expect(alert).not.toHaveTextContent('Reload the app');
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(2);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: 'Resume remaining checks' })).toBeEnabled();
+  });
+
+  it('offers to reconnect, and does not try again, when the results cannot be saved because the session ended', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    api.saveReviewFindings.invoke.mockRejectedValue(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('i01, i02 finished, but their results could not be saved. Your Fabric session ended, so the app could not continue. Everything checked before is saved. Choose Reconnect and resume to run the remaining checks again.');
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Reconnect and resume' })).toBeVisible();
+    expect(peekInterruptedReview()).toBe(run.id);
+  });
+
+  it('asks for the review itself when the step saved its results but could not read them back', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith(() => [], () => ({ stateUnavailable: true, errors: {}, tools: [] }) as unknown as Response);
+    await openSavedReview();
+    const statesBefore = api.reviewState.invoke.mock.calls.length;
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(api.reviewState.invoke.mock.calls.length - statesBefore).toBeGreaterThanOrEqual(2);
+    expect(api.saveReviewFindings.invoke).not.toHaveBeenCalled();
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('a session that would end during a step', () => {
+  const session = (expiresInMs: number, refresh: () => Promise<unknown>) => ({
+    getSession: () => ({ expiresAt: new Date(Date.now() + expiresInMs) }), hasRefreshToken: () => true, refreshSession: refresh,
+  });
+
+  it('is renewed before each step, so the step is sent with a session that outlasts it', async () => {
+    const order: string[] = [];
+    const refresh = vi.fn(async () => { order.push('renewed'); });
+    getClient.mockResolvedValue({ functions: api, auth: session(60_000, refresh) });
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    answerWith((ids) => { order.push(`step ${ids.join(',')}`); return []; });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(order).toEqual(['renewed', 'step i01,i02,i03', 'renewed', 'step i04']);
+  });
+
+  it('is left alone while it lasts longer than a step', async () => {
+    const refresh = vi.fn(async () => undefined);
+    getClient.mockResolvedValue({ functions: api, auth: session(40 * 60_000, refresh) });
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('does not stop the review when it cannot be renewed: the step that follows reports a session that really ended', async () => {
+    getClient.mockResolvedValue({ functions: api, auth: session(1_000, async () => { throw new Error('REFRESH_BACKOFF'); }) });
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02']]);
   });
 });
 
