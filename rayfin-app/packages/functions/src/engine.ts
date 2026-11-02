@@ -203,11 +203,11 @@ export interface ReviewEvidence {
   git?: GitState[];
   findings?: FindingRow[];
 }
-const REPORT_ITEMS: ReadonlySet<string> = new Set(['i14']);
-const GIT_ITEMS: ReadonlySet<string> = new Set(['i54']);
-const FINDINGS_ITEMS: ReadonlySet<string> = new Set(['i47', 'i53']);
+export const REPORT_ITEMS: ReadonlySet<string> = new Set(['i14']);
+export const GIT_ITEMS: ReadonlySet<string> = new Set(['i54']);
+export const FINDINGS_ITEMS: ReadonlySet<string> = new Set(['i47', 'i53']);
 /** Checks of the model sections that also compare against the Data Agent when one was supplied. */
-const DATA_AGENT_ITEMS: ReadonlySet<string> = new Set(['i16', 'i22']);
+export const DATA_AGENT_ITEMS: ReadonlySet<string> = new Set(['i16', 'i22']);
 
 export async function reviewSection(client: FoundryClient, options: ReviewEvidence & {
   section: Section; itemIds: string[]; model: ModelAccess; info: { id: string; displayName: string };

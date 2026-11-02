@@ -43,11 +43,12 @@ export interface ModelObjects {
   tagged: Map<string, TaggedObject>;
 }
 
-/** The checks that need the Prep for AI configuration: synonyms, the AI data schema, verified answers and AI instructions, and the Data Agent table comparison. */
+/** The checks that need the Prep for AI configuration: synonyms, the AI data schema, verified answers and AI instructions, the Data Agent table comparison, and the Data Agent tests that start from the AI data schema or the verified answers. */
 export const PREP_FOR_AI_ITEMS: ReadonlySet<string> = new Set([
   'i10', 'i17', 'i18', 'i19', 'i20', 'i21', 'i22',
   'i23', 'i24', 'i25', 'i26', 'i27', 'i28', 'i29',
   'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38', 'i39',
+  'i40', 'i45', 'i49', 'i50',
 ]);
 
 /** Microsoft's documented limit for AI instructions. */
