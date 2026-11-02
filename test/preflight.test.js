@@ -173,6 +173,11 @@ test('phases that are skipped, and a what-if, do not need their tools', async ()
   const noAzure = await runPreflight({ ...baseOptions, skipAzure: true, skipAgents: true }, deps(healthy()));
   assert.deepEqual(noAzure.checks.map((entry) => entry.id), ['node', 'az', 'login', 'subscription', 'fabric', 'rayfin']);
 
+  // Step 1 (provision.mjs) never touches Fabric, so it needs neither a Fabric token nor a capacity.
+  const stepOne = await runPreflight({ ...baseOptions, skipRayfin: true }, deps(healthy(), { token: () => { throw new Error('no token'); }, fabric: capacities([]) }));
+  assert.deepEqual(stepOne.checks.map((entry) => entry.id), ['node', 'az', 'login', 'subscription', 'entra', 'quota', 'azd']);
+  assert.equal(stepOne.ok, true);
+
   const redeploy = await runPreflight(baseOptions, deps(healthy({ 'az cognitiveservices': failed('would fail') }), { state: { azure: { subscription: 'sub-1' } } }));
   assert.match(redeploy.checks.find((entry) => entry.id === 'quota').detail, /already deployed/);
 });

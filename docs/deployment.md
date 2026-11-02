@@ -4,16 +4,16 @@ The [README](../README.md) has the short path. This page is the reference: what 
 
 ## What the deployment creates
 
-| Where | What | Name | Removed by teardown |
-|---|---|---|---|
-| Azure | Resource group | `rg-<environment>-foundry` (tags `workload=semantic-model-checklist`, `environment=<environment>`) | yes |
-| Azure | Microsoft Foundry account, project, model deployment, role assignments | `aif-<environment>-<suffix>`, `<environment>-project`, `checklist-<model>` | yes (with the resource group; the soft-deleted account is purged) |
-| Foundry | Nine versioned Skills, the `smc-powerbi-readonly` MCP connection, five agents `smc-native-*` | inside the project | yes (with the project) |
-| Microsoft Entra | App registration for the Foundry service principal, with a client secret valid for one year | `sp-<environment>-rayfin` | yes |
-| Microsoft Entra | Single-page-app registration users sign in with (no secret, no implicit grant) | `sp-<environment>-rayfin-signin` | yes |
-| Fabric | Workspace (unless you pass `--workspace-id`) | `Semantic Model Checklist` | only with `--delete-workspace` |
-| Fabric | The Rayfin app item: protected static UI, SQL database, authentication, functions | `semantic-model-checklist-foundry` | yes |
-| Rayfin | Secrets `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL_DEPLOYMENT`, `FOUNDRY_TENANT_ID`, `FOUNDRY_CLIENT_ID`, `FOUNDRY_CLIENT_SECRET`, `USER_AUTH_CLIENT_ID` | in the app item | yes (with the item) |
+| Step | Where | What | Name | Removed by teardown |
+|---|---|---|---|---|
+| 1 | Azure | Resource group | `rg-<environment>-foundry` (tags `workload=semantic-model-checklist`, `environment=<environment>`) | yes |
+| 1 | Azure | Microsoft Foundry account, project, model deployment, role assignments | `aif-<environment>-<suffix>`, `<environment>-project`, `checklist-<model>` | yes (with the resource group; the soft-deleted account is purged) |
+| 1 | Microsoft Entra | App registration for the Foundry service principal, with a client secret valid for one year | `sp-<environment>-rayfin` | yes |
+| 1 | Foundry | Nine versioned Skills, the `smc-powerbi-readonly` MCP connection, five agents `smc-native-*` | inside the project | yes (with the project) |
+| 2 | Fabric | Workspace (unless you pass `--workspace-id`) | `Semantic Model Checklist` | only with `--delete-workspace` |
+| 2 | Fabric | The Rayfin app item, created and deployed by `rayfin up`: protected static UI, SQL database, authentication, functions | `semantic-model-checklist-foundry` | yes |
+| 2 | Microsoft Entra | Single-page-app registration users sign in with (no secret, no implicit grant) | `sp-<environment>-rayfin-signin` | yes |
+| 2 | Rayfin | Secrets `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL_DEPLOYMENT`, `FOUNDRY_TENANT_ID`, `FOUNDRY_CLIENT_ID`, `FOUNDRY_CLIENT_SECRET`, `USER_AUTH_CLIENT_ID` | in the app item | yes (with the item) |
 
 The deployment never changes the semantic models you review, never grants anyone access to a workspace, never changes tenant settings,
 and never gives consent unless you pass `--grant-admin-consent`.
@@ -60,51 +60,89 @@ hosted Power BI authoring MCP with the user's own identity. The deployment canno
 
 ## Running the deployment
 
+The deployment has two steps. Step 1 provisions everything outside Fabric, and step 2 creates and deploys the Fabric app with the Rayfin CLI.
+Each is one command, and `deploy.mjs` runs both:
+
 ```powershell
-node scripts/preflight.mjs --subscription <subscription-id>
-node scripts/deploy.mjs    --subscription <subscription-id> [options]
+node scripts/preflight.mjs     --subscription <subscription-id>              # reads only; the checks of both steps
+node scripts/provision.mjs     --subscription <subscription-id> [options]    # step 1: Azure, Microsoft Entra, Microsoft Foundry
+node scripts/deploy-rayfin.mjs [--environment <name>] [options]              # step 2: the Fabric app, with rayfin up
+node scripts/deploy.mjs        --subscription <subscription-id> [options]    # both steps, in order
 ```
 
-`deploy.mjs` runs the preflight itself (`--skip-preflight` to bypass) and stops before creating anything if a check fails. Every failing check
+Each script runs the preflight of its own half (`--skip-preflight` to bypass) and stops before creating anything if a check fails. Every failing check
 prints the command that fixes it. `--what-if` previews the Azure part only (no Entra application, secret, role assignment or Fabric item is created).
+
+Step 2 takes the Foundry endpoint, the model deployment and the service principal from what step 1 recorded for the same `--environment` in
+`infra/.deployment/<environment>/state.json`, so it needs no subscription. Run on its own for an environment that step 1 has not provisioned, it stops
+at once, says so, and lists the environments that are recorded. Each script refuses the other step's options and names the script that takes them.
 
 ### Options
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--subscription <id>` | required | Azure subscription that hosts the Foundry resources. Always explicit, so nothing is billed to a subscription by accident. |
-| `--capacity-id <guid>` | the only active capacity | Fabric capacity on which a **new** workspace is created. |
-| `--workspace-id <guid>` | the workspace recorded for the environment | Deploy into an existing workspace. It must have a capacity. |
-| `--workspace-name <name>` | `Semantic Model Checklist` | Workspace to create, or reuse when one with exactly this name exists. |
-| `--item-name <name>` | `semantic-model-checklist-foundry`, or the name recorded | Name of the Rayfin app item in the workspace. |
-| `--environment <name>` | `smchecklist` | 3-20 lowercase letters or digits; prefixes every Azure and Entra name and selects the state folder. One environment per workspace. |
-| `--location <region>` | `swedencentral` | Azure region of the Foundry resources. |
-| `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` | Model, version and capacity (thousand tokens per minute). |
-| `--service-principal <name>` | `sp-<environment>-rayfin` | Name of the Foundry app registration; the sign-in app is `<name>-signin`. |
-| `--azd-path <path>` | `azd` on PATH | azd executable, 1.37+. |
-| `--skip-azure`, `--skip-agents`, `--skip-rayfin` | | Skip a phase. Skipping Rayfin also skips the sign-in registration, whose redirect URI is the hosting origin. |
-| `--skip-signin` | | Do not create or update the sign-in app registration; the app then cannot sign users in until you configure one. |
-| `--grant-admin-consent` | off | Approve the sign-in app's delegated Power BI scopes for the whole tenant (needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator). |
-| `--rayfin-login` | off | Use your own `rayfin login` session. By default the Rayfin CLI is authenticated with your Azure CLI sign-in. |
-| `--skip-preflight` | | Do not run the prerequisite checks. |
-| `--what-if` | | Preview Azure only. |
+| Option | Default | Step | Meaning |
+|---|---|---|---|
+| `--subscription <id>` | required | 1 (2: optional) | Azure subscription that hosts the Foundry resources. Always explicit in step 1, so nothing is billed to a subscription by accident. Step 2 reads it from the recorded state, and checks it when given. |
+| `--capacity-id <guid>` | the only active capacity | 2 | Fabric capacity on which a **new** workspace is created. |
+| `--workspace-id <guid>` | the workspace recorded for the environment | 2 | Deploy into an existing workspace. It must have a capacity. |
+| `--workspace-name <name>` | `Semantic Model Checklist` | 2 | Workspace to create, or reuse when one with exactly this name exists. |
+| `--item-name <name>` | `semantic-model-checklist-foundry`, or the name recorded | 2 | Name of the Rayfin app item in the workspace. |
+| `--environment <name>` | `smchecklist` | both | 3-20 lowercase letters or digits; prefixes every Azure and Entra name and selects the state folder. One environment per workspace. Give step 2 the one of step 1. |
+| `--location <region>` | `swedencentral` | 1 | Azure region of the Foundry resources. |
+| `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` | 1 | Model, version and capacity (thousand tokens per minute). |
+| `--service-principal <name>` | `sp-<environment>-rayfin`, or the name recorded | 1 | Name of the Foundry app registration; the sign-in app is `<name>-signin`. Step 2 takes the name from the recorded state. |
+| `--azd-path <path>` | `azd` on PATH | 1 | azd executable, 1.37+. |
+| `--skip-azure`, `--skip-agents` | | 1 | Skip the Azure resources and the service principal, or the Skills, MCP connection and agents. |
+| `--skip-rayfin` | | `deploy.mjs` only | Skip step 2. Skipping Rayfin also skips the sign-in registration, whose redirect URI is the hosting origin. `provision.mjs` is the same without the flag. |
+| `--skip-signin` | | 2 | Do not create or update the sign-in app registration; the app then cannot sign users in until you configure one. |
+| `--grant-admin-consent` | off | 2 | Approve the sign-in app's delegated Power BI scopes for the whole tenant (needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator). |
+| `--rayfin-login` | off | 2 | Use your own `rayfin login` session. By default the Rayfin CLI is authenticated with your Azure CLI sign-in. |
+| `--skip-preflight` | | both | Do not run the prerequisite checks. |
+| `--what-if` | | 1 | Preview Azure only. |
 
 ### What each phase does
 
-1. **Preflight** reads only. It checks Node.js, Azure CLI, sign-in, subscription, whether you can read app registrations, model quota, azd, and the Fabric capacity or workspace.
+Step 1, `provision.mjs`:
+
+1. **Preflight** reads only. It checks Node.js, Azure CLI, sign-in, subscription, whether you can read app registrations, model quota and azd.
 2. **Azure** creates (or updates) the Entra service principal, then deploys [`infra/main.bicep`](../infra/main.bicep) at subscription scope.
 3. **Foundry** ([`scripts/deploy-agents.mjs`](../scripts/deploy-agents.mjs)) prepares azd's private profile, then, with azd, registers each Skill package (a changed
    package becomes a new immutable version; an unchanged one keeps its recorded version), creates the Power BI MCP connection and publishes the five agents. Each agent
    is verified after publishing: the Copilot harness, the pinned Skill versions, no harness built-in tool enabled, and the MCP policy. Nothing is ever deleted here.
-4. **Fabric and Rayfin** resolve the workspace, preview with `rayfin up --dry-run`, then deploy the app (this installs the app's dependencies with `npm ci` the first time).
-5. **Sign-in** creates or repairs the single-page-app registration for the hosting origin the previous step reported, resolving the Power BI scope ids from your tenant.
-6. **Secrets** are set through standard input, so values never appear on a command line or in the output.
+
+Step 2, `deploy-rayfin.mjs`:
+
+1. **Preflight** reads only. It checks Node.js, Azure CLI, sign-in, subscription, Fabric access and the Fabric capacity or workspace.
+2. **Fabric and Rayfin** resolve the workspace, preview with `rayfin up --dry-run`, then run `rayfin up`, which creates and deploys the app (this installs the app's dependencies with `npm ci` the first time).
+3. **Sign-in** creates or repairs the single-page-app registration for the hosting origin the previous step reported, resolving the Power BI scope ids from your tenant.
+4. **Secrets** are set with `rayfin secret set`, through standard input, so values never appear on a command line or in the output.
+
+### Running the Rayfin step by hand
+
+`deploy-rayfin.mjs` is a thin layer around the Rayfin CLI, which does the creating and deploying, and it prints each Rayfin command before it runs it. The same
+commands by hand, from `rayfin-app/`:
+
+```powershell
+cd rayfin-app
+npm ci                                  # once
+npx rayfin login                        # your own Rayfin sign-in (the script uses your Azure CLI sign-in instead)
+npx rayfin up --dry-run --workspace-id <workspace guid> --item-name semantic-model-checklist-foundry    # validates and resolves the workspace
+npx rayfin up --yes     --workspace-id <workspace guid> --item-name semantic-model-checklist-foundry    # creates and deploys the Fabric app
+```
+
+`rayfin up` creates the app item with its SQL database and functions, deploys the UI, and reports the hosting URL. It does not do the two things the app needs
+before it works, and that is all the rest of the script is for:
+
+1. **The sign-in registration.** The browser signs each user in with an Entra single-page-app registration whose redirect URIs include the hosting origin that `rayfin up`
+   has just reported, so it can only be created or updated afterwards (and it needs the Power BI scope ids of your tenant).
+2. **The six secrets.** `npx rayfin secret set <NAME> --stdin` for each name in [`rayfin.yml`](../rayfin-app/rayfin/rayfin.yml), with the values step 1 recorded.
+
+Prefer the script: it also records the workspace and item for teardown and puts back the file that `rayfin up` edits.
 
 ### Re-running
 
-Every phase is idempotent, and state is reused: run the same command again to update. Without `--workspace-id` or `--capacity-id`, a rerun uses the workspace recorded for the environment. A recorded environment cannot be reused with another subscription.
+Every phase is idempotent, and state is reused: run the same command again to update. Without `--workspace-id` or `--capacity-id`, a rerun of step 2 uses the workspace recorded for the environment. A recorded environment cannot be reused with another subscription.
 `rayfin up` adds the app's hosting URL to `allowedRedirectUris` in the tracked `rayfin-app/rayfin/rayfin.yml`; the script puts that file back afterwards, so your working tree stays clean (the next deployment adds the URL again). To change code
-only: `--skip-azure --skip-agents`. To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
+only: run step 2 (`node scripts/deploy-rayfin.mjs --environment <name>`). To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
 `--skip-skills` to reuse registered Skill versions, `--republish` to publish agents whose definition did not change, `--render-only` to regenerate the local declarations without cloud writes).
 An agent whose rendered definition is unchanged is not published again (publishing takes about a minute per agent); the published agent is still verified.
 
@@ -125,7 +163,7 @@ All of these are in `.gitignore`. Losing `state.json` does not lose the deployme
 
 Until the sign-in app's delegated Power BI permissions are approved for the organisation, every user sees Microsoft's one-time consent screen, and inside the Fabric portal the app asks them
 to open it in its own tab (Microsoft cannot show a page inside a frame). After approval the app signs users in silently with the account they already use in Fabric.
-Rerun with `--grant-admin-consent`, or open the URL the script printed: `https://login.microsoftonline.com/<tenant id>/adminconsent?client_id=<sign-in client id>`.
+Rerun step 2 with `--grant-admin-consent` (`node scripts/deploy-rayfin.mjs --grant-admin-consent`), or open the URL the script printed: `https://login.microsoftonline.com/<tenant id>/adminconsent?client_id=<sign-in client id>`.
 The approval pre-authorises the listed scopes; each user still has exactly their own permissions.
 
 ### Verify
@@ -138,12 +176,12 @@ The approval pre-authorises the listed scopes; each user still has exactly their
 
 ### Rotate the Foundry client secret (expires after one year)
 
-Remove `"clientSecret"` from the `servicePrincipal` object in `infra/.deployment/<environment>/state.json` and run the full deployment command again: a new secret is added to the same app
-registration and the Rayfin secret is updated. Delete the old secret in the Entra admin center once the app works.
+Remove `"clientSecret"` from the `servicePrincipal` object in `infra/.deployment/<environment>/state.json`, then run step 1 again (`node scripts/provision.mjs --subscription <id> --environment <environment> --skip-agents`):
+a new secret is added to the same app registration and recorded. Run step 2 (`node scripts/deploy-rayfin.mjs --environment <environment>`) to update the Rayfin secret. Delete the old secret in the Entra admin center once the app works.
 
 ### Change the model, region or capacity
 
-Use another `--model`, `--model-version`, `--model-capacity` (same region) and rerun. A different `--location` creates new Azure resources in that region for the same environment name's resource group,
+Use another `--model`, `--model-version`, `--model-capacity` (same region) and rerun step 1, then step 2 (the Rayfin secrets carry the deployment name). A different `--location` creates new Azure resources in that region for the same environment name's resource group,
 so prefer a new `--environment`.
 
 ### The app is unreachable or loading fails with a capacity message

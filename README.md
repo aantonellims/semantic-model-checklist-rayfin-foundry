@@ -40,7 +40,14 @@ More detail, including the identity boundaries: [docs/architecture.md](docs/arch
 
 ## Deploy it in your tenant
 
-One script creates everything. It is safe to run again: every step is idempotent.
+Two commands, in this order. Both are safe to run again: every step is idempotent.
+
+| Step | Command | What it does |
+|---|---|---|
+| **1. Provision** | `node scripts/provision.mjs --subscription <id>` | Everything outside Fabric: the **Microsoft Foundry** account, project and model deployment in a new Azure resource group, the Entra service principal that calls the agents, and the Foundry Skills, Power BI MCP connection and five agents. |
+| **2. Deploy the app** | `node scripts/deploy-rayfin.mjs` | The Fabric app, created and deployed by the **Rayfin CLI** (`rayfin up`): workspace, protected UI, database, authentication and functions. Then what `rayfin up` cannot do for you: the app's Microsoft sign-in registration and its secrets, taken from what step 1 recorded. |
+
+`node scripts/deploy.mjs --subscription <id>` runs both steps in one command.
 
 ### 1. What you need
 
@@ -62,29 +69,35 @@ cd semantic-model-checklist-rayfin-foundry
 az login          # the account that has the Azure, Entra and Fabric access above; add --tenant <tenant id> if you have several
 ```
 
-### 3. Check, then deploy
+### 3. Check, provision, deploy
 
 ```powershell
-node scripts/preflight.mjs --subscription <subscription-id>     # reads only; says what to fix
-node scripts/deploy.mjs    --subscription <subscription-id>     # runs the same checks first, then deploys
+node scripts/preflight.mjs   --subscription <subscription-id>     # reads only; says what to fix, for both steps
+
+node scripts/provision.mjs   --subscription <subscription-id>     # step 1: Azure + Microsoft Foundry + the Entra service principal
+node scripts/deploy-rayfin.mjs                                    # step 2: the Fabric app, created and deployed with rayfin up
 ```
 
-`npm run preflight -- --subscription <id>` and `npm run deploy -- --subscription <id>` do the same. If your Fabric account can use
-more than one active capacity, add `--capacity-id <guid>`; to use a workspace you already have, add `--workspace-id <guid>`.
-If the `azd` on your PATH is older than 1.37, add `--azd-path <path to a newer azd>`.
+`npm run preflight -- --subscription <id>`, `npm run provision -- --subscription <id>` and `npm run deploy:rayfin` do the same.
+Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails.
 
-The script runs these phases and prints what it does. On a clean machine the first run takes about **20 minutes** (Azure and Entra 3, Foundry
-Skills and agents 7, app dependencies and the Rayfin deployment 7, plus the preflight); a rerun that changes nothing takes a few minutes.
+- **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`).
+- **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.
+  If your Fabric account can use more than one active capacity, add `--capacity-id <guid>`; to use a workspace you already have, add `--workspace-id <guid>`.
+- **One command instead of two:** `node scripts/deploy.mjs --subscription <id>` takes the options of both steps and runs them in order.
 
-| Phase | What is created |
-|---|---|
-| Preflight | Nothing: Node, Azure CLI, sign-in, subscription, quota, azd and the Fabric capacity are checked. |
-| Azure | A resource group `rg-<environment>-foundry` with a Microsoft Foundry account, project and model deployment, and role assignments ([infra/main.bicep](infra/main.bicep)). Entra-only access: no API keys exist. |
-| Entra | An app registration `sp-<environment>-rayfin` (a service principal the Rayfin functions use to call the agents). |
-| Foundry | Nine versioned Skills, an authenticated Power BI MCP connection and five Copilot-harness agents, through `azd` ([scripts/deploy-agents.mjs](scripts/deploy-agents.mjs)). azd runs in its own profile inside this repository, signed in as your Azure CLI account, so your global azd settings are untouched. |
-| Fabric | A workspace "Semantic Model Checklist" on your capacity, then the Rayfin app: protected UI, database, authentication and functions. |
-| Entra | A second app registration `sp-<environment>-rayfin-signin`, a single-page app with delegated Power BI scopes, so each user signs in with their own account. No secret and no implicit grant. |
-| Secrets | The Foundry endpoint, model deployment, service principal and sign-in client id are stored as Rayfin secrets. Values are never printed. |
+On a clean machine step 1 takes about **10 minutes** (Azure and Entra 3, Foundry Skills and agents 7) and step 2 about **7** (the app's dependencies and the
+Rayfin deployment); a rerun that changes nothing takes a few minutes. Each script prints what it does.
+
+| Step | Phase | What is created |
+|---|---|---|
+| | Preflight | Nothing: Node, Azure CLI, sign-in, subscription, quota and azd (step 1), the Fabric capacity (step 2) are checked. |
+| 1 | Azure | A resource group `rg-<environment>-foundry` with a Microsoft Foundry account, project and model deployment, and role assignments ([infra/main.bicep](infra/main.bicep)). Entra-only access: no API keys exist. |
+| 1 | Entra | An app registration `sp-<environment>-rayfin` (a service principal the Rayfin functions use to call the agents). |
+| 1 | Foundry | Nine versioned Skills, an authenticated Power BI MCP connection and five Copilot-harness agents, through `azd` ([scripts/deploy-agents.mjs](scripts/deploy-agents.mjs)). azd runs in its own profile inside this repository, signed in as your Azure CLI account, so your global azd settings are untouched. |
+| 2 | Fabric | A workspace "Semantic Model Checklist" on your capacity, then the Rayfin app, created and deployed by `rayfin up` (the script prints the exact commands): protected UI, database, authentication and functions. |
+| 2 | Entra | A second app registration `sp-<environment>-rayfin-signin`, a single-page app with delegated Power BI scopes, so each user signs in with their own account. No secret and no implicit grant. It needs the hosting URL that `rayfin up` reports, which is why it comes after it. |
+| 2 | Secrets | The Foundry endpoint, model deployment, service principal and sign-in client id are stored as Rayfin secrets with `rayfin secret set`. Values are never printed. |
 
 State is saved under `infra/.deployment/<environment>/state.json` (git-ignored). **It contains the service principal's client secret:
 do not commit, share or attach it.** Keep it if you want to redeploy or tear down later.
@@ -95,7 +108,7 @@ The sign-in app asks for delegated Power BI permissions. Until they are approved
 one-time permission screen** (inside Fabric the app then asks them to open it in its own tab). To remove that prompt for everyone, have a
 Global Administrator, Privileged Role Administrator or Cloud Application Administrator either:
 
-- run the deployment again with `--grant-admin-consent` (it is never done unless you ask), or
+- run step 2 again with `--grant-admin-consent` (`node scripts/deploy-rayfin.mjs --grant-admin-consent`; it is never done unless you ask), or
 - open the admin-consent URL the script printed.
 
 Approval only pre-authorises the listed scopes: every user still gets exactly their own access.
@@ -110,10 +123,10 @@ needs the browser tab to stay open; **Resume** continues one that was interrupte
 
 | I want to | Run |
 |---|---|
-| Redeploy after pulling new code | `node scripts/deploy.mjs --subscription <id>` with the options you used before (the recorded workspace, Skill versions and secrets are reused) |
-| Update only the app, not Azure or the agents | add `--skip-azure --skip-agents` |
+| Redeploy after pulling new code | `node scripts/provision.mjs --subscription <id>` then `node scripts/deploy-rayfin.mjs` (or `node scripts/deploy.mjs --subscription <id>`), with the options you used before (the recorded workspace, Skill versions and secrets are reused) |
+| Update only the app, not Azure or the agents | `node scripts/deploy-rayfin.mjs --environment <environment>` |
 | Update only the agents | `node scripts/deploy-agents.mjs --environment <environment>` |
-| Run a second environment | use another `--environment <name>` **and** another workspace |
+| Run a second environment | use another `--environment <name>` in both steps **and** another workspace |
 | See what would be deleted | `node scripts/teardown.mjs --environment <environment>` |
 | Delete everything the deployment created | `node scripts/teardown.mjs --environment <environment> --yes` (add `--delete-workspace` to remove the workspace it created) |
 
@@ -142,7 +155,8 @@ read-only. [docs/architecture.md](docs/architecture.md) lists every identity and
 ## Repository layout
 
 ```text
-scripts/                 deploy.mjs (one-command deployment), preflight.mjs, teardown.mjs, deploy-agents.mjs, review.mjs
+scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-rayfin.mjs (step 2: the app, with rayfin up), deploy.mjs (both steps),
+                         preflight.mjs, teardown.mjs, deploy-agents.mjs, review.mjs
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
   packages/functions/

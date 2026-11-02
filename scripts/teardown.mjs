@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Removes what scripts/deploy.mjs created for one environment. Without --yes it only shows what it would delete.
+// Removes what scripts/provision.mjs and scripts/deploy-rayfin.mjs (or scripts/deploy.mjs, which runs both) created for one environment. Without --yes it only shows what it would delete.
 //   node scripts/teardown.mjs --environment smchecklist            (preview)
 //   node scripts/teardown.mjs --environment smchecklist --yes      (delete)
 // Everything is read from infra/.deployment/<environment>/state.json, and every resource is checked against what the deployment

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks everything the deployment needs before it creates anything, and says how to fix what is missing.
 //   node scripts/preflight.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]
-// It accepts the options of scripts/deploy.mjs (see its --help) and only reads: it never creates or changes a resource.
+// It accepts the options of scripts/deploy.mjs (see its --help), which cover both steps (scripts/provision.mjs and scripts/deploy-rayfin.mjs), and only reads: it never creates or changes a resource.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

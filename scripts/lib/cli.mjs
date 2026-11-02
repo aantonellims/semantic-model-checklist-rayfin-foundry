@@ -87,3 +87,11 @@ export function saveState(environment, state) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state, null, 2), { mode: 0o600 });
 }
+// Environments that have recorded state here, so a mistyped --environment can say which ones exist.
+export function recordedEnvironments() {
+  const base = path.dirname(statePaths('x').dir);
+  if (!fs.existsSync(base)) return [];
+  return fs.readdirSync(base, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(base, entry.name, 'state.json')))
+    .map((entry) => entry.name).sort();
+}

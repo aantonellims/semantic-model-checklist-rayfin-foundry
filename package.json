@@ -10,6 +10,8 @@
   },
   "scripts": {
     "preflight": "node scripts/preflight.mjs",
+    "provision": "node scripts/provision.mjs",
+    "deploy:rayfin": "node scripts/deploy-rayfin.mjs",
     "deploy": "node scripts/deploy.mjs",
     "teardown": "node scripts/teardown.mjs",
     "review": "node scripts/review.mjs",

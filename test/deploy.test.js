@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
-  grantTenantConsent,
+  grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS,
 } from '../scripts/deploy.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
@@ -60,17 +60,21 @@ test('Azure what-if never creates an app registration, a credential, or any clou
     ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
     : `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
   try {
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/deploy.mjs', import.meta.url)),
-      '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'previewtest', '--what-if', '--skip-preflight'], {
-      cwd: new URL('..', import.meta.url),
-      env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` },
-      encoding: 'utf8',
-    });
-    assert.equal(result.status, 0, result.stderr);
-    const commands = readFileSync(calls, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-    assert.ok(commands.some((args) => args.includes('what-if')));
-    assert.ok(commands.every((args) => !args.some((arg) => ['create', 'reset', 'append', 'delete'].includes(arg))));
-    assert.equal(existsSync(new URL('../infra/.deployment/previewtest/state.json', import.meta.url)), false);
+    // deploy.mjs (both steps) and provision.mjs (step 1) preview the same Azure deployment, and neither creates anything.
+    for (const script of ['deploy.mjs', 'provision.mjs']) {
+      writeFileSync(calls, '');
+      const result = spawnSync(process.execPath, [fileURLToPath(new URL(`../scripts/${script}`, import.meta.url)),
+        '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'previewtest', '--what-if', '--skip-preflight'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, `${script}: ${result.stderr}`);
+      const commands = readFileSync(calls, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.ok(commands.some((args) => args.includes('what-if')), script);
+      assert.ok(commands.every((args) => !args.some((arg) => ['create', 'reset', 'append', 'delete'].includes(arg))), script);
+      assert.equal(existsSync(new URL('../infra/.deployment/previewtest/state.json', import.meta.url)), false, script);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -619,7 +623,7 @@ function makeSandbox({ tenant = newTenant() } = {}) {
   box.stateFile = join(stateDir, 'state.json');
   // The copy resolves its repo root from its own location, so it reads and writes only the state inside the sandbox.
   mkdirSync(join(box.repo, 'scripts', 'lib'), { recursive: true });
-  for (const file of ['deploy.mjs', 'preflight.mjs', join('lib', 'cli.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
+  for (const file of ['deploy.mjs', 'provision.mjs', 'deploy-rayfin.mjs', 'preflight.mjs', join('lib', 'cli.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
   writeFileSync(box.stateFile, JSON.stringify({
     azure: { subscription: SUBSCRIPTION, projectEndpoint: 'https://example.invalid/api/projects/p', modelDeploymentName: 'model' },
     servicePrincipal: { displayName: 'sp-signin-rayfin', tenantId: TENANT, clientId: 'foundry-app', objectId: 'foundry-object', clientSecret: SECRET },
@@ -946,5 +950,195 @@ test('end to end (sandbox): Rayfin is authenticated with the Azure CLI sign-in b
     const again = runDeploy(box);
     assert.equal(again.status, 0, again.stderr);
     assert.ok(takeCalls(box).find((entry) => entry.tool === 'rayfin' && entry.args.includes('--yes')).args.includes('custom-app'), 'the recorded item name wins over the default');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+// ---------- the two steps: provision.mjs (Azure, Entra, Foundry) and deploy-rayfin.mjs (the Fabric app, with rayfin up) ----------
+function optionsInSource() {
+  const source = readFileSync(fileURLToPath(new URL('../scripts/deploy.mjs', import.meta.url)), 'utf8');
+  const read = (name) => [...new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`).exec(source)[1].matchAll(/'([a-z-]+)'/g)].map((match) => match[1]);
+  return { flags: read('flags'), values: read('values') };
+}
+const SHARED_OPTIONS = ['environment', 'help', 'skip-preflight', 'subscription'];
+
+// The options a script takes: the ones parseArgs does not refuse for its phase.
+function acceptedBy(phase) {
+  const { flags, values } = optionsInSource();
+  const accepts = (key, argv) => {
+    try { parseArgs(argv, phase); return true; } catch (error) {
+      if (/Unknown option/.test(error.message)) throw error;
+      return false;
+    }
+  };
+  return [...flags.filter((key) => accepts(key, [`--${key}`])), ...values.filter((key) => accepts(key, [`--${key}`, 'x']))].sort();
+}
+
+test('each step takes its own options and refuses the other step\'s by naming the script that has them; deploy.mjs takes all of them', () => {
+  const { flags, values } = optionsInSource();
+  const every = [...flags, ...values].sort();
+  assert.deepEqual(STEP_ONE_OPTIONS.filter((key) => STEP_TWO_OPTIONS.includes(key)), [], 'no option belongs to both steps');
+  // Every option is classified, so a new one cannot be added without deciding which step it belongs to.
+  assert.deepEqual([...new Set([...STEP_ONE_OPTIONS, ...STEP_TWO_OPTIONS, ...SHARED_OPTIONS, 'skip-rayfin'])].sort(), every);
+  assert.deepEqual(acceptedBy('all'), every);
+  assert.deepEqual(acceptedBy('provision'), [...STEP_ONE_OPTIONS, ...SHARED_OPTIONS].sort());
+  assert.deepEqual(acceptedBy('rayfin'), [...STEP_TWO_OPTIONS, ...SHARED_OPTIONS].sort());
+
+  assert.throws(() => parseArgs(['--capacity-id', WORKSPACE], 'provision'), /--capacity-id is not an option of scripts\/provision\.mjs \(step 1\)[^]*step 2, scripts\/deploy-rayfin\.mjs/);
+  assert.throws(() => parseArgs(['--location', 'westus'], 'rayfin'), /--location is not an option of scripts\/deploy-rayfin\.mjs \(step 2\)[^]*step 1, scripts\/provision\.mjs/);
+  for (const phase of ['provision', 'rayfin']) assert.throws(() => parseArgs(['--skip-rayfin'], phase), /only exists on scripts\/deploy\.mjs, which runs both steps/);
+  assert.throws(() => parseArgs(['--skip-agent'], 'provision'), /Unknown option/);
+  assert.throws(() => parseArgs(['--location'], 'provision'), /Missing value/);
+  assert.equal(parseArgs(['--subscription', 'sub', '--what-if'], 'provision').whatIf, true);
+  assert.equal(parseArgs(['--item-name', 'app', '--skip-signin'], 'rayfin').itemName, 'app');
+});
+
+test('--help of each script is its own text and lists the options that script accepts, and none of the other step\'s', () => {
+  // --model covers its version and capacity, and the old token flag is only still accepted for scripts written before it became the default.
+  const withoutOwnLine = new Set(['help', 'use-azure-cli-token', 'model-version', 'model-capacity']);
+  for (const [phase, { script }] of Object.entries(PHASES)) {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL(`../scripts/${script}`, import.meta.url)), '--help'], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${helpText(phase)}\n`, script);
+    const shown = [...result.stdout.matchAll(/^ {2}--([a-z-]+)/gm)].map((match) => match[1]).sort();
+    assert.deepEqual(shown, acceptedBy(phase).filter((key) => !withoutOwnLine.has(key)), script);
+    assert.ok(result.stdout.startsWith(`Usage: node scripts/${script} `), script);
+  }
+  assert.match(helpText('provision'), /Step 1 of 2[^]*scripts\/deploy-rayfin\.mjs/);
+  assert.match(helpText('rayfin'), /Step 2 of 2[^]*rayfin up[^]*scripts\/provision\.mjs/);
+});
+
+test('step 1 ends by naming the exact command of step 2, with the environment when it is not the default', () => {
+  const standard = nextStepAfterProvision({ environment: 'smchecklist' }).join('\n');
+  assert.match(standard, /\n {2}node scripts\/deploy-rayfin\.mjs\n/);
+  assert.match(standard, /rayfin up/);
+  assert.match(standard, /--capacity-id <guid>[^]*--workspace-id <guid>/);
+  assert.match(nextStepAfterProvision({ environment: 'team1' }).join('\n'), /\n {2}node scripts\/deploy-rayfin\.mjs --environment team1\n/);
+});
+
+function runScript(box, script, args = [], extra = {}) {
+  return spawnSync(process.execPath, [join(box.repo, 'scripts', script), ...args], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
+}
+
+test('end to end (sandbox): step 2 deploys from what step 1 recorded, without a subscription, and does no Azure or Foundry work', () => {
+  const box = makeSandbox();
+  try {
+    const result = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(result.status, 0, result.stderr);
+    const entries = takeCalls(box);
+    const upCalls = entries.filter((entry) => entry.tool === 'rayfin' && entry.args[0] === 'up').map((entry) => entry.args.slice(1));
+    assert.deepEqual(upCalls, [
+      ['--dry-run', '--json', '--workspace-id', WORKSPACE, '--item-name', DEFAULT_ITEM_NAME],
+      ['--yes', '--json', '--workspace-id', WORKSPACE, '--item-name', DEFAULT_ITEM_NAME],
+    ], 'rayfin up previews, then deploys');
+    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID']);
+    assert.equal(secretsSet(entries).find((entry) => entry.args[2] === 'FOUNDRY_PROJECT_ENDPOINT').value, 'https://example.invalid/api/projects/p', 'the values are the ones step 1 recorded');
+    // The fake az exits with an error on any call it does not expect, so a deployment, an agent publication or a credential reset would have failed.
+    assert.ok(entries.filter((entry) => entry.tool === 'az').every((entry) => ['account', 'rest'].includes(entry.args[0])), 'only sign-in lookups and the sign-in app registration use az');
+
+    assert.match(result.stdout, /Using what step 1 recorded for "signin": the Foundry project https:\/\/example\.invalid\/api\/projects\/p/);
+    assert.match(result.stdout, /rayfin up --dry-run --workspace-id [^\n]*\n\s+rayfin up --yes --workspace-id /);
+    assert.match(result.stdout, /rayfin secret set <name> --stdin/);
+    assert.match(result.stdout, /WARNING: no Foundry agents are recorded for this environment/);
+    assert.match(result.stdout, /Done\. Open the app in Fabric/);
+    assert.ok(!result.stdout.includes(SECRET) && !result.stderr.includes(SECRET));
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    assert.equal(state.rayfin.workspaceId, WORKSPACE);
+    assert.equal(state.azure.projectEndpoint, 'https://example.invalid/api/projects/p', 'what step 1 recorded is kept');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): step 2 does not warn about the agents once step 1 has recorded them', () => {
+  const box = makeSandbox();
+  try {
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    state.native = { skills: {}, agents: { reviewer: { name: 'smc-native-model-reviewer', definitionHash: 'abc' } } };
+    writeFileSync(box.stateFile, JSON.stringify(state));
+    const result = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /WARNING/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): step 2 refuses an environment that step 1 has not provisioned, and says what to run first', () => {
+  const box = makeSandbox();
+  try {
+    const none = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'neverran', '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(none.status, 1);
+    assert.match(none.stderr, /Step 1 has not finished for the environment "neverran" on this machine \(no Azure deployment is recorded\)/);
+    assert.match(none.stderr, /node scripts\/provision\.mjs --subscription <id> --environment neverran/);
+    assert.match(none.stderr, /Environments with a recorded deployment here: signin\./);
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+
+    const standard = runScript(box, 'deploy-rayfin.mjs', ['--skip-preflight']);
+    assert.equal(standard.status, 1);
+    assert.match(standard.stderr, /"smchecklist"[^]*\n {2}node scripts\/provision\.mjs --subscription <id>\n/, 'the default environment needs no flag');
+
+    // Step 1 that stopped before the service principal secret was recorded is not enough either.
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    delete state.servicePrincipal.clientSecret;
+    writeFileSync(box.stateFile, JSON.stringify(state));
+    const partial = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(partial.status, 1);
+    assert.match(partial.stderr, /no Foundry service principal credentials are recorded/);
+    assert.deepEqual(takeCalls(box), []);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): step 2 rejects the options of step 1, and a subscription other than the recorded one, before any cloud call', () => {
+  const box = makeSandbox();
+  try {
+    const wrongOption = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--location', 'westus']);
+    assert.equal(wrongOption.status, 1);
+    assert.match(wrongOption.stderr, /--location is not an option of scripts\/deploy-rayfin\.mjs \(step 2\)/);
+    const other = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--subscription', '00000000-0000-4000-8000-0000000000ff', '--skip-preflight']);
+    assert.equal(other.status, 1);
+    assert.match(other.stderr, /belongs to a different subscription/);
+    assert.deepEqual(takeCalls(box), []);
+
+    const same = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--subscription', SUBSCRIPTION, '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(same.status, 0, same.stderr);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): the sign-in app takes its name from the service principal that step 1 recorded, unless another name is given', () => {
+  const box = makeSandbox();
+  try {
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    state.servicePrincipal.displayName = 'Contoso Foundry SP';
+    writeFileSync(box.stateFile, JSON.stringify(state));
+    const result = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.map((app) => app.displayName), ['Contoso Foundry SP-signin']);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn.displayName, 'Contoso Foundry SP-signin');
+
+    // deploy.mjs follows the same rule, so a rerun without --service-principal never creates a second service principal.
+    const all = runDeploy(box);
+    assert.equal(all.status, 0, all.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.map((app) => app.displayName), ['Contoso Foundry SP-signin']);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): step 1 does no Fabric or Rayfin work, checks the sign-in app name up front and ends with the command of step 2', () => {
+  const box = makeSandbox();
+  try {
+    const result = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--skip-preflight']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(takeCalls(box).filter((entry) => entry.tool === 'rayfin' || (entry.tool === 'az' && entry.args[0] === 'rest')), [], 'no Rayfin and no sign-in registration');
+    assert.match(result.stdout, /Done\. Azure and Microsoft Foundry are provisioned for the environment "signin"/);
+    assert.match(result.stdout, /\n {2}node scripts\/deploy-rayfin\.mjs --environment signin\n/);
+    assert.doesNotMatch(result.stdout, /WARNING/);
+
+    // Step 2 cannot rename the service principal, so a name it could not use for the sign-in app is refused here.
+    const badName = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--skip-preflight', '--service-principal', 'bad&name']);
+    assert.equal(badName.status, 1);
+    assert.match(badName.stderr, /sign-in app name/);
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+
+    const wrongOption = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--capacity-id', WORKSPACE]);
+    assert.equal(wrongOption.status, 1);
+    assert.match(wrongOption.stderr, /--capacity-id is not an option of scripts\/provision\.mjs \(step 1\)/);
+    const noSubscription = runScript(box, 'provision.mjs', ['--environment', 'signin']);
+    assert.equal(noSubscription.status, 1);
+    assert.match(noSubscription.stdout, /Usage: node scripts\/provision\.mjs --subscription <id>/);
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });

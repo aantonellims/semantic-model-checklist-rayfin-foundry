@@ -102,6 +102,29 @@ test('the Rayfin secrets in the guide are the ones the app declares and the depl
   }
 });
 
+test('the README and the deployment guide give the two steps in order, and every npm script runs a script that exists', () => {
+  const pkg = JSON.parse(read('package.json'));
+  for (const [name, command] of Object.entries(pkg.scripts)) {
+    const file = /^node (scripts\/[\w.-]+\.mjs)/.exec(command)?.[1];
+    if (file) assert.ok(existsSync(join(root, file)), `npm run ${name} runs ${file}`);
+  }
+  assert.equal(pkg.scripts.provision, 'node scripts/provision.mjs');
+  assert.equal(pkg.scripts['deploy:rayfin'], 'node scripts/deploy-rayfin.mjs');
+  assert.equal(pkg.scripts.deploy, 'node scripts/deploy.mjs');
+  for (const doc of ['README.md', 'docs/deployment.md']) {
+    const text = read(doc);
+    const first = text.indexOf('scripts/provision.mjs');
+    const second = text.indexOf('scripts/deploy-rayfin.mjs');
+    assert.ok(first >= 0 && second > first, `${doc} names step 1 (provision.mjs) before step 2 (deploy-rayfin.mjs)`);
+    assert.match(text, /rayfin up/, `${doc} says that the Rayfin CLI creates and deploys the app`);
+    assert.match(text, /scripts\/deploy\.mjs/, `${doc} names the one-command alternative`);
+  }
+  // Each of the three scripts can be started from the README's command line, so each must carry the shebang and the import of the shared implementation.
+  for (const [file, phase] of [['provision', 'provision'], ['deploy-rayfin', 'rayfin']]) {
+    assert.match(read(`scripts/${file}.mjs`), new RegExp(`^#!/usr/bin/env node[^]*runDeployment\\(process\\.argv\\.slice\\(2\\), '${phase}'\\)`));
+  }
+});
+
 test('the bundled checklist has the 75 checks the README and the guides state: 57 for any model and 18 that need a Data Agent', async () => {
   const { loadChecklist } = await import(pathToFileURL(join(root, functions, 'src/core/checklist.js')).href);
   const sections = loadChecklist(join(root, functions, 'resources/checklist.md'), join(root, functions, 'resources/checklist-extra.md'));

@@ -1,53 +1,111 @@
 #!/usr/bin/env node
-// End-to-end deployment of the Foundry-backed Semantic Model Checklist on Rayfin:
-//   0. Preflight: tools, sign-ins, quota and Fabric capacity are checked before anything is created (scripts/preflight.mjs)
-//   1. Azure: resource group, Microsoft Foundry account + project + model deployment (infra/main.bicep)
-//   2. Entra: service principal the Rayfin function uses to call the Foundry agents
-//   3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents (scripts/deploy-agents.mjs)
-//   4. Fabric: workspace on your capacity, then the Rayfin app (UI, database, functions)
-//   5. Entra: user sign-in (SPA) app registration for the deployed origin, so each user signs in with their own identity
-//   6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed)
+// End-to-end deployment of the Foundry-backed Semantic Model Checklist on Rayfin, in two steps that can be run on their own or together:
+//
+//   Step 1, scripts/provision.mjs: everything outside Fabric
+//     0. Preflight: tools, sign-ins and quota are checked before anything is created (scripts/preflight.mjs)
+//     1. Azure: resource group, Microsoft Foundry account + project + model deployment (infra/main.bicep)
+//     2. Entra: service principal the Rayfin function uses to call the Foundry agents
+//     3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents (scripts/deploy-agents.mjs)
+//   Step 2, scripts/deploy-rayfin.mjs: the Fabric app, created and deployed with the Rayfin CLI
+//     4. Fabric: workspace on your capacity, then `rayfin up` creates and deploys the app (UI, database, functions)
+//     5. Entra: user sign-in (SPA) app registration for the deployed origin, so each user signs in with their own identity
+//     6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed)
+//   scripts/deploy.mjs (this file, run directly) does both steps in order.
+//
+// This file holds the implementation of all three; provision.mjs and deploy-rayfin.mjs only call runDeployment with their phase.
 // Every step is idempotent: run it again to update.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { az, azJson, azTsv, azureToken, exec, fabric, GUID, loadState, log, odataString, root, saveState, sleep, step } from './lib/cli.mjs';
+import { az, azJson, azTsv, azureToken, exec, fabric, GUID, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
 import { discoverCapacity, formatChecks, runPreflight } from './preflight.mjs';
 
 const appDir = path.join(root, 'rayfin-app');
 export const DEFAULT_ITEM_NAME = 'semantic-model-checklist-foundry';
+export const DEFAULT_ENVIRONMENT = 'smchecklist';
 
-const HELP = `Usage: node scripts/deploy.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]
-       npm run deploy -- --subscription <id> [options]
+// "all" is deploy.mjs, "provision" is step 1 (provision.mjs), "rayfin" is step 2 (deploy-rayfin.mjs).
+export const PHASES = {
+  all: { script: 'deploy.mjs' },
+  provision: { script: 'provision.mjs' },
+  rayfin: { script: 'deploy-rayfin.mjs' },
+};
 
-Required
-  --subscription <id>        Azure subscription that will host the Foundry resources.
+// Options that belong to one step only. Each step refuses the other's and says which script takes it; deploy.mjs accepts both.
+export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
+export const STEP_TWO_OPTIONS = ['capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
 
-Fabric target (one of; with neither, the only active Fabric capacity you can use is picked)
-  --capacity-id <guid>       Fabric capacity (F2+/trial) on which a new workspace is created.
-  --workspace-id <guid>      Deploy into an existing Fabric workspace instead of creating one.
+const OPTION_HELP = {
+  subscription: ['--subscription <id>', 'Azure subscription that will host the Foundry resources.'],
+  'subscription-step-two': ['--subscription <id>', 'Azure subscription of step 1. It is read from the recorded state; give it only to have it checked.'],
+  'capacity-id': ['--capacity-id <guid>', 'Fabric capacity (F2+/trial) on which a new workspace is created.'],
+  'workspace-id': ['--workspace-id <guid>', 'Deploy into an existing Fabric workspace instead of creating one.'],
+  'workspace-name': ['--workspace-name <name>', 'Name of the workspace to create/reuse (default "Semantic Model Checklist").'],
+  'item-name': ['--item-name <name>', `Name of the Rayfin app item in the workspace (default "${DEFAULT_ITEM_NAME}", or the one recorded for the environment).`],
+  environment: ['--environment <name>', 'Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.'],
+  location: ['--location <region>', 'Azure region (default "swedencentral").'],
+  model: ['--model <name>', 'Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).'],
+  'service-principal': ['--service-principal <name>', 'Entra app registration name (default "sp-<environment>-rayfin", or the one recorded); the sign-in app is "<name>-signin".'],
+  'azd-path': ['--azd-path <path>', 'azd executable (1.37+), if the one on PATH is older.'],
+  'skip-azure': ['--skip-azure', 'Skip the Azure resources and the Entra service principal.'],
+  'skip-agents': ['--skip-agents', 'Skip the Foundry Skills, MCP connection and agents.'],
+  'skip-rayfin': ['--skip-rayfin', 'Skip step 2: the Fabric app and what follows it. The sign-in registration is skipped too, with a warning,\nbecause its redirect URI is the hosting origin, which is only known once the app is deployed.'],
+  'skip-signin': ['--skip-signin', 'Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).'],
+  'grant-admin-consent': ['--grant-admin-consent', 'Opt in: approve the sign-in app\'s delegated Power BI scopes once for the whole tenant, so no user is\never shown a Microsoft consent prompt and the app signs users in silently. Needs a Global Administrator,\nPrivileged Role Administrator or Cloud Application Administrator. Never done unless you pass this flag.'],
+  'rayfin-login': ['--rayfin-login', 'Use your own "rayfin login" session instead of authenticating the Rayfin CLI with your Azure CLI sign-in.'],
+  'skip-preflight': ['--skip-preflight', 'Do not run the prerequisite checks first (npm run preflight runs them on their own).'],
+  'what-if': ['--what-if', 'Preview the Azure deployment only.'],
+};
 
-Options
-  --workspace-name <name>    Name of the workspace to create/reuse (default "Semantic Model Checklist").
-  --item-name <name>         Name of the Rayfin app item in the workspace (default "${DEFAULT_ITEM_NAME}", or the one recorded for the environment).
-  --environment <name>       Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.
-  --location <region>        Azure region (default "swedencentral").
-  --model <name>             Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).
-  --service-principal <name> Entra app registration name (default "sp-<environment>-rayfin"); the sign-in app is "<name>-signin".
-  --azd-path <path>          azd executable (1.37+), if the one on PATH is older.
-  --skip-azure | --skip-agents | --skip-rayfin   Skip a phase.
-  --skip-signin              Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).
-                             It is also skipped, with a warning, when --skip-rayfin is used.
-  --grant-admin-consent      Opt in: approve the sign-in app's delegated Power BI scopes once for the whole tenant, so no user is
-                             ever shown a Microsoft consent prompt and the app signs users in silently. Needs a Global Administrator,
-                             Privileged Role Administrator or Cloud Application Administrator. Never done unless you pass this flag.
-  --rayfin-login             Use your own "rayfin login" session instead of authenticating the Rayfin CLI with your Azure CLI sign-in.
-  --skip-preflight           Do not run the prerequisite checks first (npm run preflight runs them on their own).
-  --what-if                  Preview the Azure deployment only.
-`;
+const HELP_LAYOUT = {
+  all: {
+    usage: 'Usage: node scripts/deploy.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy -- --subscription <id> [options]',
+    about: 'Both steps in order: step 1 (scripts/provision.mjs: Azure, Microsoft Entra, Microsoft Foundry), then step 2\n(scripts/deploy-rayfin.mjs: the Fabric app, created and deployed with the Rayfin CLI). Each step can also be run on its own.',
+    sections: [
+      ['Required', ['subscription']],
+      ['Fabric target (one of; with neither, the only active Fabric capacity you can use is picked)', ['capacity-id', 'workspace-id']],
+      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
+    ],
+  },
+  provision: {
+    usage: 'Usage: node scripts/provision.mjs --subscription <id> [options]\n       npm run provision -- --subscription <id> [options]',
+    about: 'Step 1 of 2. Provisions everything outside Fabric: the Azure resource group with the Microsoft Foundry account, project and model\ndeployment, the Microsoft Entra service principal, and the Foundry Skills, Power BI MCP connection and five agents. It records what\nstep 2 needs in infra/.deployment/<environment>/state.json. Step 2 (scripts/deploy-rayfin.mjs) then creates and deploys the Fabric app.',
+    sections: [
+      ['Required', ['subscription']],
+      ['Options', ['environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
+    ],
+  },
+  rayfin: {
+    usage: 'Usage: node scripts/deploy-rayfin.mjs [--environment <name>] [--capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy:rayfin -- [options]',
+    about: 'Step 2 of 2. Creates and deploys the Fabric app with the Rayfin CLI (rayfin up): workspace, protected UI, database, authentication and\nfunctions. Then it registers the app\'s Microsoft sign-in and sets the Rayfin secrets (Foundry endpoint, model deployment, service\nprincipal, sign-in client id) from what step 1 (scripts/provision.mjs) recorded in infra/.deployment/<environment>/state.json, so use\nthe same --environment as in step 1.',
+    sections: [
+      ['Fabric target (one of; with neither, the workspace recorded for the environment, or else the only active capacity you can use)', ['capacity-id', 'workspace-id']],
+      ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
+    ],
+  },
+};
 
-export function parseArgs(argv) {
-  const options = { environment: 'smchecklist', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
+export function helpText(phase = 'all') {
+  const layout = HELP_LAYOUT[phase];
+  const width = 27;
+  const sections = layout.sections.map(([title, keys]) => `${title}\n${keys.map((key) => {
+    const [name, text] = OPTION_HELP[key];
+    const [first, ...more] = text.split('\n');
+    return [`  ${name.padEnd(width - 1)} ${first}`, ...more.map((line) => `${' '.repeat(width + 2)}${line}`)].join('\n');
+  }).join('\n')}`);
+  return `${layout.usage}\n\n${layout.about}\n\n${sections.join('\n\n')}\n`;
+}
+
+// What the step does with an option that belongs to the other step.
+function refuseOtherStep(key, phase) {
+  const script = PHASES[phase].script;
+  if (key === 'skip-rayfin' && phase !== 'all') throw new Error(`--skip-rayfin is not an option of scripts/${script}; it only exists on scripts/deploy.mjs, which runs both steps.`);
+  if (phase === 'provision' && STEP_TWO_OPTIONS.includes(key)) throw new Error(`--${key} is not an option of scripts/provision.mjs (step 1): it belongs to step 2, scripts/deploy-rayfin.mjs. scripts/deploy.mjs takes both.`);
+  if (phase === 'rayfin' && STEP_ONE_OPTIONS.includes(key)) throw new Error(`--${key} is not an option of scripts/deploy-rayfin.mjs (step 2): it belongs to step 1, scripts/provision.mjs. scripts/deploy.mjs takes both.`);
+}
+
+export function parseArgs(argv, phase = 'all') {
+  const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
   const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
@@ -56,9 +114,10 @@ export function parseArgs(argv) {
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
     const key = arg.slice(2);
     const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    if (flags.has(key)) options[camel] = true;
+    if (flags.has(key)) { refuseOtherStep(key, phase); options[camel] = true; }
     else {
       if (!values.has(key)) throw new Error(`Unknown option: ${arg}`);
+      refuseOtherStep(key, phase);
       const value = argv[++i];
       if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${arg}`);
       options[camel] = value;
@@ -213,6 +272,7 @@ async function deployRayfin(options, state) {
   const configFile = path.join(appDir, 'rayfin', 'rayfin.yml');
   const configBefore = fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : undefined;
   step('Deploying the Rayfin app (UI, database, authentication, functions)');
+  log(`Running the Rayfin CLI in rayfin-app/ (a dry run first, then the deployment):\n  rayfin up --dry-run --workspace-id ${workspaceId} --item-name ${itemName}\n  rayfin up --yes --workspace-id ${workspaceId} --item-name ${itemName}`);
   exec(process.execPath, [cli, 'up', '--dry-run', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env });
   const out = exec(process.execPath, [cli, 'up', '--yes', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env }).stdout;
   if (configBefore !== undefined) {
@@ -241,7 +301,7 @@ async function deployRayfin(options, state) {
     }
   }
 
-  step('Configuring the Rayfin secrets (values are not printed)');
+  step('Configuring the Rayfin secrets with "rayfin secret set <name> --stdin" (values are not printed)');
   const secrets = {
     FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint, FOUNDRY_MODEL_DEPLOYMENT: state.azure.modelDeploymentName,
     FOUNDRY_TENANT_ID: state.servicePrincipal.tenantId, FOUNDRY_CLIENT_ID: state.servicePrincipal.clientId, FOUNDRY_CLIENT_SECRET: state.servicePrincipal.clientSecret,
@@ -518,14 +578,45 @@ export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
 }
 
 // ---------- main ----------
-async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  if (options.help || !options.subscription) { console.log(HELP); process.exitCode = options.help ? 0 : 1; return; }
+// Step 2 reads what step 1 recorded, so without it there is nothing the app could connect to.
+function requireProvisioned(options, state) {
+  if (state.azure && state.servicePrincipal?.clientSecret) return;
+  const known = recordedEnvironments();
+  const flag = options.environment === DEFAULT_ENVIRONMENT ? '' : ` --environment ${options.environment}`;
+  throw new Error([
+    `Step 1 has not finished for the environment "${options.environment}" on this machine (${state.azure ? 'no Foundry service principal credentials are' : 'no Azure deployment is'} recorded), so there is nothing for the Fabric app to connect to.`,
+    `Run step 1 first:\n  node scripts/provision.mjs --subscription <id>${flag}`,
+    ...(known.length ? [`Environments with a recorded deployment here: ${known.join(', ')}. Pass --environment <name> to use one of them.`] : []),
+  ].join('\n'));
+}
+
+export function nextStepAfterProvision(options) {
+  const flag = options.environment === DEFAULT_ENVIRONMENT ? '' : ` --environment ${options.environment}`;
+  return [
+    `\nDone. Azure and Microsoft Foundry are provisioned for the environment "${options.environment}"; what step 2 needs is recorded in infra/.deployment/${options.environment}/state.json.`,
+    '\nNext, create and deploy the Fabric app with the Rayfin CLI (rayfin up), then register its sign-in and set its secrets:',
+    `  node scripts/deploy-rayfin.mjs${flag}`,
+    'Add --capacity-id <guid> to create the workspace on a capacity you choose, or --workspace-id <guid> to deploy into a workspace you already have.',
+  ];
+}
+
+// phase: "all" (deploy.mjs), "provision" (step 1, provision.mjs) or "rayfin" (step 2, deploy-rayfin.mjs).
+export async function runDeployment(argv, phase = 'all') {
+  const options = parseArgs(argv, phase);
+  if (options.help || (phase !== 'rayfin' && !options.subscription)) { console.log(helpText(phase)); process.exitCode = options.help ? 0 : 1; return; }
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
+  if (phase === 'provision') options.skipRayfin = true;
+  if (phase === 'rayfin') Object.assign(options, { skipAzure: true, skipAgents: true });
   if (options.whatIf && options.skipAzure) throw new Error('--what-if cannot be combined with --skip-azure; it previews Azure only and never deploys Rayfin.');
-  // Fail before any cloud call if the sign-in app name could not be used later.
-  if (!options.whatIf && !options.skipRayfin && !options.skipSignin) userSignInDisplayName(options);
   const state = loadState(options.environment);
+  if (phase === 'rayfin') {
+    requireProvisioned(options, state);
+    options.subscription ??= state.azure.subscription;
+  }
+  // A rerun keeps the names of the environment unless another is given, so the sign-in app always follows the service principal.
+  options.servicePrincipal ??= state.servicePrincipal?.displayName;
+  // Fail before any cloud call if the sign-in app name could not be used later; step 1 checks it too, because step 2 cannot rename the service principal.
+  if (!options.whatIf && (phase === 'provision' || (!options.skipRayfin && !options.skipSignin))) userSignInDisplayName(options);
   if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
     throw new Error('This environment belongs to a different subscription. Choose another --environment rather than overwriting its deployment state.');
   }
@@ -558,10 +649,16 @@ async function main() {
     state.native = loadState(options.environment).native;
   }
   if (!options.skipRayfin) {
+    if (phase === 'rayfin') {
+      log(`Using what step 1 recorded for "${options.environment}": the Foundry project ${state.azure.projectEndpoint}.`);
+      if (!Object.keys(state.native?.agents ?? {}).length) log('\nWARNING: no Foundry agents are recorded for this environment. The app will say its agents are not ready until step 1 (scripts/provision.mjs) has published them.');
+    }
     const result = await deployRayfin(options, state);
     log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
     if (result.signIn) for (const line of signInInstructions(result.signIn)) log(line);
     log(`\nTo remove everything this deployment created later:\n  node scripts/teardown.mjs --environment ${options.environment} --yes`);
+  } else if (phase === 'provision') {
+    for (const line of nextStepAfterProvision(options)) log(line);
   } else {
     if (!options.skipSignin) log('\nWARNING: the user sign-in app registration was skipped because the Rayfin deployment was skipped; its redirect URI is the hosting origin, which is only known after "rayfin up". Run again without --skip-rayfin to configure it.');
     log('\nDone (Rayfin deployment skipped).');
@@ -569,5 +666,5 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => { console.error(error instanceof Error ? error.message : 'Deployment failed.'); process.exitCode = 1; });
+  runDeployment(process.argv.slice(2)).catch((error) => { console.error(error instanceof Error ? error.message : 'Deployment failed.'); process.exitCode = 1; });
 }
