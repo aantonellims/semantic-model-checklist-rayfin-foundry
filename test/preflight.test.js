@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ELIGIBLE_SKU, MIN_AZD, atLeast, discoverCapacity, eligibleCapacities, formatChecks, listCapacities, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
+  ELIGIBLE_SKU, MIN_AZD, atLeast, discoverCapacity, eligibleCapacities, formatChecks, listCapacities, nodeNewer, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
 } from '../scripts/preflight.mjs';
 
 const capacity = (overrides = {}) => ({ id: '00000000-0000-4000-8000-000000000a01', displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3', ...overrides });
@@ -19,9 +19,11 @@ test('versions are compared numerically, not as text', () => {
   assert.ok(!atLeast(undefined, MIN_AZD));
 });
 
-test('only the Node.js lines the Rayfin CLI supports pass', () => {
+test('only the Node.js lines the Rayfin CLI supports pass, newer ones warn, older or odd ones fail', () => {
   for (const version of ['20.19.0', 'v22.11.0', '24.22.1']) assert.ok(nodeSupported(version), version);
   for (const version of ['18.20.0', '21.7.0', '23.1.0', '26.13.0']) assert.ok(!nodeSupported(version), version);
+  assert.deepEqual(['25.0.0', '26.13.0'].map((version) => nodeNewer(version)), [true, true]);
+  assert.deepEqual(['18.20.0', '23.1.0', '24.22.1'].map((version) => nodeNewer(version)), [false, false, false]);
 });
 
 test('only active capacities that can host Fabric items are eligible', () => {
@@ -122,7 +124,7 @@ test('each blocking problem is reported with its own fix', async () => {
     'az account show --subscription': failed('not found'),
     'az ad app list': failed('Forbidden'),
     'azd version': ok('azd version 1.30.0 (stable)'),
-  }), { nodeVersion: '26.1.0', fabric: capacities([]) }));
+  }), { nodeVersion: '18.20.0', fabric: capacities([]) }));
   assert.equal(result.ok, false);
   assert.deepEqual(statusOf(result), { node: 'fail', az: 'ok', login: 'ok', subscription: 'fail', entra: 'fail', quota: 'fail', azd: 'fail', fabric: 'fail', rayfin: 'ok' });
   const byId = Object.fromEntries(result.checks.map((entry) => [entry.id, entry]));
@@ -173,6 +175,16 @@ test('phases that are skipped, and a what-if, do not need their tools', async ()
 
   const redeploy = await runPreflight(baseOptions, deps(healthy({ 'az cognitiveservices': failed('would fail') }), { state: { azure: { subscription: 'sub-1' } } }));
   assert.match(redeploy.checks.find((entry) => entry.id === 'quota').detail, /already deployed/);
+});
+
+test('a Node.js newer than the supported lines is a warning that does not block the deployment', async () => {
+  const result = await runPreflight(baseOptions, deps(healthy(), { nodeVersion: '26.13.0' }));
+  assert.equal(result.ok, true);
+  const node = result.checks.find((entry) => entry.id === 'node');
+  assert.equal(node.status, 'warn');
+  assert.match(node.detail, /v26\.13\.0 is newer/);
+  assert.match(node.fix, /Node\.js 24 LTS/);
+  assert.match(formatChecks(result.checks), /Ready to deploy \(1 warning\)\./);
 });
 
 test('a Fabric token that cannot be issued is explained by the tenant to sign in to', async () => {

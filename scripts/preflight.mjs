@@ -9,7 +9,8 @@ import { azureToken, exec, fabric, GUID, log, root } from './lib/cli.mjs';
 
 export const MIN_AZD = [1, 37, 0];
 export const MIN_AZ = [2, 50, 0];
-// The Rayfin CLI declares these Node.js lines in its engines field.
+// The Rayfin CLI declares these Node.js lines in its engines field. Newer ones are allowed with a warning: the CLI and the app's build
+// are not declared to support them, but they have not been seen to fail.
 export const SUPPORTED_NODE_MAJORS = [20, 22, 24];
 // Fabric capacities that can host Fabric items: F (and trial) SKUs and P1-P5. Power BI Embedded (A, EM) and Premium Per User (PP) cannot.
 export const ELIGIBLE_SKU = /^(F\d+|FT\d+|P[1-5])$/i;
@@ -23,7 +24,9 @@ export const atLeast = (version, minimum) => {
   for (let i = 0; i < 3; i++) if (version[i] !== minimum[i]) return version[i] > minimum[i];
   return true;
 };
-export const nodeSupported = (version = process.versions.node) => SUPPORTED_NODE_MAJORS.includes(Number(String(version).replace(/^v/, '').split('.')[0]));
+const nodeMajor = (version) => Number(String(version).replace(/^v/, '').split('.')[0]);
+export const nodeSupported = (version = process.versions.node) => SUPPORTED_NODE_MAJORS.includes(nodeMajor(version));
+export const nodeNewer = (version = process.versions.node) => nodeMajor(version) > Math.max(...SUPPORTED_NODE_MAJORS);
 
 const check = (id, label, status, detail, fix) => ({ id, label, status, detail, ...(fix ? { fix } : {}) });
 
@@ -100,9 +103,12 @@ export async function runPreflight(options, deps = {}) {
     return JSON.parse(result.stdout || 'null');
   };
 
-  await attempt('node', 'Node.js', async () => nodeSupported(nodeVersion)
-    ? check('node', 'Node.js', 'ok', `v${nodeVersion.replace(/^v/, '')}`)
-    : check('node', 'Node.js', 'fail', `v${nodeVersion.replace(/^v/, '')} is not supported by the Rayfin CLI (needs 20, 22 or 24)`, 'Install Node.js 24 LTS from https://nodejs.org and open a new terminal.'));
+  await attempt('node', 'Node.js', async () => {
+    const shown = `v${nodeVersion.replace(/^v/, '')}`;
+    if (nodeSupported(nodeVersion)) return check('node', 'Node.js', 'ok', shown);
+    if (nodeNewer(nodeVersion)) return check('node', 'Node.js', 'warn', `${shown} is newer than the versions the Rayfin CLI declares support for (20, 22, 24)`, 'Continue; if the Rayfin step fails, install Node.js 24 LTS from https://nodejs.org and run again.');
+    return check('node', 'Node.js', 'fail', `${shown} is not supported by the Rayfin CLI (needs 20, 22 or 24)`, 'Install Node.js 24 LTS from https://nodejs.org and open a new terminal.');
+  });
 
   let account;
   await attempt('az', 'Azure CLI', async () => {

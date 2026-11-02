@@ -24,7 +24,7 @@ and never gives consent unless you pass `--grant-admin-consent`.
 
 | Tool | Version | Why | Check |
 |---|---|---|---|
-| Node.js | 20, 22 or 24 (LTS) | The scripts and the Rayfin CLI. The Rayfin CLI declares these lines in its `engines`; newer lines such as 26 are refused by the preflight. | `node --version` |
+| Node.js | 20, 22 or 24 (LTS) | The scripts and the Rayfin CLI. The Rayfin CLI declares these lines in its `engines`; a newer line (such as 26) is accepted with a warning from the preflight, and anything older is refused. | `node --version` |
 | Azure CLI | 2.50+ | Azure deployment, Entra app registrations, tokens for Fabric and Foundry | `az version` |
 | Azure Developer CLI | **1.37+** | Registers the Skills and publishes the Copilot-harness agents. Older versions silently omit the harness; the script refuses to accept that. | `azd version` |
 | Git | any | to clone | |
