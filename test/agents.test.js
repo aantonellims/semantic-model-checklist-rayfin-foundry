@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { buildNativeProject, ensureAzdProject, parseNativeArgs, prepareAzd, retryWhileRefused, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
+import { asList, buildNativeProject, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
@@ -186,20 +186,39 @@ test('a fresh clone gets a minimal azd project so the azd environment can be cre
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('a Foundry call that is refused because the role assignment has not arrived yet is retried, and any other error is not', () => {
+test('a project with nothing in it yet lists as null, and a list that is neither empty nor an array is refused', () => {
+  assert.deepEqual(asList(null, 'x'), []);
+  assert.deepEqual(asList([], 'x'), []);
+  assert.deepEqual(asList([{ name: 'a' }], 'x'), [{ name: 'a' }]);
+  assert.deepEqual(asList({ data: [{ name: 'b' }] }, 'x'), [{ name: 'b' }]);
+  assert.throws(() => asList({}, 'project connection list'), /invalid project connection list/);
+  assert.throws(() => asList('text', 'native Skill list'), /invalid native Skill list/);
+});
+
+test('the first Foundry calls wait for a role assignment that has not arrived, retry a credential hiccup a few times, and report anything else at once', () => {
   const waits = [];
   const messages = [];
-  const options = { attempts: 4, waitMs: 5, say: (message) => messages.push(message), sleep: (ms) => waits.push(ms) };
+  const options = { refusedAttempts: 4, transientAttempts: 3, waitMs: 5, transientWaitMs: 7, say: (message) => messages.push(message), sleep: (ms) => waits.push(ms) };
   let calls = 0;
   const flaky = () => { if (++calls < 3) throw new Error('azd ai skill list failed: HTTP 403 Forbidden'); return 'listed'; };
-  assert.equal(retryWhileRefused(flaky, options), 'listed');
+  assert.equal(retryTransient(flaky, options), 'listed');
   assert.deepEqual(waits, [5, 5]);
   assert.match(messages[0], /Azure AI User role assignment/);
 
-  assert.throws(() => retryWhileRefused(() => { throw new Error('azd failed: the project was not found (404)'); }, options), /not found/);
+  assert.throws(() => retryTransient(() => { throw new Error('azd failed: the project was not found (404)'); }, options), /not found/);
   assert.equal(waits.length, 2, 'a different error was not waited for');
 
   let attempts = 0;
-  assert.throws(() => retryWhileRefused(() => { attempts++; throw new Error('PermissionDenied'); }, options), /PermissionDenied/);
+  assert.throws(() => retryTransient(() => { attempts++; throw new Error('PermissionDenied'); }, options), /PermissionDenied/);
   assert.equal(attempts, 4, 'a refusal that never clears is reported after the last attempt');
+
+  waits.length = 0;
+  let credential = 0;
+  const hiccup = () => { if (++credential < 2) throw new Error('azd ai skill list failed: ERROR: http: AzureDeveloperCLICredential: exit status 1'); return 'ok'; };
+  assert.equal(retryTransient(hiccup, options), 'ok');
+  assert.deepEqual(waits, [7]);
+  assert.match(messages.at(-1), /usually clears by itself/);
+  let broken = 0;
+  assert.throws(() => retryTransient(() => { broken++; throw new Error('AzureDeveloperCLICredential: exit status 1'); }, options), /AzureDeveloperCLICredential/);
+  assert.equal(broken, 3, 'a credential that stays broken is reported after the last attempt');
 });

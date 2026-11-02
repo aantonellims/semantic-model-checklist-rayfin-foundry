@@ -150,17 +150,33 @@ export function ensureAzdProject(directory) {
 
 const blockingSleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// A role assignment made moments ago takes a few minutes to reach the Foundry data plane, so the first call after the Azure phase
-// can be refused. Only a refusal is retried; every other error is reported at once.
-export function retryWhileRefused(run, { attempts = 24, waitMs = 20_000, say = console.log, sleep = blockingSleep } = {}) {
-  for (let attempt = 1; ; attempt++) {
+// azd prints a bare null, not [], for a list that is empty because nothing was created in the project yet.
+export function asList(value, label) {
+  const list = value === null ? [] : Array.isArray(value) ? value : value?.data;
+  if (!Array.isArray(list)) throw new Error(`Foundry returned an invalid ${label}.`);
+  return list;
+}
+const REFUSED = /\b(401|403)\b|Forbidden|Unauthorized|PermissionDenied|not authorized|AuthorizationFailed/i;
+const TRANSIENT = /AzureDeveloperCLICredential|AzureCLICredential|ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporarily unavailable|\b(429|502|503|504)\b/i;
+
+// The first Foundry calls after the Azure phase can fail for reasons that clear by themselves. A role assignment made moments ago takes a
+// few minutes to reach Foundry, so a refusal (401/403) is waited for at length; a credential or network hiccup is retried a couple of
+// times. Every other error is reported at once.
+export function retryTransient(run, { refusedAttempts = 24, transientAttempts = 3, waitMs = 20_000, transientWaitMs = 10_000, say = console.log, sleep = blockingSleep } = {}) {
+  let refused = 0;
+  let transient = 0;
+  for (; ;) {
     try {
       return run();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (attempt >= attempts || !/\b(401|403)\b|Forbidden|Unauthorized|PermissionDenied|not authorized|AuthorizationFailed/i.test(message)) throw error;
-      say('  waiting for the Azure AI User role assignment to reach Foundry (this can take a few minutes)...');
-      sleep(waitMs);
+      if (REFUSED.test(message) && ++refused < refusedAttempts) {
+        say('  waiting for the Azure AI User role assignment to reach Foundry (this can take a few minutes)...');
+        sleep(waitMs);
+      } else if (!REFUSED.test(message) && TRANSIENT.test(message) && ++transient < transientAttempts) {
+        say('  the call failed in a way that usually clears by itself; trying again...');
+        sleep(transientWaitMs);
+      } else throw error;
     }
   }
 }
@@ -229,9 +245,8 @@ export function deployNative(args = process.argv.slice(2)) {
       AZURE_SUBSCRIPTION_ID: state.azure.subscription,
       AZURE_TENANT_ID: state.servicePrincipal.tenantId,
     })) command(['env', 'set', name, value, '--environment', nativeEnvironment]);
-    const current = retryWhileRefused(() => json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]));
-    const parents = Array.isArray(current) ? current : current.data;
-    if (!Array.isArray(parents)) throw new Error('Foundry returned an invalid native Skill list.');
+    const current = retryTransient(() => json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]));
+    const parents = asList(current, 'native Skill list');
     for (const name of manifest.skills) {
       const parent = parents.find((skill) => skill.name === name);
       if (options.skipSkills) {
@@ -247,9 +262,8 @@ export function deployNative(args = process.argv.slice(2)) {
       save();
       console.log(`Skill ${name}: version ${skill.version}`);
     }
-    const listed = json(['ai', 'connection', 'list', '--kind', 'remote-tool', '--project-endpoint', state.azure.projectEndpoint]);
-    const connections = Array.isArray(listed) ? listed : listed?.data;
-    if (!Array.isArray(connections)) throw new Error('Foundry returned an invalid project connection list.');
+    const listed = retryTransient(() => json(['ai', 'connection', 'list', '--kind', 'remote-tool', '--project-endpoint', state.azure.projectEndpoint]));
+    const connections = asList(listed, 'project connection list');
     const found = connections.find((connection) => connection.name === manifest.connectionName || connection.name?.endsWith(`/${manifest.connectionName}`));
     if (found && (found.target !== manifest.mcpEndpoint || found.authType !== 'ProjectManagedIdentity')) {
       throw new Error(`Existing connection ${manifest.connectionName} has a different endpoint or identity policy. Review it explicitly before deployment.`);
