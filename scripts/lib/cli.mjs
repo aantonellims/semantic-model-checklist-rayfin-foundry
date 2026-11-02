@@ -10,7 +10,8 @@ const quote = (value) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '
 
 export function exec(command, args, { cwd = root, input, env, capture = true, allowFailure = false } = {}) {
   const windows = process.platform === 'win32';
-  const result = spawnSync(windows ? [command, ...args.map(quote)].join(' ') : command, windows ? [] : args, {
+  // On Windows the line goes through cmd.exe, so the command itself needs quoting too: the default Node.js folder, "C:\Program Files\nodejs", has a space.
+  const result = spawnSync(windows ? [command, ...args].map(quote).join(' ') : command, windows ? [] : args, {
     cwd, input, env: { ...process.env, ...env }, encoding: 'utf8', shell: windows,
     stdio: [input === undefined ? 'inherit' : 'pipe', capture ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit'],
     maxBuffer: 64 * 1024 * 1024,
