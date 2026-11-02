@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { asList, buildNativeProject, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
+import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
@@ -184,6 +184,16 @@ test('a fresh clone gets a minimal azd project so the azd environment can be cre
     assert.equal(ensureAzdProject(directory), false);
     assert.equal(fs.readFileSync(path.join(directory, 'azure.yaml'), 'utf8'), 'name: rendered\n');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('an agent is republished only when its rendered definition changed, which the hash of the definition decides', () => {
+  const { definitions } = buildNativeProject(skills);
+  const model = definitions['smc-native-model-reviewer'];
+  assert.match(definitionHash(model), /^[a-f0-9]{64}$/);
+  assert.equal(definitionHash(model), definitionHash(buildNativeProject(skills).definitions['smc-native-model-reviewer']), 'the same inputs render the same definition');
+  assert.notEqual(definitionHash(model), definitionHash({ ...model, instructions: `${model.instructions}\nx` }));
+  assert.notEqual(definitionHash(model), definitionHash(buildNativeProject({ ...skills, 'powerbi-modeling': { version: '18' } }).definitions['smc-native-model-reviewer']), 'a new Skill version changes it');
+  assert.equal(parseNativeArgs(['--republish']).republish, true);
 });
 
 test('a project with nothing in it yet lists as null, and a list that is neither empty nor an array is refused', () => {

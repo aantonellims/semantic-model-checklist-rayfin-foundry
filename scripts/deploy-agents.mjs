@@ -28,7 +28,7 @@ function nativeMcpTools(agent) {
 export function parseNativeArgs(args) {
   const options = { environment: 'smchecklist', azd: process.env.AZD_EXECUTABLE || 'azd' };
   const values = new Set(['environment', 'azd', 'agent']);
-  const flags = new Set(['render-only', 'skip-skills', 'help']);
+  const flags = new Set(['render-only', 'skip-skills', 'republish', 'help']);
   for (let i = 0; i < args.length; i++) {
     const key = args[i].slice(2);
     if (!args[i].startsWith('--') || (!values.has(key) && !flags.has(key))) throw new Error(`Unknown option: ${args[i]}`);
@@ -139,6 +139,9 @@ export function verifyNativeDefinition(definition, agent, skillVersions) {
 
 export const AZD_EXTENSIONS = ['azure.ai.agents', 'azure.ai.skills'];
 
+// What is published for an agent follows from this rendered definition (instructions, tools, pinned Skill versions).
+export const definitionHash = (definition) => createHash('sha256').update(JSON.stringify(definition)).digest('hex');
+
 // azd only runs inside a project. The full configuration (one service per agent) is rendered further down, once the Skill versions are
 // known; a fresh clone has no azure.yaml yet, so a minimal one lets the azd environment be created first.
 export function ensureAzdProject(directory) {
@@ -197,7 +200,7 @@ export function prepareAzd(command, profileDir) {
 export function deployNative(args = process.argv.slice(2)) {
   const options = parseNativeArgs(args);
   if (options.help) {
-    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--render-only]');
+    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --republish  publish every selected agent again even when its rendered definition is unchanged');
     return;
   }
   const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');
@@ -283,11 +286,22 @@ export function deployNative(args = process.argv.slice(2)) {
   fs.writeFileSync(path.join(project, 'azure.yaml'), JSON.stringify(rendered.config, null, 2));
   if (deploy) {
     for (const agent of manifest.agents.filter((agent) => !options.agent || [agent.key, agent.name].includes(options.agent))) {
+      const hash = definitionHash(rendered.definitions[agent.name]);
+      if (!options.republish && nativeState.agents[agent.key]?.definitionHash === hash) {
+        // Publishing makes a new immutable version every time, so an agent whose rendered definition has not changed is left alone,
+        // after checking that what is published still has the harness, the pinned Skills and the MCP policy.
+        try {
+          const current = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
+          verifyNativeDefinition(current.versions?.latest?.definition, agent, nativeState.skills);
+          console.log(`${agent.name}: unchanged (version ${current.versions?.latest?.version}), not published again.`);
+          continue;
+        } catch { /* it is missing or no longer matches: publish it again below */ }
+      }
       console.log(`Deploying ${agent.name} with Copilot harness and ${agent.skills.length} native Skills...`);
       command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false);
       const published = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
       verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills);
-      nativeState.agents[agent.key] = { name: agent.name, published };
+      nativeState.agents[agent.key] = { name: agent.name, published, definitionHash: hash };
       save();
     }
   }

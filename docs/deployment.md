@@ -104,7 +104,8 @@ prints the command that fixes it. `--what-if` previews the Azure part only (no E
 
 Every phase is idempotent, and state is reused: run the same command again to update. A recorded environment cannot be reused with another subscription. To change code
 only: `--skip-azure --skip-agents`. To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
-`--skip-skills` to reuse registered Skill versions, `--render-only` to regenerate the local declarations without cloud writes).
+`--skip-skills` to reuse registered Skill versions, `--republish` to publish agents whose definition did not change, `--render-only` to regenerate the local declarations without cloud writes).
+An agent whose rendered definition is unchanged is not published again (every publication makes a new immutable version); the published agent is still verified.
 
 ### Where state lives
 
