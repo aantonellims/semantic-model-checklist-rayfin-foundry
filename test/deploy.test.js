@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
+  parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent,
 } from '../scripts/deploy.mjs';
@@ -897,6 +897,18 @@ test('without --capacity-id the only active capacity is used, and an ambiguous o
   await assert.rejects(ensureWorkspace({ workspaceName: 'W' }, { fabric: two.request, log: quietLog }), /More than one Fabric capacity[^]*--capacity-id/);
   assert.equal(two.calls.some((call) => call.method === 'POST'), false, 'nothing was created');
   await assert.rejects(ensureWorkspace({ workspaceName: 'W' }, { fabric: fabricFake().request, log: quietLog }), /No Fabric capacity[^]*--workspace-id/);
+});
+
+test('the hosting URL that rayfin up adds to rayfin.yml is taken out again, and any other change is left alone', () => {
+  const before = 'services:\n  auth:\n    allowedRedirectUris:\n      - http://localhost:5173\n      - http://127.0.0.1:5173\n  data:\n    enabled: true\n';
+  const added = before.replace('      - http://127.0.0.1:5173\n', '      - http://127.0.0.1:5173\n      - https://example-app-0000000000-westus3.webapp.fabricapps.net\n');
+  assert.equal(withoutHostingUrls(before, added), before);
+  assert.equal(withoutHostingUrls(before, added.replace(/\n/g, '\r\n')), before, 'line endings do not matter');
+  assert.equal(withoutHostingUrls(before, before), undefined, 'nothing changed, nothing to restore');
+  assert.equal(withoutHostingUrls(before, added.replace('enabled: true', 'enabled: false')), undefined, 'a real edit is kept');
+  assert.equal(withoutHostingUrls(before, added.replace('  data:', '  database:')), undefined);
+  assert.equal(withoutHostingUrls(before, `${before}      - http://plain-http.example\n`), undefined, 'only an https hosting URL is taken out');
+  assert.equal(withoutHostingUrls(before, before.replace('      - http://127.0.0.1:5173\n', '')), undefined, 'a removed line is a real edit');
 });
 
 test('the item id comes from the Rayfin receipt, or from the project deployment record when the receipt lacks it', () => {

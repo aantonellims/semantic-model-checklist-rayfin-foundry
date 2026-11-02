@@ -188,6 +188,21 @@ export function receiptItemId(receipt, itemName, readRecord = () => JSON.parse(f
   return undefined;
 }
 
+// The Rayfin CLI adds the hosting URL of the deployment to allowedRedirectUris in the tracked rayfin.yml. That value belongs to one
+// deployment, so the file is put back when it is the only change; the next `rayfin up` adds it again. Returns the text to restore, or
+// undefined when there is nothing to restore or the file changed in any other way.
+export function withoutHostingUrls(before, after) {
+  if (before === after) return undefined;
+  const original = before.split(/\r?\n/);
+  const added = [];
+  let matched = 0;
+  for (const line of after.split(/\r?\n/)) {
+    if (matched < original.length && line === original[matched]) matched++;
+    else added.push(line);
+  }
+  return matched === original.length && added.length && added.every((line) => /^\s*-\s+https:\/\/\S+\s*$/.test(line)) ? before : undefined;
+}
+
 async function deployRayfin(options, state) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
   const workspace = await ensureWorkspace(options);
@@ -195,9 +210,15 @@ async function deployRayfin(options, state) {
   const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
   const cli = rayfinCli();
   const env = rayfinEnv(options);
+  const configFile = path.join(appDir, 'rayfin', 'rayfin.yml');
+  const configBefore = fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : undefined;
   step('Deploying the Rayfin app (UI, database, authentication, functions)');
   exec(process.execPath, [cli, 'up', '--dry-run', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env });
   const out = exec(process.execPath, [cli, 'up', '--yes', '--json', '--workspace-id', workspaceId, '--item-name', itemName], { cwd: appDir, env }).stdout;
+  if (configBefore !== undefined) {
+    const restored = withoutHostingUrls(configBefore, fs.readFileSync(configFile, 'utf8'));
+    if (restored !== undefined) fs.writeFileSync(configFile, restored);
+  }
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
   // Recorded before the later steps so that teardown can find the app even if one of them fails.

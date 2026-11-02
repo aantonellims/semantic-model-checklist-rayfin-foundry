@@ -48,6 +48,21 @@ const first = (result) => (result.stderr || result.stdout || '').replace(/\r/g, 
 const gone = (result) => /ResourceGroupNotFound|could not be found|does not exist|NotFound|Request_ResourceNotFound/i.test(`${result.stderr}${result.stdout}`);
 
 // What will be deleted, in the order it is deleted, as {id, label, run}. run(deps) returns a short outcome or throws.
+export const RELATED_ITEM_TYPES = ['UserDataFunction', 'SQLDatabase'];
+
+// The items of the deployment's workspace that Rayfin created for the app: same name, and only these types (the SQL analytics endpoint goes with its database).
+export async function relatedItems(request, workspaceId, itemName, appItemId) {
+  const found = [];
+  let continuation;
+  do {
+    const page = await request('GET', `/workspaces/${workspaceId}/items${continuation ? `?continuationToken=${encodeURIComponent(continuation)}` : ''}`);
+    if (page.status !== 200 || !Array.isArray(page.json?.value)) throw new Error(`Could not list the items of the Fabric workspace (HTTP ${page.status}).`);
+    found.push(...page.json.value.filter((item) => item.displayName === itemName && item.id !== appItemId && RELATED_ITEM_TYPES.includes(item.type)));
+    continuation = page.json.continuationToken;
+  } while (continuation);
+  return found;
+}
+
 export function planTeardown(state, options) {
   const steps = [];
   const rayfin = state.rayfin;
@@ -62,6 +77,23 @@ export function planTeardown(state, options) {
           return 'deleted';
         },
       });
+      if (rayfin.itemName) {
+        // Rayfin creates the app's database and functions as items of their own, named like the app.
+        steps.push({
+          id: 'fabric-related', label: `The SQL database and functions items named "${rayfin.itemName}" that Rayfin created next to the app`,
+          run: async ({ fabric: request }) => {
+            const found = await relatedItems(request, rayfin.workspaceId, rayfin.itemName, rayfin.itemId);
+            if (!found.length) return 'none left';
+            const results = [];
+            for (const item of found) {
+              const result = await request('DELETE', `/workspaces/${rayfin.workspaceId}/items/${item.id}`);
+              if (result.status !== 404 && result.status >= 300) throw new Error(`Fabric refused to delete the ${item.type} (HTTP ${result.status}). Delete it in the Fabric portal, or use --delete-workspace.`);
+              results.push(item.type);
+            }
+            return `deleted ${results.join(', ')}`;
+          },
+        });
+      }
     }
     if (rayfin.workspaceCreated && options.deleteWorkspace) {
       steps.push({

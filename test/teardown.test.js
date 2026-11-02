@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { forgetRayfinRecord, parseTeardownArgs, planTeardown, teardown } from '../scripts/teardown.mjs';
+import { forgetRayfinRecord, parseTeardownArgs, planTeardown, RELATED_ITEM_TYPES, relatedItems, teardown } from '../scripts/teardown.mjs';
 
 const SUB = '00000000-0000-4000-8000-0000000000a1';
 const WS = '00000000-0000-4000-8000-0000000000b1';
@@ -18,8 +18,8 @@ const stateFor = (overrides = {}) => ({
 const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
 const failed = (stderr) => ({ status: 1, stdout: '', stderr });
 
-// A scripted az and Fabric that remember every call; answers can be replaced per command prefix.
-function harness(answers = {}, fabricAnswers = {}) {
+// A scripted az and Fabric that remember every call; answers can be replaced per command prefix. items is what the workspace contains.
+function harness(answers = {}, fabricAnswers = {}, items = []) {
   const calls = [];
   const logs = [];
   const removed = [];
@@ -42,7 +42,10 @@ function harness(answers = {}, fabricAnswers = {}) {
   };
   const fabric = async (method, route) => {
     calls.push(`fabric ${method} ${route}`);
-    return fabricAnswers[`${method} ${route}`] ?? { status: 200, json: '' };
+    const answer = fabricAnswers[`${method} ${route}`];
+    if (answer) return answer;
+    if (method === 'GET' && route.endsWith('/items')) return { status: 200, json: { value: items } };
+    return { status: 200, json: '' };
   };
   return { calls, logs, removed, deps: (state) => ({ az, fabric, state, log: (message) => logs.push(message), removeState: (environment) => removed.push(environment), rayfinRecord: join(tmpdir(), 'smc-no-such-record.json') }) };
 }
@@ -74,12 +77,23 @@ test('without --yes the plan is printed and nothing is deleted', async () => {
   assert.deepEqual(scenario.removed, []);
 });
 
-test('--yes deletes the app item, the resource group (then purges the Foundry account) and both app registrations, in that order', async () => {
-  const scenario = harness();
+test('--yes deletes the app item and what Rayfin created beside it, the resource group (then purges the Foundry account) and both app registrations, in that order', async () => {
+  const beside = [
+    { id: ITEM, type: 'AppBackend', displayName: 'app' },
+    { id: 'db-1', type: 'SQLDatabase', displayName: 'app' },
+    { id: 'endpoint-1', type: 'SQLEndpoint', displayName: 'app' },
+    { id: 'fn-1', type: 'UserDataFunction', displayName: 'app' },
+    { id: 'someone-elses-db', type: 'SQLDatabase', displayName: 'another name' },
+    { id: 'report-1', type: 'Report', displayName: 'app' },
+  ];
+  const scenario = harness({}, {}, beside);
   const result = await teardown(options({ yes: true }), scenario.deps(stateFor()));
   assert.equal(result.ok, true);
   assert.deepEqual(scenario.calls, [
     `fabric DELETE /workspaces/${WS}/items/${ITEM}`,
+    `fabric GET /workspaces/${WS}/items`,
+    `fabric DELETE /workspaces/${WS}/items/db-1`,
+    `fabric DELETE /workspaces/${WS}/items/fn-1`,
     `group show --name rg-envx-foundry --subscription ${SUB} -o json`,
     `group delete --name rg-envx-foundry --subscription ${SUB} --yes`,
     `cognitiveservices account list-deleted --subscription ${SUB} -o json`,
@@ -89,19 +103,30 @@ test('--yes deletes the app item, the resource group (then purges the Foundry ac
     'ad app show --id foundry-app --query displayName -o tsv',
     'ad app delete --id foundry-app',
   ]);
-  assert.deepEqual(result.results.map((entry) => entry.outcome), ['deleted', 'deleted and purged', 'deleted', 'deleted']);
+  assert.deepEqual(result.results.map((entry) => entry.outcome), ['deleted', 'deleted SQLDatabase, UserDataFunction', 'deleted and purged', 'deleted', 'deleted']);
   assert.deepEqual(scenario.removed, ['envx'], 'the local state is removed after a complete teardown');
   assert.ok(!scenario.logs.join('\n').includes('FAKE-SECRET'));
+});
+
+test('the items beside the app are found across pages, and only by name and type', async () => {
+  const pages = {
+    [`/workspaces/${WS}/items`]: { status: 200, json: { value: [{ id: 'a', type: 'SQLDatabase', displayName: 'app' }], continuationToken: 'more' } },
+    [`/workspaces/${WS}/items?continuationToken=more`]: { status: 200, json: { value: [{ id: 'b', type: 'UserDataFunction', displayName: 'app' }, { id: ITEM, type: 'UserDataFunction', displayName: 'app' }, { id: 'c', type: 'Lakehouse', displayName: 'app' }] } },
+  };
+  const found = await relatedItems(async (method, route) => pages[route], WS, 'app', ITEM);
+  assert.deepEqual(found.map((item) => item.id), ['a', 'b']);
+  await assert.rejects(relatedItems(async () => ({ status: 403, json: {} }), WS, 'app', ITEM), /HTTP 403/);
+  assert.deepEqual(RELATED_ITEM_TYPES, ['UserDataFunction', 'SQLDatabase']);
 });
 
 test('the Fabric workspace is deleted only when the deployment created it and --delete-workspace is given', async () => {
   const withFlag = harness();
   await teardown(options({ yes: true, deleteWorkspace: true }), withFlag.deps(stateFor()));
-  assert.deepEqual(withFlag.calls.filter((line) => line.startsWith('fabric')), [`fabric DELETE /workspaces/${WS}/items/${ITEM}`, `fabric DELETE /workspaces/${WS}`]);
+  assert.deepEqual(withFlag.calls.filter((line) => line.startsWith('fabric')), [`fabric DELETE /workspaces/${WS}/items/${ITEM}`, `fabric GET /workspaces/${WS}/items`, `fabric DELETE /workspaces/${WS}`]);
 
   const given = harness();
-  await teardown(options({ yes: true, deleteWorkspace: true }), given.deps(stateFor({ rayfin: { workspaceId: WS, workspaceCreated: false, itemId: ITEM } })));
-  assert.deepEqual(given.calls.filter((line) => line.startsWith('fabric')), [`fabric DELETE /workspaces/${WS}/items/${ITEM}`], 'a workspace that was only given is never deleted');
+  await teardown(options({ yes: true, deleteWorkspace: true }), given.deps(stateFor({ rayfin: { workspaceId: WS, workspaceCreated: false, itemId: ITEM, itemName: 'app' } })));
+  assert.deepEqual(given.calls.filter((line) => line.startsWith('fabric')), [`fabric DELETE /workspaces/${WS}/items/${ITEM}`, `fabric GET /workspaces/${WS}/items`], 'a workspace that was only given is never deleted');
   assert.ok(!given.logs.join('\n').includes('kept: add --delete-workspace'));
 });
 
@@ -112,7 +137,7 @@ test('a resource that is already gone is a success, which makes a rerun safe', a
   }, { [`DELETE /workspaces/${WS}/items/${ITEM}`]: { status: 404, json: {} } });
   const result = await teardown(options({ yes: true }), scenario.deps(stateFor()));
   assert.equal(result.ok, true);
-  assert.deepEqual(result.results.map((entry) => entry.outcome), ['already gone', 'already gone', 'already gone', 'already gone']);
+  assert.deepEqual(result.results.map((entry) => entry.outcome), ['already gone', 'none left', 'already gone', 'already gone', 'already gone']);
   assert.ok(scenario.calls.every((line) => !/ delete /.test(` ${line} `) || line.startsWith('fabric')), 'no delete was issued for anything missing');
 });
 
@@ -136,9 +161,9 @@ test('a failing step does not stop the others, and the exit result reports it', 
   const scenario = harness({ 'group delete': failed('Authorization failed') }, { [`DELETE /workspaces/${WS}/items/${ITEM}`]: { status: 403, json: {} } });
   const result = await teardown(options({ yes: true }), scenario.deps(stateFor()));
   assert.equal(result.ok, false);
-  assert.deepEqual(result.results.map((entry) => entry.ok), [false, false, true, true]);
+  assert.deepEqual(result.results.map((entry) => entry.ok), [false, true, false, true, true]);
   assert.match(result.results[0].outcome, /HTTP 403/);
-  assert.match(result.results[1].outcome, /Deleting the resource group failed: Authorization failed/);
+  assert.match(result.results[2].outcome, /Deleting the resource group failed: Authorization failed/);
   assert.ok(scenario.calls.includes('ad app delete --id foundry-app'));
 });
 
