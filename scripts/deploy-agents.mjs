@@ -139,6 +139,32 @@ export function verifyNativeDefinition(definition, agent, skillVersions) {
 
 export const AZD_EXTENSIONS = ['azure.ai.agents', 'azure.ai.skills'];
 
+// azd only runs inside a project. The full configuration (one service per agent) is rendered further down, once the Skill versions are
+// known; a fresh clone has no azure.yaml yet, so a minimal one lets the azd environment be created first.
+export function ensureAzdProject(directory) {
+  const file = path.join(directory, 'azure.yaml');
+  if (fs.existsSync(file)) return false;
+  fs.writeFileSync(file, JSON.stringify({ name: 'semantic-model-checklist-native', infra: { provider: 'microsoft.foundry' } }, null, 2));
+  return true;
+}
+
+const blockingSleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// A role assignment made moments ago takes a few minutes to reach the Foundry data plane, so the first call after the Azure phase
+// can be refused. Only a refusal is retried; every other error is reported at once.
+export function retryWhileRefused(run, { attempts = 24, waitMs = 20_000, say = console.log, sleep = blockingSleep } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (attempt >= attempts || !/\b(401|403)\b|Forbidden|Unauthorized|PermissionDenied|not authorized|AuthorizationFailed/i.test(message)) throw error;
+      say('  waiting for the Azure AI User role assignment to reach Foundry (this can take a few minutes)...');
+      sleep(waitMs);
+    }
+  }
+}
+
 // Signs azd in with the Azure CLI account (the one that created the Azure resources and runs the rest of the deployment)
 // and installs the extensions the Foundry commands come from. Both are idempotent and only touch the azd profile directory.
 export function prepareAzd(command, profileDir) {
@@ -180,7 +206,7 @@ export function deployNative(args = process.argv.slice(2)) {
       stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     });
     if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error(`azd ${commandArgs.slice(0, 3).join(' ')} failed: ${(result.stderr || '').slice(-1200)}`);
+    if (result.status !== 0) throw new Error(`azd ${commandArgs.slice(0, 3).join(' ')} failed: ${(result.stderr || result.stdout || '').trim().slice(-1200)}`);
     return capture ? result.stdout : '';
   }
   const json = (commandArgs) => JSON.parse(command([...commandArgs, '--output', 'json']));
@@ -191,6 +217,7 @@ export function deployNative(args = process.argv.slice(2)) {
       throw new Error('Native harness deployment requires azd 1.37+ and current microsoft.foundry extensions. Use --azd to select a compatible CLI.');
     }
     prepareAzd(command, azdConfigDir);
+    ensureAzdProject(project);
     if (!fs.existsSync(path.join(project, '.azure', nativeEnvironment, '.env'))) {
       command(['env', 'new', nativeEnvironment, '--subscription', state.azure.subscription, '--no-prompt']);
     }
@@ -202,7 +229,7 @@ export function deployNative(args = process.argv.slice(2)) {
       AZURE_SUBSCRIPTION_ID: state.azure.subscription,
       AZURE_TENANT_ID: state.servicePrincipal.tenantId,
     })) command(['env', 'set', name, value, '--environment', nativeEnvironment]);
-    const current = json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]);
+    const current = retryWhileRefused(() => json(['ai', 'skill', 'list', '--project-endpoint', state.azure.projectEndpoint]));
     const parents = Array.isArray(current) ? current : current.data;
     if (!Array.isArray(parents)) throw new Error('Foundry returned an invalid native Skill list.');
     for (const name of manifest.skills) {
@@ -253,4 +280,11 @@ export function deployNative(args = process.argv.slice(2)) {
   console.log(deploy ? 'Native Skills and selected harness agents deployed.' : 'Native configuration rendered without cloud writes.');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) deployNative();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    deployNative();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Deploying the agents failed.');
+    process.exitCode = 1;
+  }
+}
