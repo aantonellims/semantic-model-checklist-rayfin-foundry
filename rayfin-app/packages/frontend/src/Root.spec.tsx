@@ -1,5 +1,5 @@
 import type { OpaqueSession } from '@microsoft/rayfin-auth';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Root } from './Root';
@@ -125,6 +125,8 @@ describe('protected app content with standalone sign-in', () => {
     });
     render(<Root rayfinAuthService={auth} />);
     expect(await screen.findByTitle(APP_FRAME)).toBeVisible();
+    // The frame can appear before the component has subscribed; notifying a listener that is not there yet would do nothing and the test would wait in vain.
+    await waitFor(() => expect(notify).toBeDefined());
     await act(async () => notify?.(null));
     expect(
       await screen.findByRole('button', { name: 'Sign in with Microsoft' })
