@@ -12,7 +12,7 @@ import {
   sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, peekInterruptedReview, reloadApp, rememberInterruptedReview, SESSION_ENDED } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, reloadApp, rememberInterruptedReview, SESSION_ENDED } from '@/session-recovery';
 import { StatusBadge } from '@/status';
 import { toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -260,8 +260,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       let latest = results;
       let prepared = questionsReady;
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
-      const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
-        setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
+      const callStep = async (batch: Item[]) => {
         // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
         const exportsDefinitions = !!run.dataAgentUrl || batch.some((item) => item.id === REPORT_SCAN_ITEM);
         const response = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
@@ -270,6 +269,40 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         latest = validateResults(response.results, sections);
         prepared = response.questionsReady === true;
         applyReview(response);
+      };
+      // A step that never answered says nothing about its checks: the server may have saved some of them. Ask it what it kept, then repeat
+      // only what is missing, one check per step, and once. A second silence ends the run with a message that says how to carry on.
+      const recoverLostStep = async (batch: Item[], title: string, lost: unknown) => {
+        setBusy(`The server did not answer for ${batch.map((item) => item.id).join(', ')}. Checking what it saved...`);
+        await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
+        try {
+          const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+          latest = validateResults(state.results, sections);
+          prepared = state.questionsReady === true;
+          applyReview(state);
+        } catch {
+          throw lost;
+        }
+        for (const item of batch.filter((candidate) => !latest.some((result) => result.itemId === candidate.id && result.status !== 'error'))) {
+          if (stopped()) return;
+          if (dependent(item) && !prepared) continue;
+          setBusy(`Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
+          try {
+            await callStep([item]);
+          } catch (again) {
+            if (!isStepLost(again)) throw again;
+            throw new LostStepError(`${message(again)}. The server did not answer for ${item.id}, even when it ran on its own. Everything checked so far is saved. Run the remaining checks again with Resume remaining checks (or Run full checklist if nothing has been assessed yet).`);
+          }
+        }
+      };
+      const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
+        setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
+        try {
+          await callStep(batch);
+        } catch (failure) {
+          if (!isStepLost(failure)) throw failure;
+          await recoverLostStep(batch, title, failure);
+        }
       };
       for (const section of sections) {
         const items = section.items.filter((item) => targets.has(item.id));
@@ -303,6 +336,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         // Everything already checked is saved. Remember the review, so that once the session is back it is restored and carries on.
         rememberInterruptedReview(run.id);
         setError(`${reason} Completed findings have been saved. Choose Reconnect and resume to carry on where it stopped.`);
+      } else if (failure instanceof LostStepError) {
+        setError(reason);
       } else {
         // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
         const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';

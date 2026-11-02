@@ -1,3 +1,11 @@
+/** Resolves with `fallback` when `work` is slower than `ms` or fails; the timer never outlives the call. */
+export function within<T>(ms: number, work: Promise<T>, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    work.then((value) => { clearTimeout(timer); resolve(value); }, () => { clearTimeout(timer); resolve(fallback); });
+  });
+}
+
 export async function withinDeadline<T>(
   timeoutMs: number,
   work: (signal: AbortSignal) => Promise<T>,

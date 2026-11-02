@@ -211,6 +211,27 @@ test('the time-limit note never pushes a verdict past the evidence limit', async
   assert.match(evidence, /…\n\n_Concluded under time pressure/);
 });
 
+test('the agent loop reports what it is doing for the step trace, and a failing report can never fail a round', async () => {
+  const run = async (onProgress) => {
+    let responses = 0;
+    globalThis.fetch = async (url) => String(url).includes('/conversations?')
+      ? new Response(JSON.stringify({ id: 'native-conversation' }))
+      : respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', finding)]);
+    return await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 100_000, onProgress });
+  };
+  const events = [];
+  const result = await run((event) => events.push(event.replace(/\d+s\b/, 'Ns')));
+  assert.equal(result.failures.size, 0);
+  assert.deepEqual(events, [
+    'conversation started',
+    'round 1: asking the agent', 'round 1: answered in Ns (run_dax)', 'round 1: running run_dax', 'round 1: tools finished',
+    'round 2: asking the agent', 'round 2: answered in Ns (record_item_result)', 'round 2: running record_item_result', 'round 2: tools finished',
+  ]);
+  const stubborn = await run(() => { throw new Error('the trace is down'); });
+  assert.equal(stubborn.failures.size, 0);
+  assert.equal(stubborn.findings.get('i01').status, 'warn');
+});
+
 test('skill tools reject traversal and clearly report missing resources', async () => {
   const tools = skillTools(join(resourceDir(), 'skills'));
   const signal = AbortSignal.timeout(1000);

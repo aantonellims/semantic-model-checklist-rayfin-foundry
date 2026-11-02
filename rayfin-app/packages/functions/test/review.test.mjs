@@ -147,6 +147,34 @@ test('a review run first proves the token is genuine and the user can still read
   assert.equal(rows.ReviewFinding.length, 0);
 });
 
+test('a step leaves a trace of where it was; a caller that does not own the run leaves none', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const traceRows = () => rows.AgentArtifact.filter((row) => row.name === 'step-trace');
+  const other = userToken({ oid: '44444444-4444-4444-8444-444444444444' });
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], other), /different Microsoft account/);
+  assert.equal(traceRows().length, 0, 'a caller that is refused before the run is theirs writes nothing');
+
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const trace = JSON.parse(await readArtifact(ctx, run.id, 'step-trace'));
+  assert.deepEqual(trace.items, ['i01']);
+  assert.equal(trace.state, 'finished');
+  const events = trace.events.join('\n');
+  for (const expected of [/started/, /access confirmed/, /model loaded/, /agent starts with 1[89]\ds/, /conversation started/, /round 1: asking the agent/, /agent finished: 1 of 1 verdicts/, /verdicts saved/]) {
+    assert.match(events, expected);
+  }
+  assert.match(trace.events.at(-1), /answered$/);
+
+  modelAccess = 403;
+  await assert.rejects(runReviewItems(ctx, run.id, ['i02'], token), /does not have access to this semantic model/);
+  const failed = JSON.parse(await readArtifact(ctx, run.id, 'step-trace'));
+  assert.deepEqual(failed.items, ['i02'], 'the newest step replaces the previous trace');
+  assert.equal(failed.state, 'finished');
+  assert.match(failed.events.at(-1), /failed: Your Microsoft account does not have access/);
+  assert.ok(traceRows().length <= 2, 'one small record per run, not one per step');
+});
+
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
   const { ctx, rows } = testStore();
   const prepared = JSON.parse(await prepareReview(ctx, url, '', token));

@@ -212,6 +212,8 @@ const DATA_AGENT_ITEMS: ReadonlySet<string> = new Set(['i16', 'i22']);
 export async function reviewSection(client: FoundryClient, options: ReviewEvidence & {
   section: Section; itemIds: string[]; model: ModelAccess; info: { id: string; displayName: string };
   skillsDir: string; timeoutMs: number; dataAgent?: { url: string; files: Map<string, string> }; questions?: QuestionCase[];
+  /** Told what the agent loop is doing, for the step trace. */
+  onProgress?: (event: string) => void;
 }): Promise<{ findings: Map<string, Finding>; failures: Map<string, string>; toolCalls: string[]; text: string; questions?: QuestionCase[]; conversations: Record<string, string> }> {
   const { section, model, info } = options;
   const files = await model.loadDefinition();
@@ -320,7 +322,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
       stopWhen: () => items.every((item) => findings.has(item.id)),
       // The preview harness occasionally never finishes a response; start over for the items that still lack a verdict.
       maxRestarts: 3, restartInput: () => buildPrompt(items.filter((item) => !findings.has(item.id))),
-      statusLine,
+      statusLine, onProgress: options.onProgress,
     });
   };
 

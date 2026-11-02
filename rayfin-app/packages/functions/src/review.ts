@@ -11,6 +11,8 @@ import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, 
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
+import { startStepTrace, type StepTrace } from './stepTrace.js';
+import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
 import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
@@ -21,6 +23,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
 
 // One function invocation must finish inside Fabric's 250 s ceiling, including the database writes.
 const REVIEW_TIMEOUT_MS = 190_000;
+/** Everything before the agent starts (access check, loading the snapshot, evidence) counts against the same invocation: the agent gets what is left of this. */
+const INVOCATION_BUDGET_MS = 195_000;
+const MIN_AGENT_MS = 30_000;
+
+/** The time the agent may use, given when the invocation started. */
+export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
+  Math.max(MIN_AGENT_MS, Math.min(REVIEW_TIMEOUT_MS, INVOCATION_BUDGET_MS - (now - invocationStartedAt)));
 /** The Data Agent testing checks that run queries and use the saved question set when there is one. */
 const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52)$/;
 const FIX_TIMEOUT_MS = 190_000;
@@ -120,6 +129,7 @@ async function loadModel(ctx: StoreContext, id: string, userToken: string) {
   const model = modelClient(run.modelUrl, userToken);
   model.info = info;
   model.files = files;
+  boundWorkspaceName(model);
   const queries = new PowerBiQueries({
     workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
     getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
@@ -141,15 +151,35 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
 }
 
+/** What one invocation shares with the function that wraps it: when it began, and its trace once the caller is known to own the run. */
+interface StepState { startedAt: number; trace?: StepTrace }
+
 export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string): Promise<string> {
+  const step: StepState = { startedAt: Date.now() };
+  try {
+    const answer = await runStep(ctx, id, itemIds, userToken, step);
+    await step.trace?.finish('answered');
+    return answer;
+  } catch (error) {
+    await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`);
+    throw error;
+  }
+}
+
+async function runStep(ctx: StoreContext, id: string, itemIds: string[], userToken: string, step: StepState): Promise<string> {
   if (!Array.isArray(itemIds) || itemIds.length < 1 || itemIds.length > 3 || new Set(itemIds).size !== itemIds.length) {
     throw new Error('Run between one and three distinct checklist items per invocation.');
   }
   await requireRunIdentity(ctx, id, validateUserToken(userToken, requiredUserAuth(ctx)));
+  // Only a caller that owns the run gets a trace, and the trace is the one place that shows where a step that disappeared stopped.
+  step.trace = startStepTrace(ctx, id, itemIds);
+  const note = (event: string) => step.trace?.note(event);
   // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model.
   const target = parseModelUrl((await loadRun(ctx, id)).modelUrl);
   await verifyModelAccess(userToken, target.workspaceId, target.modelId);
+  note('access confirmed');
   const { run, model, info, queries } = await loadModel(ctx, id, userToken);
+  note('model loaded');
   const sections = scoped(run.dataAgentUrl);
   const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
   if (itemIds.some((item) => !valid.has(item))) throw new Error('Unknown or out-of-scope checklist item.');
@@ -172,8 +202,7 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
   }
   const data = ctx.getDataClient();
   await data.ReviewRun.update({ id }, { status: 'partial' });
-  // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the step.
-  const evidenceStarted = Date.now();
+  // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the invocation.
   const reportScan = itemIds.includes('i14') ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
     .catch((): ReportScan => ({ workspaceId: model.workspaceId, total: 0, inspected: 0, connected: 0, unreadable: 0, truncated: false, timedOut: false, reports: [], error: 'the scan failed unexpectedly' })) : undefined;
   let git: GitState[] | undefined;
@@ -183,16 +212,19 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
     git = await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
   }
   const savedFindings = itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await findings(ctx, id)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined;
+  const budget = agentBudget(step.startedAt);
+  note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
   const result = await (async () => {
     try {
       return await reviewSection(foundryClient(ctx), {
         section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
-        timeoutMs: REVIEW_TIMEOUT_MS - (Date.now() - evidenceStarted), dataAgent, questions, reportScan, git, findings: savedFindings,
+        timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: note,
       });
     } finally {
       await queries.close();
     }
   })();
+  note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
   const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
@@ -231,6 +263,7 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
     await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
       .catch(() => console.error('Could not save a conversation reference.'));
   }
+  note('verdicts saved');
   const state = JSON.parse(await reviewState(ctx, id)) as Record<string, unknown>;
   return JSON.stringify({ ...state, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
 }

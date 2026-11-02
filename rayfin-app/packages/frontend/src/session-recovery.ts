@@ -15,6 +15,24 @@ export function isSessionLost(error: unknown): boolean {
   return error instanceof Error && ((error as { status?: unknown }).status === 401 || /^(?:UserThrown:\s*)?HTTP Error 401\b/.test(error.message));
 }
 
+/**
+ * A step the server never answered: the browser gave up waiting, the connection dropped or the gateway failed. Nothing says whether the
+ * step ran, so the page asks the server what it saved before it decides what to repeat. A lost session is a different problem.
+ */
+export function isStepLost(error: unknown): boolean {
+  if (!(error instanceof Error) || isSessionLost(error)) return false;
+  const text = error.message.replace(/^UserThrown:\s*/, '').trim();
+  return /\btimed out after \d+\s*ms\b/i.test(text)
+    || /^(?:TypeError:\s*)?(?:failed to fetch|load failed|network request failed|networkerror when attempting to fetch resource\.?)$/i.test(text)
+    || /^HTTP Error (?:408|500|502|503|504)$/.test(text);
+}
+
+/** How long the page waits before it repeats a step that never answered, so that a slow server step finishes (or is stopped) first. */
+export const LOST_STEP_PAUSE_MS = 15_000;
+
+/** A check whose step did not answer even when repeated on its own; the message already says what to do next. */
+export class LostStepError extends Error {}
+
 export function rememberInterruptedReview(runId: string, now = Date.now()): void {
   try {
     sessionStorage.setItem(KEY, JSON.stringify({ runId, at: now }));

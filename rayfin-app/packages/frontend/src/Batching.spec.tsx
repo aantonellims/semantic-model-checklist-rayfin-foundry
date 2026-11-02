@@ -6,6 +6,7 @@ import { api, authSettings, finding, guid, portal, resetHarness, resumeLastRevie
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0 }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 const title = sections[0].title;
@@ -258,6 +259,112 @@ describe('checks that run live queries get a backend step of their own', () => {
     const withDefinitions = userAuth.getToken.mock.calls.filter(([scopes]) => scopes.includes(authSettings.dataAgentScopes[0]));
     expect(withDefinitions).toHaveLength(1);
     expect(withDefinitions[0][0]).toEqual([...authSettings.scopes, ...authSettings.dataAgentScopes]);
+  });
+});
+
+describe('a step that never answers', () => {
+  const lost = () => new Error('Request timed out after 245000ms');
+
+  it('asks the server what it saved and repeats only what is missing, one check per step', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw lost();
+      return [];
+    });
+    await openSavedReview();
+    const statesBefore = api.reviewState.invoke.mock.calls.length;
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i01'], ['i02'], ['i03']]);
+    expect(api.reviewState.invoke.mock.calls.length - statesBefore).toBe(2);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('repeats nothing when the server finished and saved the step after the page gave up', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith((ids, call) => {
+      if (call === 1) {
+        store.saved = { ...store.saved, results: ids.map((id) => finding(id, 'pass')) };
+        throw lost();
+      }
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('repeats only the checks the server did not keep', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith((_ids, call) => {
+      if (call === 1) {
+        store.saved = { ...store.saved, results: [finding('i01', 'pass')] };
+        throw lost();
+      }
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02'], ['i03']]);
+  });
+
+  it('stops with a clear message when the repeat is lost too, keeps what was saved and runs nothing else', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    store.saved.results = [finding('i04', 'pass')];
+    answerWith((_ids, call) => {
+      if (call <= 2) throw lost();
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Request timed out after 245000ms. The server did not answer for i01, even when it ran on its own.');
+    expect(alert).toHaveTextContent('Everything checked so far is saved. Run the remaining checks again with Resume remaining checks');
+    expect(alert).not.toHaveTextContent('Reload the app');
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i01']]);
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+    expect(screen.getByText('1 / 4 checks assessed')).toBeVisible();
+    expect(await screen.findByRole('button', { name: 'Resume remaining checks' })).toBeEnabled();
+  });
+
+  it('reports the original problem when the saved state cannot be read either', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => { throw lost(); });
+    await openSavedReview();
+    api.reviewState.invoke.mockRejectedValue(new Error('Failed to fetch'));
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Request timed out after 245000ms Completed findings have been saved. Reload the app and choose Resume last review to continue.');
+    expect(requested()).toEqual([['i01', 'i02']]);
+  });
+
+  it('does not repeat a check after an answer from the server, even a failing one', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => { throw new Error('Your Microsoft account does not have access to this semantic model (any more). Ask for access, then load the model again.'); });
+    await openSavedReview();
+    const statesBefore = api.reviewState.invoke.mock.calls.length;
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('does not have access to this semantic model');
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(api.reviewState.invoke.mock.calls.length).toBe(statesBefore);
+  });
+
+  it('repeats a lost heavy check on its own, as it already was', async () => {
+    store.saved.sections = [{ ...sectionOf(['i01', 'i02']), items: [{ id: 'i01', text: 'Check i01', critical: false }, { id: 'i02', text: 'Check i02', critical: false, heavy: true }] }];
+    answerWith((_ids, call) => {
+      if (call === 2) throw lost();
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01'], ['i02'], ['i02']]);
   });
 });
 

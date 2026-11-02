@@ -250,6 +250,8 @@ export async function runAgent(client: FoundryClient, options: {
   /** Native runtime only: tuning hooks for how long one response may stay in progress and how often it is polled. */
   stallMs?: number;
   pollMs?: number;
+  /** Native runtime only: told what the loop is doing (a round asked, answered, tools running), for the step trace. */
+  onProgress?: (event: string) => void;
 }): Promise<RunResult> {
   if (client.runtime === 'copilot') return await runCopilotAgent(client, options);
   return await withinDeadline(options.timeoutMs, async (signal) => {
@@ -375,16 +377,22 @@ async function runCopilotAgent(client: FoundryClient, options: {
   agent: string; input: string; tools?: Record<string, ToolHandler>; timeoutMs: number; maxRounds?: number; stopWhen?: () => boolean;
   /** Fresh conversations allowed after a stalled response; the replacement prompt comes from restartInput. */
   maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number; statusLine?: () => string;
+  onProgress?: (event: string) => void;
 }): Promise<RunResult> {
   return await withinDeadline(options.timeoutMs, async (signal) => {
     const deadline = Date.now() + options.timeoutMs;
     const base = `/agents/${encodeURIComponent(options.agent)}/endpoint/protocols/openai`;
+    // Progress reports feed the step trace; they must never be able to fail a round.
+    const progress = (event: string) => {
+      try { options.onProgress?.(event); } catch { /* tracing is best effort */ }
+    };
     const startConversation = async (): Promise<string> => {
       const conversation = await post(client, `${base}/conversations?api-version=v1`, {}, deadline, signal);
       if (typeof conversation.id !== 'string' || !conversation.id) throw new Error('The Copilot harness returned no conversation ID.');
       return conversation.id;
     };
     let conversationId = await startConversation();
+    progress('conversation started');
     let restarts = 0;
     let input: unknown = options.input;
     const toolCalls: string[] = [];
@@ -392,6 +400,7 @@ async function runCopilotAgent(client: FoundryClient, options: {
       const roundStarted = Date.now();
       let response: Record<string, unknown>;
       try {
+        progress(`round ${round}: asking the agent`);
         const submitted = await post(client, `${base}/responses?api-version=v1`, {
           conversation: conversationId, store: true, background: true, input,
         }, deadline, signal);
@@ -404,6 +413,7 @@ async function runCopilotAgent(client: FoundryClient, options: {
           throw new Error('The agent stopped responding. Completed results are saved; run the check again.');
         }
         restarts++;
+        progress(`restart ${restarts}: ${error instanceof StalledResponseError ? 'the response stalled' : 'tool-call ids were lost'}`);
         toolCalls.push('restart:stalled-response');
         if (process.env.SMC_TRACE) console.log(`  native round ${round}: ${error instanceof StalledResponseError ? 'stalled' : 'tool-call ids lost'} after ${((Date.now() - roundStarted) / 1000).toFixed(0)}s; restarting in a new conversation (${restarts})`);
         conversationId = await startConversation();
@@ -412,6 +422,8 @@ async function runCopilotAgent(client: FoundryClient, options: {
       }
       if (response.status !== 'completed') throw new Error(`The Copilot harness run ${String(response.status)}: ${messageFrom({ error: response.error }, 0)}`);
       if (!Array.isArray(response.output)) throw new Error('The Copilot harness returned no output.');
+      const asked = (response.output as OutputItem[]).filter((item) => ['function_call', 'mcp_approval_request', 'mcp_call'].includes(item.type ?? '') && item.name).map((item) => item.name);
+      progress(`round ${round}: answered in ${Math.round((Date.now() - roundStarted) / 1000)}s${asked.length ? ` (${asked.join(', ')})` : ''}`);
       const items = response.output as OutputItem[];
       if (process.env.SMC_TRACE) {
         const names = items.filter((item) => ['function_call', 'mcp_approval_request', 'mcp_call'].includes(item.type ?? '')).map((item) => `${item.type}:${item.name}`);
@@ -423,6 +435,7 @@ async function runCopilotAgent(client: FoundryClient, options: {
       const calls = items.filter((item) => item.type === 'function_call' && item.name && item.call_id && !handled.has(item.call_id));
       const approvals = items.filter((item) => item.type === 'mcp_approval_request' && item.id);
       if (!calls.length && !approvals.length) return { text: outputText(items), rounds: round, toolCalls, conversationId };
+      if (calls.length) progress(`round ${round}: running ${calls.map((call) => String(call.name)).join(', ')}`);
       const outputs = await Promise.all(calls.map(async (call) => {
         const name = String(call.name);
         toolCalls.push(name);
@@ -441,6 +454,7 @@ async function runCopilotAgent(client: FoundryClient, options: {
         }
         return { type: 'function_call_output', call_id: call.call_id, output: output.slice(0, 60_000) };
       }));
+      if (calls.length) progress(`round ${round}: tools finished`);
       if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls, conversationId };
       const status = options.statusLine?.();
       if (status) {

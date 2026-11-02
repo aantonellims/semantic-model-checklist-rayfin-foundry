@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { isSessionLost, peekInterruptedReview, rememberInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import { isSessionLost, isStepLost, peekInterruptedReview, rememberInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { api, finding, resetHarness, resumeLastReview, run, seed, store } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -30,6 +30,28 @@ describe('recognising a lost session', () => {
     expect(isSessionLost(Object.assign(new Error('Forbidden'), { status: 403 }))).toBe(false);
     expect(isSessionLost('HTTP Error 401')).toBe(false);
     expect(isSessionLost(undefined)).toBe(false);
+  });
+});
+
+describe('recognising a step that never answered', () => {
+  it('treats a client timeout, a dropped connection and a bare gateway failure as a lost step', () => {
+    for (const text of [
+      'Request timed out after 245000ms', 'UserThrown: Request timed out after 60000 ms', 'Failed to fetch', 'TypeError: Failed to fetch', 'Load failed',
+      'NetworkError when attempting to fetch resource.', 'Network request failed', 'HTTP Error 408', 'HTTP Error 500', 'HTTP Error 502', 'HTTP Error 503', 'HTTP Error 504',
+    ]) expect(isStepLost(new Error(text)), text).toBe(true);
+  });
+
+  it('does not mistake a lost session, or an answer the app itself gave, for one', () => {
+    expect(isStepLost(unauthorized())).toBe(false);
+    expect(isStepLost(new Error('UserThrown: HTTP Error 401'))).toBe(false);
+    for (const text of [
+      'Foundry is busy.', 'HTTP Error 403', 'HTTP Error 404', 'HTTP Error 500: the function failed',
+      'Your Microsoft account does not have access to this semantic model (any more). Ask for access, then load the model again.',
+      'This step timed out. Saved results are safe; retry the unfinished check.',
+      'The agent did not finish within the time available for one step. Completed results are saved; run the check again.',
+    ]) expect(isStepLost(new Error(text)), text).toBe(false);
+    expect(isStepLost('Request timed out after 245000ms')).toBe(false);
+    expect(isStepLost(undefined)).toBe(false);
   });
 });
 
