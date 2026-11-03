@@ -18,7 +18,7 @@
     "teardown": "node scripts/teardown.mjs",
     "review": "node scripts/review.mjs",
     "install:app": "npm ci --prefix rayfin-app",
-    "test": "node --test \"test/*.test.js\"",
+    "test": "node scripts/run-tests.mjs",
     "test:app": "npm test --prefix rayfin-app"
   }
 }

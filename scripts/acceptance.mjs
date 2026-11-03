@@ -364,7 +364,8 @@ export async function runAcceptance(options, deps = {}) {
       if (aborted) { row(step.readme, 'not run', { note: 'interrupted' }); continue; }
       run.created = true;
       const result = await runStep(step);
-      const wrong = step.expect.filter(([pattern]) => !pattern.test(result.output)).map(([, claim]) => claim);
+      // What a step prints can only be held against the README when the step finished: a step that failed did not get to print its ending.
+      const wrong = result.status === 0 ? step.expect.filter(([pattern]) => !pattern.test(result.output)).map(([, claim]) => claim) : [];
       const notes = [...(step.added.length ? [`+ ${step.added.flat().join(' ')}`] : []), ...(result.status === 0 ? [] : [`exit ${result.status}`])];
       row(step.readme, result.status === 0 && !wrong.length ? 'ok' : 'FAIL', { ms: result.ms, note: notes.join('; ') || undefined });
       if (wrong.length) report.problems.push(`The README is not true to what ${step.script}.mjs prints: ${wrong.join('; ')}.`);

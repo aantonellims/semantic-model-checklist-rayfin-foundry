@@ -10,13 +10,22 @@ permissions:
 
 jobs:
   scripts:
-    name: Deployment scripts
-    runs-on: ubuntu-latest
+    name: Deployment scripts (Node ${{ matrix.node }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions and systems the README names: Node.js 20, 22 and 24 on Windows (where the deployment was run) and Linux, and macOS on 24.
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22, 24]
+        include:
+          - os: macos-latest
+            node: 24
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       # The Rayfin SDK installed here is what scripts/smoke.mjs uses to ask a deployed app whether it works; one test runs it against a stub.
       - run: npm ci --prefix rayfin-app --no-audit --no-fund
       - run: npm test

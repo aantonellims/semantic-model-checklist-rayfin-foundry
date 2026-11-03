@@ -275,6 +275,7 @@ test('a step that fails stops the rest, the environment is still torn down, and 
       'node scripts/preflight.mjs': 'ok', 'node scripts/provision.mjs': 'FAIL', 'node scripts/deploy-rayfin.mjs': 'not run', 'node scripts/teardown.mjs --yes': 'ok',
     });
     assert.deepEqual(ran(h.calls).map((call) => call.split(' ')[1]), ['preflight', 'provision', 'teardown'], 'nothing after the failure runs but the teardown');
+    assert.deepEqual(report.problems, [], 'a step that failed is not also blamed on the README, whose claims are about how a step ends');
     assert.deepEqual(report.leftovers, []);
     assert.match(report.rows.find((row) => row.what.includes('provision')).note, /exit 1/);
   } finally { h.finish(); }

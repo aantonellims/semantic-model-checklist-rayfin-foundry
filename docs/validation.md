@@ -48,7 +48,8 @@ npm run acceptance -- --subscription <subscription-id> --dry-run        # clones
 ```
 
 It needs what a deployment needs (an Azure CLI sign-in, azd 1.37 or newer, an active Fabric capacity, model quota) and signs in to nothing itself: the `az login` of the README is not run, the account
-that is signed in is used. If the machine needs an option the README does not give (`--azd-path`, `--capacity-id`, `--location`, `--model-capacity`), it can be passed to the script and is added to
+that is signed in is used. **Run it on a machine that is otherwise idle**: azd's Foundry extensions give every token request ten seconds, and a laptop that is busy with other work can exceed that
+(a run failed in step 1 for exactly this reason while unit tests were running beside it; the teardown still left nothing behind). If the machine needs an option the README does not give (`--azd-path`, `--capacity-id`, `--location`, `--model-capacity`), it can be passed to the script and is added to
 the README commands that take it. The report lists every difference from the README.
 
 | Step | What is checked |
@@ -85,6 +86,48 @@ because that needs their password and second factor. Do this once on a new envir
 8. As a second user: their lists show only their own workspaces, and they see none of the first user's reviews.
 
 Anything else is a defect to report, with the output of `node scripts/smoke.mjs` and, for a failed step, the trace the page keeps ([troubleshooting](troubleshooting.md)).
+
+## The README, followed as written, live (2026-11-03)
+
+[`scripts/acceptance.mjs`](../scripts/acceptance.mjs) was run against real resources three times. It cloned the repository from GitHub with the README's own first command, then ran the README's commands in an isolated environment, on Windows (ARM64) with Node.js 24.22.1
+(an isolated install: the machine's default is 26), Azure CLI 2.91, azd 1.37.2 (first on `PATH`, so no `--azd-path` was needed) and the only active Fabric capacity (F8), which the preflight picked. The only differences from the README were the environment and workspace names
+and `az login`, which is interactive and was already done.
+
+| Run | Commit | Result |
+|---|---|---|
+| 1 | `205e50b`, from a local copy | **FAIL at step 2.** Preflight 30 s, step 1 13.5 min, step 2 9.5 min (exit 1). The check at the end of step 2 could not reach the address of the brand-new app: `UND_ERR_CONNECT_TIMEOUT` on four tries over about 70 s, while the older app's address answered HTTP 401 in under 2 s from the same machine. Everything else in the check passed. The teardown (3.1 min) left nothing behind. |
+| 2 | `c20f03c`, from GitHub | **FAIL at step 1** (4.6 min): `azd ai skill list failed: … AzureDeveloperCLICredential: exit status 1` after five attempts, while two unit-test runs (Node.js 20 and 22) were using the same laptop. That is azd's ten-second limit on a token request, and it did not recur on an idle machine, so this run says nothing about the deployment; it is why the acceptance guide says to run it on an idle machine. The teardown (3.0 min) left nothing behind. The clone from GitHub, the README's first command, worked. |
+| 3 | `c20f03c`, from GitHub, machine idle | **PASS.** |
+
+Run 3, step by step (the report that the script printed):
+
+| README step / check | Result | Time |
+|---|---|---|
+| `git clone https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry.git`, `cd …` | ok | |
+| `node scripts/preflight.mjs --subscription …` | ok | 26 s |
+| `node scripts/provision.mjs --subscription …` (step 1) | ok | 13.6 min |
+| `node scripts/deploy-rayfin.mjs` (step 2) | ok, and its own check found no problem (two warnings: the tenant-wide approval is not granted yet, and the app itself was not asked, see below) | 7.0 min |
+| The address step 2 reports answers HTTP 401 | ok, at the first probe, 2.7 min after `rayfin up` reported it | |
+| `node scripts/smoke.mjs --environment …` (the README row) | ok | 83 s |
+| `node scripts/teardown.mjs --environment …` (the preview) | ok: nothing was deleted | |
+| The working tree of the clone is clean afterwards | ok | |
+| `node scripts/review.mjs <model> i01,i09 --foundry-service-principal` (not in the README) | ok: `i01` warn, `i09` pass, the source model's definition unchanged | 2.5 min |
+| `node scripts/teardown.mjs --environment … --yes --delete-workspace` | ok | 3.3 min |
+| What was left in the cloud | nothing (no resource group, soft-deleted Foundry account, app registration or workspace); the model quota in use went 1000 → 1500 → 1000 | |
+
+What this changed:
+
+- **The check of a deployment met real resources for the first time, and four things were wrong that the fakes could not show**: `az cognitiveservices account show` does not accept `--ids`; the Azure CLI's usage errors end with documentation links, which the check reported instead of the error; the app's token exchange rejects the Azure CLI's ordinary token (it needs the `Item.Execute.All` permission, which takes one interactive `az login --scope …`), so asking the app itself became a warning that prints that command; and the address of a new app can take minutes (run 1). The test double for `az` now refuses any form of the four calls that was not verified live.
+- **A new app's address is a new Azure Front Door endpoint.** In run 1 it did not answer within about 70 s of the first probe; in run 3 it answered at the first probe. For 15 minutes after a deployment the check now waits for it and, if it still does not answer, reports a warning instead of a failure; the acceptance run probes the address itself for up to 20 minutes and measures how long it took.
+- **The secrets of the deployed app are read back by name for the first time** (`rayfin --json secret list`, authenticated with the Azure CLI's token; the earlier note that the command printed nothing was about the plain form). All six declared secrets were present on a fresh environment and on the long-running one. Values are never read.
+- **Node.js 20, 22 and 24**: the 155 unit tests of the deployment scripts passed on Node.js 20.20.2 (with the files listed explicitly: `npm test` could not expand its quoted pattern before Node.js 21, so it now lists them), 22.23.4 and 24.22.1.
+
+**Not verified in these runs:**
+
+- **Asking the app itself.** The check opens a session on the deployed app only when the Azure CLI has been signed in with the `Item.Execute.All` permission, which needs a person at a browser, so `getHostedState` and `foundryStatus` were never called by the check against a real app. The exchange and both calls were exercised against a stub of the HTTP layer with the real Rayfin SDK; the page of the app calls the same two functions, as seen working in the browser-driven runs on an earlier deployment. Whether `az login --scope …/Item.Execute.All` can be completed in a given tenant is also not known.
+- A browser session on the new environment (sign-in, a review in the UI), and the tenant-wide approval of the sign-in (the check reports it as a warning until an administrator grants it).
+- A live deployment on Node.js 20 or 22, or from macOS or Linux (their unit tests run in CI); a deployment by a user who is not an Owner of the subscription; a tenant where Fabric Apps (Rayfin) is not available.
+- The one-command `node scripts/deploy.mjs` since the split into two steps: it runs the same code in sequence and is covered by the sandbox tests, but it was not run live (the two steps were).
 
 ## Deployment from a fresh clone (2026-11-02)
 
@@ -129,7 +172,7 @@ The first request for a subscription has to look up its tenant, which azd then r
 (Windows reports a killed process as "exit status 1") and failed every time, until a request without the limit wrote the cache. The script now makes that request once, without the limit, before the first Foundry call, puts the azd given with `--azd-path` first on PATH so that the extensions use the version it checked,
 and gives a credential hiccup five attempts instead of three. The same message was seen once in the earlier fresh-clone run, where the retry was enough.
 
-**Not verified in this run:** reading the Rayfin secrets back (`rayfin secret list` printed nothing in a non-interactive shell, so the names rest on every `rayfin secret set` having exited 0 and on the earlier deployments of the same code, whose app reads them); a browser session on the new environment;
+**Not verified in this run:** reading the Rayfin secrets back (`rayfin secret list` printed nothing in a non-interactive shell, so the names rest on every `rayfin secret set` having exited 0 and on the earlier deployments of the same code, whose app reads them; done since, with `rayfin --json secret list`: see [2026-11-03](#the-readme-followed-as-written-live-2026-11-03)); a browser session on the new environment;
 Node.js 20, 22 and 24 on a fresh machine; a macOS or Linux machine; a deployment by a user who is not an Owner of the subscription; and a tenant where Fabric Apps (Rayfin) is not available.
 
 ## Validation evidence (2026-10-31)
@@ -344,6 +387,7 @@ These runs predate the removal of manual checks (see [Manual checks removed](#ma
 
 ### Not verified
 
+- **The deployed app asked by `scripts/smoke.mjs`.** The two read-only functions it calls after opening a session (`getHostedState`, `foundryStatus`) were never called against a real app by the check, because the one-time `az login --scope …/Item.Execute.All` that the app's token exchange needs is interactive; the exchange and the calls ran only against a stub of the HTTP layer, with the real SDK. See [the README, followed as written, live](#the-readme-followed-as-written-live-2026-11-03).
 - **The full-page redirect sign-in at the top level of the app's own tab.** In the app's own tab the silent sign-in worked (see the browser-driven run above), so the redirect fallback was never needed there; it is covered by unit tests only.
 - How the hosted sign-in behaves in a browser that blocks third-party cookies (the hidden request then cannot finish, and the page links to the app in its own tab).
 - Whether the hosted Power BI MCP and Power BI's settings endpoint accept the granular delegated scopes issued to the sign-in app (they were verified with a broader Azure CLI token).
