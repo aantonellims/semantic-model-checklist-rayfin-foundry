@@ -94,6 +94,7 @@ at once, says so, and lists the environments that are recorded. Each script refu
 | `--skip-azure`, `--skip-agents` | | 1 | Skip the Azure resources and the service principal, or the Skills, MCP connection and agents. |
 | `--skip-rayfin` | | `deploy.mjs` only | Skip step 2. Skipping Rayfin also skips the sign-in registration, whose redirect URI is the hosting origin. `provision.mjs` is the same without the flag. |
 | `--skip-signin` | | 2 | Do not create or update the sign-in app registration; the app then cannot sign users in until you configure one. |
+| `--skip-smoke` | | 2 | Do not check the deployed app at the end of step 2 (`node scripts/smoke.mjs` runs on its own, too). |
 | `--grant-admin-consent` | off | 2 | Approve the sign-in app's delegated Power BI scopes for the whole tenant (needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator). |
 | `--rayfin-login` | off | 2 | Use your own `rayfin login` session. By default the Rayfin CLI is authenticated with your Azure CLI sign-in. |
 | `--skip-preflight` | | both | Do not run the prerequisite checks. |
@@ -115,6 +116,7 @@ Step 2, `deploy-rayfin.mjs`:
 2. **Fabric and Rayfin** resolve the workspace, preview with `rayfin up --dry-run`, then run `rayfin up`, which creates and deploys the app (this installs the app's dependencies with `npm ci` the first time).
 3. **Sign-in** creates or repairs the single-page-app registration for the hosting origin the previous step reported, resolving the Power BI scope ids from your tenant.
 4. **Secrets** are set with `rayfin secret set`, through standard input, so values never appear on a command line or in the output.
+5. **Check** runs [`scripts/smoke.mjs`](../scripts/smoke.mjs) (see [Check a deployment](#check-a-deployment)) and prints its result before the way into the app. A problem it finds is the exit code of the script, so a pipeline stops on it.
 
 ### Running the Rayfin step by hand
 
@@ -166,15 +168,39 @@ to open it in its own tab (Microsoft cannot show a page inside a frame). After a
 Rerun step 2 with `--grant-admin-consent` (`node scripts/deploy-rayfin.mjs --grant-admin-consent`), or open the URL the script printed: `https://login.microsoftonline.com/<tenant id>/adminconsent?client_id=<sign-in client id>`.
 The approval pre-authorises the listed scopes; each user still has exactly their own permissions.
 
+### Check a deployment
+
+```powershell
+node scripts/smoke.mjs --environment <environment>              # changes nothing; --skip-app looks at the cloud resources only
+```
+
+Step 2 runs it at the end, and you can run it again at any time, for example before a demonstration or after the capacity was paused. It reads
+`infra/.deployment/<environment>/state.json` and checks, with your own sign-ins:
+
+| Check | What it looks at |
+|---|---|
+| Azure resource group, Foundry account, model deployment | They exist, are tagged for this deployment and finished provisioning; the account accepts no API keys. |
+| Agent identity, its secret | The service principal holds the *Foundry User* role on the account; its client secret is valid (a warning a month before it expires). |
+| Sign-in app, tenant consent | The registration is a secretless single-page app for the hosting origin with the Power BI permissions the app asks for. Whether a tenant administrator has approved them (a warning when not: README, step 4). |
+| Fabric items, capacity | The app, its SQL database and its functions are in the workspace, on an active capacity. A paused capacity is named, and the checks that would only repeat that are not run. |
+| App hosting | The hosted UI refuses a caller who is not signed in. |
+| App sign-in, app state, Foundry agents | **The app itself is asked.** Your Azure CLI sign-in is exchanged for a session on the app (the exchange the Fabric portal makes for a user, with the Rayfin SDK installed in `rayfin-app`), then two read-only functions are called: `getHostedState` reads the app's database and configuration (the checklist, the sign-in app it is configured with), and `foundryStatus` asks the app whether its five Foundry agents are ready, which shows that the secrets reached the functions and that they can reach Foundry. The session is ended afterwards. |
+
+A failure prints the command that fixes it. A call to the app that fails while it is still starting is repeated for a couple of minutes, and a refusal is not. If no session can be
+opened with your Azure CLI sign-in (it may lack a permission the app asks for), that is a **warning** that skips the last two checks, not a failure: open the app in a browser instead.
+What the check cannot do is sign a person in from a browser: [validation.md](validation.md#a-ten-minute-browser-check) lists what to look at, once, on a new environment.
+
 ### Verify
 
 After step 1, before the app exists: the resource group `rg-<environment>-foundry` in the Azure portal has the Foundry account and project, and the Foundry portal shows the five `smc-native-*` agents
 with the *Microsoft Copilot harness*. A check of the agents without the app: `node scripts/review.mjs "<semantic model URL>" i01,i09 --foundry-service-principal --environment <environment>` (see [validation](validation.md)).
 
-After step 2:
+After step 2: the [check above](#check-a-deployment) has already looked at everything but a person. Then:
 
 1. Open the link the script printed. You should see **Microsoft Foundry agents ready**, the model deployment name and five agents.
 2. Pick a model you can edit, **Load model**, and run a few checks (select rows, then **Run selected**). Findings should appear within a couple of minutes.
+
+To prove that this guide and the README work as written, from nothing, see [Following the README as written](validation.md#following-the-readme-as-written).
 
 ## Operations
 

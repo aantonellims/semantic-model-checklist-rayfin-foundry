@@ -27,7 +27,7 @@ function nativeMcpTools(agent) {
 
 export function parseNativeArgs(args) {
   const options = { environment: 'smchecklist', azd: process.env.AZD_EXECUTABLE || 'azd' };
-  const values = new Set(['environment', 'azd', 'agent']);
+  const values = new Set(['environment', 'azd', 'azd-path', 'agent']);
   const flags = new Set(['render-only', 'skip-skills', 'republish', 'help']);
   for (let i = 0; i < args.length; i++) {
     const key = args[i].slice(2);
@@ -40,6 +40,8 @@ export function parseNativeArgs(args) {
       options[name] = value;
     }
   }
+  // --azd-path is the name the deployment scripts give this option; --azd is the older one.
+  if (options.azdPath !== undefined) options.azd = options.azdPath;
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('Invalid deployment environment name.');
   if (options.agent && !manifest.agents.some((agent) => [agent.key, agent.name].includes(options.agent))) throw new Error(`Unknown native agent: ${options.agent}`);
   return options;
@@ -223,7 +225,7 @@ export function prepareAzd(command, profileDir) {
 export function deployNative(args = process.argv.slice(2)) {
   const options = parseNativeArgs(args);
   if (options.help) {
-    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd <executable>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --republish  publish every selected agent again even when its rendered definition is unchanged');
+    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd-path <executable>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --azd-path   azd 1.37+, if the one on PATH is older (--azd is the same option under its earlier name)\n  --republish  publish every selected agent again even when its rendered definition is unchanged');
     return;
   }
   const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');

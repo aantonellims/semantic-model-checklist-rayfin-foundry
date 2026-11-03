@@ -4,11 +4,11 @@ import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, exis
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
-  grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS,
+  grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
 } from '../scripts/deploy.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
@@ -580,7 +580,8 @@ const fakeRayfinScript = `
   const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'rayfin', ...entry }) + '\\n');
   if (args[0] === 'up') {
     log({ args, token: process.env.RAYFIN_TOKEN });
-    console.log(args.includes('--dry-run') ? '{"status":"dry-run"}' : JSON.stringify({ status: 'success', deployment: { fabricItemId: '00000000-0000-4000-8000-0000000000cc', fabricPortalUrl: 'https://app.fabric.microsoft.com/groups/g/appbackends/b', hostingUrl: process.env.FAKE_HOSTING_URL } }));
+    if (process.env.FAKE_RAYFIN_UP_EXIT && !args.includes('--dry-run')) { console.error('fake rayfin: the deployment failed'); process.exit(Number(process.env.FAKE_RAYFIN_UP_EXIT)); }
+    console.log(args.includes('--dry-run') ? '{"status":"dry-run"}' : JSON.stringify({ status: 'success', deployment: { fabricItemId: '00000000-0000-4000-8000-0000000000cc', fabricPortalUrl: 'https://app.fabric.microsoft.com/groups/g/appbackends/b', hostingUrl: process.env.FAKE_HOSTING_URL, fabricApiUrl: 'https://example.invalid/webapi/appbackends/b/', publishableKey: 'pk-fake-key' } }));
     process.exit(0);
   }
   if (args[0] === 'secret' && args[1] === 'set') {
@@ -638,9 +639,15 @@ function makeSandbox({ tenant = newTenant() } = {}) {
   return box;
 }
 
+// The sandbox has no cloud for the smoke test to look at, so deploy.mjs and deploy-rayfin.mjs skip it unless a test asks for the real step with "--with-smoke".
+function smokeArgs(script, args) {
+  if (args.includes('--with-smoke')) return args.filter((arg) => arg !== '--with-smoke');
+  return ['deploy.mjs', 'deploy-rayfin.mjs'].includes(script) && !args.includes('--skip-smoke') ? [...args, '--skip-smoke'] : args;
+}
+
 function runDeploy(box, args = [], extra = {}) {
   return spawnSync(process.execPath, [
-    join(box.repo, 'scripts', 'deploy.mjs'), '--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--skip-preflight', '--workspace-id', WORKSPACE, ...args,
+    join(box.repo, 'scripts', 'deploy.mjs'), '--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents', '--skip-preflight', '--workspace-id', WORKSPACE, ...smokeArgs('deploy.mjs', args),
   ], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
 }
 
@@ -1016,7 +1023,7 @@ test('step 1 ends by naming the exact command of step 2, with the environment wh
 });
 
 function runScript(box, script, args = [], extra = {}) {
-  return spawnSync(process.execPath, [join(box.repo, 'scripts', script), ...args], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
+  return spawnSync(process.execPath, [join(box.repo, 'scripts', script), ...smokeArgs(script, args)], { cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, extra) } });
 }
 
 test('end to end (sandbox): step 2 deploys from what step 1 recorded, without a subscription, and does no Azure or Foundry work', () => {
@@ -1140,5 +1147,122 @@ test('end to end (sandbox): step 1 does no Fabric or Rayfin work, checks the sig
     const noSubscription = runScript(box, 'provision.mjs', ['--environment', 'signin']);
     assert.equal(noSubscription.status, 1);
     assert.match(noSubscription.stdout, /Usage: node scripts\/provision\.mjs --subscription <id>/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+// ---------- what is recorded about the workspace and the app, and the check of the deployed app at the end ----------
+const ID_A = '00000000-0000-4000-8000-0000000000a1';
+const ID_B = '00000000-0000-4000-8000-0000000000b2';
+
+test('the workspace is recorded as soon as it is known, so a workspace this deployment created is still its own after a failed first run', () => {
+  assert.deepEqual(recordWorkspace(undefined, { id: WORKSPACE, name: 'W', created: true }), { workspaceId: WORKSPACE, workspaceCreated: true });
+  // The repeat finds the workspace by its name and no longer creates it, but it stays the deployment's own.
+  assert.deepEqual(recordWorkspace({ workspaceId: WORKSPACE, workspaceCreated: true }, { id: WORKSPACE, created: false }), { workspaceId: WORKSPACE, workspaceCreated: true });
+  // A workspace that was found, or given, is never marked as created.
+  assert.deepEqual(recordWorkspace(undefined, { id: WORKSPACE, created: false }), { workspaceId: WORKSPACE, workspaceCreated: false });
+  // What else was recorded about the same workspace is kept; another workspace starts afresh.
+  const known = { workspaceId: WORKSPACE, workspaceCreated: false, itemId: ID_A, itemName: 'app', hostingUrl: 'https://h.invalid' };
+  assert.deepEqual(recordWorkspace(known, { id: WORKSPACE, created: false }), known);
+  assert.deepEqual(recordWorkspace(known, { id: ID_B, created: true }), { workspaceId: ID_B, workspaceCreated: true });
+});
+
+test('the item id and the API address of the app come from the receipt, or else from the record of this item in this workspace', () => {
+  const record = () => ({ deployments: {
+    other: { itemName: 'app', fabricWorkspaceId: ID_A, fabricItemId: ID_A, fabricApiUrl: 'https://other.invalid/', publishableKey: 'pk-other' },
+    mine: { itemName: 'app', fabricWorkspaceId: WORKSPACE, fabricItemId: ID_B, fabricApiUrl: 'https://mine.invalid/', publishableKey: 'pk-mine' },
+  } });
+  const target = { itemName: 'app', workspaceId: WORKSPACE };
+  assert.equal(receiptItemId({}, 'app', record, WORKSPACE), ID_B, 'the record of this workspace, not of another with the same app name');
+  assert.deepEqual(appConnection({ deployment: { fabricApiUrl: ' https://receipt.invalid/ ', publishableKey: 'pk-receipt' } }, target, record), { apiUrl: 'https://receipt.invalid/', publishableKey: 'pk-receipt' });
+  assert.deepEqual(appConnection({ deployment: {} }, target, record), { apiUrl: 'https://mine.invalid/', publishableKey: 'pk-mine' });
+  assert.deepEqual(appConnection({}, { itemName: 'app', workspaceId: 'elsewhere' }, record), { apiUrl: undefined, publishableKey: undefined });
+  assert.deepEqual(appConnection({}, target, () => { throw new Error('no record'); }), { apiUrl: undefined, publishableKey: undefined }, 'the record is optional');
+});
+
+const stubSmokeScript = `
+  import fs from 'node:fs';
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'smoke', args: process.argv.slice(2) }) + '\\n');
+  console.log('SMOKE-STUB');
+  process.exit(Number(process.env.FAKE_SMOKE_EXIT ?? 0));
+`;
+const deployRayfinArgs = ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE];
+
+test('end to end (sandbox): step 2 records how to reach the app, checks it before it prints the way in, and reports a problem without hiding the link', () => {
+  const box = makeSandbox();
+  try {
+    writeFileSync(join(box.repo, 'scripts', 'smoke.mjs'), stubSmokeScript);
+    const passing = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--with-smoke']);
+    assert.equal(passing.status, 0, passing.stderr);
+    const calls = takeCalls(box);
+    assert.deepEqual(calls.filter((entry) => entry.tool === 'smoke').map((entry) => entry.args), [['--environment', 'signin']]);
+    const out = passing.stdout;
+    assert.ok(out.indexOf('USER_AUTH_CLIENT_ID: set') < out.indexOf('==> Checking the deployed app (node scripts/smoke.mjs)'), 'after the secrets are set');
+    assert.ok(out.indexOf('SMOKE-STUB') < out.indexOf('Done. Open the app in Fabric'), 'before the way in is printed');
+    assert.doesNotMatch(out, /found a problem/);
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    assert.equal(state.rayfin.apiUrl, 'https://example.invalid/webapi/appbackends/b/');
+    assert.equal(state.rayfin.publishableKey, 'pk-fake-key');
+    assert.ok(!out.includes('pk-fake-key'), 'the key is not printed');
+
+    const failing = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--with-smoke'], { FAKE_SMOKE_EXIT: '1' });
+    assert.equal(failing.status, 1, 'the exit code says the check failed');
+    assert.match(failing.stdout, /The app is deployed, but the check above found a problem\. Fix it and check again with:\n {2}node scripts\/smoke\.mjs --environment signin/);
+    assert.match(failing.stdout, /Done\. Open the app in Fabric/, 'the link is still printed');
+    takeCalls(box);
+
+    const skipped = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-smoke']);
+    assert.equal(skipped.status, 0, skipped.stderr);
+    assert.deepEqual(takeCalls(box).filter((entry) => entry.tool === 'smoke'), []);
+    assert.doesNotMatch(skipped.stdout, /Checking the deployed app/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a workspace created by a run whose rayfin up failed is still recorded as the deployment\'s own when the run is repeated', () => {
+  const box = makeSandbox();
+  try {
+    const fabricFile = join(box.dir, 'fabric.json');
+    const stub = join(box.dir, 'fabric-stub.mjs');
+    writeFileSync(fabricFile, JSON.stringify({ capacities: [{ id: '00000000-0000-4000-8000-000000000a01', displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3' }], workspaces: [] }));
+    // A preloaded module answers the few Fabric calls the step makes: capacities, listing workspaces and creating one.
+    writeFileSync(stub, `
+      import fs from 'node:fs';
+      const file = process.env.FAKE_FABRIC;
+      const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      globalThis.fetch = async (url, init = {}) => {
+        const route = String(url).replace('https://api.fabric.microsoft.com/v1', '').split('?')[0];
+        const method = init.method ?? 'GET';
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (method === 'GET' && route === '/capacities') return reply(200, { value: data.capacities });
+        if (method === 'GET' && route === '/workspaces') return reply(200, { value: data.workspaces });
+        if (method === 'POST' && route === '/workspaces') {
+          const workspace = { id: '00000000-0000-4000-8000-' + String(data.workspaces.length + 1).padStart(12, '0'), displayName: JSON.parse(init.body).displayName };
+          data.workspaces.push(workspace);
+          fs.writeFileSync(file, JSON.stringify(data));
+          return reply(201, workspace);
+        }
+        return reply(404, { route });
+      };
+    `);
+    const run = (extra = {}) => spawnSync(process.execPath, ['--import', pathToFileURL(stub).href, join(box.repo, 'scripts', 'deploy-rayfin.mjs'),
+      '--environment', 'signin', '--skip-preflight', '--skip-smoke', '--workspace-name', 'Created By The Test'], {
+      cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, { FAKE_FABRIC: fabricFile, ...extra }) },
+    });
+    const recorded = () => JSON.parse(readFileSync(box.stateFile, 'utf8')).rayfin;
+
+    const failed = run({ FAKE_RAYFIN_UP_EXIT: '1' });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stdout, /Created the Fabric workspace "Created By The Test"/);
+    assert.equal(recorded().workspaceCreated, true, 'known before rayfin up ran, so teardown can offer to delete it');
+    assert.equal(recorded().itemId, undefined, 'nothing was deployed');
+    const created = JSON.parse(readFileSync(fabricFile, 'utf8')).workspaces;
+    assert.equal(created.length, 1);
+    assert.equal(recorded().workspaceId, created[0].id);
+
+    const repeated = run();
+    assert.equal(repeated.status, 0, repeated.stderr);
+    assert.match(repeated.stdout, /Reusing the Fabric workspace recorded for this environment/);
+    assert.equal(recorded().workspaceCreated, true, 'the repeat did not create it, and it is still the deployment\'s own');
+    assert.equal(recorded().itemId, '00000000-0000-4000-8000-0000000000cc');
+    assert.equal(JSON.parse(readFileSync(fabricFile, 'utf8')).workspaces.length, 1, 'no second workspace');
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });

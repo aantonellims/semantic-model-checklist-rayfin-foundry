@@ -10,8 +10,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
+const USAGE = 'Usage: node scripts/review.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]';
+if (process.argv.slice(2).includes('--help')) {
+  console.log(USAGE);
+  process.exit(0);
+}
 if (!url || !itemList) {
-  console.error('Usage: node scripts/review.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]');
+  console.error(USAGE);
   process.exit(1);
 }
 const environment = rest.includes('--environment') ? rest[rest.indexOf('--environment') + 1] : 'smchecklist';

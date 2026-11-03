@@ -33,7 +33,7 @@ export const PHASES = {
 
 // Options that belong to one step only. Each step refuses the other's and says which script takes it; deploy.mjs accepts both.
 export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
-export const STEP_TWO_OPTIONS = ['capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
+export const STEP_TWO_OPTIONS = ['capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
 
 const OPTION_HELP = {
   subscription: ['--subscription <id>', 'Azure subscription that will host the Foundry resources.'],
@@ -51,6 +51,7 @@ const OPTION_HELP = {
   'skip-agents': ['--skip-agents', 'Skip the Foundry Skills, MCP connection and agents.'],
   'skip-rayfin': ['--skip-rayfin', 'Skip step 2: the Fabric app and what follows it. The sign-in registration is skipped too, with a warning,\nbecause its redirect URI is the hosting origin, which is only known once the app is deployed.'],
   'skip-signin': ['--skip-signin', 'Skip the user sign-in app registration (Entra SPA app + the USER_AUTH_CLIENT_ID secret).'],
+  'skip-smoke': ['--skip-smoke', 'Do not check the deployed app at the end (node scripts/smoke.mjs runs on its own, too).'],
   'grant-admin-consent': ['--grant-admin-consent', 'Opt in: approve the sign-in app\'s delegated Power BI scopes once for the whole tenant, so no user is\never shown a Microsoft consent prompt and the app signs users in silently. Needs a Global Administrator,\nPrivileged Role Administrator or Cloud Application Administrator. Never done unless you pass this flag.'],
   'rayfin-login': ['--rayfin-login', 'Use your own "rayfin login" session instead of authenticating the Rayfin CLI with your Azure CLI sign-in.'],
   'skip-preflight': ['--skip-preflight', 'Do not run the prerequisite checks first (npm run preflight runs them on their own).'],
@@ -64,7 +65,7 @@ const HELP_LAYOUT = {
     sections: [
       ['Required', ['subscription']],
       ['Fabric target (one of; with neither, the only active Fabric capacity you can use is picked)', ['capacity-id', 'workspace-id']],
-      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
+      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
     ],
   },
   provision: {
@@ -80,7 +81,7 @@ const HELP_LAYOUT = {
     about: 'Step 2 of 2. Creates and deploys the Fabric app with the Rayfin CLI (rayfin up): workspace, protected UI, database, authentication and\nfunctions. Then it registers the app\'s Microsoft sign-in and sets the Rayfin secrets (Foundry endpoint, model deployment, service\nprincipal, sign-in client id) from what step 1 (scripts/provision.mjs) recorded in infra/.deployment/<environment>/state.json, so use\nthe same --environment as in step 1.',
     sections: [
       ['Fabric target (one of; with neither, the workspace recorded for the environment, or else the only active capacity you can use)', ['capacity-id', 'workspace-id']],
-      ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'skip-signin', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
+      ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
     ],
   },
 };
@@ -107,7 +108,7 @@ function refuseOtherStep(key, phase) {
 export function parseArgs(argv, phase = 'all') {
   const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
-  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
+  const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
   const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -236,15 +237,40 @@ function rayfinEnv(options) {
   return options.rayfinLogin ? {} : { RAYFIN_TOKEN: azureToken('https://api.fabric.microsoft.com') };
 }
 
+const readDeploymentRecord = () => JSON.parse(fs.readFileSync(path.join(appDir, 'rayfin', '.deployments.json'), 'utf8'));
+
+// The project's deployment record keeps one entry per workspace the app was deployed to; this is the one of this item in this workspace.
+function recordedDeployment(record, itemName, workspaceId) {
+  return Object.values(record?.deployments ?? {}).find((deployment) => deployment.itemName === itemName
+    && (!workspaceId || !deployment.fabricWorkspaceId || deployment.fabricWorkspaceId === workspaceId));
+}
+
 // The Rayfin receipt names the item it created; older CLI output only has it in the project's deployment record.
-export function receiptItemId(receipt, itemName, readRecord = () => JSON.parse(fs.readFileSync(path.join(appDir, 'rayfin', '.deployments.json'), 'utf8'))) {
+export function receiptItemId(receipt, itemName, readRecord = readDeploymentRecord, workspaceId) {
   const direct = receipt?.deployment?.fabricItemId ?? receipt?.deployment?.itemId;
   if (GUID.test(String(direct))) return direct;
   try {
-    const match = Object.values(readRecord().deployments ?? {}).find((deployment) => deployment.itemName === itemName);
+    const match = recordedDeployment(readRecord(), itemName, workspaceId);
     if (GUID.test(String(match?.fabricItemId))) return match.fabricItemId;
   } catch { /* the record is optional */ }
   return undefined;
+}
+
+// How a client reaches the deployed app: its API URL and publishable key, from the receipt or else the deployment record. Neither is a secret
+// (the browser is given both), but they are kept with the rest of the private state, which the smoke test reads.
+export function appConnection(receipt, { itemName, workspaceId }, readRecord = readDeploymentRecord) {
+  const direct = receipt?.deployment ?? {};
+  let recorded = {};
+  try { recorded = recordedDeployment(readRecord(), itemName, workspaceId) ?? {}; } catch { /* the record is optional */ }
+  const text = (...values) => values.find((value) => typeof value === 'string' && value.trim())?.trim();
+  return { apiUrl: text(direct.fabricApiUrl, direct.apiUrl, recorded.fabricApiUrl), publishableKey: text(direct.publishableKey, recorded.publishableKey) };
+}
+
+// What the state keeps about the workspace as soon as it is known, so that teardown can tell a workspace this deployment created from one it
+// found even when a later step fails and the run is repeated (the repeat finds the workspace by its name and no longer "creates" it).
+export function recordWorkspace(rayfin, workspace) {
+  const known = rayfin?.workspaceId === workspace.id ? rayfin : undefined;
+  return { ...(known ?? {}), workspaceId: workspace.id, workspaceCreated: Boolean(known?.workspaceCreated || workspace.created) };
 }
 
 // The Rayfin CLI adds the hosting URL of the deployment to allowedRedirectUris in the tracked rayfin.yml. That value belongs to one
@@ -266,6 +292,8 @@ async function deployRayfin(options, state) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
   const workspace = await ensureWorkspace(options);
   const workspaceId = workspace.id;
+  state.rayfin = recordWorkspace(state.rayfin, workspace);
+  saveState(options.environment, state);
   const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
   const cli = rayfinCli();
   const env = rayfinEnv(options);
@@ -282,10 +310,9 @@ async function deployRayfin(options, state) {
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
   // Recorded before the later steps so that teardown can find the app even if one of them fails.
-  const recorded = state.rayfin?.workspaceId === workspaceId ? state.rayfin : undefined;
   state.rayfin = {
-    workspaceId, workspaceCreated: Boolean(recorded?.workspaceCreated || workspace.created), itemId: receiptItemId(receipt, itemName), itemName,
-    portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl,
+    workspaceId, workspaceCreated: state.rayfin.workspaceCreated, itemId: receiptItemId(receipt, itemName, undefined, workspaceId), itemName,
+    portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl, ...appConnection(receipt, { itemName, workspaceId }),
   };
   saveState(options.environment, state);
 
@@ -433,7 +460,7 @@ export function signInInstructions({ displayName, clientId, tenantId, consentInP
 }
 
 // Microsoft Graph v1.0 through `az rest`; returns the parsed JSON body (null for an empty response).
-function graphRequest(method, route, body) {
+export function graphRequest(method, route, body) {
   const args = ['rest', '--method', method, '--url', `${GRAPH_URL}${route}`];
   if (body !== undefined) args.push('--headers', 'Content-Type=application/json', '--body', JSON.stringify(body));
   return azJson(args);
@@ -578,6 +605,13 @@ export async function ensureUserSignIn(options, state, hostingUrl, deps = {}) {
 }
 
 // ---------- main ----------
+// The deployed app is asked, with your own sign-ins, whether it works (scripts/smoke.mjs). Returns whether nothing was found wrong.
+function checkDeployedApp(options) {
+  step('Checking the deployed app (node scripts/smoke.mjs)');
+  const result = exec(process.execPath, [path.join(root, 'scripts', 'smoke.mjs'), '--environment', options.environment], { capture: false, allowFailure: true });
+  return result.status === 0;
+}
+
 // Step 2 reads what step 1 recorded, so without it there is nothing the app could connect to.
 function requireProvisioned(options, state) {
   if (state.azure && state.servicePrincipal?.clientSecret) return;
@@ -654,6 +688,11 @@ export async function runDeployment(argv, phase = 'all') {
       if (!Object.keys(state.native?.agents ?? {}).length) log('\nWARNING: no Foundry agents are recorded for this environment. The app will say its agents are not ready until step 1 (scripts/provision.mjs) has published them.');
     }
     const result = await deployRayfin(options, state);
+    const smoked = options.skipSmoke ? undefined : checkDeployedApp(options);
+    if (smoked === false) {
+      process.exitCode = 1;
+      log('\nThe app is deployed, but the check above found a problem. Fix it and check again with:\n  node scripts/smoke.mjs' + (options.environment === DEFAULT_ENVIRONMENT ? '' : ` --environment ${options.environment}`));
+    }
     log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
     if (result.signIn) for (const line of signInInstructions(result.signIn)) log(line);
     log(`\nTo remove everything this deployment created later:\n  node scripts/teardown.mjs --environment ${options.environment} --yes`);

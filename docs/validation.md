@@ -36,6 +36,54 @@ The harness uses the same compiled engine, native agents, registered Skills and 
 
 Before calling a deployment end-to-end verified, test in the actual app: sign-in, model load, all applicable checks, matching counters/rows, reload persistence, executive summary, both report formats, and a real copy-only patch/ZIP. Verify the source definition is unchanged. Record permission/sign-in blockers rather than claiming that mocks or a management health check prove this flow.
 
+## Following the README as written
+
+The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
+the commands: it reads them from the README of a fresh clone, in the order the README gives them, and runs them into an isolated environment of its own. Then it checks the result and removes
+everything again.
+
+```powershell
+npm run acceptance -- --subscription <subscription-id>                  # about 30 minutes; real Azure, Entra and Fabric resources for that time
+npm run acceptance -- --subscription <subscription-id> --dry-run        # clones, prints the plan, checks every command against its script; creates nothing
+```
+
+It needs what a deployment needs (an Azure CLI sign-in, azd 1.37 or newer, an active Fabric capacity, model quota) and signs in to nothing itself: the `az login` of the README is not run, the account
+that is signed in is used. If the machine needs an option the README does not give (`--azd-path`, `--capacity-id`, `--location`, `--model-capacity`), it can be passed to the script and is added to
+the README commands that take it. The report lists every difference from the README.
+
+| Step | What is checked |
+|---|---|
+| Before anything is created | The Azure CLI is signed in; the environment name (default `smcacc` and four characters) and the workspace name are not used by anything: a resource group, a soft-deleted Foundry account, an app registration or a workspace of that name stops the run, so a real deployment can never be touched. The quota in use is recorded. |
+| The clone | `git clone` of the README's own URL, with no folder named, and the README's `cd` must then find the folder the clone made. Everything after this is read from the README **of the clone**. |
+| Every command, before the first is run | Each command is run with `--help` appended: every script parses its options before it does anything, so a command the script does not accept (a renamed script, an option moved to the other step) fails here, before it costs anything. |
+| The README, step by step | The preflight, step 1 and step 2 are run as written, plus `--environment` and `--workspace-name`. A step that fails stops the rest; the teardown still runs. Two sentences of the README are checked against what the scripts print: step 1 names the command of step 2, step 2 ends with a check of the deployed app and prints the way in. |
+| The README's own commands for the rest of a deployment's life | The row "Check that a deployment still works" (`node scripts/smoke.mjs`), the teardown **preview** (which must delete nothing), and that the working tree of the clone is clean afterwards. |
+| The end, whatever happened | The README's teardown command with the `--delete-workspace` that the same row says to add; then a look at the cloud: no resource group, soft-deleted Foundry account, app registration or workspace of the environment may be left, and the model quota in use is shown before, while deployed and after. |
+
+`--keep` leaves the environment and the clone for inspection and prints the command that removes them; `--review-model <url>` also runs two real checks (`i01`, `i09`) through the new agents.
+If the run is interrupted, what was created is removed before it ends. The full output goes to `infra/.deployment/acceptance/` (git-ignored).
+
+What it does **not** do: sign a person in from a browser (the next section), run on a machine other than yours, or tell you that the preview services behave tomorrow as they did today. Run it
+before a release, and whenever Rayfin, azd or the Foundry extensions publish a new version. The commands of the README and the guides are also checked on every push, without a cloud: each one must be
+accepted by its script (`test/docs-commands.test.js`), and the acceptance script's own logic is tested against a fake cloud (`test/acceptance.test.js`).
+
+### A ten-minute browser check
+
+The check of a deployment ([`node scripts/smoke.mjs`](../scripts/smoke.mjs)) opens a session on the deployed app as the person who deployed it, so it shows that the secrets, the database and the agents work. It cannot sign a person in from a browser,
+because that needs their password and second factor. Do this once on a new environment, as a user who is not the deployer if you can:
+
+1. Open the link the deployment printed. Fabric may first show its own **Sign in required** page: that is the platform's step. Sign in.
+2. **Without** the tenant-wide approval (README, step 4) the app says that Microsoft needs a one-time approval that cannot be shown inside Fabric, and links to the app in its own tab. Open it, approve the permissions it lists once, and return.
+   **With** the approval nothing is asked: the page says "Signing you in…" for a moment and shows the pickers.
+3. The status shows **Microsoft Foundry agents ready**, the model deployment name and five agents. (If not: `node scripts/smoke.mjs` names the cause.)
+4. The workspace picker lists the workspaces that account can see, without a click, and only those. Pick one, then a semantic model (and optionally a Data Agent), and **Load model**.
+5. Select two or three rows and **Run selected**. Verdicts appear within about two minutes, each with its evidence and none of them *manual*.
+6. Reload the page: **Resume last review** is offered and continues where it was.
+7. Open the HTML report and the fix preview of a failed check: the preview is a diff, and nothing in the model was changed.
+8. As a second user: their lists show only their own workspaces, and they see none of the first user's reviews.
+
+Anything else is a defect to report, with the output of `node scripts/smoke.mjs` and, for a failed step, the trace the page keeps ([troubleshooting](troubleshooting.md)).
+
 ## Deployment from a fresh clone (2026-11-02)
 
 The deployment path of this repository was exercised for real, from a fresh `git clone`, into a new environment (`smcverify`, a new Fabric workspace on an existing

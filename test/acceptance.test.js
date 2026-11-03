@@ -1,0 +1,430 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildPlan, findTraces, formatReport, parseAcceptanceArgs, readmeCommands, runAcceptance, shown, tableCommand, tokenize } from '../scripts/acceptance.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const README = readFileSync(join(root, 'README.md'), 'utf8');
+const SUB = '00000000-0000-4000-8000-0000000000aa';
+const CAP = '00000000-0000-4000-8000-000000000a01';
+const REPO_URL = 'https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry.git';
+const ENV = 'smcaccab12';
+const WORKSPACE = `SMC Acceptance ${ENV}`;
+
+test('a command line is split into words, keeping quoted phrases and placeholders in angle brackets whole', () => {
+  assert.deepEqual(tokenize('node scripts/provision.mjs --subscription <subscription-id>'), ['node', 'scripts/provision.mjs', '--subscription', '<subscription-id>']);
+  assert.deepEqual(tokenize('node scripts/x.mjs --workspace-name "SMC Two Step" --note \'a b\''), ['node', 'scripts/x.mjs', '--workspace-name', 'SMC Two Step', '--note', 'a b']);
+  assert.deepEqual(tokenize('az login --tenant <tenant id>'), ['az', 'login', '--tenant', '<tenant id>']);
+  assert.deepEqual(tokenize('  cd   folder  '), ['cd', 'folder']);
+});
+
+test('the commands of the deploy section are the ones in its shell blocks, in order, without comments, and nothing from other sections or languages', () => {
+  const markdown = [
+    '# Title', '```bash', 'node scripts/before.mjs', '```',
+    '## Deploy it in your tenant', 'Text with `node scripts/inline.mjs` is not a block.',
+    '```powershell', '# a comment line', 'git clone https://example.invalid/x.git', 'cd x   # then go there', '', '```',
+    '```mermaid', 'flowchart LR', '```',
+    '### 3. A subsection', '```sh', 'node scripts/one.mjs --a 1   # explained', '```',
+    '```text', 'node scripts/not-a-command.mjs', '```',
+    '## Next section', '```powershell', 'node scripts/after.mjs', '```',
+  ].join('\n');
+  assert.deepEqual(readmeCommands(markdown).map((command) => command.text), ['git clone https://example.invalid/x.git', 'cd x', 'node scripts/one.mjs --a 1']);
+  assert.deepEqual(readmeCommands(markdown).map((command) => command.line), [9, 10, 18]);
+  assert.deepEqual(readmeCommands('## Deploy it in your tenant\n```powershell\nnode   scripts/a.mjs     --x   1   # c\n```').map((command) => command.text), ['node scripts/a.mjs --x 1'], 'runs of spaces are one space');
+  assert.throws(() => readmeCommands('# nothing here'), /no "Deploy it in your tenant" section/);
+});
+
+test('this README gives clone, cd, sign-in, then the preflight and the two steps, in that order', () => {
+  const commands = readmeCommands(README).map((command) => tokenize(command.text));
+  assert.deepEqual(commands.map((tokens) => tokens.slice(0, 2).join(' ')), ['git clone', 'cd semantic-model-checklist-rayfin-foundry', 'az login', 'node scripts/preflight.mjs', 'node scripts/provision.mjs', 'node scripts/deploy-rayfin.mjs']);
+  assert.equal(commands[0][2], REPO_URL);
+});
+
+test('the README rows for checking, previewing and deleting a deployment each carry a command', () => {
+  assert.equal(tableCommand(README, 'Check that a deployment still works').text, 'node scripts/smoke.mjs --environment <environment>');
+  assert.equal(tableCommand(README, 'See what would be deleted').text, 'node scripts/teardown.mjs --environment <environment>');
+  const remove = tableCommand(README, 'Delete everything the deployment created');
+  assert.equal(remove.text, 'node scripts/teardown.mjs --environment <environment> --yes');
+  assert.match(remove.cell, /add `--delete-workspace`/);
+  assert.equal(tableCommand(README, 'No such row'), undefined);
+  assert.equal(tableCommand('| Row | `not a node command` |', 'Row'), undefined);
+});
+
+const planOptions = { subscription: SUB, environment: ENV, workspaceName: WORKSPACE };
+const argvOf = (plan, id) => (plan.steps.find((step) => step.id === id) ?? plan.verification.find((step) => step.id === id)).argv;
+
+test('the plan is the README\'s commands with only names added, and the options a machine needs go to the scripts that take them', () => {
+  const plan = buildPlan(README, planOptions);
+  assert.deepEqual(plan.problems, []);
+  assert.deepEqual(plan.steps.map((step) => step.kind), ['clone', 'cd', 'login', 'script', 'script', 'script']);
+  assert.equal(plan.steps[0].url, REPO_URL);
+  assert.deepEqual(argvOf(plan, 'preflight'), ['--subscription', SUB], 'the placeholder is filled, and nothing else is added');
+  assert.deepEqual(argvOf(plan, 'provision'), ['--subscription', SUB, '--environment', ENV]);
+  assert.deepEqual(argvOf(plan, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE]);
+  assert.deepEqual(argvOf(plan, 'smoke'), ['--environment', ENV]);
+  assert.deepEqual(argvOf(plan, 'teardown-preview'), ['--environment', ENV]);
+  assert.deepEqual(argvOf(plan, 'teardown'), ['--environment', ENV, '--yes', '--delete-workspace']);
+  assert.match(plan.verification.find((step) => step.id === 'teardown').note, /the same README row says to add/);
+  assert.equal(shown(plan.steps[4]), `node scripts/provision.mjs --subscription ${SUB} --environment ${ENV}`);
+  assert.equal(shown(plan.steps[5]), `node scripts/deploy-rayfin.mjs --environment ${ENV} --workspace-name "${WORKSPACE}"`, 'a name with spaces is shown quoted');
+
+  const machine = buildPlan(README, { ...planOptions, azdPath: 'C:\\tools\\azd.exe', capacityId: CAP, location: 'westeurope', modelCapacity: '100' });
+  assert.deepEqual(argvOf(machine, 'preflight'), ['--subscription', SUB, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
+  assert.deepEqual(argvOf(machine, 'provision'), ['--subscription', SUB, '--environment', ENV, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
+  assert.deepEqual(argvOf(machine, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE, '--capacity-id', CAP], 'the options of step 1 never reach step 2, which refuses them');
+  assert.deepEqual(machine.steps.find((step) => step.id === 'deploy-rayfin').added, [['--environment', ENV], ['--workspace-name', WORKSPACE], ['--capacity-id', CAP]]);
+});
+
+test('a source other than the README\'s is cloned into the folder the README\'s cd command expects, and an option the README already has is not added twice', () => {
+  const plan = buildPlan(README, { ...planOptions, source: 'C:\\work\\copy' });
+  assert.equal(plan.steps[0].url, 'C:\\work\\copy');
+  assert.equal(plan.steps[0].dirName, 'semantic-model-checklist-rayfin-foundry');
+  assert.match(plan.steps[0].note, /cloned from C:\\work\\copy instead/);
+  const already = README.replace(/node scripts\/deploy-rayfin\.mjs\s+#/, 'node scripts/deploy-rayfin.mjs --environment mine   #');
+  assert.deepEqual(argvOf(buildPlan(already, planOptions), 'deploy-rayfin'), ['--environment', 'mine', '--workspace-name', WORKSPACE]);
+});
+
+test('a README this script cannot follow is reported before anything is run: an unknown command, an unfillable placeholder, a missing row', () => {
+  const unknown = buildPlan(README.replace(/^az login/m, 'docker build .\naz login'), planOptions);
+  assert.match(unknown.problems.join('\n'), /"docker build \." is not a command this script knows how to run/);
+  const placeholder = buildPlan(README.replace(/(node scripts\/provision\.mjs\s+--subscription <subscription-id>)/, '$1 --region <region>'), planOptions);
+  assert.match(placeholder.problems.join('\n'), /the placeholder <region> is not one this script can fill \(<subscription-id>, <environment>\)/);
+  const noRow = buildPlan(README.replace('| Check that a deployment still works |', '| Check something else |'), planOptions);
+  assert.match(noRow.problems.join('\n'), /no table row "Check that a deployment still works" with a command/);
+  const noClone = buildPlan(README.replace('git clone https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry.git', 'git pull'), planOptions);
+  assert.match(noClone.problems.join('\n'), /no "git clone <url>" command/);
+});
+
+// Every command that the README gives is accepted by the option parser of its script. Each script parses its options before it does anything,
+// and --help then prints its usage and stops, so this reaches no cloud.
+test('every command of the real plan is accepted by its script', () => {
+  const plan = buildPlan(README, { ...planOptions, azdPath: 'azd', capacityId: CAP });
+  const commands = [...plan.steps.filter((step) => step.kind === 'script'), ...plan.verification];
+  assert.deepEqual(commands.map((step) => step.script), ['preflight', 'provision', 'deploy-rayfin', 'smoke', 'teardown', 'teardown']);
+  for (const step of commands) {
+    const result = spawnSync(process.execPath, [join(root, 'scripts', `${step.script}.mjs`), ...step.argv, '--help'], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(result.status, 0, `${shown(step)}\n${result.stdout}${result.stderr}`);
+    assert.match(result.stdout, /Usage/);
+  }
+  // A wrong option is refused by the same check: this is what makes a README that has drifted fail.
+  const wrong = spawnSync(process.execPath, [join(root, 'scripts', 'deploy-rayfin.mjs'), '--environment', ENV, '--location', 'westeurope', '--help'], { cwd: root, encoding: 'utf8' });
+  assert.notEqual(wrong.status, 0);
+  assert.match(wrong.stderr, /--location is not an option of scripts\/deploy-rayfin\.mjs/);
+});
+
+test('the options are checked', () => {
+  assert.deepEqual(parseAcceptanceArgs(['--subscription', SUB, '--keep', '--dry-run', '--environment', 'team1', '--azd-path', 'azd']), { subscription: SUB, keep: true, dryRun: true, environment: 'team1', azdPath: 'azd' });
+  assert.equal(parseAcceptanceArgs(['--help']).help, true);
+  assert.throws(() => parseAcceptanceArgs([]), /--subscription <id> is required/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', 'not-a-guid']), /subscription id \(a GUID\)/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--environment', 'Bad Name']), /3-20 lowercase letters or digits/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--capacity-id', 'x']), /capacity id \(a GUID\)/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--kep']), /Unknown option: --kep/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription']), /Missing value for --subscription/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, 'extra']), /Unexpected argument: extra/);
+});
+
+// ---------- a whole run, with the cloud, the clone and the scripts replaced by fakes ----------
+function harness({ readme = README, cloud = {}, steps = {}, treeStatus = '', options = {}, previewDeletes = false, teardownKeepsWorkspace = false } = {}) {
+  const workDir = mkdtempSync(join(tmpdir(), 'smc-acceptance-test-'));
+  const world = { group: false, deleted: [], apps: [], workspaces: [], quota: 1000, ...cloud };
+  const calls = [];
+  const printed = [];
+  const reply = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
+  const outputs = {
+    preflight: 'Ready to deploy.',
+    provision: `Done.\nNext, create the Fabric app:\n  node scripts/deploy-rayfin.mjs --environment ${ENV}\n`,
+    'deploy-rayfin': '==> Checking the deployed app (node scripts/smoke.mjs)\n  [ ok ] everything\nDone. Open the app in Fabric:\nhttps://app.fabric.microsoft.com/x\n',
+    smoke: 'All checks passed', teardown: 'Removed', ...steps.output,
+  };
+  const deps = {
+    log: (line) => printed.push(line),
+    logFile: join(workDir, 'logs', 'acceptance.log'),
+    random: () => 'ab12',
+    readLocalReadme: () => readme,
+    readCloneReadme: () => readme,
+    clone: async ({ url, parent, dirName, ref }) => {
+      calls.push(`clone ${url}${dirName ? ` -> ${dirName}` : ''}${ref ? ` @${ref}` : ''}`);
+      if (steps.clone === 'fail') return { status: 128, output: 'fatal: repository not found' };
+      const dir = join(parent, dirName ?? 'semantic-model-checklist-rayfin-foundry');
+      mkdirSync(dir, { recursive: true });
+      return { status: 0, output: '', dir };
+    },
+    commit: () => 'abc1234',
+    validate: ({ script }) => { calls.push(`validate ${script}`); return steps.reject?.includes(script) ? { status: 1, output: 'Unknown option: --nope\n' } : { status: 0, output: 'Usage' }; },
+    runScript: async ({ script, argv }) => {
+      calls.push(`run ${script} ${argv.join(' ')}`);
+      const yes = argv.includes('--yes');
+      if (script === 'provision' && !steps.provision) { world.group = true; world.quota += 500; world.apps.push(`sp-${ENV}-rayfin`); }
+      if (script === 'deploy-rayfin' && !steps['deploy-rayfin']) { world.workspaces.push({ id: 'w-1', displayName: WORKSPACE }); world.apps.push(`sp-${ENV}-rayfin-signin`); }
+      if (script === 'teardown' && !yes && previewDeletes) world.group = false;
+      if (script === 'teardown' && yes && !steps.teardown) {
+        world.group = false; world.quota = 1000; world.apps = [];
+        if (!teardownKeepsWorkspace) world.workspaces = [];
+      }
+      return { status: steps[script] ?? 0, output: outputs[script] ?? '' };
+    },
+    treeStatus: () => treeStatus,
+    az: (args) => {
+      const line = args.join(' ');
+      if (line.startsWith('account show')) return reply({ name: 'Test subscription', user: { name: 'me@example.test' } });
+      if (line.startsWith('group exists')) return reply(String(world.group));
+      if (line.startsWith('cognitiveservices account list-deleted')) return reply(world.deleted);
+      if (line.startsWith('ad app list')) return reply(world.apps);
+      if (line.startsWith('cognitiveservices usage list')) return reply([{ name: { value: 'OpenAI.GlobalStandard.gpt-5.4' }, currentValue: world.quota }]);
+      return { status: 1, stdout: '', stderr: `unscripted ${line}` };
+    },
+    fabric: async () => ({ status: 200, json: { value: world.workspaces } }),
+    cleanup: (dir) => { calls.push('cleanup'); rmSync(dir, { recursive: true, force: true }); },
+  };
+  const run = () => runAcceptance({ subscription: SUB, workDir: join(workDir, 'work'), ...options }, deps);
+  return { run, calls, printed, world, workDir, finish: () => rmSync(workDir, { recursive: true, force: true }) };
+}
+
+const rows = (report) => Object.fromEntries(report.rows.map((row) => [row.what.replace(/ --subscription \S+/, '').replace(/ --environment \S+/, ''), row.result]));
+const ran = (calls) => calls.filter((call) => call.startsWith('run ')).map((call) => call.replace(`--subscription ${SUB}`, '--subscription <id>'));
+
+test('a run follows the README\'s commands in order in an isolated environment, checks, tears down, and finds nothing left', async () => {
+  const h = harness();
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.deepEqual(ran(h.calls), [
+      'run preflight --subscription <id>',
+      `run provision --subscription <id> --environment ${ENV}`,
+      `run deploy-rayfin --environment ${ENV} --workspace-name ${WORKSPACE}`,
+      `run smoke --environment ${ENV}`,
+      `run teardown --environment ${ENV}`,
+      `run teardown --environment ${ENV} --yes --delete-workspace`,
+    ]);
+    assert.deepEqual(h.calls.filter((call) => call.startsWith('validate ')).length, 6, 'every command is checked against its script before the first is run');
+    assert.ok(h.calls.indexOf('validate teardown') < h.calls.findIndex((call) => call.startsWith('run ')));
+    assert.equal(h.calls[0], `clone ${REPO_URL}`, 'cloned from the README\'s own URL, with no folder named');
+    assert.equal(h.calls.at(-1), 'cleanup');
+    assert.deepEqual(report.leftovers, []);
+    assert.deepEqual(report.quota, { before: 1000, during: 1500, after: 1000 });
+    assert.deepEqual(report.differences, ['--environment', '--workspace-name', 'az login is not run (the signed-in account is used)']);
+    assert.ok(report.rows.every((row) => ['ok', 'skipped'].includes(row.result)), JSON.stringify(report.rows));
+    assert.equal(report.commit, 'abc1234');
+    const text = formatReport(report);
+    assert.match(text, /Result: PASS\nDifferences from the README: --environment, --workspace-name, az login is not run/);
+    assert.match(text, /Left in the cloud: nothing/);
+    assert.match(text, /Model quota in use: 1000 before, 1500 while deployed, 1000 after\./);
+    assert.ok(existsSync(join(h.workDir, 'logs', 'acceptance.log')), 'the log is written');
+    assert.match(readFileSync(join(h.workDir, 'logs', 'acceptance.log'), 'utf8'), /Result: PASS/);
+  } finally { h.finish(); }
+});
+
+test('the options a machine needs reach only the commands that take them, and the report says so', async () => {
+  const h = harness({ options: { azdPath: '/tools/azd', capacityId: CAP, environment: 'team1', workspaceName: 'Acceptance team1' } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.deepEqual(ran(h.calls).slice(0, 3), [
+      'run preflight --subscription <id> --azd-path /tools/azd',
+      'run provision --subscription <id> --environment team1 --azd-path /tools/azd',
+      'run deploy-rayfin --environment team1 --workspace-name Acceptance team1 --capacity-id ' + CAP,
+    ]);
+    assert.deepEqual(report.differences.slice(0, 4), ['--azd-path', '--environment', '--workspace-name', '--capacity-id']);
+  } finally { h.finish(); }
+});
+
+test('--dry-run clones, shows the plan and checks every command against its script, and runs and creates nothing', async () => {
+  const h = harness({ options: { dryRun: true } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'PASS (dry run)', formatReport(report));
+    assert.deepEqual(ran(h.calls), []);
+    assert.equal(h.calls.filter((call) => call.startsWith('validate ')).length, 6);
+    assert.ok(h.calls.includes('cleanup'), 'the clone is removed');
+    const plan = h.printed.join('\n');
+    assert.match(plan, /Plan for the environment "smcaccab12" \(each command was checked against the option parser of its script\)/);
+    assert.match(plan, /run  node scripts\/provision\.mjs --subscription [^\n]*--environment smcaccab12 {4}\(added: --environment smcaccab12\)/);
+    assert.match(plan, /skip az login {4}\(interactive: the account that is signed in is used\)/);
+    assert.match(plan, /then node scripts\/teardown\.mjs --environment smcaccab12 --yes --delete-workspace {4}\(with --delete-workspace, which the same README row says to add\)/);
+    assert.equal(report.leftovers, undefined, 'nothing could have been left');
+  } finally { h.finish(); }
+});
+
+test('a step that fails stops the rest, the environment is still torn down, and the run fails', async () => {
+  const h = harness({ steps: { provision: 1, output: { provision: 'azd failed' } } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'FAIL');
+    assert.deepEqual(rows(report), {
+      'git clone https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry.git': 'ok', 'cd semantic-model-checklist-rayfin-foundry': 'ok', 'az login': 'skipped',
+      'node scripts/preflight.mjs': 'ok', 'node scripts/provision.mjs': 'FAIL', 'node scripts/deploy-rayfin.mjs': 'not run', 'node scripts/teardown.mjs --yes': 'ok',
+    });
+    assert.deepEqual(ran(h.calls).map((call) => call.split(' ')[1]), ['preflight', 'provision', 'teardown'], 'nothing after the failure runs but the teardown');
+    assert.deepEqual(report.leftovers, []);
+    assert.match(report.rows.find((row) => row.what.includes('provision')).note, /exit 1/);
+  } finally { h.finish(); }
+});
+
+test('a sentence of the README that is no longer true fails the run: step 1 must name the command of step 2, step 2 must check the app and print the way in', async () => {
+  const silent = harness({ steps: { output: { provision: 'Done.' } } });
+  try {
+    const report = await silent.run();
+    assert.equal(report.result, 'FAIL');
+    assert.ok(report.problems.some((problem) => /not true to what provision\.mjs prints: step 1 ends by naming the command of step 2/.test(problem)), report.problems.join('\n'));
+    assert.equal(ran(silent.calls).some((call) => call.includes('deploy-rayfin')), false);
+  } finally { silent.finish(); }
+  const noCheck = harness({ steps: { output: { 'deploy-rayfin': 'Done. Open the app in Fabric:\nhttps://x' } } });
+  try {
+    const report = await noCheck.run();
+    assert.equal(report.result, 'FAIL');
+    assert.ok(report.problems.some((problem) => /step 2 ends with a check of the deployed app/.test(problem)));
+  } finally { noCheck.finish(); }
+});
+
+test('an environment or workspace that already exists is never touched: the run stops before it clones anything', async () => {
+  for (const cloud of [{ group: true }, { apps: [`sp-${ENV}-rayfin`] }, { workspaces: [{ id: 'w', displayName: WORKSPACE }] }, { deleted: [{ name: `aif-${ENV}-abc` }] }]) {
+    const h = harness({ cloud });
+    try {
+      const report = await h.run();
+      assert.equal(report.result, 'FAIL');
+      assert.match(report.problems[0], /The environment "smcaccab12" is not new, so nothing is run/);
+      assert.deepEqual(h.calls.filter((call) => /^(clone|run|validate)/.test(call)), []);
+      assert.equal(report.leftovers, undefined, 'what was there before is not reported as left behind');
+    } finally { h.finish(); }
+  }
+  const other = harness({ cloud: { apps: ['sp-someoneelse-rayfin', `sp-${ENV}-rayfin-extra`] } });
+  try { assert.equal((await other.run()).result, 'PASS', 'other names, even with the same prefix, do not count'); } finally { other.finish(); }
+});
+
+test('what the teardown left behind fails the run and is named; a teardown that fails says how to finish by hand', async () => {
+  const left = harness({ teardownKeepsWorkspace: true });
+  try {
+    const report = await left.run();
+    assert.equal(report.result, 'FAIL');
+    assert.deepEqual(report.leftovers, [`the Fabric workspace "${WORKSPACE}" (w-1)`]);
+    assert.match(formatReport(report), /Left in the cloud: the Fabric workspace "SMC Acceptance smcaccab12" \(w-1\)\./);
+  } finally { left.finish(); }
+  const stuck = harness({ steps: { teardown: 1 } });
+  try {
+    const report = await stuck.run();
+    assert.equal(report.result, 'FAIL');
+    assert.equal(report.rows.find((row) => row.what.includes('--yes')).result, 'FAIL');
+    assert.ok(report.leftovers.some((trace) => /resource group rg-smcaccab12-foundry/.test(trace)), 'the scan shows what is still there');
+  } finally { stuck.finish(); }
+});
+
+test('--keep leaves the environment and the clone, and prints the command that removes them', async () => {
+  const h = harness({ options: { keep: true } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'PASS (kept)', formatReport(report));
+    assert.equal(report.rows.at(-1).result, 'kept');
+    assert.deepEqual(ran(h.calls).filter((call) => call.includes('--yes')), [], 'nothing is deleted');
+    assert.equal(h.calls.includes('cleanup'), false);
+    assert.equal(h.world.group, true);
+    assert.match(formatReport(report), /Kept \(--keep\)\. Remove it with:\n {2}node scripts\/teardown\.mjs --environment smcaccab12 --yes --delete-workspace\n {2}\(run in [^\n]*semantic-model-checklist-rayfin-foundry\)/);
+  } finally { h.finish(); }
+});
+
+test('a clone that fails explains the likely cause and runs nothing', async () => {
+  const h = harness({ steps: { clone: 'fail' } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems[0], /private[^]*gh auth login[^]*--source/);
+    assert.deepEqual(h.calls.filter((call) => /^(run|validate)/.test(call)), []);
+  } finally { h.finish(); }
+});
+
+test('a clone that makes another folder than the one the README says to enter fails; with --source it is made into that folder', async () => {
+  const wrong = harness({ readme: README.replace('cd semantic-model-checklist-rayfin-foundry', 'cd somewhere-else') });
+  try {
+    const report = await wrong.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems[0], /The README says "cd somewhere-else", but the clone made semantic-model-checklist-rayfin-foundry\./);
+    assert.deepEqual(wrong.calls.filter((call) => /^(run|validate)/.test(call)), []);
+  } finally { wrong.finish(); }
+  const local = harness({ readme: README.replace('cd semantic-model-checklist-rayfin-foundry', 'cd somewhere-else'), options: { source: 'C:\\work\\copy', ref: 'v1.0.0' } });
+  try {
+    const report = await local.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.equal(local.calls[0], 'clone C:\\work\\copy -> somewhere-else @v1.0.0');
+    assert.match(report.rows[0].note, /cloned from C:\\work\\copy instead, into the folder the README's cd command expects/);
+    assert.deepEqual(report.differences.slice(-3), ['the source of the clone', 'checked out v1.0.0', 'az login is not run (the signed-in account is used)']);
+  } finally { local.finish(); }
+});
+
+test('a README command that its script does not accept fails the run before anything is created', async () => {
+  const h = harness({ steps: { reject: ['deploy-rayfin'] } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems.join('\n'), /A README command is not accepted by its script: node scripts\/deploy-rayfin\.mjs [^\n]* -> Unknown option: --nope/);
+    assert.deepEqual(ran(h.calls), []);
+    assert.equal(report.leftovers, undefined);
+  } finally { h.finish(); }
+  const unknown = harness({ readme: README.replace(/^az login/m, 'docker build .\naz login') });
+  try {
+    const report = await unknown.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems.join('\n'), /"docker build \." is not a command this script knows how to run/);
+    assert.deepEqual(ran(unknown.calls), []);
+  } finally { unknown.finish(); }
+});
+
+test('a working tree that is not clean after the README steps, and a preview that deletes something, fail the run, and the teardown still happens', async () => {
+  const dirty = harness({ treeStatus: ' M rayfin-app/rayfin/rayfin.yml\n?? stray.txt' });
+  try {
+    const report = await dirty.run();
+    assert.equal(report.result, 'FAIL');
+    const tree = report.rows.find((row) => row.what.includes('working tree'));
+    assert.deepEqual([tree.result, tree.note], ['FAIL', ' M rayfin-app/rayfin/rayfin.yml | ?? stray.txt']);
+    assert.ok(ran(dirty.calls).at(-1).includes('--yes'), 'torn down');
+  } finally { dirty.finish(); }
+  const preview = harness({ previewDeletes: true });
+  try {
+    const report = await preview.run();
+    assert.equal(report.result, 'FAIL');
+    assert.ok(report.problems.some((problem) => /a preview must delete nothing/.test(problem)));
+  } finally { preview.finish(); }
+});
+
+test('two real checks through the agents are run, and reported as not part of the README, when a model is given', async () => {
+  const h = harness({ options: { reviewModel: 'https://app.fabric.microsoft.com/groups/g/semanticmodels/m' } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.ok(h.calls.includes(`run review https://app.fabric.microsoft.com/groups/g/semanticmodels/m i01,i09 --foundry-service-principal --environment ${ENV}`));
+    assert.match(report.rows.find((row) => row.what.startsWith('node scripts/review.mjs')).note, /not in the README/);
+  } finally { h.finish(); }
+});
+
+test('the look for what is in the cloud covers the resource group, the soft-deleted Foundry account, both app registrations and the workspace, across pages', async () => {
+  const pages = [{ status: 200, json: { value: [{ id: 'a', displayName: 'Other' }], continuationToken: 'next' } }, { status: 200, json: { value: [{ id: 'b', displayName: WORKSPACE }] } }];
+  const seen = [];
+  const traces = await findTraces({ environment: ENV, workspaceName: WORKSPACE, subscription: SUB }, {
+    az: (args) => {
+      const line = args.join(' ');
+      if (line.startsWith('group exists')) return { status: 0, stdout: 'true\n', stderr: '' };
+      if (line.startsWith('cognitiveservices account list-deleted')) return { status: 0, stdout: JSON.stringify([{ name: `aif-${ENV}-x` }, { name: 'aif-other-x' }]), stderr: '' };
+      return { status: 0, stdout: JSON.stringify([`sp-${ENV}-rayfin`, `sp-${ENV}-rayfin-signin`, `sp-${ENV}-rayfin-other`]), stderr: '' };
+    },
+    fabric: async (method, route) => { seen.push(route); return pages.shift(); },
+  });
+  assert.deepEqual(traces, [`the resource group rg-${ENV}-foundry`, `the soft-deleted Foundry account aif-${ENV}-x`, `the app registration "sp-${ENV}-rayfin"`, `the app registration "sp-${ENV}-rayfin-signin"`, `the Fabric workspace "${WORKSPACE}" (b)`]);
+  assert.deepEqual(seen, ['/workspaces', '/workspaces?continuationToken=next']);
+  await assert.rejects(findTraces({ environment: ENV, workspaceName: WORKSPACE, subscription: SUB }, { az: () => ({ status: 1, stdout: '', stderr: '' }), fabric: async () => ({ status: 403, json: {} }) }), /Could not list the Fabric workspaces \(HTTP 403\)/);
+});
+
+test('without an Azure CLI sign-in nothing is run, and the message says to sign in first', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'smc-acceptance-test-'));
+  try {
+    const report = await runAcceptance({ subscription: SUB }, {
+      log: () => {}, logFile: join(workDir, 'x.log'), random: () => 'ab12', readLocalReadme: () => README,
+      az: () => ({ status: 1, stdout: '', stderr: 'ERROR: Please run \'az login\' to setup account.' }),
+    });
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems[0], /is not available to the signed-in Azure CLI account[^]*Run "az login" first: this script does not sign in for you/);
+    assert.equal(report.dir, undefined, 'nothing was cloned');
+  } finally { rmSync(workDir, { recursive: true, force: true }); }
+});

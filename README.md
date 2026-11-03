@@ -54,6 +54,7 @@ Two commands, in this order. Both are safe to run again: every step is idempoten
 | | Requirement |
 |---|---|
 | **Tools** | [Node.js](https://nodejs.org) 20, 22 or 24 LTS (a newer one works, with a warning) · [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+ · [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) **1.37 or newer** · Git |
+| **GitHub** | Read access to this repository (it is private for now) and a GitHub sign-in on this machine, such as `gh auth login` or Git Credential Manager, so that `git clone` works. |
 | **Azure** | A subscription where you are **Owner** (or Contributor plus User Access Administrator): the deployment creates a resource group, a Foundry account, a model deployment and role assignments. |
 | **Model quota** | About 500 (thousand tokens per minute) of `gpt-5.4` **GlobalStandard** in the region (default Sweden Central). Check with `az cognitiveservices usage list --location swedencentral -o table`. |
 | **Microsoft Entra** | Permission to create app registrations (for example the *Application Developer* role). Two are created. You do not need to be an administrator to deploy; step 4 covers the one approval that does need one. |
@@ -79,7 +80,8 @@ node scripts/deploy-rayfin.mjs                                    # step 2: the 
 ```
 
 `npm run preflight -- --subscription <id>`, `npm run provision -- --subscription <id>` and `npm run deploy:rayfin` do the same.
-Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails.
+Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails. Step 2 ends by asking the
+deployed app whether it works (see [Check a deployment](docs/deployment.md#check-a-deployment)); a problem it finds is the script's exit code.
 
 - **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`).
 - **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.
@@ -98,6 +100,7 @@ Rayfin deployment); a rerun that changes nothing takes a few minutes. Each scrip
 | 2 | Fabric | A workspace "Semantic Model Checklist" on your capacity, then the Rayfin app, created and deployed by `rayfin up` (the script prints the exact commands): protected UI, database, authentication and functions. |
 | 2 | Entra | A second app registration `sp-<environment>-rayfin-signin`, a single-page app with delegated Power BI scopes, so each user signs in with their own account. No secret and no implicit grant. It needs the hosting URL that `rayfin up` reports, which is why it comes after it. |
 | 2 | Secrets | The Foundry endpoint, model deployment, service principal and sign-in client id are stored as Rayfin secrets with `rayfin secret set`. Values are never printed. |
+| 2 | Check | Nothing is changed. The Azure, Entra and Fabric resources are looked at again, then **your Azure CLI sign-in opens a session on the deployed app** and calls two read-only functions: that shows that the secrets reached the app, its database answers and it can reach the Foundry agents ([`node scripts/smoke.mjs`](scripts/smoke.mjs)). |
 
 State is saved under `infra/.deployment/<environment>/state.json` (git-ignored). **It contains the service principal's client secret:
 do not commit, share or attach it.** Keep it if you want to redeploy or tear down later.
@@ -115,7 +118,7 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 
 ### 5. Open the app
 
-The script ends with the Fabric link to the app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
+The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
 model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes roughly 30 to 60 minutes and
 needs the browser tab to stay open; **Resume** continues one that was interrupted. See [docs/usage.md](docs/usage.md).
 
@@ -125,7 +128,8 @@ needs the browser tab to stay open; **Resume** continues one that was interrupte
 |---|---|
 | Redeploy after pulling new code | `node scripts/provision.mjs --subscription <id>` then `node scripts/deploy-rayfin.mjs` (or `node scripts/deploy.mjs --subscription <id>`), with the options you used before (the recorded workspace, Skill versions and secrets are reused) |
 | Update only the app, not Azure or the agents | `node scripts/deploy-rayfin.mjs --environment <environment>` |
-| Update only the agents | `node scripts/deploy-agents.mjs --environment <environment>` |
+| Update only the agents | `node scripts/deploy-agents.mjs --environment <environment>` (add `--azd-path <azd 1.37 or newer>` if the `azd` on your PATH is older) |
+| Check that a deployment still works | `node scripts/smoke.mjs --environment <environment>` |
 | Run a second environment | use another `--environment <name>` in both steps **and** another workspace |
 | See what would be deleted | `node scripts/teardown.mjs --environment <environment>` |
 | Delete everything the deployment created | `node scripts/teardown.mjs --environment <environment> --yes` (add `--delete-workspace` to remove the workspace it created) |
@@ -156,7 +160,8 @@ read-only. [docs/architecture.md](docs/architecture.md) lists every identity and
 
 ```text
 scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-rayfin.mjs (step 2: the app, with rayfin up), deploy.mjs (both steps),
-                         preflight.mjs, teardown.mjs, deploy-agents.mjs, review.mjs
+                         preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
+                         deploy-agents.mjs, review.mjs
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
   packages/functions/
@@ -173,10 +178,12 @@ npm test                          # deployment scripts (Node's test runner, no d
 npm run install:app               # once: installs the Rayfin app's dependencies
 npm run test:app                  # frontend and functions tests
 cd rayfin-app; npm run typecheck; npm run lint; npm run build
+npm run acceptance -- --subscription <id>    # maintainers: follows this README from a fresh clone, checks, tears down (about 30 minutes, real resources)
 ```
 
-Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)). To run checks against a deployed
-environment from your machine without the browser, see `scripts/review.mjs` in [docs/validation.md](docs/validation.md).
+Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)), except the last, which needs a cloud. It reads the
+commands from this README, so a README that no longer matches the scripts fails there first; see [docs/validation.md](docs/validation.md#following-the-readme-as-written).
+To run checks against a deployed environment from your machine without the browser, see `scripts/review.mjs` in the same guide.
 
 ## Known limits
 

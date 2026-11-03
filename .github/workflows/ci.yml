@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # The Rayfin SDK installed here is what scripts/smoke.mjs uses to ask a deployed app whether it works; one test runs it against a stub.
+      - run: npm ci --prefix rayfin-app --no-audit --no-fund
       - run: npm test
 
   app:
