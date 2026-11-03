@@ -31,6 +31,9 @@ the Fabric items and capacity, the protection of the hosted UI, and that the app
 Then it opens a session on the app and calls two read-only functions: one reads the app's database and configuration, the other asks the app
 whether its Foundry agents are ready. Opening that session needs your Azure CLI sign-in to carry the Item.Execute.All permission, which takes one
 interactive sign-in:  ${APP_LOGIN}
+
+The address of a new app is a new Azure Front Door endpoint, which can take several minutes to start answering. For 15 minutes after a deployment
+an address that does not answer yet is waited for and, if it still does not answer, reported as a warning; later it is a failure.
 `;
 
 export function parseSmokeArgs(argv) {
@@ -140,6 +143,9 @@ export async function connectToApp({ apiUrl, publishableKey, itemId, workspaceId
 }
 
 const AGENT_COUNT = 5;
+// The address of a new app is a new Azure Front Door endpoint, which can take several minutes to start answering after `rayfin up` has reported it.
+// For that long after a deployment, an address that does not answer yet is a warning (and is waited for), not a failure.
+const NEW_ADDRESS_MS = 15 * 60_000;
 
 export async function runSmoke(options, deps = {}) {
   const state = deps.state ?? loadState(options.environment);
@@ -151,6 +157,7 @@ export async function runSmoke(options, deps = {}) {
   const token = deps.token ?? azScopeToken;
   const secretsOf = deps.secrets ?? readRayfinSecrets;
   const wait = deps.sleep ?? sleep;
+  const now = deps.now ?? Date.now;
   const say = deps.log ?? log;
   const retry = { sleep: wait, say, ...(deps.retry ?? {}) };
   const checks = [];
@@ -287,12 +294,24 @@ export async function runSmoke(options, deps = {}) {
   await attempt('hosting', 'App hosting', async () => {
     if (!rayfin.hostingUrl) return check('hosting', 'App hosting', 'warn', 'no hosting URL is recorded', 'Run step 2 again.');
     const origin = normalizeHostingOrigin(rayfin.hostingUrl);
+    const age = now() - Date.parse(rayfin.deployedAt ?? '');
+    const isNew = age >= 0 && age < NEW_ADDRESS_MS;
+    const patience = isNew ? { attempts: 12, waitMs: 15_000 } : { attempts: 4, waitMs: 10_000 };
     let response;
     try {
-      // The address of a new app can take a minute to resolve and answer: a network error is asked again a few times. An answer, whatever it is, is not.
-      response = await withRetry('app hosting', () => http(rayfin.hostingUrl, { redirect: 'manual', signal: AbortSignal.timeout(30_000) }), { attempts: 4, waitMs: 10_000, ...retry });
+      // A network error is asked again a few times, and for a new address for minutes; so is an error page of the edge, which is not the app's answer.
+      // Any other answer is final.
+      response = await withRetry('app hosting', async () => {
+        const answer = await http(rayfin.hostingUrl, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+        if (isNew && (answer.status === 404 || answer.status >= 500)) throw new Error(`HTTP ${answer.status} from the edge, not from the app`);
+        return answer;
+      }, { ...patience, ...retry });
     } catch (error) {
-      return check('hosting', 'App hosting', 'fail', `${origin} does not answer (${error?.cause?.code ?? error?.message})`, 'The Fabric capacity may be paused, or the app was deleted.');
+      const reason = error?.cause?.code ?? error?.message;
+      return isNew
+        ? check('hosting', 'App hosting', 'warn', `${origin} does not answer yet (${reason}): the address of a new app can take several minutes to start answering`,
+          `Run this check again in a few minutes: node scripts/smoke.mjs --environment ${options.environment}`)
+        : check('hosting', 'App hosting', 'fail', `${origin} does not answer (${reason})`, 'The Fabric capacity may be paused, or the app was deleted.');
     }
     if (response.status === 401 || response.status === 403) return check('hosting', 'App hosting', 'ok', `${origin} answers HTTP ${response.status} without a sign-in: the UI is protected`);
     if (response.status < 400) return check('hosting', 'App hosting', 'warn', `${origin} answered HTTP ${response.status} without a sign-in`, 'The UI is meant to be protected (assetAccess: protected in rayfin.yml).');

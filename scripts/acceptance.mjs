@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { az, fabric, GUID, log, root } from './lib/cli.mjs';
+import { az, fabric, GUID, log, root, sleep } from './lib/cli.mjs';
 
 const HELP = `Usage: node scripts/acceptance.mjs --subscription <id> [options]
 
@@ -213,6 +213,12 @@ const defaults = {
   commit: (dir) => (spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dir, encoding: 'utf8' }).stdout ?? '').trim(),
   az: (args) => az(args, { allowFailure: true }),
   fabric: (method, route) => fabric(method, route),
+  readState: (dir, environment) => {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, 'infra', '.deployment', environment, 'state.json'), 'utf8')); } catch { return undefined; }
+  },
+  http: (url, init) => fetch(url, init),
+  sleep,
+  now: () => Date.now(),
   cleanup: (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }),
 };
 
@@ -371,6 +377,40 @@ export async function runAcceptance(options, deps = {}) {
     return !aborted;
   }
 
+  // The README's step 2 ends by naming the address of the app. That address is a new Azure Front Door endpoint, which can take minutes to start
+  // answering, so it is waited for here and measured from the end of `rayfin up` (recorded as deployedAt). A deployment whose address never answers
+  // has not worked, whatever the scripts printed; one that is not protected (answers without a sign-in) is not what the README describes either.
+  async function addressAnswers() {
+    const what = 'the address that step 2 reports answers (a protected UI: HTTP 401)';
+    const state = d.readState(report.dir, environment);
+    const url = state?.rayfin?.hostingUrl;
+    if (!url) { row(what, 'FAIL', { note: 'step 2 recorded no address' }); return false; }
+    const recorded = Date.parse(state.rayfin.deployedAt ?? '');
+    const since = Number.isFinite(recorded) && recorded <= d.now() ? recorded : d.now();
+    const limit = deps.addressWaitMs ?? 20 * 60_000;
+    let last = 'no answer';
+    while (!aborted) {
+      try {
+        const answer = await d.http(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+        if (answer.status === 401 || answer.status === 403) {
+          row(what, 'ok', { ms: d.now() - since, note: `HTTP ${answer.status} ${duration(d.now() - since)} after rayfin up reported the address` });
+          return true;
+        }
+        if (answer.status < 400) {
+          row(what, 'FAIL', { ms: d.now() - since, note: `HTTP ${answer.status} without a sign-in: the UI is not protected` });
+          return false;
+        }
+        last = `HTTP ${answer.status}`;
+      } catch (error) {
+        last = String(error?.cause?.code ?? error?.message ?? error);
+      }
+      if (d.now() - since > limit) break;
+      await d.sleep(deps.addressPollMs ?? 15_000);
+    }
+    row(what, 'FAIL', { ms: d.now() - since, note: aborted ? 'interrupted' : `no answer ${duration(d.now() - since)} after rayfin up reported the address (last: ${last})` });
+    return false;
+  }
+
   // What the deployment is, checked with the README's own commands: check it, see what would be deleted (nothing may be), and the state of the clone.
   async function verify() {
     let ok = true;
@@ -398,6 +438,7 @@ export async function runAcceptance(options, deps = {}) {
   async function conclude() {
     try {
       const remove = run.plan?.verification.find((step) => step.id === 'teardown');
+      if (run.created && !options.dryRun && report.quota.during === undefined) report.quota.during = quotaInUse(target, d);
       let removed = true;
       if (options.keep && !options.dryRun) {
         report.kept = true;
@@ -433,7 +474,11 @@ export async function runAcceptance(options, deps = {}) {
   try {
     if (await prepare()) {
       if (options.dryRun) row('dry run', 'ok', { note: 'nothing was run' });
-      else run.deployed = (await followReadme()) && (await verify());
+      else if (await followReadme()) {
+        const answered = await addressAnswers();
+        const verified = await verify();
+        run.deployed = answered && verified;
+      }
     }
   } catch (error) {
     report.problems.push(error instanceof Error ? error.message : String(error));

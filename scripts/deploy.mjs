@@ -309,10 +309,11 @@ async function deployRayfin(options, state) {
   }
   const receipt = JSON.parse(out.slice(out.indexOf('{')));
   if (receipt.status !== 'success') throw new Error('Rayfin did not report a successful deployment.');
-  // Recorded before the later steps so that teardown can find the app even if one of them fails.
+  // Recorded before the later steps so that teardown can find the app even if one of them fails. deployedAt lets the check of the app know that its address is new:
+  // it is a new Azure Front Door endpoint, which can take several minutes to start answering.
   state.rayfin = {
     workspaceId, workspaceCreated: state.rayfin.workspaceCreated, itemId: receiptItemId(receipt, itemName, undefined, workspaceId), itemName,
-    portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl, ...appConnection(receipt, { itemName, workspaceId }),
+    portalUrl: receipt.deployment?.fabricPortalUrl, hostingUrl: receipt.deployment?.hostingUrl, ...appConnection(receipt, { itemName, workspaceId }), deployedAt: new Date().toISOString(),
   };
   saveState(options.environment, state);
 

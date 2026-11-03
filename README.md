@@ -80,8 +80,9 @@ node scripts/deploy-rayfin.mjs                                    # step 2: the 
 ```
 
 `npm run preflight -- --subscription <id>`, `npm run provision -- --subscription <id>` and `npm run deploy:rayfin` do the same.
-Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails. Step 2 ends by asking the
-deployed app whether it works (see [Check a deployment](docs/deployment.md#check-a-deployment)); a problem it finds is the script's exit code.
+Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails. Step 2 ends with a check of the deployment (see [Check a deployment](docs/deployment.md#check-a-deployment));
+a problem it finds is the script's exit code. It can ask the deployed app itself only after a one-time `az login --scope …`, and says so in a warning until then. The address of a new app can take several minutes
+to start answering: the check waits for it, and if it has not answered by then it says so in a warning; open the link a few minutes later, or run the check again.
 
 - **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`).
 - **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.

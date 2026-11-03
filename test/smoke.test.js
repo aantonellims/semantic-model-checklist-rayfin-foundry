@@ -20,6 +20,7 @@ const HOSTING = 'https://example-app-0000000000-westus3.webapp.fabricapps.net';
 const ACCOUNT_ID = `/subscriptions/${SUB}/resourceGroups/rg-testenv-foundry/providers/Microsoft.CognitiveServices/accounts/aif-testenv-abc`;
 const POWER_BI = '00000009-0000-0000-c000-000000000000';
 const DAY = 86_400_000;
+const NOW = Date.parse('2026-11-03T08:00:00Z');
 
 const stateFixture = () => ({
   azure: { subscription: SUB, resourceGroupName: 'rg-testenv-foundry', accountName: 'aif-testenv-abc', accountResourceId: ACCOUNT_ID, modelDeploymentName: 'checklist-gpt-54' },
@@ -27,6 +28,12 @@ const stateFixture = () => ({
   userSignIn: { clientId: SIGNIN_APP, displayName: 'sp-testenv-rayfin-signin' },
   rayfin: { workspaceId: WS, itemId: ITEM, itemName: 'app', hostingUrl: HOSTING, apiUrl: 'https://api.invalid/', publishableKey: 'pk-secret-key', workspaceCreated: true },
 });
+// The same deployment, its app deployed this many minutes before NOW.
+const deployedMinutesAgo = (minutes) => {
+  const state = stateFixture();
+  state.rayfin.deployedAt = new Date(NOW - minutes * 60_000).toISOString();
+  return state;
+};
 
 const signInApp = () => ({
   id: 'obj-signin', appId: SIGNIN_APP, displayName: 'sp-testenv-rayfin-signin', signInAudience: 'AzureADMyOrg',
@@ -134,6 +141,7 @@ function scenario(change = {}) {
       };
     }),
     sleep: async (ms) => { sleeps.push(ms); },
+    now: () => NOW,
     log: () => {},
     statusAttempts: 3, statusWaitMs: 5,
     retry: { attempts: 3, waitMs: 7 },
@@ -310,6 +318,46 @@ test('the hosted UI must refuse a caller who is not signed in; a UI that answers
   assert.match(byId(slow).hosting.detail, /answers HTTP 401 without a sign-in/);
   assert.equal(attempts, 2);
   assert.equal(error.calls.filter((call) => call.startsWith('http ')).length, 1, 'an HTTP 500 is an answer: it is not asked again');
+});
+
+test('right after a deployment the address of the app is waited for and, if it still does not answer, that is a warning; later it is a failure', async () => {
+  const httpCalls = (result) => result.calls.filter((call) => call.startsWith('http ')).length;
+  const unreachable = async () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); };
+
+  // A new address that never answers within the wait: a warning that says what it is and how to check again, and the check as a whole still passes.
+  const fresh = await run({ state: deployedMinutesAgo(2), http: unreachable });
+  assert.deepEqual([byId(fresh).hosting.status, fresh.ok], ['warn', true]);
+  assert.match(byId(fresh).hosting.detail, /does not answer yet \(UND_ERR_CONNECT_TIMEOUT\): the address of a new app can take several minutes/);
+  assert.equal(byId(fresh).hosting.fix, 'Run this check again in a few minutes: node scripts/smoke.mjs --environment testenv');
+  assert.equal(httpCalls(fresh), 3, 'the test allows 3 attempts');
+
+  // The same address 20 minutes after the deployment is not new any more.
+  const old = await run({ state: deployedMinutesAgo(20), http: unreachable });
+  assert.deepEqual([byId(old).hosting.status, old.ok], ['fail', false]);
+  assert.match(byId(old).hosting.detail, /does not answer \(UND_ERR_CONNECT_TIMEOUT\)/);
+
+  // An error page of the edge, before the new address has reached it, is not the app's answer: it is asked again until the app answers.
+  const answers = [404, 502, 401];
+  const edge = await run({ state: deployedMinutesAgo(1), http: async () => ({ status: answers.shift() }) });
+  assert.match(byId(edge).hosting.detail, /answers HTTP 401 without a sign-in: the UI is protected/);
+  assert.equal(httpCalls(edge), 3);
+  const stuck = await run({ state: deployedMinutesAgo(1), http: async () => ({ status: 404 }) });
+  assert.deepEqual([byId(stuck).hosting.status, stuck.ok], ['warn', true]);
+  assert.match(byId(stuck).hosting.detail, /does not answer yet \(HTTP 404 from the edge, not from the app\)/);
+
+  // Not new: a 404 is the answer. New: an answer of the app itself (401, 403, an open page) is final at once.
+  const settled = await run({ state: deployedMinutesAgo(60), http: async () => ({ status: 404 }) });
+  assert.deepEqual([byId(settled).hosting.status, httpCalls(settled)], ['fail', 1]);
+  const open = await run({ state: deployedMinutesAgo(1), http: async () => ({ status: 200 }) });
+  assert.deepEqual([byId(open).hosting.status, httpCalls(open)], ['warn', 1]);
+  assert.match(byId(open).hosting.detail, /answered HTTP 200 without a sign-in/);
+
+  // A time that is missing, unreadable or in the future does not make an address new.
+  for (const deployedAt of [undefined, 'not a date', new Date(NOW + 3_600_000).toISOString()]) {
+    const state = stateFixture();
+    state.rayfin.deployedAt = deployedAt;
+    assert.equal(byId(await run({ state, http: unreachable })).hosting.status, 'fail', String(deployedAt));
+  }
 });
 
 test('the app itself is only asked when it can be: --skip-app, and a deployment that did not record its address, ask nothing', async () => {

@@ -134,6 +134,11 @@ function harness({ readme = README, cloud = {}, steps = {}, treeStatus = '', opt
   const world = { group: false, deleted: [], apps: [], workspaces: [], quota: 1000, ...cloud };
   const calls = [];
   const printed = [];
+  // The address of the new app: each probe takes the next answer (a status, or an error), the last one stays. The clock only moves when the run waits.
+  const clock = { now: Date.parse('2026-11-03T08:00:00Z') };
+  const slept = [];
+  const probes = [];
+  const answers = [...(steps.address ?? [401])];
   const reply = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
   const outputs = {
     preflight: 'Ready to deploy.',
@@ -179,10 +184,20 @@ function harness({ readme = README, cloud = {}, steps = {}, treeStatus = '', opt
       return { status: 1, stdout: '', stderr: `unscripted ${line}` };
     },
     fabric: async () => ({ status: 200, json: { value: world.workspaces } }),
+    readState: () => ({ rayfin: steps.noAddress ? {} : { hostingUrl: 'https://new-app.example.test', deployedAt: new Date(clock.now - 90_000).toISOString() } }),
+    http: async (url, init) => {
+      probes.push(url);
+      assert.equal(init.redirect, 'manual');
+      const next = answers.length > 1 ? answers.shift() : answers[0];
+      if (next instanceof Error) throw next;
+      return { status: next };
+    },
+    sleep: async (ms) => { slept.push(ms); clock.now += ms; },
+    now: () => clock.now,
     cleanup: (dir) => { calls.push('cleanup'); rmSync(dir, { recursive: true, force: true }); },
   };
   const run = () => runAcceptance({ subscription: SUB, workDir: join(workDir, 'work'), ...options }, deps);
-  return { run, calls, printed, world, workDir, finish: () => rmSync(workDir, { recursive: true, force: true }) };
+  return { run, calls, printed, world, workDir, slept, probes, finish: () => rmSync(workDir, { recursive: true, force: true }) };
 }
 
 const rows = (report) => Object.fromEntries(report.rows.map((row) => [row.what.replace(/ --subscription \S+/, '').replace(/ --environment \S+/, ''), row.result]));
@@ -262,6 +277,68 @@ test('a step that fails stops the rest, the environment is still torn down, and 
     assert.deepEqual(ran(h.calls).map((call) => call.split(' ')[1]), ['preflight', 'provision', 'teardown'], 'nothing after the failure runs but the teardown');
     assert.deepEqual(report.leftovers, []);
     assert.match(report.rows.find((row) => row.what.includes('provision')).note, /exit 1/);
+  } finally { h.finish(); }
+});
+
+test('the address that step 2 reports is waited for and the time it took is measured; one that never answers, or answers without a sign-in, fails the run', async () => {
+  const refused = Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+  const addressRow = (report) => report.rows.find((row) => row.what.startsWith('the address that step 2 reports'));
+
+  // The edge refuses, then answers with an error page, then the app answers: the run passes, and says how long after rayfin up that was.
+  const slow = harness({ steps: { address: [refused, 404, 401] } });
+  try {
+    const report = await slow.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.deepEqual([addressRow(report).result, addressRow(report).note], ['ok', 'HTTP 401 2.0 min after rayfin up reported the address']);
+    assert.deepEqual(slow.slept, [15_000, 15_000]);
+    assert.equal(slow.probes.length, 3);
+    const order = report.rows.map((row) => row.what.replace(/ --subscription \S+/, '').replace(/ --environment \S+/, ''));
+    assert.ok(order.indexOf('node scripts/deploy-rayfin.mjs') < order.findIndex((what) => what.startsWith('the address')), 'after step 2');
+    assert.ok(order.findIndex((what) => what.startsWith('the address')) < order.indexOf('node scripts/smoke.mjs'), 'before the README\'s own check');
+    assert.match(formatReport(report), /the address that step 2 reports answers \(a protected UI: HTTP 401\) +ok +2\.0 min +HTTP 401 2\.0 min after rayfin up reported the address/);
+  } finally { slow.finish(); }
+
+  // An address that never answers fails the run after 20 minutes, the rest of the checks still run, and everything is still torn down.
+  const never = harness({ steps: { address: [refused] } });
+  try {
+    const report = await never.run();
+    assert.equal(report.result, 'FAIL');
+    assert.equal(addressRow(report).result, 'FAIL');
+    assert.match(addressRow(report).note, /^no answer 20\.\d min after rayfin up reported the address \(last: UND_ERR_CONNECT_TIMEOUT\)$/);
+    assert.ok(never.slept.every((ms) => ms === 15_000));
+    assert.ok(ran(never.calls).some((call) => call.startsWith('run smoke')), 'the checks that follow still run');
+    assert.ok(ran(never.calls).some((call) => call.includes('--yes --delete-workspace')), 'the teardown still runs');
+    assert.deepEqual(report.leftovers, []);
+  } finally { never.finish(); }
+
+  // Only 401 and 403 are the app's answer for a protected UI; an error page of the edge is waited out, and an open UI fails at once.
+  const open = harness({ steps: { address: [200] } });
+  try {
+    const report = await open.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(addressRow(report).note, /HTTP 200 without a sign-in: the UI is not protected/);
+    assert.deepEqual(open.slept, []);
+  } finally { open.finish(); }
+  const forbidden = harness({ steps: { address: [403] } });
+  try { assert.equal((await forbidden.run()).result, 'PASS'); } finally { forbidden.finish(); }
+
+  const none = harness({ steps: { noAddress: true } });
+  try {
+    const report = await none.run();
+    assert.equal(report.result, 'FAIL');
+    assert.equal(addressRow(report).note, 'step 2 recorded no address');
+    assert.deepEqual(none.probes, []);
+  } finally { none.finish(); }
+});
+
+test('the model quota in use while deployed is measured even when step 2 fails, before the teardown gives it back', async () => {
+  const h = harness({ steps: { 'deploy-rayfin': 1 } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'FAIL');
+    assert.deepEqual(report.quota, { before: 1000, during: 1500, after: 1000 });
+    assert.deepEqual(h.probes, [], 'no address is probed when step 2 did not finish');
+    assert.match(formatReport(report), /Model quota in use: 1000 before, 1500 while deployed, 1000 after\./);
   } finally { h.finish(); }
 });
 

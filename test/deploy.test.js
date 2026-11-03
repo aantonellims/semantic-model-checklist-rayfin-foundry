@@ -1202,6 +1202,7 @@ test('end to end (sandbox): step 2 records how to reach the app, checks it befor
     const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
     assert.equal(state.rayfin.apiUrl, 'https://example.invalid/webapi/appbackends/b/');
     assert.equal(state.rayfin.publishableKey, 'pk-fake-key');
+    assert.ok(Math.abs(Date.now() - Date.parse(state.rayfin.deployedAt)) < 120_000, 'the time the app was deployed is recorded');
     assert.ok(!out.includes('pk-fake-key'), 'the key is not printed');
 
     const failing = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--with-smoke'], { FAKE_SMOKE_EXIT: '1' });
