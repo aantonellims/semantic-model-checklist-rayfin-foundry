@@ -32,8 +32,9 @@ Then it opens a session on the app and calls two read-only functions: one reads 
 whether its Foundry agents are ready. Opening that session needs your Azure CLI sign-in to carry the Item.Execute.All permission, which takes one
 interactive sign-in:  ${APP_LOGIN}
 
-The address of a new app is a new Azure Front Door endpoint, which can take several minutes to start answering. For 15 minutes after a deployment
-an address that does not answer yet is waited for and, if it still does not answer, reported as a warning; later it is a failure.
+The address of the app is behind Azure Front Door. A new one can take several minutes to start answering, and connections to it have been seen to time
+out for a minute or two even for an address that had answered before (the cause is not established), so a network error is asked again several times.
+For 15 minutes after a deployment an address that still does not answer is reported as a warning; later it is a failure.
 `;
 
 export function parseSmokeArgs(argv) {
@@ -143,8 +144,9 @@ export async function connectToApp({ apiUrl, publishableKey, itemId, workspaceId
 }
 
 const AGENT_COUNT = 5;
-// The address of a new app is a new Azure Front Door endpoint, which can take several minutes to start answering after `rayfin up` has reported it.
-// For that long after a deployment, an address that does not answer yet is a warning (and is waited for), not a failure.
+// The address of the app is behind Azure Front Door. A new one can take several minutes to start answering after `rayfin up` has reported it, and connections
+// to it were seen to time out for about 100 s even for an address that had answered twice before (the cause is not established). So a network error is
+// asked again, and for this long after a deployment an address that still does not answer is a warning (and is waited for longer), not a failure.
 const NEW_ADDRESS_MS = 15 * 60_000;
 
 export async function runSmoke(options, deps = {}) {
@@ -296,7 +298,7 @@ export async function runSmoke(options, deps = {}) {
     const origin = normalizeHostingOrigin(rayfin.hostingUrl);
     const age = now() - Date.parse(rayfin.deployedAt ?? '');
     const isNew = age >= 0 && age < NEW_ADDRESS_MS;
-    const patience = isNew ? { attempts: 12, waitMs: 15_000 } : { attempts: 4, waitMs: 10_000 };
+    const patience = isNew ? { attempts: 12, waitMs: 15_000 } : { attempts: 6, waitMs: 10_000 };
     let response;
     try {
       // A network error is asked again a few times, and for a new address for minutes; so is an error page of the edge, which is not the app's answer.
@@ -309,7 +311,7 @@ export async function runSmoke(options, deps = {}) {
     } catch (error) {
       const reason = error?.cause?.code ?? error?.message;
       return isNew
-        ? check('hosting', 'App hosting', 'warn', `${origin} does not answer yet (${reason}): the address of a new app can take several minutes to start answering`,
+        ? check('hosting', 'App hosting', 'warn', `${origin} does not answer yet (${reason}): a new address can take several minutes to start answering`,
           `Run this check again in a few minutes: node scripts/smoke.mjs --environment ${options.environment}`)
         : check('hosting', 'App hosting', 'fail', `${origin} does not answer (${reason})`, 'The Fabric capacity may be paused, or the app was deleted.');
     }

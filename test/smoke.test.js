@@ -327,7 +327,7 @@ test('right after a deployment the address of the app is waited for and, if it s
   // A new address that never answers within the wait: a warning that says what it is and how to check again, and the check as a whole still passes.
   const fresh = await run({ state: deployedMinutesAgo(2), http: unreachable });
   assert.deepEqual([byId(fresh).hosting.status, fresh.ok], ['warn', true]);
-  assert.match(byId(fresh).hosting.detail, /does not answer yet \(UND_ERR_CONNECT_TIMEOUT\): the address of a new app can take several minutes/);
+  assert.match(byId(fresh).hosting.detail, /does not answer yet \(UND_ERR_CONNECT_TIMEOUT\): a new address can take several minutes/);
   assert.equal(byId(fresh).hosting.fix, 'Run this check again in a few minutes: node scripts/smoke.mjs --environment testenv');
   assert.equal(httpCalls(fresh), 3, 'the test allows 3 attempts');
 
@@ -358,6 +358,25 @@ test('right after a deployment the address of the app is waited for and, if it s
     state.rayfin.deployedAt = deployedAt;
     assert.equal(byId(await run({ state, http: unreachable })).hosting.status, 'fail', String(deployedAt));
   }
+});
+
+test('how long an address that does not answer is waited for: 12 tries 15 s apart for a new app, 6 tries 10 s apart for an older one', async () => {
+  const unreachable = async () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); };
+  for (const [state, tries, wait, status] of [[deployedMinutesAgo(2), 12, 15_000, 'warn'], [deployedMinutesAgo(120), 6, 10_000, 'fail']]) {
+    const s = scenario({ state, http: unreachable });
+    s.deps.retry = {};
+    const result = await runSmoke({ environment: 'testenv', skipApp: true }, s.deps);
+    assert.equal(s.calls.filter((call) => call.startsWith('http ')).length, tries);
+    assert.deepEqual(s.sleeps, Array(tries - 1).fill(wait));
+    assert.equal(byId(result).hosting.status, status);
+  }
+  // A streak that ends within the patience is not a problem: four refusals in a row, then the answer (seen on a real address that had answered twice before).
+  let refused = 0;
+  const streak = scenario({ state: deployedMinutesAgo(120), http: async () => { if (++refused <= 4) return unreachable(); return { status: 401 }; } });
+  streak.deps.retry = {};
+  const result = await runSmoke({ environment: 'testenv', skipApp: true }, streak.deps);
+  assert.equal(byId(result).hosting.status, 'ok');
+  assert.equal(refused, 5);
 });
 
 test('the app itself is only asked when it can be: --skip-app, and a deployment that did not record its address, ask nothing', async () => {

@@ -81,8 +81,8 @@ node scripts/deploy-rayfin.mjs                                    # step 2: the 
 
 `npm run preflight -- --subscription <id>`, `npm run provision -- --subscription <id>` and `npm run deploy:rayfin` do the same.
 Each script runs the prerequisite checks of its own half first and stops before creating anything if one fails. Step 2 ends with a check of the deployment (see [Check a deployment](docs/deployment.md#check-a-deployment));
-a problem it finds is the script's exit code. It can ask the deployed app itself only after a one-time `az login --scope …`, and says so in a warning until then. The address of a new app can take several minutes
-to start answering: the check waits for it, and if it has not answered by then it says so in a warning; open the link a few minutes later, or run the check again.
+a problem it finds is the script's exit code. It can ask the deployed app itself only after a one-time `az login --scope …`, and says so in a warning until then. The address of a new app can take a few minutes
+to start answering, and connections to it can time out for a minute or two: the check asks again several times, and if the address has not answered by then it says so in a warning; open the link a few minutes later, or run the check again.
 
 - **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`).
 - **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.
@@ -192,7 +192,7 @@ To run checks against a deployed environment from your machine without the brows
   **simulated**, the Data Agent diagnostics logs are not available to an app, deployment pipelines cannot be read with the
   scopes this app asks for, and reports in other workspaces cannot be listed. These are reported as stated limits, not handed to a person.
 - The platform pieces are previews, so occasional agent stalls happen; a stalled check is retried automatically and can be re-run.
-- Deployed and exercised from Windows. The scripts are plain Node.js and their tests also run on Linux in CI, but a live deployment from
+- Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from
   macOS or Linux has not been run.
 - The complete list of what was and was not verified live is in [docs/validation.md](docs/validation.md#not-verified).
 

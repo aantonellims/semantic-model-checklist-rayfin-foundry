@@ -377,8 +377,8 @@ export async function runAcceptance(options, deps = {}) {
     return !aborted;
   }
 
-  // The README's step 2 ends by naming the address of the app. That address is a new Azure Front Door endpoint, which can take minutes to start
-  // answering, so it is waited for here and measured from the end of `rayfin up` (recorded as deployedAt). A deployment whose address never answers
+  // The README's step 2 ends by naming the address of the app. The address is behind Azure Front Door and can take minutes to start answering, so it is
+  // waited for here and measured from the end of `rayfin up` (recorded as deployedAt). A deployment whose address never answers
   // has not worked, whatever the scripts printed; one that is not protected (answers without a sign-in) is not what the README describes either.
   async function addressAnswers() {
     const what = 'the address that step 2 reports answers (a protected UI: HTTP 401)';
