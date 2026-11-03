@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { formatSmoke, parseSmokeArgs, runSmoke, withRetry } from '../scripts/smoke.mjs';
+import { APP_LOGIN, APP_SCOPE, formatSmoke, parseSmokeArgs, readRayfinSecrets, runSmoke, withRetry } from '../scripts/smoke.mjs';
 import { SIGNIN_SCOPES } from '../scripts/deploy.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const DECLARED = ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET', 'USER_AUTH_CLIENT_ID'];
 const SUB = '00000000-0000-4000-8000-0000000000aa';
 const WS = '00000000-0000-4000-8000-0000000000bb';
 const ITEM = '00000000-0000-4000-8000-0000000000cc';
@@ -34,10 +36,23 @@ const signInApp = () => ({
   passwordCredentials: [],
 });
 
+// The argument forms the Azure CLI accepts for each call, as verified against real resources (it refuses --ids on "account show", for one).
+// A call in any other form is answered like the CLI does and is reported by the test that made it.
+function azForms(recorded) {
+  const { azure, servicePrincipal } = recorded;
+  return {
+    'group show': { '--name': azure.resourceGroupName, '--subscription': azure.subscription },
+    'cognitiveservices account show': { '--name': azure.accountName, '--resource-group': azure.resourceGroupName, '--subscription': azure.subscription },
+    'cognitiveservices account deployment show': { '--name': azure.accountName, '--resource-group': azure.resourceGroupName, '--deployment-name': azure.modelDeploymentName, '--subscription': azure.subscription },
+    'role assignment list': { '--assignee': servicePrincipal.objectId, '--scope': azure.accountResourceId, '--subscription': azure.subscription },
+  };
+}
+
 // Everything healthy; a test changes the one thing it is about. Every call is recorded, and nothing leaves the process.
 function scenario(change = {}) {
   const state = stateFixture();
   const calls = [];
+  const violations = [];
   const world = {
     group: { location: 'swedencentral', tags: { workload: 'semantic-model-checklist', environment: 'testenv' } },
     account: { name: 'aif-testenv-abc', kind: 'AIServices', properties: { provisioningState: 'Succeeded', disableLocalAuth: true } },
@@ -53,7 +68,8 @@ function scenario(change = {}) {
     hosted: { sections: [{ id: 's1' }, { id: 's2' }], run: null, owner: 'o', auth: { clientId: SIGNIN_APP } },
     status: { ready: true, model: 'checklist-gpt-54', agents: ['a', 'b', 'c', 'd', 'e'], missing: [], message: '' },
     connect: undefined,
-    token: () => 'entra-token-value',
+    secretNames: DECLARED,
+    tokenError: undefined,
     ...change,
   };
   const sleeps = [];
@@ -64,6 +80,18 @@ function scenario(change = {}) {
     az: (args) => {
       calls.push(`az ${args.slice(0, 4).join(' ')}`);
       const line = args.join(' ');
+      const firstFlag = args.findIndex((arg) => arg.startsWith('-'));
+      const form = args.slice(0, firstFlag < 0 ? args.length : firstFlag).join(' ');
+      const expected = azForms(change.state ?? state)[form];
+      if (expected) {
+        const given = {};
+        for (let i = firstFlag; i >= 0 && i < args.length; i += 2) given[args[i]] = args[i + 1];
+        const { '-o': output, ...flags } = given;
+        if (output !== 'json' || JSON.stringify(flags, Object.keys(flags).sort()) !== JSON.stringify(expected, Object.keys(expected).sort())) {
+          violations.push(`"az ${line}" is not the form of "az ${form}" that was verified: ${JSON.stringify(expected)} -o json`);
+          return { status: 2, stdout: '', stderr: `ERROR: the following arguments are required: ${Object.keys(expected).join(', ')}\n\nhttps://aka.ms/cli_ref\nRead more about the command in reference docs` };
+        }
+      }
       if (line.startsWith('group show')) return answer(world.group);
       if (line.startsWith('cognitiveservices account show')) return answer(world.account);
       if (line.startsWith('cognitiveservices account deployment show')) return answer(world.modelDeployment);
@@ -86,7 +114,17 @@ function scenario(change = {}) {
       return { status: 404, json: {} };
     },
     http: async (url, init) => { calls.push(`http ${url}`); assert.equal(init.redirect, 'manual'); return world.http(url, init); },
-    token: world.token,
+    secrets: async ({ itemId }) => {
+      calls.push('secrets');
+      assert.equal(itemId, ITEM);
+      if (world.secretNames instanceof Error) throw world.secretNames;
+      return world.secretNames === 'other-app' ? { otherApp: true, declared: DECLARED } : { names: world.secretNames, declared: DECLARED };
+    },
+    token: (scope) => {
+      calls.push(`token ${scope}`);
+      if (world.tokenError) throw world.tokenError;
+      return 'entra-token-value';
+    },
     connect: world.connect ?? (async (connection) => {
       calls.push('connect');
       assert.equal(connection.entraToken, 'entra-token-value');
@@ -100,10 +138,15 @@ function scenario(change = {}) {
     statusAttempts: 3, statusWaitMs: 5,
     retry: { attempts: 3, waitMs: 7 },
   };
-  return { deps, calls, sleeps, closed, world };
+  return { deps, calls, sleeps, closed, world, violations };
 }
 
-const run = (change, options = {}) => { const s = scenario(change); return runSmoke({ environment: 'testenv', ...options }, s.deps).then((result) => ({ ...result, ...s })); };
+const run = async (change, options = {}) => {
+  const s = scenario(change);
+  const result = await runSmoke({ environment: 'testenv', ...options }, s.deps);
+  assert.deepEqual(s.violations, [], 'every Azure CLI call must be in a form the CLI accepts');
+  return { ...result, ...s };
+};
 const byId = (result) => Object.fromEntries(result.checks.map((entry) => [entry.id, entry]));
 const statuses = (result) => Object.fromEntries(result.checks.map((entry) => [entry.id, entry.status]));
 
@@ -111,10 +154,10 @@ test('a healthy deployment passes every check, asks the app itself, ends the ses
   const result = await run();
   assert.equal(result.ok, true);
   assert.deepEqual(statuses(result), {
-    state: 'ok', group: 'ok', foundry: 'ok', model: 'ok', role: 'ok', secret: 'ok', signin: 'ok', consent: 'ok', fabric: 'ok', capacity: 'ok', hosting: 'ok',
+    state: 'ok', group: 'ok', foundry: 'ok', model: 'ok', role: 'ok', secret: 'ok', signin: 'ok', consent: 'ok', fabric: 'ok', capacity: 'ok', hosting: 'ok', secrets: 'ok',
     'app-signin': 'ok', 'app-state': 'ok', 'app-foundry': 'ok',
   });
-  assert.deepEqual(result.calls.filter((call) => /^(connect|invoke)/.test(call)), ['connect', 'invoke getHostedState', 'invoke foundryStatus']);
+  assert.deepEqual(result.calls.filter((call) => /^(connect|invoke|token)/.test(call)), [`token ${APP_SCOPE}`, 'connect', 'invoke getHostedState', 'invoke foundryStatus']);
   assert.deepEqual(result.closed, [true]);
   const text = JSON.stringify(result.checks) + formatSmoke(result.checks);
   for (const secret of ['entra-token-value', 'pk-secret-key', 'never printed']) assert.ok(!text.includes(secret), `${secret} must not appear`);
@@ -163,6 +206,21 @@ test('Azure problems are named: tags, provisioning, API keys, the model deployme
   missingGroup.deps.az = () => ({ status: 3, stdout: '', stderr: 'ERROR: (ResourceGroupNotFound) Resource group could not be found.\nWARNING: x' });
   const result = await runSmoke({ environment: 'testenv', skipApp: true }, missingGroup.deps);
   assert.match(result.checks.find((entry) => entry.id === 'group').detail, /resource group rg-testenv-foundry: ERROR: \(ResourceGroupNotFound\)/);
+});
+
+test('a refusal of the Azure CLI is reported by its ERROR line, not by the documentation links it ends with, and a form it would refuse is caught', async () => {
+  const usage = scenario();
+  usage.deps.az = () => ({ status: 2, stdout: '', stderr: 'ERROR: the following arguments are required: --resource-group/-g, --name/-n\n\nExamples from command\'s help:\naz cognitiveservices account show --name x\nShow account information.\n\nhttps://aka.ms/cli_ref\nRead more about the command in reference docs\n' });
+  const result = await runSmoke({ environment: 'testenv', skipApp: true }, usage.deps);
+  assert.equal(byId(result).foundry.detail, 'Foundry account: ERROR: the following arguments are required: --resource-group/-g, --name/-n');
+
+  // The form the CLI refused on a real account: the fake answers it like the CLI does, and records it.
+  const wrong = scenario();
+  const strict = wrong.deps.az;
+  const refused = strict(['cognitiveservices', 'account', 'show', '--ids', ACCOUNT_ID, '-o', 'json']);
+  assert.equal(refused.status, 2);
+  assert.equal(wrong.violations.length, 1);
+  assert.match(wrong.violations[0], /az cognitiveservices account show --ids/);
 });
 
 test('the secret of the agent identity must exist, be valid, and is flagged a month before it expires', async () => {
@@ -244,6 +302,14 @@ test('the hosted UI must refuse a caller who is not signed in; a UI that answers
   const silent = await run({ http: async () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'ENOTFOUND' } }); } });
   assert.match(byId(silent).hosting.detail, /does not answer \(ENOTFOUND\)/);
   assert.match(byId(silent).hosting.fix, /capacity may be paused/);
+  assert.equal(silent.calls.filter((call) => call.startsWith('http ')).length, 3, 'a network error is asked again (the test allows 3 attempts)');
+
+  // A new address that needs a moment: the second attempt answers, and that is what is judged; an answer is never asked twice.
+  let attempts = 0;
+  const slow = await run({ http: async () => { if (++attempts < 2) throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); return { status: 401 }; } });
+  assert.match(byId(slow).hosting.detail, /answers HTTP 401 without a sign-in/);
+  assert.equal(attempts, 2);
+  assert.equal(error.calls.filter((call) => call.startsWith('http ')).length, 1, 'an HTTP 500 is an answer: it is not asked again');
 });
 
 test('the app itself is only asked when it can be: --skip-app, and a deployment that did not record its address, ask nothing', async () => {
@@ -323,6 +389,70 @@ test('the app must find its Foundry agents: a role that is still on its way is w
   assert.match(byId(await run({ status: { ready: true, model: 'another-model', agents: [1, 2, 3, 4, 5] } }))['app-foundry'].detail, /uses the model deployment "another-model", not "checklist-gpt-54"/);
   assert.equal(byId(await run({ status: { ready: true, model: 'checklist-gpt-54', agents: [1, 2, 3, 4] } }))['app-foundry'].detail, '4 of 5 agents were found');
   assert.equal(byId(await run({ status: { ready: false, model: '', agents: [], missing: [], message: '' } }))['app-foundry'].detail, 'the app says its Foundry agents are not ready');
+});
+
+test('the secrets of the deployed app are compared with the ones it declares, by name only; a missing one is a defect, not being able to look is not', async () => {
+  assert.match(byId(await run()).secrets.detail, /has all 6 secrets it declares \(names only: values are never read\)/);
+  const absent = await run({ secretNames: DECLARED.filter((name) => name !== 'FOUNDRY_CLIENT_SECRET') });
+  assert.deepEqual([byId(absent).secrets.status, absent.ok], ['fail', false]);
+  assert.match(byId(absent).secrets.detail, /the deployed app lacks FOUNDRY_CLIENT_SECRET, which it declares/);
+  assert.match(byId(absent).secrets.fix, /Run step 2 again: it sets the secrets/);
+
+  // Without a sign-in app (--skip-signin) the secret of the sign-in app is rightly missing, and says what that means.
+  const skipped = scenario({ secretNames: DECLARED.filter((name) => name !== 'USER_AUTH_CLIENT_ID') });
+  const state = stateFixture();
+  delete state.userSignIn;
+  const result = await runSmoke({ environment: 'testenv', skipApp: true }, { ...skipped.deps, state });
+  assert.deepEqual([byId(result).secrets.status, byId(result).secrets.detail], ['warn', 'USER_AUTH_CLIENT_ID is not set (--skip-signin), so the app cannot sign users in']);
+  // ... but with a sign-in app recorded, the same absence is a defect.
+  assert.equal(byId(await run({ secretNames: DECLARED.filter((name) => name !== 'USER_AUTH_CLIENT_ID') })).secrets.status, 'fail');
+
+  const other = await run({ secretNames: 'other-app' });
+  assert.deepEqual([byId(other).secrets.status, other.ok], ['warn', true]);
+  assert.match(byId(other).secrets.detail, /the Rayfin project in rayfin-app is set to another app/);
+  assert.match(byId(other).secrets.fix, /npx rayfin up switch/);
+  const unreadable = await run({ secretNames: new Error('the Rayfin CLI is not installed (run "npm ci" in rayfin-app, which the deployment does)') });
+  assert.deepEqual([byId(unreadable).secrets.status, unreadable.ok], ['warn', true]);
+  assert.match(byId(unreadable).secrets.detail, /not looked at: the Rayfin CLI is not installed/);
+  const paused = await run({ capacities: [{ id: CAP, displayName: 'cap-one', sku: 'F8', state: 'Inactive', region: 'x' }] });
+  assert.equal(byId(paused).secrets, undefined, 'nothing is read from an app whose capacity is paused');
+});
+
+test('without the permission for the app\'s token exchange the app is not asked, with the sign-in that gives it, and nothing fails', async () => {
+  const result = await run({ tokenError: new Error('the Azure CLI sign-in does not carry the Item.Execute.All permission that the app asks for') });
+  assert.deepEqual([byId(result)['app-signin'].status, result.ok], ['warn', true]);
+  assert.match(byId(result)['app-signin'].detail, /the app itself was not asked: the Azure CLI sign-in does not carry the Item\.Execute\.All permission/);
+  assert.ok(byId(result)['app-signin'].fix.includes('az login --scope https://analysis.windows.net/powerbi/api/Item.Execute.All'));
+  assert.equal(APP_LOGIN, `az login --scope ${APP_SCOPE}`);
+  assert.deepEqual(result.calls.filter((call) => /^(connect|invoke)/.test(call)), []);
+  assert.equal(byId(result)['app-state'], undefined);
+  assert.match(formatSmoke(result.checks), /No problem found[^]*the app itself was not asked/);
+});
+
+test('the secrets are read with the CLI of rayfin-app for the active deployment only, and the CLI\'s answer is checked', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-secrets-'));
+  try {
+    const cliDir = join(dir, 'node_modules', '@microsoft', 'rayfin-cli');
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(join(dir, 'rayfin'), { recursive: true });
+    writeFileSync(join(cliDir, 'package.json'), JSON.stringify({ bin: { rayfin: 'cli.js' } }));
+    writeFileSync(join(dir, 'rayfin', 'rayfin.yml'), 'secrets:\n  - name: ONE_SECRET\n    description: x\n  - name: TWO_SECRET\n    description: y\nservices:\n  - name: not_a_secret\n');
+    writeFileSync(join(dir, 'rayfin', '.env'), `RAYFIN_PUBLIC_ITEM_ID=${ITEM}\nOTHER=1\n`);
+    const calls = [];
+    const answer = `[rayfin] using ambient token from RAYFIN_TOKEN\n${JSON.stringify({ status: 'success', count: 2, secrets: [{ name: 'ONE_SECRET', createdAt: 'x' }, { name: 'TWO_SECRET' }] })}`;
+    const cli = (command, args, options) => { calls.push({ command, args: args.slice(1), env: Object.keys(options.env), cwd: options.cwd }); return { status: 0, stdout: answer, stderr: '' }; };
+    const found = readRayfinSecrets({ itemId: ITEM.toUpperCase(), appDir: dir, token: () => 'fabric-token', run: cli });
+    assert.deepEqual(found, { names: ['ONE_SECRET', 'TWO_SECRET'], declared: ['ONE_SECRET', 'TWO_SECRET'] });
+    assert.deepEqual(calls, [{ command: process.execPath, args: ['--json', 'secret', 'list'], env: ['RAYFIN_TOKEN'], cwd: dir }]);
+
+    const elsewhere = readRayfinSecrets({ itemId: '99999999-9999-4999-8999-999999999999', appDir: dir, token: () => { throw new Error('no token is needed'); }, run: () => { throw new Error('nothing is run'); } });
+    assert.deepEqual(elsewhere, { otherApp: true, declared: ['ONE_SECRET', 'TWO_SECRET'] });
+    assert.throws(() => readRayfinSecrets({ itemId: ITEM, appDir: dir, token: () => 't', run: () => ({ status: 1, stdout: '', stderr: 'ERROR: not signed in\n' }) }), /rayfin secret list failed: ERROR: not signed in/);
+    assert.throws(() => readRayfinSecrets({ itemId: ITEM, appDir: dir, token: () => 't', run: () => ({ status: 0, stdout: 'a banner and nothing else', stderr: '' }) }), /not the list of secrets/);
+    assert.throws(() => readRayfinSecrets({ itemId: ITEM, appDir: join(dir, 'missing') }), /the Rayfin CLI is not installed \(run "npm ci" in rayfin-app/);
+    rmSync(join(dir, 'rayfin', '.env'));
+    assert.deepEqual(readRayfinSecrets({ itemId: ITEM, appDir: dir, token: () => 't', run: cli }).names, ['ONE_SECRET', 'TWO_SECRET'], 'without a record of the active deployment the list is read');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the report marks each check, puts the fix under every problem, and says what was not checked', async () => {

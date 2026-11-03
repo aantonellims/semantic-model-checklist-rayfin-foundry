@@ -56,7 +56,7 @@ the README commands that take it. The report lists every difference from the REA
 | Before anything is created | The Azure CLI is signed in; the environment name (default `smcacc` and four characters) and the workspace name are not used by anything: a resource group, a soft-deleted Foundry account, an app registration or a workspace of that name stops the run, so a real deployment can never be touched. The quota in use is recorded. |
 | The clone | `git clone` of the README's own URL, with no folder named, and the README's `cd` must then find the folder the clone made. Everything after this is read from the README **of the clone**. |
 | Every command, before the first is run | Each command is run with `--help` appended: every script parses its options before it does anything, so a command the script does not accept (a renamed script, an option moved to the other step) fails here, before it costs anything. |
-| The README, step by step | The preflight, step 1 and step 2 are run as written, plus `--environment` and `--workspace-name`. A step that fails stops the rest; the teardown still runs. Two sentences of the README are checked against what the scripts print: step 1 names the command of step 2, step 2 ends with a check of the deployed app and prints the way in. |
+| The README, step by step | The preflight, step 1 and step 2 are run as written, plus `--environment` and `--workspace-name`. A step that fails stops the rest; the teardown still runs. Two sentences of the README are checked against what the scripts print: step 1 names the command of step 2, step 2 ends with a check of the deployed app and prints the way in. (That check does not ask the app itself unless the Azure CLI was signed in with the `Item.Execute.All` permission, which the run does not do for you: it then reports that, as a warning.) |
 | The README's own commands for the rest of a deployment's life | The row "Check that a deployment still works" (`node scripts/smoke.mjs`), the teardown **preview** (which must delete nothing), and that the working tree of the clone is clean afterwards. |
 | The end, whatever happened | The README's teardown command with the `--delete-workspace` that the same row says to add; then a look at the cloud: no resource group, soft-deleted Foundry account, app registration or workspace of the environment may be left, and the model quota in use is shown before, while deployed and after. |
 
@@ -69,7 +69,8 @@ accepted by its script (`test/docs-commands.test.js`), and the acceptance script
 
 ### A ten-minute browser check
 
-The check of a deployment ([`node scripts/smoke.mjs`](../scripts/smoke.mjs)) opens a session on the deployed app as the person who deployed it, so it shows that the secrets, the database and the agents work. It cannot sign a person in from a browser,
+The check of a deployment ([`node scripts/smoke.mjs`](../scripts/smoke.mjs)) looks at the cloud resources, compares the names of the secrets the app holds with the ones it declares, and, once the Azure CLI has been signed in with the permission the app asks for
+([`az login --scope …/Item.Execute.All`](deployment.md#check-a-deployment)), opens a session on the deployed app as the person who deployed it and calls two read-only functions, so it shows that the secrets, the database and the agents work. It cannot sign a person in from a browser,
 because that needs their password and second factor. Do this once on a new environment, as a user who is not the deployer if you can:
 
 1. Open the link the deployment printed. Fabric may first show its own **Sign in required** page: that is the platform's step. Sign in.

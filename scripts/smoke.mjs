@@ -2,15 +2,22 @@
 // Checks a deployed environment from the outside, with your own sign-ins, and says whether the app can work. It changes nothing.
 //   node scripts/smoke.mjs [--environment <name>] [--skip-app]
 // It reads infra/.deployment/<environment>/state.json (written by scripts/provision.mjs and scripts/deploy-rayfin.mjs), looks at the Azure,
-// Microsoft Entra and Fabric resources, and then asks the deployed app itself: it opens a session on the app with your Azure CLI sign-in (the
-// same token exchange the Fabric portal does for a user) and calls two read-only functions. That proves what no other check can: the secrets
-// reached the functions, the database answers, and the functions can reach the Foundry agents. scripts/deploy-rayfin.mjs runs it at the end.
+// Microsoft Entra and Fabric resources, reads which secrets the deployed app has (names only), and then asks the deployed app itself: it opens
+// a session on the app (the token exchange the Fabric portal makes for a user) and calls two read-only functions. That proves what no other
+// check can: the secrets reached the functions, the database answers, and the functions can reach the Foundry agents. The exchange needs a
+// token with the Item.Execute.All permission, which the Azure CLI only has after one interactive "az login --scope ..." (the check says so
+// and is skipped, as a warning, until then). scripts/deploy-rayfin.mjs runs this at the end.
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { az, azureToken, fabric, loadState, log, odataString, root, sleep } from './lib/cli.mjs';
+import { az, azureToken, exec, fabric, loadState, log, odataString, root, sleep } from './lib/cli.mjs';
 import { DEFAULT_ENVIRONMENT, graphRequest, normalizeHostingOrigin, POWER_BI_RESOURCE_APP_ID, SIGNIN_SCOPES, tenantConsentInPlace } from './deploy.mjs';
 import { listCapacities } from './preflight.mjs';
+
+// The app's token exchange accepts a delegated Power BI token that carries this permission (or AppBackend.Execute.All).
+export const APP_SCOPE = 'https://analysis.windows.net/powerbi/api/Item.Execute.All';
+export const APP_LOGIN = `az login --scope ${APP_SCOPE}`;
 
 const HELP = `Usage: node scripts/smoke.mjs [--environment <name>] [--skip-app]
 
@@ -20,8 +27,10 @@ Checks a deployed environment from the outside, with your own sign-ins, and says
   --skip-app             Do not ask the deployed app itself (no session is opened on it); check the cloud resources only.
 
 It checks the Azure resource group, the Foundry account and model deployment, the identity that calls the agents, the sign-in app registration,
-the Fabric items and capacity, and the protection of the hosted UI. Then it opens a session on the app with your Azure CLI sign-in and calls two
-read-only functions: one reads the app's database and configuration, the other asks the app whether its Foundry agents are ready.
+the Fabric items and capacity, the protection of the hosted UI, and that the app has all the secrets it declares (names only; values are never read).
+Then it opens a session on the app and calls two read-only functions: one reads the app's database and configuration, the other asks the app
+whether its Foundry agents are ready. Opening that session needs your Azure CLI sign-in to carry the Item.Execute.All permission, which takes one
+interactive sign-in:  ${APP_LOGIN}
 `;
 
 export function parseSmokeArgs(argv) {
@@ -43,7 +52,11 @@ export function parseSmokeArgs(argv) {
 
 const check = (id, label, status, detail, fix) => ({ id, label, status, detail, ...(fix ? { fix } : {}) });
 const firstLine = (error) => String(error instanceof Error ? error.message : error).replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line))?.trim() ?? 'failed';
-const lastLine = (result) => (result.stderr || result.stdout || '').replace(/\r/g, '').split('\n').filter((line) => line.trim() && !/^WARNING/.test(line)).pop()?.trim() ?? 'no message';
+// The Azure CLI ends a usage error with documentation links: the message is its ERROR line, else the last line that is not a warning or a link.
+const lastLine = (result) => {
+  const lines = (result.stderr || result.stdout || '').replace(/\r/g, '').split('\n').map((line) => line.trim()).filter((line) => line && !/^WARNING/.test(line));
+  return lines.find((line) => /^ERROR:/.test(line)) ?? lines.filter((line) => !/^(https?:\/\/|Read more about)/i.test(line)).pop() ?? 'no message';
+};
 
 // The parsed JSON of an `az ... -o json` result, or the reason it failed.
 function readJson(result, what) {
@@ -53,6 +66,32 @@ function readJson(result, what) {
 
 const REFUSED = /\b(401|403)\b|AUTH_FAILED|INSUFFICIENT_PERMISSIONS|Unauthorized|Forbidden/i;
 
+// The Azure CLI's token for the app's token exchange. It only has the permission after "az login --scope ...", an interactive sign-in.
+function azScopeToken(scope) {
+  const result = az(['account', 'get-access-token', '--scope', scope, '--query', 'accessToken', '-o', 'tsv'], { allowFailure: true });
+  if (result.status !== 0 || !result.stdout.trim()) throw new Error('the Azure CLI sign-in does not carry the Item.Execute.All permission that the app asks for');
+  return result.stdout.trim();
+}
+
+// Which secrets the deployed app has (names and times only: the CLI never prints a value) and which ones its rayfin.yml declares. The CLI lists those
+// of the active deployment of the Rayfin project, so when that is another app than the one checked, nothing is read.
+export function readRayfinSecrets({ itemId, appDir = path.join(root, 'rayfin-app'), token = () => azureToken('https://api.fabric.microsoft.com'), run = exec }) {
+  const manifest = path.join(appDir, 'node_modules', '@microsoft', 'rayfin-cli', 'package.json');
+  if (!fs.existsSync(manifest)) throw new Error('the Rayfin CLI is not installed (run "npm ci" in rayfin-app, which the deployment does)');
+  const cli = path.join(path.dirname(manifest), JSON.parse(fs.readFileSync(manifest, 'utf8')).bin.rayfin);
+  const declared = [...fs.readFileSync(path.join(appDir, 'rayfin', 'rayfin.yml'), 'utf8').matchAll(/^\s*- name: ([A-Z][A-Z0-9_]*)\s*$/gm)].map((match) => match[1]);
+  const envFile = path.join(appDir, 'rayfin', '.env');
+  const active = fs.existsSync(envFile) ? /^RAYFIN_PUBLIC_ITEM_ID=(\S+)/m.exec(fs.readFileSync(envFile, 'utf8'))?.[1] : undefined;
+  if (active && itemId && active.toLowerCase() !== itemId.toLowerCase()) return { otherApp: true, declared };
+  const result = run(process.execPath, [cli, '--json', 'secret', 'list'], { cwd: appDir, env: { RAYFIN_TOKEN: token() }, allowFailure: true });
+  if (result.status !== 0) throw new Error(`rayfin secret list failed: ${lastLine(result)}`);
+  const text = String(result.stdout);
+  let parsed;
+  try { parsed = JSON.parse(text.slice(text.indexOf('{'))); } catch { /* reported below */ }
+  if (parsed?.status !== 'success' || !Array.isArray(parsed.secrets)) throw new Error('rayfin secret list gave an answer that is not the list of secrets');
+  return { names: parsed.secrets.map((secret) => secret.name), declared };
+}
+
 // A call to the app that can fail while it is still starting (the functions, the database and the network need a moment after a deployment).
 // A refusal is not waited for: nothing a few seconds later will change it.
 export async function withRetry(label, work, { attempts = 8, waitMs = 15_000, sleep: wait = sleep, say = log } = {}) {
@@ -61,7 +100,8 @@ export async function withRetry(label, work, { attempts = 8, waitMs = 15_000, sl
       return await work();
     } catch (error) {
       if (attempt >= attempts || REFUSED.test(String(error?.code ?? '') + String(error?.message ?? ''))) throw error;
-      say(`  ${label}: ${firstLine(error).slice(0, 160)}; trying again in ${Math.round(waitMs / 1000)} s (${attempt}/${attempts - 1})`);
+      const reason = `${firstLine(error)}${error?.cause?.code ? ` (${error.cause.code})` : ''}`.slice(0, 160);
+      say(`  ${label}: ${reason}; trying again in ${Math.round(waitMs / 1000)} s (${attempt}/${attempts - 1})`);
       await wait(waitMs);
     }
   }
@@ -108,7 +148,8 @@ export async function runSmoke(options, deps = {}) {
   const graph = deps.graph ?? graphRequest;
   const http = deps.http ?? ((url, init) => fetch(url, init));
   const connect = deps.connect ?? connectToApp;
-  const token = deps.token ?? ((resource) => azureToken(resource));
+  const token = deps.token ?? azScopeToken;
+  const secretsOf = deps.secrets ?? readRayfinSecrets;
   const wait = deps.sleep ?? sleep;
   const say = deps.log ?? log;
   const retry = { sleep: wait, say, ...(deps.retry ?? {}) };
@@ -145,7 +186,7 @@ export async function runSmoke(options, deps = {}) {
   });
 
   await attempt('foundry', 'Foundry account', async () => {
-    const account = readJson(run(['cognitiveservices', 'account', 'show', '--ids', azure.accountResourceId, '-o', 'json']), 'Foundry account');
+    const account = readJson(run(['cognitiveservices', 'account', 'show', '--name', azure.accountName, '--resource-group', azure.resourceGroupName, '--subscription', subscription, '-o', 'json']), 'Foundry account');
     const props = account.properties ?? {};
     if (props.provisioningState !== 'Succeeded') return check('foundry', 'Foundry account', 'fail', `${account.name} is ${props.provisioningState}`, 'Wait for it, or run step 1 again.');
     if (props.disableLocalAuth !== true) return check('foundry', 'Foundry account', 'warn', `${account.name} accepts API keys (the deployment turns them off)`, 'Set disableLocalAuth to true on the account, or run step 1 again.');
@@ -248,13 +289,33 @@ export async function runSmoke(options, deps = {}) {
     const origin = normalizeHostingOrigin(rayfin.hostingUrl);
     let response;
     try {
-      response = await http(rayfin.hostingUrl, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+      // The address of a new app can take a minute to resolve and answer: a network error is asked again a few times. An answer, whatever it is, is not.
+      response = await withRetry('app hosting', () => http(rayfin.hostingUrl, { redirect: 'manual', signal: AbortSignal.timeout(30_000) }), { attempts: 4, waitMs: 10_000, ...retry });
     } catch (error) {
       return check('hosting', 'App hosting', 'fail', `${origin} does not answer (${error?.cause?.code ?? error?.message})`, 'The Fabric capacity may be paused, or the app was deleted.');
     }
     if (response.status === 401 || response.status === 403) return check('hosting', 'App hosting', 'ok', `${origin} answers HTTP ${response.status} without a sign-in: the UI is protected`);
     if (response.status < 400) return check('hosting', 'App hosting', 'warn', `${origin} answered HTTP ${response.status} without a sign-in`, 'The UI is meant to be protected (assetAccess: protected in rayfin.yml).');
     return check('hosting', 'App hosting', 'fail', `${origin} answered HTTP ${response.status}`, 'Run step 2 again.');
+  });
+
+  // Names only: a value is never read. A secret that is missing is a defect; not being able to look is not.
+  await attempt('secrets', 'Rayfin secrets', async () => {
+    let found;
+    try {
+      found = await secretsOf({ itemId: rayfin.itemId });
+    } catch (error) {
+      return check('secrets', 'Rayfin secrets', 'warn', `not looked at: ${firstLine(error)}`, 'Look at the secrets in the Fabric portal (the app item, Settings), or run step 2 again.');
+    }
+    if (found.otherApp) {
+      return check('secrets', 'Rayfin secrets', 'warn', 'not looked at: the Rayfin project in rayfin-app is set to another app than the one of this environment',
+        'Select this deployment in rayfin-app (npx rayfin up switch), or look at the secrets in the Fabric portal.');
+    }
+    const absent = found.declared.filter((name) => !found.names.includes(name));
+    const withoutSignIn = absent.length === 1 && absent[0] === 'USER_AUTH_CLIENT_ID' && !state.userSignIn?.clientId;
+    if (withoutSignIn) return check('secrets', 'Rayfin secrets', 'warn', 'USER_AUTH_CLIENT_ID is not set (--skip-signin), so the app cannot sign users in', 'Run step 2 again without --skip-signin.');
+    if (absent.length) return check('secrets', 'Rayfin secrets', 'fail', `the deployed app lacks ${absent.join(', ')}, which it declares`, 'Run step 2 again: it sets the secrets.');
+    return check('secrets', 'Rayfin secrets', 'ok', `the deployed app has all ${found.declared.length} secrets it declares (names only: values are never read)`);
   });
 
   if (options.skipApp) {
@@ -268,11 +329,18 @@ export async function runSmoke(options, deps = {}) {
 
   let app;
   try {
-    const entraToken = await token('https://analysis.windows.net/powerbi/api');
+    let entraToken;
+    try {
+      entraToken = await token(APP_SCOPE);
+    } catch (error) {
+      checks.push(check('app-signin', 'App sign-in', 'warn', `the app itself was not asked: ${firstLine(error)}`,
+        `To ask it too, sign in once with that permission (a browser prompt), then run this check again:  ${APP_LOGIN}`));
+      return done();
+    }
     app = await withRetry('app sign-in', () => connect({
       apiUrl: rayfin.apiUrl, publishableKey: rayfin.publishableKey, itemId: rayfin.itemId, workspaceId: rayfin.workspaceId, portalUrl: 'https://app.fabric.microsoft.com', entraToken,
     }), retry);
-    checks.push(check('app-signin', 'App sign-in', 'ok', 'a session was opened on the app with your Azure CLI sign-in (the same token exchange the Fabric portal makes)'));
+    checks.push(check('app-signin', 'App sign-in', 'ok', 'a session was opened on the app with your Azure CLI sign-in (the token exchange the Fabric portal makes for a user)'));
   } catch (error) {
     checks.push(check('app-signin', 'App sign-in', 'warn', `no session could be opened on the app: ${firstLine(error)}`,
       'This skips the next two checks only: it does not mean the app is broken. Open the app in a browser to confirm.'));

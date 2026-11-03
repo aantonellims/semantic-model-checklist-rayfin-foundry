@@ -183,12 +183,20 @@ Step 2 runs it at the end, and you can run it again at any time, for example bef
 | Agent identity, its secret | The service principal holds the *Foundry User* role on the account; its client secret is valid (a warning a month before it expires). |
 | Sign-in app, tenant consent | The registration is a secretless single-page app for the hosting origin with the Power BI permissions the app asks for. Whether a tenant administrator has approved them (a warning when not: README, step 4). |
 | Fabric items, capacity | The app, its SQL database and its functions are in the workspace, on an active capacity. A paused capacity is named, and the checks that would only repeat that are not run. |
-| App hosting | The hosted UI refuses a caller who is not signed in. |
-| App sign-in, app state, Foundry agents | **The app itself is asked.** Your Azure CLI sign-in is exchanged for a session on the app (the exchange the Fabric portal makes for a user, with the Rayfin SDK installed in `rayfin-app`), then two read-only functions are called: `getHostedState` reads the app's database and configuration (the checklist, the sign-in app it is configured with), and `foundryStatus` asks the app whether its five Foundry agents are ready, which shows that the secrets reached the functions and that they can reach Foundry. The session is ended afterwards. |
+| App hosting, Rayfin secrets | The hosted UI refuses a caller who is not signed in. The app holds every secret its [`rayfin.yml`](../rayfin-app/rayfin/rayfin.yml) declares: the names are listed with the Rayfin CLI of `rayfin-app` (a value is never read). A secret that is missing is a failure; being unable to look (the Rayfin project of `rayfin-app` is set to another app, or the CLI is not installed) is a warning. |
+| App sign-in, app state, Foundry agents | **The app itself is asked**, when your Azure CLI sign-in carries the `Item.Execute.All` permission (see below). It is exchanged for a session on the app (the exchange the Fabric portal makes for a user, with the Rayfin SDK installed in `rayfin-app`), then two read-only functions are called: `getHostedState` reads the app's database and configuration (the checklist, the sign-in app it is configured with), and `foundryStatus` asks the app whether its five Foundry agents are ready, which shows that the secrets reached the functions and that they can reach Foundry. The session is ended afterwards. |
 
-A failure prints the command that fixes it. A call to the app that fails while it is still starting is repeated for a couple of minutes, and a refusal is not. If no session can be
-opened with your Azure CLI sign-in (it may lack a permission the app asks for), that is a **warning** that skips the last two checks, not a failure: open the app in a browser instead.
-What the check cannot do is sign a person in from a browser: [validation.md](validation.md#a-ten-minute-browser-check) lists what to look at, once, on a new environment.
+A failure prints the command that fixes it. A call to the app that fails while it is still starting is repeated for a couple of minutes, and a refusal is not.
+
+**Asking the app needs one interactive sign-in.** The app only accepts a token that carries the `Item.Execute.All` (or `AppBackend.Execute.All`) permission, and the Azure CLI's ordinary sign-in does not have it. Until you
+have signed in once with it, the check says so in a **warning** (nothing fails, and the rest of the check has run) and prints the command, which opens a browser, if your tenant lets the Azure CLI ask for that permission:
+
+```powershell
+az login --scope https://analysis.windows.net/powerbi/api/Item.Execute.All
+```
+
+If no session can be opened even then, that is a warning that skips the last two checks, not a failure:
+open the app in a browser instead. What the check cannot do is sign a person in from a browser: [validation.md](validation.md#a-ten-minute-browser-check) lists what to look at, once, on a new environment.
 
 ### Verify
 
