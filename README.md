@@ -2,7 +2,7 @@
 
 Paste a Power BI / Fabric semantic model and let **Microsoft Foundry agents** run the whole
 [Semantic Model Data Agent Checklist](https://github.com/microsoft/fabric-toolbox/blob/main/samples/data_agent_checklist_notebooks/Semantic%20Model%20Data%20Agent%20Checklist.md)
-against the live model. Every one of the 75 checks is executed by an agent, nothing is left for a person to verify, and the result is
+against the live model. Every one of the 79 checks is executed by an agent, nothing is left for a person to verify, and the result is
 plain-language findings with **what to do**, a copy-only **fix preview**, and a report.
 
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
@@ -15,8 +15,11 @@ see only the workspaces and models their own account can see, and need no local 
 
 ## What it does
 
-- **Checklist.** Microsoft's published checklist plus two sections added here: **DAX Best Practices** and **Question-to-DAX Validation**.
-  57 checks apply to any model; 18 more apply when you also paste the URL of an existing Data Agent.
+- **Checklist.** Microsoft's published checklist plus three sections added here: **DAX Best Practices**, **Question-to-DAX Validation**
+  and **AI Readiness** (the prerequisites that Microsoft Learn's
+  [best practices for Data Agent](https://learn.microsoft.com/en-us/fabric/data-science/semantic-model-best-practices) name: the Q&A
+  setting for value indexing, descriptive titles on report visuals). 61 checks apply to any model; 18 more apply when you also paste
+  the URL of an existing Data Agent.
 - **Agents.** Five Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP for grounding) read the model
   definition, run read-only DAX through the Power BI authoring MCP, and judge each check. No check ends as "manual".
 - **Prep for AI included.** Verified answers, AI instructions and the AI data schema are read from the model definition; report-level
@@ -156,13 +159,14 @@ read-only. [docs/architecture.md](docs/architecture.md) lists every identity and
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
 | [docs/architecture.md](docs/architecture.md) | Identities, agents and Skills, MCP, Prep for AI, reliability |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
+| [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
 
 ## Repository layout
 
 ```text
 scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-rayfin.mjs (step 2: the app, with rayfin up), deploy.mjs (both steps),
                          preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
-                         deploy-agents.mjs, review.mjs
+                         deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
   packages/functions/
@@ -179,6 +183,8 @@ npm test                          # deployment scripts (Node's test runner, no d
 npm run install:app               # once: installs the Rayfin app's dependencies
 npm run test:app                  # frontend and functions tests
 cd rayfin-app; npm run typecheck; npm run lint; npm run build
+node scripts/coverage.mjs         # regenerates docs/task-coverage.md (needs npm run functions:build first; a test fails when it is out of date)
+node scripts/check-upstream.mjs   # compares the bundled checklist.md with Microsoft's (needs npm run functions:build first; item ids are positions in it)
 npm run acceptance -- --subscription <id>    # maintainers: follows this README from a fresh clone, checks, tears down (about 30 minutes, real resources)
 ```
 

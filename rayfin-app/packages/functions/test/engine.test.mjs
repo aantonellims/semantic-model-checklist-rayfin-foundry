@@ -47,7 +47,7 @@ test('the review prompt names the harness skill tool and avoids the file-path wo
 test('every checklist item is restated for this runtime: queries use run_dax, no cache clearing, no reference-file or MCP-query instructions', () => {
   const checklist = loadChecklist(join(resourceDir(), 'checklist.md'), join(resourceDir(), 'checklist-extra.md'));
   const ids = checklist.flatMap((entry) => entry.items.map((item) => item.id));
-  assert.ok(ids.length >= 57 && ids.includes('i57') && ids.includes('i75'));
+  assert.ok(ids.length >= 79 && ['i57', 'i75', 'i76', 'i77', 'i78', 'i79'].every((id) => ids.includes(id)));
   for (const id of ids) {
     const { how } = foundryGuidance(id);
     assert.doesNotMatch(how, /\bMCP\b|_operations|ClearCache|references\/[\w-]+\.md|Cold ms|Warm ms/i, `${id}: ${how.slice(0, 80)}`);

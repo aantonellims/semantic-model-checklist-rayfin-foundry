@@ -148,6 +148,38 @@ test('long and oversized AI instructions are shortened with a pointer to the res
   assert.match(describePrepForAi(new Map([['Copilot/Instructions/instructions.md', '  \r\n ']])), /the file exists but is empty, so they are NOT configured/);
 });
 
+test('instructions from 80 percent of the limit are flagged as near it, and only below the limit, where over the limit says it already', () => {
+  const digest = (length) => describePrepForAi(new Map([['Copilot/Instructions/instructions.md', 'z'.repeat(length)]]));
+  assert.match(digest(8_000), /8,000 characters \(Microsoft's limit is 10,000\), NEAR THE LIMIT \(80 percent of it is used\)\. The text follows/);
+  assert.match(digest(10_000), /NEAR THE LIMIT \(100 percent of it is used\)/);
+  assert.doesNotMatch(digest(7_999), /NEAR THE LIMIT/);
+  assert.doesNotMatch(digest(10_001), /NEAR THE LIMIT/);
+  assert.match(digest(10_001), /OVER THE LIMIT/);
+  assert.match(foundryGuidance('i37').how, /NEAR THE LIMIT/);
+});
+
+const partition = (name, kind, ...properties) => [`\tpartition ${name} = ${kind}`, ...properties.map((property) => `\t\t${property}`)];
+
+test('the digest says how the tables are stored, from the partitions of the TMDL files, and that Q&A is on by default only for Import and Direct Lake', () => {
+  const files = new Map([
+    ['definition/tables/Sales.tmdl', tmdl('table Sales', '\tcolumn Amount', ...partition('Sales', 'entity', 'mode: directLake', 'source', '\tentityName: Sales'), '')],
+    ['definition/tables/Stores.tmdl', tmdl('table Stores', ...partition('Stores', 'm', 'mode: import', 'source = ```', '\tlet x = 1 in x', '\tmode: directQuery', '```'), '')],
+    ['definition/tables/Calendar.tmdl', tmdl('table Calendar', ...partition('Calendar', 'calculated', 'mode: import', 'source = CALENDAR(1, 2)'), '')],
+    ['definition/tables/Orders.tmdl', tmdl('table Orders', ...partition('Hot', 'm', 'mode: directQuery'), ...partition('Cold', 'm', 'mode: Import'), '')],
+    ['definition/tables/Plain.tmdl', tmdl('table Plain', ...partition('Plain', 'm', 'source = x'), '')],
+    ['definition/tables/Bare.tmdl', tmdl('table Bare', '\tcolumn A', '')],
+  ]);
+  const objects = scanModelObjects(files);
+  assert.deepEqual([...objects.tables.get('stores').modes], ['import'], 'a mode line inside a fenced expression is not a property');
+  assert.deepEqual([...objects.tables.get('orders').modes].sort(), ['directQuery', 'import'], 'a table can mix modes, and the spelling is normalised');
+  assert.deepEqual([objects.tables.get('plain').partitions, [...objects.tables.get('plain').modes]], [1, []]);
+  assert.match(describePrepForAi(files), /- Storage modes \(the mode of each table's partitions, from the TMDL files\): import 3 tables; directLake 1 table \(Sales\); directQuery 1 table \(Orders\); not stated 1 table \(Plain\)\./);
+  assert.match(describePrepForAi(new Map([['definition/tables/Bare.tmdl', 'table Bare\n\tcolumn A\n']])), /- Storage modes: no table partition was found in the TMDL files\./);
+  assert.match(describePrepForAi(bare), /settings\.qnaEnabled\): not set in the definition \(Microsoft documents it as on by default for Import and Direct Lake models\)/);
+  assert.match(describePrepForAi(new Map([['definition.pbism', json({ settings: { qnaEnabled: false } })]])), /OFF\. Q&A must be on .* and for instance value indexing/);
+  assert.match(describePrepForAi(configured), /Copilot\/settings\.json indexingEnabled: true \(informational: Microsoft's documentation does not describe this flag\)/);
+});
+
 test('verified answers are listed with their trigger questions, filters and fields, and the fields that would break them are flagged', () => {
   const digest = describePrepForAi(configured);
   assert.match(digest, /Verified answers: 1 configured\./);
@@ -362,6 +394,40 @@ test('the fix preview is only offered where it can work: verified answers are ma
   assert.match(foundryGuidance('i24').how, /Set fixable to false: verified answers are created in the Power BI service/);
   assert.match(foundryGuidance('i30').how, /Set fixable to true only when Copilot\/Instructions\/instructions\.md already exists/);
   assert.doesNotMatch(foundryGuidance('i10').how, /fixable/);
+  for (const id of ['i78', 'i79']) assert.equal(fixableInDefinition(id, configured), false, `${id}: the remedy is a model setting or a report, not a definition file`);
+  for (const id of ['i76', 'i77']) assert.equal(fixableInDefinition(id, bare), true, `${id}: a synonym, a description or an instruction can be a model edit`);
+  assert.match(foundryGuidance('i78').how, /Set fixable to false: the setting is changed in the semantic model settings/);
+  assert.match(foundryGuidance('i79').how, /Set fixable to false: titles are edited in the reports/);
+});
+
+test('the AI readiness checks that judge the configuration get its digest, and a verdict on the Q&A setting is never offered as a file fix', async () => {
+  const requests = [];
+  const verdicts = new Map();
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
+    const body = JSON.parse(init.body);
+    requests.push(body.input);
+    const ids = [...String(body.input).matchAll(/^- (i\d+)[ :]/gm)].map((match) => match[1]);
+    return new Response(JSON.stringify({
+      id: 'r', status: 'completed',
+      output: ids.map((id) => ({ type: 'function_call', name: 'record_item_result', arguments: JSON.stringify({ ...finding(id), status: 'warn', fixable: true }), call_id: id })),
+    }));
+  };
+  const run = async (ids) => {
+    const section = { id: 's9', title: 'AI Readiness', scope: 'model', notes: [], items: ids.map((id) => ({ id, text: id, critical: false })) };
+    const result = await reviewSection({ endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 'token', runtime: 'copilot' }, {
+      section, itemIds: ids, model: model(configured), info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000,
+    });
+    for (const id of ids) verdicts.set(id, result.findings.get(id).fixable);
+  };
+  for (const id of ['i76', 'i77', 'i78']) {
+    assert.ok(PREP_FOR_AI_ITEMS.has(id), id);
+    await run([id]);
+    assert.match(requests.at(-1), /Prep for AI configuration of this model/, id);
+    assert.match(requests.at(-1), /Storage modes/, id);
+  }
+  assert.equal(PREP_FOR_AI_ITEMS.has('i79'), false, 'the visual titles are judged from the reports, not from Prep for AI');
+  assert.deepEqual(['i76', 'i77', 'i78'].map((id) => verdicts.get(id)), [true, true, false]);
 });
 
 test('a verdict the fix preview could not carry out is never marked fixable, whatever the agent says', async () => {

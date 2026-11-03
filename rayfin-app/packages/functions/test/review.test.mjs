@@ -7,6 +7,7 @@ import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
 import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
 import { setItemSignoff } from '../dist/remediation.js';
+import { checklist } from '../dist/runs.js';
 
 const originalFetch = globalThis.fetch;
 const token = userToken();
@@ -70,7 +71,7 @@ test('a missing Foundry secret is a health failure without hiding the saved app 
   const { ctx } = testStore();
   ctx.Secrets = {};
   const state = JSON.parse(await hostedState(ctx));
-  assert.equal(state.sections.length, 8);
+  assert.equal(state.sections.length, checklist().length, 'every section of the checklist, the Data Agent ones included');
   const health = JSON.parse(await foundryStatus(ctx));
   assert.equal(health.ready, false);
   assert.match(health.message, /FOUNDRY_MODEL_DEPLOYMENT.*missing/);

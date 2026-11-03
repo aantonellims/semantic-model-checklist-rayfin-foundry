@@ -1,0 +1,112 @@
+import { foundryGuidance } from './foundryGuidance.js';
+import { PREP_FOR_AI_ITEMS } from './prepForAi.js';
+import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS, type Item, type Section } from './engine.js';
+
+/**
+ * How each checklist item is verified in this edition: the evidence it gets and the limit its finding states. The table in
+ * docs/task-coverage.md is generated from this and from the guidance the agents receive, so it cannot drift from what they are told.
+ */
+
+/** Checks whose evidence is a simulation or a replay by the agent, and what the finding discloses about it. `says` must appear in the guidance of the item. */
+export const LIMITS: Record<string, { note: string; says: RegExp }> = {
+  i02: { note: 'Own assessment of the rule families, not the output of the Best Practice Analyzer notebook or Tabular Editor', says: /never present it as the output of the Best Practice Analyzer notebook/ },
+  i03: { note: 'Own analysis of the live storage metadata, not the output of the Memory Analyzer notebook', says: /never present it as the output of the Semantic Model Memory Analyzer notebook/ },
+  i07: { note: 'Own timings of the measures (run twice, no cold cache), not Performance Analyzer output', says: /not Performance Analyzer output/ },
+  i14: { note: 'Only the reports of the model\'s own workspace can be listed', says: /Reports in other workspaces cannot be listed from here: say so/ },
+  i29: { note: 'Matching of questions to verified answers is simulated (Copilot\'s matcher has no API)', says: /this part is a simulation/ },
+  i40: { note: 'The agent plays the Data Agent: no conversation with the real Data Agent', says: /no conversation with the real Data Agent took place/ },
+  i45: { note: 'The agent plays the Data Agent: no conversation with the real Data Agent', says: /no conversation with the real Data Agent took place/ },
+  i47: { note: 'Derived from this review\'s own verdicts', says: /come from this review's own earlier verdicts/ },
+  i50: { note: 'Matching of questions to verified answers is simulated, not run in Copilot', says: /simulated, not run in Copilot/ },
+  i51: { note: 'The Python SDK is not used: the few-shot examples are replayed with DAX', says: /Python SDK itself was not used/ },
+  i52: { note: 'The diagnostics logs are not accessible: the failures are reproduced and diagnosed instead', says: /diagnostics logs were not available/ },
+  i53: { note: 'Derived from this review\'s own verdicts, not from a history of iterations', says: /not from a history of earlier iterations/ },
+  i54: { note: 'Deployment pipelines are not read, so only Git is verified', says: /use of deployment pipelines could not be verified/ },
+  i76: { note: 'The agent writes the phrasings and the DAX itself: it shows how ambiguous the model is, not how much the real Data Agent varies between attempts', says: /not how much the real Data Agent varies from one attempt to the next/ },
+  i78: { note: 'Q&A retires in December 2026 and its replacement setting is not documented yet: re-assess then', says: /Q&A retires in December 2026/ },
+  i79: { note: 'Only the reports of the model\'s own workspace can be listed', says: /Reports in other workspaces cannot be listed from here: say so/ },
+};
+
+/** The items whose evidence is a simulation or a replay. */
+export const SIMULATED_ITEMS: ReadonlySet<string> = new Set(['i29', 'i40', 'i45', 'i50', 'i51', 'i52', 'i76']);
+
+// A guidance that sends the agent to the live model (run_dax, INFO.* functions, DAX it runs). Case-sensitive on purpose: "could not run" or
+// "publish_info.json" are not live queries.
+const LIVE_PATTERN = /\brun_dax\b|INFO\.[A-Z]{3,}|\bRUN\b|\bRun it\b|\bexecute\b/;
+
+export function evidenceSources(item: Pick<Item, 'id'>, section: Pick<Section, 'scope'>): string[] {
+  const how = foundryGuidance(item.id).how;
+  return [
+    'TMDL',
+    ...(LIVE_PATTERN.test(how) ? ['live DAX'] : []),
+    ...(PREP_FOR_AI_ITEMS.has(item.id) ? ['Prep for AI digest'] : []),
+    ...(section.scope === 'dataagent' || DATA_AGENT_ITEMS.has(item.id) ? ['Data Agent digest'] : []),
+    ...(REPORT_ITEMS.has(item.id) || VISUAL_ITEMS.has(item.id) ? ['report scan'] : []),
+    ...(GIT_ITEMS.has(item.id) ? ['Git'] : []),
+    ...(FINDINGS_ITEMS.has(item.id) ? ['earlier findings'] : []),
+    ...(SIMULATED_ITEMS.has(item.id) ? ['simulation'] : []),
+  ];
+}
+
+export interface CoverageRow { id: string; section: string; critical: boolean; text: string; how: string; sources: string[]; limit: string }
+
+export function coverageRows(sections: Section[]): CoverageRow[] {
+  return sections.flatMap((section) => section.items.map((item) => ({
+    id: item.id,
+    section: section.title,
+    critical: item.critical,
+    text: item.text,
+    how: foundryGuidance(item.id).how,
+    sources: evidenceSources(item, section),
+    limit: LIMITS[item.id]?.note ?? '',
+  })));
+}
+
+const cell = (text: string) => text.replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
+
+// The first sentences of the guidance, up to about `max` characters: the full instructions are in packages/functions/src/foundryGuidance.ts.
+const excerpt = (text: string, max = 300) => {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max);
+  const sentence = cut.lastIndexOf('. ');
+  return sentence > max * 0.4 ? cut.slice(0, sentence + 1) : `${cut.slice(0, cut.lastIndexOf(' '))}…`;
+};
+
+const SOURCES: [string, string][] = [
+  ['TMDL', 'The agent reads the downloaded definition with `list_model_files`, `read_model_file` and `search_model`: the TMDL files, `definition.pbism` and the `Copilot/` parts of Prep for AI.'],
+  ['live DAX', 'The agent queries the live model with `run_dax` (DAX and `INFO.*` functions, the returned `executionTimeMs`) with the signed-in user\'s token.'],
+  ['Prep for AI digest', 'The function summarises the `Copilot/` parts (AI instructions with their length against the limit, verified answers with their fields and trigger overlaps, AI data schema, example prompts, Q&A switch) and the storage mode of the tables in the task of every step that has such an item.'],
+  ['Data Agent digest', 'The function reads the definition of the supplied Data Agent once and summarises it (instructions, data sources and selected tables, few-shot examples, publishing details, comparison with the AI data schema) for the Data Agent sections, `i16` and `i22`.'],
+  ['report scan', 'The function reads the reports of the model\'s workspace and lists their report-level measures (`i14`) and the titles of their visuals, hidden pages and visuals included (`i79`).'],
+  ['Git', 'The function reads the Git connection of the model\'s and the Data Agent\'s workspaces through the Fabric API (`i54`).'],
+  ['earlier findings', 'The function hands over the verdicts recorded so far in the review (`i47`, `i53`).'],
+  ['simulation', 'The agent replays or simulates what cannot be run for real; the finding says so.'],
+];
+
+export function renderCoverage(sections: Section[]): string {
+  const rows = coverageRows(sections);
+  const count = (source: string) => rows.filter((row) => row.sources.includes(source)).length;
+  return [
+    '# Task coverage: how the agents verify each checklist item',
+    '',
+    'This file is generated by `node scripts/coverage.mjs` (after `npm run functions:build` in `rayfin-app`) from `checklist.md`, `checklist-extra.md`, the guidance in `rayfin-app/packages/functions/src/foundryGuidance.ts` and the evidence sets in `engine.ts` and `prepForAi.ts`. Do not edit it by hand: a test fails when it is out of date.',
+    '',
+    `Every one of the ${rows.length} items is executed by an agent. The only verdicts are \`pass\`, \`warn\`, \`fail\` and \`not_applicable\`; a check the agent could not complete is shown as an error ("could not finish"), never as a verdict about the model. Where an item cannot be executed in full, the finding states the limit (last column).`,
+    '',
+    '## Evidence sources',
+    '',
+    '| Source | Items | What it is |',
+    '|---|---:|---|',
+    ...SOURCES.map(([source, meaning]) => `| ${source} | ${count(source)} | ${cell(meaning)} |`),
+    '',
+    'The app builds one task per step of at most three items of a checklist section, so a digest reaches every item whose guidance refers to it; the table lists those items.',
+    '',
+    '## Items',
+    '',
+    '| Item | Section | Critical | Checklist item (as served) | How the agent verifies it | Evidence source | Limit stated in the finding |',
+    '|---|---|:---:|---|---|---|---|',
+    ...rows.map((row) => `| ${row.id} | ${cell(row.section)} | ${row.critical ? 'yes' : ''} | ${cell(row.text)} | ${cell(excerpt(row.how))} | ${row.sources.join(', ')} | ${cell(row.limit)} |`),
+    '',
+  ].join('\n');
+}

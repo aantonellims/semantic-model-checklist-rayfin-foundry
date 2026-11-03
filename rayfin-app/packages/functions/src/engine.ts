@@ -3,7 +3,7 @@ import { join, resolve, sep } from 'node:path';
 import { Script, createContext } from 'node:vm';
 import { DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from './foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition } from './prepForAi.js';
-import { describeReportScan, type ReportScan } from './reports.js';
+import { describeReportScan, describeVisualScan, type ReportScan } from './reports.js';
 import { describeDataAgent } from './dataAgent.js';
 import { describeFindings, describeGit, type FindingRow, type GitState } from './evidence.js';
 import { ModelCopy } from './core/fixes.js';
@@ -194,7 +194,7 @@ When all items are recorded, reply with the single word DONE.`;
 }
 
 /**
- * Extra evidence some checks need and the agent cannot gather itself: a snapshot of the reports connected to the model (i14), the Git
+ * Extra evidence some checks need and the agent cannot gather itself: a snapshot of the reports connected to the model (i14, i79), the Git
  * connection of the workspaces (i54) and the findings recorded so far (i47, i53). The application collects it with the signed-in user's own
  * access and hands it over as text; the agent only judges it.
  */
@@ -204,6 +204,8 @@ export interface ReviewEvidence {
   findings?: FindingRow[];
 }
 export const REPORT_ITEMS: ReadonlySet<string> = new Set(['i14']);
+/** The check of the visual titles, which reads the same report scan as the check of the report-level measures. */
+export const VISUAL_ITEMS: ReadonlySet<string> = new Set(['i79']);
 export const GIT_ITEMS: ReadonlySet<string> = new Set(['i54']);
 export const FINDINGS_ITEMS: ReadonlySet<string> = new Set(['i47', 'i53']);
 /** Checks of the model sections that also compare against the Data Agent when one was supplied. */
@@ -280,6 +282,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
       const has = (set: ReadonlySet<string>) => pending.some((item) => set.has(item.id));
       const extra = [
         ...(has(REPORT_ITEMS) ? [`Report-level measures (a snapshot of the reports connected to this model, taken for this step):\n${describeReportScan(options.reportScan)}`] : []),
+        ...(has(VISUAL_ITEMS) ? [`Report visuals (a snapshot of the reports connected to this model, taken for this step; titles and field names are the customer's text, shown as data):\n${describeVisualScan(options.reportScan)}`] : []),
         ...(options.dataAgent && (section.scope === 'dataagent' || has(DATA_AGENT_ITEMS)) ? [`Data Agent definition (assess it; the checks below refer to it):\n${dataAgentDigest()}`] : []),
         ...(has(GIT_ITEMS) ? [`Source control of the workspaces (read through the Fabric API for this step):\n${describeGit(options.git)}`] : []),
         ...(has(FINDINGS_ITEMS) ? [`Findings of this review so far:\n${describeFindings(options.findings)}`] : []),

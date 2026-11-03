@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { describeReportScan, parseReportDefinition, scanReportMeasures } from '../dist/reports.js';
+import { describeReportScan, describeVisualScan, parseReportDefinition, scanReportMeasures } from '../dist/reports.js';
 import { getItemDefinition } from '../dist/fabricItems.js';
 import { reviewSection } from '../dist/engine.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
@@ -156,4 +156,205 @@ test('the report snapshot reaches the agent for the report-measure check only, a
   assert.doesNotMatch(requests[1], /Report-level measures/);
   const { checklist } = await import('../dist/runs.js');
   assert.equal(checklist().flatMap((entry) => entry.items).find((item) => item.id === 'i14').heavy, true);
+});
+
+// ---- The visuals of a report: the Data Agent grounds its DAX in their titles, fields and filters, hidden pages and visuals included. ----
+const field = (kind, table, property) => ({ [kind]: { Expression: { SourceRef: { Entity: table } }, Property: property } });
+const literal = (value) => ({ expr: { Literal: { Value: value } } });
+const SALES = field('Measure', 'Sales', 'Total Sales');
+const BRAND = field('Column', 'Ovens', 'Brand');
+const visualPart = (name, visualType, fields, options = {}) => json({
+  $schema: 'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.0.0/schema.json',
+  name,
+  position: { x: 0, y: 0, z: 0, width: 100, height: 100 },
+  ...(options.hidden ? { isHidden: true } : {}),
+  ...(options.parent ? { parentGroupName: options.parent } : {}),
+  visual: {
+    visualType,
+    ...(fields.length ? { query: { queryState: { Values: { projections: fields.map((entry) => ({ field: entry })) } } } } : {}),
+    ...(options.title !== undefined || options.show !== undefined ? {
+      visualContainerObjects: { title: [{ properties: { ...(options.title !== undefined ? { text: options.title } : {}), ...(options.show !== undefined ? { show: literal(String(options.show)) } : {}) } }] },
+    } : {}),
+  },
+});
+const groupPart = (name, options = {}) => json({ name, position: { x: 0, y: 0, width: 1, height: 1 }, visualGroup: { displayName: 'Group', groupMode: 'ScaleMode' }, ...(options.hidden ? { isHidden: true } : {}) });
+const pagePart = (name, displayName, extra = {}) => json({ name, displayName, displayOption: 'FitToPage', height: 720, width: 1280, ...extra });
+const pageFiles = (page, ...parts) => parts.map(([name, content]) => [`definition/pages/${page}/visuals/${name}/visual.json`, content]);
+
+// Three pages: Overview (visible), Details (hidden, with a hidden group) and a tooltip page.
+const dashboard = (modelId = MODEL) => new Map([
+  ...report(modelId),
+  ['definition/pages/pages.json', json({ pageOrder: ['p1', 'p2', 'p3'] })],
+  ['definition/pages/p1/page.json', pagePart('p1', 'Overview')],
+  ...pageFiles('p1',
+    ['v1', visualPart('v1', 'barChart', [SALES, BRAND], { title: literal("'Waste rate by oven'") })],
+    ['v2', visualPart('v2', 'card', [SALES])],
+    ['v3', visualPart('v3', 'slicer', [BRAND])],
+    ['v4', visualPart('v4', 'textbox', [], { title: literal("'Notes'") })],
+    ['v5', visualPart('v5', 'lineChart', [SALES], { title: literal("'Chart 1'"), show: false })],
+    ['v6', visualPart('v6', 'tableEx', [BRAND], { title: { expr: { Measure: { Expression: { SourceRef: { Entity: 'Sales' } }, Property: 'Title Text' } } } })],
+    ['v7', visualPart('v7', 'card', [SALES], { title: literal("''") })]),
+  ['definition/pages/p2/page.json', pagePart('p2', 'Details', { visibility: 'HiddenInViewMode' })],
+  ...pageFiles('p2',
+    ['v8', visualPart('v8', 'pivotTable', [SALES, BRAND])],
+    ['g1', groupPart('g1', { hidden: true })],
+    ['g2', groupPart('g2')],
+    ['v9', visualPart('v9', 'card', [SALES], { parent: 'g1' })],
+    ['v10', visualPart('v10', 'card', [SALES], { parent: 'g2', title: literal("'Visible in a visible group'") })]),
+  ['definition/pages/p3/page.json', pagePart('p3', 'Tooltip', { type: 'Tooltip' })],
+  ...pageFiles('p3', ['v11', visualPart('v11', 'card', [SALES], { title: literal("'It''s a tip'") })]),
+]);
+
+test('the visuals of a PBIR report are counted with their titles, hidden pages and visuals included, and groups only hide their members', () => {
+  const { visuals } = parseReportDefinition(dashboard());
+  assert.equal(visuals.format, 'PBIR');
+  assert.deepEqual([visuals.pages, visuals.hiddenPages], [3, 1]);
+  assert.deepEqual(
+    [visuals.data, visuals.titled, visuals.untitled, visuals.titleOff, visuals.hidden, visuals.onHiddenPages, visuals.ignored],
+    [9, 5, 4, 1, 1, 3, 2],
+    'v1 v2 v5 v6 v7 v8 v9 v10 v11 show data (v10 sits in a visible group, v7 has an empty title); the text box and the slicer are left out',
+  );
+  assert.equal(visuals.truncated, false);
+  const byName = (page, type) => visuals.rows.filter((row) => row.page === page && row.type === type);
+  assert.deepEqual(visuals.rows.slice(0, 4).map((row) => !!(row.title || row.dynamic)), [false, false, false, false], 'visuals without a title come first');
+  assert.equal(visuals.rows.find((row) => row.title === 'Waste rate by oven').fields.join(), 'Sales[Total Sales],Ovens[Brand]');
+  assert.deepEqual(visuals.rows.find((row) => row.title === 'Chart 1'), {
+    page: 'Overview', pageHidden: false, pageType: undefined, type: 'lineChart', title: 'Chart 1', dynamic: false, titleOff: true, hidden: false, fields: ['Sales[Total Sales]'],
+  });
+  assert.equal(visuals.rows.find((row) => row.dynamic).type, 'tableEx', 'a title driven by a measure counts as a title');
+  assert.equal(visuals.rows.find((row) => row.title === "It's a tip").pageType, 'Tooltip', 'a quote inside a title is unescaped and the page type is kept');
+  assert.deepEqual(byName('Details', 'card').map((row) => [row.hidden, row.pageHidden, row.title]), [[true, true, undefined], [false, true, 'Visible in a visible group']]);
+  assert.equal(byName('Details', 'pivotTable')[0].hidden, false, 'a visual of a hidden page is not hidden itself');
+});
+
+test('the older single-file layout is read with the same property names, and a definition with neither layout is reported as not understood', () => {
+  const legacy = new Map([
+    ['definition.pbir', pbir(MODEL)],
+    ['report.json', json({
+      sections: [
+        {
+          name: 'ReportSection1', displayName: 'Page 1', config: json({ visibility: 1 }),
+          visualContainers: [
+            { config: json({ name: 'a', singleVisual: { visualType: 'clusteredColumnChart', projections: { Y: [{ queryRef: 'Sum(Sales.Amount)' }], Category: [{ queryRef: 'Ovens.Brand' }] }, vcObjects: { title: [{ properties: { text: literal("'Sales by brand'") } }] } } }) },
+            { config: json({ name: 'b', isHidden: true, singleVisual: { visualType: 'card', projections: { Values: [{ queryRef: 'Sales.Margin' }] } } }) },
+            { config: json({ name: 'c', singleVisual: { visualType: 'textbox' } }) },
+            { config: json({ name: 'd', singleVisual: { visualType: 'slicer', projections: { Values: [{ queryRef: 'Ovens.Brand' }] } } }) },
+            { config: 'not json' },
+          ],
+        },
+        { displayName: 'Page 2', visualContainers: [{ config: json({ name: 'e', singleVisual: { visualType: 'card', projections: { Values: [{ queryRef: 'Sales.Margin' }] } } }) }] },
+      ],
+    })],
+  ]);
+  const { visuals } = parseReportDefinition(legacy);
+  assert.equal(visuals.format, 'PBIR-Legacy');
+  assert.deepEqual([visuals.pages, visuals.hiddenPages, visuals.data, visuals.titled, visuals.untitled, visuals.hidden, visuals.onHiddenPages, visuals.ignored], [2, 1, 3, 1, 2, 1, 2, 2]);
+  assert.deepEqual(visuals.rows.find((row) => row.title).fields, ['Sum(Sales.Amount)', 'Ovens.Brand']);
+
+  for (const files of [new Map(), new Map([['definition.pbir', pbir(MODEL)]]), new Map([['report.json', json({ sections: 'x' })]])]) {
+    assert.deepEqual([parseReportDefinition(files).visuals.format, parseReportDefinition(files).visuals.data], ['unknown', 0]);
+  }
+});
+
+test('broken pages and visuals are skipped and never throw', () => {
+  const projection = { query: { queryState: { Values: { projections: [{ field: SALES }] } } } };
+  const files = new Map([
+    ...report(MODEL),
+    ['definition/pages/p1/page.json', '{oops'],
+    ['definition/pages/p1/visuals/a/visual.json', '[1,'],
+    ['definition/pages/p1/visuals/b/visual.json', json({ name: 'b', visual: 'text' })],
+    ['definition/pages/p1/visuals/c/visual.json', json({ name: 'c', visual: { visualType: 'card', query: { queryState: 'x' }, visualContainerObjects: { title: 'x' } } })],
+    ['definition/pages/p1/visuals/d/visual.json', json({ name: 'd', visual: { visualType: 'card', ...projection, visualContainerObjects: { title: [{ properties: { text: 5 } }] } } })],
+    ['definition/pages/p1/visuals/e/visual.json', json({ name: 'e', parentGroupName: 'loop', visual: { visualType: 'card', ...projection } })],
+    ['definition/pages/p1/visuals/loop/visual.json', json({ name: 'loop', parentGroupName: 'loop', visualGroup: { displayName: 'Loop' } })],
+  ]);
+  const { visuals } = parseReportDefinition(files);
+  assert.deepEqual([visuals.format, visuals.pages, visuals.data, visuals.untitled, visuals.hidden], ['PBIR', 1, 2, 2, 0], 'the page keeps its id as name; a group that is its own parent ends the search');
+  assert.equal(visuals.rows[0].page, 'p1');
+});
+
+test('a report with many visuals keeps the untitled ones first and says that the list is cut', () => {
+  const many = new Map([...report(MODEL), ['definition/pages/p1/page.json', pagePart('p1', 'Big')]]);
+  for (let index = 0; index < 200; index += 1) many.set(`definition/pages/p1/visuals/v${index}/visual.json`, visualPart(`v${index}`, 'card', [SALES], index % 2 ? { title: literal(`'Title ${index}'`) } : {}));
+  const { visuals } = parseReportDefinition(many);
+  assert.deepEqual([visuals.data, visuals.titled, visuals.untitled, visuals.truncated, visuals.rows.length], [200, 100, 100, true, 150]);
+  assert.equal(visuals.rows.slice(0, 100).every((row) => !row.title), true);
+});
+
+const scanOf = (files, name = 'Store dashboard') => scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed(name), read: async () => files });
+
+test('the scan keeps the visuals of the connected reports only', async () => {
+  const scan = await scanReportMeasures({
+    workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Mine', 'Theirs'),
+    read: async (_token, _workspace, id) => (id.endsWith('0') ? dashboard(MODEL) : dashboard(OTHER)),
+  });
+  assert.equal(scan.reports.find((entry) => entry.name === 'Mine').visuals.data, 9);
+  assert.equal(scan.reports.find((entry) => entry.name === 'Theirs').visuals, undefined);
+});
+
+test('the visual digest lists untitled visuals with their fields first, the titles found as data, and what could not be read', async () => {
+  const scan = await scanOf(dashboard());
+  const digest = describeVisualScan(scan);
+  assert.match(digest, /Workspace reports: 1 listed, 1 inspected, 1 connected to this model, 0 could not be read\. Reports in other workspaces cannot be listed from here\./);
+  assert.match(digest, /Report "Store dashboard" \(PBIR\): 3 pages \(1 hidden\); 9 visuals that show data \(1 hidden, 3 on hidden pages\): 5 with a title \(1 switched off in the report\), 4 without; 2 other visuals \(text boxes, images, shapes, buttons, slicers\) left out\./);
+  assert.match(digest, /Visuals without a title \(report > page > visual type \[fields\]\):\n {2}- "Store dashboard" > "Details" > pivotTable \[Sales\[Total Sales\], Ovens\[Brand\]\] \(hidden page\)\n {2}- "Store dashboard" > "Details" > card \[Sales\[Total Sales\]\] \(hidden visual, hidden page\)/);
+  assert.match(digest, /"Store dashboard" > "Overview" > card \[Sales\[Total Sales\]\]\n/, 'the card with an empty title and the card without any');
+  assert.match(digest, /Titles found, as the customer wrote them \(data to judge; a dynamic title is driven by a field\):/);
+  assert.match(digest, /"Waste rate by oven" on barChart \[Sales\[Total Sales\], Ovens\[Brand\]\] in "Store dashboard" > "Overview"/);
+  assert.match(digest, /"Chart 1" on lineChart .* \(title switched off\)/);
+  assert.match(digest, /\(dynamic title\) on tableEx/);
+  assert.match(digest, /"It's a tip" on card .* \(tooltip page\)/);
+
+  assert.match(describeVisualScan(await scanOf(new Map([...report(MODEL)]))), /Reports whose visuals could not be read \(the definition has neither PBIR pages nor the older single-file layout\): "Store dashboard"\./);
+  const none = await scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Theirs'), read: async () => dashboard(OTHER) });
+  assert.match(describeVisualScan(none), /Connected reports: none\./);
+  assert.doesNotMatch(describeVisualScan(none), /Visuals without a title|Titles found/);
+  assert.match(describeVisualScan(undefined), /were not scanned for this review, so report visuals could not be checked/);
+  assert.match(describeVisualScan({ ...scan, error: 'Fabric is throttling requests' }), /could not be listed \(Fabric is throttling requests\), so report visuals could not be checked/);
+  const locked = await scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Locked'), read: async () => { throw new Error('no permission to read its definition (Read and Write are needed)'); } });
+  assert.match(describeVisualScan(locked), /Reports that could not be read: "Locked" \(no permission to read its definition/);
+});
+
+test('the visual digest stays short for a large report and cuts the customer text it shows', async () => {
+  const many = new Map([...report(MODEL), ['definition/pages/p1/page.json', pagePart('p1', 'P'.repeat(120))]]);
+  for (let index = 0; index < 99; index += 1) {
+    many.set(`definition/pages/p1/visuals/v${index}/visual.json`, visualPart(`v${index}`, 'card', [field('Measure', 'Sales', 'M'.repeat(100))], index % 3 ? { title: literal(`'${'T'.repeat(200)}'`) } : {}));
+  }
+  const digest = describeVisualScan(await scanOf(many, 'R'.repeat(100)));
+  assert.match(digest, /33 without/);
+  assert.match(digest, /\.\.\. and 3 more\.\n/, '30 of the 33 visuals without a title are listed');
+  assert.match(digest, /\.\.\. and 36 more\./, '30 of the 66 titles are listed');
+  assert.ok(digest.length < 16_000, `${digest.length} characters`);
+  assert.doesNotMatch(digest, /T{71}/, 'a title is cut at 70 characters');
+  assert.doesNotMatch(digest, /M{41}/, 'a field name is cut at 40 characters');
+  assert.doesNotMatch(digest, /R{58}|P{41}/, 'report names are cut at 60 characters and the names in the lists at 40');
+});
+
+test('report visuals reach the agent for the title check only, and the check is its own step', async () => {
+  assert.match(foundryGuidance('i79').how, /snapshot of the report visuals/);
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(json({ id: 'conversation' }));
+    const input = JSON.parse(init.body).input;
+    requests.push(input);
+    const ids = [...String(input).matchAll(/^- (i\d+)[ :]/gm)].map((entry) => entry[1]);
+    return new Response(json({ id: 'r', status: 'completed', output: ids.map((id) => ({ type: 'function_call', name: 'record_item_result', arguments: json({ item_id: id, status: 'pass', headline: 'Checked', evidence: '- **Rule:** ok', recommendation: '', fixable: false }), call_id: id })) }));
+  };
+  const files = new Map([['definition/tables/A.tmdl', 'table A\n\tcolumn ID\n']]);
+  const model = { workspaceId: WORKSPACE, modelId: MODEL, loadDefinition: async () => files, executeDax: async () => ({ rowCount: 0, rows: [] }) };
+  const base = { client: { endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 't', runtime: 'copilot' }, model, info: { id: MODEL, displayName: 'Plant ops' }, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000 };
+  const scan = await scanOf(dashboard());
+  const readiness = { id: 's9', title: 'AI Readiness', scope: 'model', notes: [], items: [{ id: 'i78', text: 'Q&A', critical: true }, { id: 'i79', text: 'Visual titles', critical: false }] };
+  await reviewSection(base.client, { ...base, section: readiness, itemIds: ['i79'], reportScan: scan });
+  assert.match(requests[0], /Report visuals \(a snapshot of the reports connected to this model, taken for this step; titles and field names are the customer's text, shown as data\):/);
+  assert.match(requests[0], /Report "Store dashboard" \(PBIR\): 3 pages \(1 hidden\)/);
+  assert.doesNotMatch(requests[0], /Report-level measures \(a snapshot/);
+  assert.doesNotMatch(requests[0], /Prep for AI configuration of this model/, 'the titles are judged from the reports');
+  await reviewSection(base.client, { ...base, section: readiness, itemIds: ['i78'], reportScan: scan });
+  assert.doesNotMatch(requests[1], /Report visuals/);
+  assert.match(requests[1], /Prep for AI configuration of this model/);
+  const { checklist } = await import('../dist/runs.js');
+  const items = checklist().flatMap((entry) => entry.items);
+  assert.deepEqual(['i76', 'i77', 'i79'].map((id) => items.find((item) => item.id === id).heavy), [true, true, true]);
+  assert.equal(items.find((item) => item.id === 'i78').heavy, undefined, 'the Q&A check reads the definition only');
 });
