@@ -10,8 +10,8 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { az, azureToken, exec, fabric, loadState, log, odataString, root, sleep } from './lib/cli.mjs';
+import { pathToFileURL } from 'node:url';
+import { az, azureToken, exec, fabric, isMain, loadState, log, odataString, root, sleep } from './lib/cli.mjs';
 import { DEFAULT_ENVIRONMENT, graphRequest, normalizeHostingOrigin, POWER_BI_RESOURCE_APP_ID, SIGNIN_SCOPES, tenantConsentInPlace } from './deploy.mjs';
 import { listCapacities } from './preflight.mjs';
 
@@ -430,6 +430,6 @@ async function main() {
   process.exit(result.ok ? 0 : 1);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main().catch((error) => { console.error(error instanceof Error ? error.message : 'The smoke test failed.'); process.exit(1); });
 }

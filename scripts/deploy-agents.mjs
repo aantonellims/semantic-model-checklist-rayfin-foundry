@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/cli.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nativeRoot = path.join(root, 'infra', 'foundry-native');
@@ -337,7 +338,7 @@ export function deployNative(args = process.argv.slice(2)) {
   console.log(deploy ? 'Native Skills and selected harness agents deployed.' : 'Native configuration rendered without cloud writes.');
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     deployNative();
   } catch (error) {

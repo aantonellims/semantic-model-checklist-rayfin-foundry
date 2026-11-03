@@ -4,8 +4,7 @@
 // It accepts the options of scripts/deploy.mjs (see its --help), which cover both steps (scripts/provision.mjs and scripts/deploy-rayfin.mjs), and only reads: it never creates or changes a resource.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { azureToken, exec, fabric, GUID, log, root } from './lib/cli.mjs';
+import { azureToken, exec, fabric, GUID, isMain, log, root } from './lib/cli.mjs';
 
 export const MIN_AZD = [1, 37, 0];
 export const MIN_AZ = [2, 50, 0];
@@ -260,6 +259,6 @@ async function main() {
   process.exitCode = result.ok ? 0 : 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main().catch((error) => { console.error(error instanceof Error ? error.message : 'Preflight failed.'); process.exitCode = 1; });
 }

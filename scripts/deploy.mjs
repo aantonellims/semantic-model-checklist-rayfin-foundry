@@ -16,8 +16,7 @@
 // Every step is idempotent: run it again to update.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { az, azJson, azTsv, azureToken, exec, fabric, GUID, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
+import { az, azJson, azTsv, azureToken, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
 import { discoverCapacity, formatChecks, runPreflight } from './preflight.mjs';
 
 const appDir = path.join(root, 'rayfin-app');
@@ -705,6 +704,6 @@ export async function runDeployment(argv, phase = 'all') {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   runDeployment(process.argv.slice(2)).catch((error) => { console.error(error instanceof Error ? error.message : 'Deployment failed.'); process.exitCode = 1; });
 }

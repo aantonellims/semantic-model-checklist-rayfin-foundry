@@ -5,6 +5,19 @@ import { fileURLToPath } from 'node:url';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+// Whether this module is the script that Node was started with. Node resolves symbolic links in import.meta.url but not in process.argv[1], so comparing
+// the two as written is false in a folder that is (or is below) a link, such as the temporary folder of macOS, and the script would silently do nothing
+// and exit 0. They are compared by their real paths.
+export function isMain(moduleUrl, entry = process.argv[1]) {
+  if (!entry) return false;
+  const own = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync.native(entry) === fs.realpathSync.native(own);
+  } catch {
+    return path.resolve(entry) === own;
+  }
+}
+
 // Parentheses must be quoted too: az.cmd expands %* inside an IF (...) block, where an unquoted ")" ends the block early.
 const quote = (value) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
 

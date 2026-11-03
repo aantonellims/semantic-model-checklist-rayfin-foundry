@@ -6,8 +6,7 @@
 // recorded before it is deleted, so a stale or edited state file cannot make this delete something else.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { az, azureToken, fabric, loadState, log, root, statePaths } from './lib/cli.mjs';
+import { az, azureToken, fabric, isMain, loadState, log, root, statePaths } from './lib/cli.mjs';
 
 const HELP = `Usage: node scripts/teardown.mjs --environment <name> [--yes] [options]
 
@@ -224,7 +223,7 @@ function removeLocalState(environment) {
   fs.rmSync(path.join(root, 'infra', 'foundry-native', 'smc-native-model-reviewer', '.azure', `${environment}-native`), { recursive: true, force: true });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   (async () => {
     const options = parseTeardownArgs(process.argv.slice(2));
     if (options.help) { console.log(HELP); return; }

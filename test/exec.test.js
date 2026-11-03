@@ -1,9 +1,51 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { azureToken, exec, fabric } from '../scripts/lib/cli.mjs';
+import { fileURLToPath } from 'node:url';
+import { azureToken, exec, fabric, isMain } from '../scripts/lib/cli.mjs';
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+
+// Makes a link to the repository (a directory junction on Windows, which needs no privilege, a symbolic link elsewhere), works with it, and takes the link away
+// without ever following it: removing the folder that holds it is only done once the link itself is gone.
+function throughLink(work) {
+  const holder = mkdtempSync(join(tmpdir(), 'smc-link-'));
+  const link = join(holder, 'repo');
+  symlinkSync(repoRoot, link, 'junction');
+  try {
+    return work(link);
+  } finally {
+    let gone = false;
+    try {
+      try { unlinkSync(link); } catch { rmdirSync(link); }
+      gone = true;
+    } catch { /* the link stays, and so does its folder: nothing is removed through it */ }
+    if (gone) rmSync(holder, { recursive: true, force: true });
+    assert.ok(existsSync(join(repoRoot, 'package.json')), 'the repository itself was not touched');
+  }
+}
+
+test('a script started through a link to its folder (the temporary folder of macOS is one) runs, instead of silently doing nothing and exiting 0', () => {
+  throughLink((link) => {
+    const self = fileURLToPath(import.meta.url);
+    assert.equal(isMain(import.meta.url, self), true);
+    assert.equal(isMain(import.meta.url, join(link, 'test', 'exec.test.js')), true, 'the same file through the link');
+    assert.equal(isMain(import.meta.url, join(repoRoot, 'package.json')), false, 'another file is not the entry point');
+    assert.equal(isMain(import.meta.url, ''), false, 'no entry point at all (for example in a REPL)');
+    assert.equal(isMain(import.meta.url, null), false);
+    assert.equal(isMain(import.meta.url, join(repoRoot, 'test', 'no-such-file.js')), false, 'a file that does not exist');
+
+    // Every script that ends with "if it is the entry point, run" must run through the link: --help prints its usage.
+    for (const script of ['preflight', 'deploy', 'smoke', 'teardown', 'deploy-agents', 'acceptance']) {
+      const result = spawnSync(process.execPath, [join(link, 'scripts', `${script}.mjs`), '--help'], { cwd: tmpdir(), encoding: 'utf8', timeout: 60_000 });
+      assert.equal(result.status, 0, `${script}.mjs: ${result.stderr}`);
+      assert.match(result.stdout, /Usage/i, `${script}.mjs printed nothing when it was started through a link`);
+    }
+  });
+});
 
 test('a token request is repeated when az fails for a moment, and the last error is kept', () => {
   const waits = [];

@@ -9,8 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { az, fabric, GUID, log, root, sleep } from './lib/cli.mjs';
+import { az, fabric, GUID, isMain, log, root, sleep } from './lib/cli.mjs';
 
 const HELP = `Usage: node scripts/acceptance.mjs --subscription <id> [options]
 
@@ -506,6 +505,6 @@ async function main() {
   process.exitCode = /^PASS/.test(report.result) ? 0 : 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main().catch((error) => { console.error(error instanceof Error ? error.message : 'The acceptance run failed.'); process.exitCode = 1; });
 }
