@@ -77,7 +77,7 @@ const SOURCES: [string, string][] = [
   ['TMDL', 'The agent reads the downloaded definition with `list_model_files`, `read_model_file` and `search_model`: the TMDL files, `definition.pbism` and the `Copilot/` parts of Prep for AI.'],
   ['live DAX', 'The agent queries the live model with `run_dax` (DAX and `INFO.*` functions, the returned `executionTimeMs`) with the signed-in user\'s token.'],
   ['Prep for AI digest', 'The function summarises the `Copilot/` parts (AI instructions with their length against the limit, verified answers with their fields and trigger overlaps, AI data schema, example prompts, Q&A switch) and the storage mode of the tables in the task of every step that has such an item.'],
-  ['Data Agent digest', 'The function reads the definition of the supplied Data Agent once and summarises it (instructions, data sources and selected tables, few-shot examples, publishing details, comparison with the AI data schema) for the Data Agent sections, `i16` and `i22`.'],
+  ['Data Agent digest', 'The function reads the definition of the supplied Data Agent once and summarises it (instructions, data sources and selected tables, few-shot examples, publishing details, the runtime it is configured for, comparison with the AI data schema) for the Data Agent sections, `i16` and `i22`.'],
   ['report scan', 'The function reads the reports of the model\'s workspace and lists their report-level measures (`i14`) and the titles of their visuals, hidden pages and visuals included (`i79`).'],
   ['Git', 'The function reads the Git connection of the model\'s and the Data Agent\'s workspaces through the Fabric API (`i54`).'],
   ['earlier findings', 'The function hands over the verdicts recorded so far in the review (`i47`, `i53`).'],

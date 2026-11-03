@@ -197,6 +197,9 @@ To run checks against a deployed environment from your machine without the brows
 - Some checks cannot be completed by any agent and say so in their finding: Copilot's trigger matcher for verified answers is
   **simulated**, the Data Agent diagnostics logs are not available to an app, deployment pipelines cannot be read with the
   scopes this app asks for, and reports in other workspaces cannot be listed. These are reported as stated limits, not handed to a person.
+  The phrasing check (`i76`) shows how ambiguous the model's wording is: the agent writes the phrasings and the DAX itself, so it does not
+  measure how much the real Data Agent varies from one attempt to the next. The Q&A check (`i78`) has to be re-assessed when Microsoft
+  documents the setting that replaces Q&A (it retires in December 2026).
 - The platform pieces are previews, so occasional agent stalls happen; a stalled check is retried automatically and can be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from
   macOS or Linux has not been run.

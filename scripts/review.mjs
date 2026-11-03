@@ -148,8 +148,9 @@ if (after !== before) throw new Error('The live source definition changed during
 console.log(`Source definition unchanged: ${before}`);
 const reportDir = rest.includes('--report-dir') ? rest[rest.indexOf('--report-dir') + 1] : undefined;
 if (reportDir) {
-  const { renderReportHtml } = await import('../src/reportHtml.js');
-  const { renderReport } = await import('../src/reportMarkdown.js');
+  const core = (name) => import(pathToFileURL(path.join(dist, 'src', 'core', name)).href);
+  const { renderReportHtml } = await core('reportHtml.js');
+  const { renderReport } = await core('reportMarkdown.js');
   const report = { sections: checkedSections, results: Object.fromEntries(findings), info, summary };
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, 'readiness-report.html'), renderReportHtml(report));

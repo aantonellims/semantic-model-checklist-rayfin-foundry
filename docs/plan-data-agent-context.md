@@ -2,7 +2,7 @@
 
 Branch `feat/data-agent-context`, one per repository. Prepared 2026-11-03.
 
-> **Status: plan only.** This commit changes no application code. The same file is committed to both repositories, the **local** edition (`semantic-model-checklist-agent`, GitHub Copilot) and the **Rayfin + Foundry** edition (`semantic-model-checklist-rayfin-foundry`), so each branch stands alone. A task applies to the edition whose column (L or R) has a box; `–` means "not for that edition". Each edition ticks its own boxes.
+> **Status (2026-11-03, later): Phase 0 is built in both editions on this branch; Phases 1 and 2 wait for Microsoft's previews.** Section 12 says what was built, what was verified live, what changed from this plan and what is left. The sections before it are the plan as it was written; where section 12 differs, section 12 is right. The same file is committed to both repositories, the **local** edition (`semantic-model-checklist-agent`, GitHub Copilot) and the **Rayfin + Foundry** edition (`semantic-model-checklist-rayfin-foundry`), so each branch stands alone. A task applies to the edition whose column (L or R) has a box; `–` means "not for that edition". Section 12 records which boxes were ticked.
 >
 > Everything about Microsoft's roadmap comes from public sources (section 2): a public livestream and Microsoft Learn. Nothing from the private preview is used. Dates are Microsoft's targets, not commitments, and the formats of unreleased features are **unknown** until task E0-2 captures them.
 
@@ -309,3 +309,58 @@ First week: E0-1 and E0-5 (they unlock the most), E9-1, E1-1, E1-4, E5-5, E2-2, 
 - A task is done when: unit tests and fixtures pass (`npm test`, plus the Rayfin app's functions and frontend tests); the per-item guidance and the coverage matrix are regenerated; the feature is checked on the sample AI-ready model with the edition's review harness and the result is written in the validation notes, including what was **not** verified; no item can end as manual; stated limits appear in the finding.
 - Rayfin changes that touch deployment (Skill version, data model) also need an acceptance run from a fresh clone before merging.
 - Local and Rayfin changes to shared logic (digests, guidance, checklist text) land in both editions in the same week, using the same fixtures.
+
+## 12. Phase 0 outcome (2026-11-03)
+
+### 12.1 What was built, by task
+
+| Task | Outcome | L | R |
+|---|---|---|---|
+| E7-1 | `i79` descriptive visual titles. The report scan reads pages and visuals (PBIR, and the older single-file layout), keeps hidden pages, hidden visuals and groups, and feeds `i79` with the same single scan as `i14`. | done | done |
+| E2-2 | `i78` (critical): the Q&A setting that instance value indexing needs, with the storage mode of the tables, the documented default (on for Import and Direct Lake), the Q&A retirement and `indexingEnabled` shown but never judged. Final wording waits for E0-4. | done | done |
+| E5-1 | `i76` **phrasing stability** (see 12.3, it is not what E5-1 said). | done | done |
+| E5-3 | `i77` filter values and business terms resolve to real values. | done | done |
+| E1-1 | `scripts/check-upstream` compares the bundled `checklist.md` with Microsoft's. Run on 2026-11-03: identical (56 rows) in both editions. | done | done |
+| E1-4 | The documented 10,000 character limit of the AI instructions is flagged from 80 percent of it, in the digest and in `i37`. `i48` was left alone (it does not receive the digest). | partly | partly |
+| E1-5 | The guidance of `i41`-`i43` follows the five headings of Learn's agent instruction template. The draft text of `i16` and `i30`-`i36` does not yet follow the templates. | partly | partly |
+| E9-1 | Tests read the counts from the checklist; one test guards the 56 published rows the ids are keyed to; the README numbers are tested; a section is about a Data Agent when a `<!-- scope: dataagent -->` line says so (the two Microsoft sections are still recognised by their titles). The numbers in prose are still edited by hand. | done | done |
+| E9-2 | The per-item coverage matrix (`docs/task-coverage.md`) is generated for the Rayfin edition too, with a freshness test and the limits the findings must state. Doing so found disclosures the Rayfin guidance lacked (12.4). | – | done |
+| E0-1 | Partly, without creating an agent: two sample agents of the lab workspace, one per runtime, show how the runtime is stored (12.5). The digest of both editions now shows it as information. | partly | partly |
+| E2-1 | The runtime (draft and published) is shown in the Data Agent digest, informational. Brought forward because E0-1 answered where the flag is. | done | done |
+
+### 12.2 Verified live
+
+Both editions ran `i78` and `i79` on both sample models (`ManufacturingOps`: Q&A off, two untitled cards; `ManufacturingOpsAIReady`) and `i76` and `i77` on the AI-ready one, read-only; the Rayfin edition through the live Foundry agents (the source definition fingerprint was identical before and after). Real report definitions were read: two PBIR reports and one report in the older layout. The findings were checked against the raw definitions (both models have `qnaEnabled: false` and 13 Import partitions). The runs, the numbers and the limits are in the validation notes of each repository (`README.md` of the local edition, `docs/validation.md` of the Rayfin edition).
+
+### 12.3 Changes from this plan
+
+- **Items: `i76`-`i79`, not `i76`-`i80`.** `i80` (domain scoping) moves to Phase 1: its advice (split a broad model into narrower agents) conflicts with `i22` and `i39` ("select the same tables in both places") until the agent-configured mode of E1-2 exists. The checklist now has 79 items: 61 for any model and 18 with a Data Agent; 11 are critical (`i78` is the new one). The new section is called "AI Readiness" (not "AI Readiness Additions").
+- **`i76` is phrasing stability, not repeatability.** Three independent generations of the same question would need the real Data Agent: one agent writing them all in one conversation does not measure how much the Data Agent varies from one attempt to the next, and the finding says so. What it can test is whether three phrasings of one question (formal, conversational, with an abbreviation or a synonym) reach the same measure, filters and result. Live runs added two rules: only the wording may change (an earlier run changed "last 30 days" into "last month" and called the difference instability), and the twelve phrasings run as columns of one `ROW` query (on the Foundry agents the check once used up its whole 190 s step without running a query).
+- **E5-2 (end-to-end latency budget) is dropped.** No latency budget is documented, and end-to-end latency cannot be measured without the real agent. The cold and warm query times of `i74` stay as they are.
+- **E9-1 does not remove the numbers from prose.** The tests derive the counts and guard the README, but the sentences still carry the numbers.
+- **The 15,000 character figure is not used.** Only the 10,000 character limit of the AI instructions is documented on Microsoft Learn; the other figure came from the video only.
+- **A section can be added without touching code** only for its scope. Which Foundry agent reviews it is still decided by the section id in `agentForSection`.
+
+### 12.4 What the Rayfin coverage matrix showed
+
+Generating the matrix from the guidance and testing the limits against it showed that the Rayfin guidance did not make the agents state what the local edition already stated: that `i40` and `i45` played the Data Agent, that `i47` and `i53` derive from this review's own verdicts, that `i50` simulated the matching, that `i03` and `i07` are the agent's own measurements. `docs/architecture.md` claimed some of it without the guidance asking for it. The guidance now asks for each, and a test fails if it stops.
+
+### 12.5 What the spikes answered, and what is open
+
+- **Runtime (open question 2, partly).** In the definition of a Data Agent, the preview runtime is `experimental.enableExperimentalFeatures: true` in `stage_config.json` (the Python SDK calls it `enable_experimental_features`); the agent on the standard runtime has `experimental: {}`; an older agent has `experimental: {codeInterpreterEnabled: true}`. Learn says a published agent keeps the runtime it was published with. Whether publishing copies the flag to `published/stage_config.json` was not seen (neither sample agent is published).
+- **Q&A and `indexingEnabled` (open question 3).** Both sample models have `qnaEnabled: false` and `indexingEnabled: true`, so the flag is set independently of Q&A. What it controls is still undocumented.
+- **Report formats.** Real PBIR and older-layout definitions were read; hidden PBIR pages, hidden PBIR visuals and groups did not occur in the lab workspace, and how the older layout marks a hidden visual was not seen.
+
+### 12.6 Not done in Phase 0, and why
+
+| Task | Why |
+|---|---|
+| E0-5 (call a published agent's MCP endpoint) | Not attempted: needs a published agent and the token and endpoint details, which are the point of the spike. |
+| E1-6 (Learn grounding in the local edition) | Needs the same restricted-query policy as the Rayfin edition (no customer names or identifiers may leave in a search query); deliberately not rushed. |
+| E5-5 (golden set export) | Needs the expected answers computed by executing the saved DAX at export time with the user's token (Rayfin) and a structured question set that the local edition does not have. |
+| E9-3 (parity fixtures) | The two editions still keep their own fixtures; the ported digests were each tested, not compared with each other. |
+| E1-2, E1-3, E2-3, E3, E4, E6, E7-2, E9-4 to E9-8, E8 | Phase 1 and 2: they depend on Microsoft's releases (section 9). |
+
+### 12.7 Not verified
+
+The pass path of `i78` (no model with Q&A on was available and the models are read-only here); run-to-run variation of the four new checks (single runs); the new checks in the deployed Rayfin app (the environment was not redeployed, so the app does not have them yet); hidden pages, visuals and groups in real PBIR reports; hidden visuals in real older-layout reports; the replacement of the Q&A setting (not documented).
