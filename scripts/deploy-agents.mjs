@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isMain } from './lib/cli.mjs';
+import { ensureTenant, isMain } from './lib/cli.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nativeRoot = path.join(root, 'infra', 'foundry-native');
@@ -257,6 +257,8 @@ export function deployNative(args = process.argv.slice(2)) {
   const json = (commandArgs) => JSON.parse(command([...commandArgs, '--output', 'json']));
   const hashes = Object.fromEntries(manifest.skills.map((name) => [name, validateSkillPackage(name, path.join(project, 'skills', name))]));
   if (deploy) {
+    // Run on its own (to change the agents only), azd takes its tokens from the default account of the Azure CLI, which another sign-in may have changed since step 1.
+    ensureTenant(state.servicePrincipal?.tenantId, { environment: options.environment, subscription: state.azure.subscription });
     const version = /\bversion (\d+)\.(\d+)\.(\d+)/i.exec(command(['version']));
     if (!version || Number(version[1]) < 1 || (Number(version[1]) === 1 && Number(version[2]) < 37)) {
       throw new Error('Native harness deployment requires azd 1.37+ and current microsoft.foundry extensions. Use --azd to select a compatible CLI.');

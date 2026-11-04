@@ -119,6 +119,34 @@ test('a missing Azure CLI or sign-in stops the checks at once, with the command 
   assert.match(formatChecks(signedOut.checks), /1 problem to fix/);
 });
 
+test('a default subscription in another tenant than the one asked for is reported with the way back, and nothing is checked in the wrong tenant', async () => {
+  const inTenant = (tenantId) => ({ 'az account show --subscription': ok(JSON.stringify({ name: 'Contoso subscription', id: 'sub-1', state: 'Enabled', ...(tenantId ? { tenantId } : {}) })) });
+  // Another account is the default of the Azure CLI (several accounts on one machine): Entra and Fabric would be asked in its tenant, and could list capacities that are not the
+  // deployment's. It was seen listing twenty trial capacities of another tenant as the ones to choose from.
+  const wrong = deps(healthy(inTenant('tenant-2')));
+  const result = await runPreflight(baseOptions, wrong);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.checks.map((entry) => entry.id), ['node', 'az', 'login', 'subscription'], 'it stops here');
+  const found = result.checks.at(-1);
+  assert.equal(found.status, 'fail');
+  assert.equal(found.detail, 'Contoso subscription (sub-1) is in the tenant tenant-2, but the default subscription of the Azure CLI is in the tenant tenant-1 (ada@contoso.example): the checks of Microsoft Entra and Fabric would be made there');
+  assert.equal(found.fix, 'az account set --subscription sub-1   (or, if "az account list" no longer shows it: az login --tenant tenant-2), then run this again');
+  assert.ok(!wrong.calls.some((line) => /^(az ad|az cognitiveservices|azd )/.test(line)), `nothing else was looked at: ${wrong.calls.join(' | ')}`);
+  assert.match(formatChecks(result.checks), /1 problem to fix/);
+
+  // The same tenant (whatever the letters), or a subscription that does not say its tenant, is as before.
+  for (const tenantId of ['tenant-1', 'TENANT-1', undefined]) {
+    const same = await runPreflight(baseOptions, deps(healthy(inTenant(tenantId))));
+    assert.equal(same.ok, true, String(tenantId));
+    assert.equal(statusOf(same).subscription, 'ok');
+  }
+  // A subscription that is disabled is reported as that, before its tenant is looked at; without --subscription nothing is compared.
+  const disabled = await runPreflight(baseOptions, deps(healthy({ 'az account show --subscription': ok(JSON.stringify({ name: 'Contoso subscription', id: 'sub-1', state: 'Disabled', tenantId: 'tenant-2' })) })));
+  assert.match(disabled.checks.find((entry) => entry.id === 'subscription').detail, /is Disabled/);
+  const none = await runPreflight({ ...baseOptions, subscription: undefined }, deps(healthy(inTenant('tenant-2'))));
+  assert.equal(statusOf(none).subscription, 'warn');
+});
+
 test('each blocking problem is reported with its own fix', async () => {
   const result = await runPreflight({ ...baseOptions, modelCapacity: '5000' }, deps(healthy({
     'az account show --subscription': failed('not found'),

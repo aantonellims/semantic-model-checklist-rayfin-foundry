@@ -75,6 +75,8 @@ cd semantic-model-checklist-rayfin-foundry
 az login          # the account that has the Azure, Entra and Fabric access above; add --tenant <tenant id> if you have several
 ```
 
+If you use several Azure accounts on this machine, `az account show` has to be the one that owns your subscription: the preflight below stops, with the one command that fixes it (`az account set --subscription <id>`), when it is not, instead of looking at the wrong tenant.
+
 ### 3. Check, provision, deploy
 
 ```powershell
