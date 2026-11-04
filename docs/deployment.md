@@ -6,13 +6,13 @@ The [README](../README.md) has the short path. This page is the reference: what 
 
 | Step | Where | What | Name | Removed by teardown |
 |---|---|---|---|---|
-| 1 | Azure | Resource group | `rg-<environment>-foundry` (tags `workload=semantic-model-checklist`, `environment=<environment>`) | yes |
-| 1 | Azure | Microsoft Foundry account, project, model deployment, role assignments | `aif-<environment>-<suffix>`, `<environment>-project`, `checklist-<model>` | yes (with the resource group; the soft-deleted account is purged) |
-| 1 | Microsoft Entra | App registration for the Foundry service principal, with a client secret valid for one year | `sp-<environment>-rayfin` | yes |
+| 1 | Azure | Resource group | `rg-<environment>-foundry` (tags `workload=semantic-model-checklist`, `environment=<environment>`), or `--resource-group` | yes |
+| 1 | Azure | Microsoft Foundry account, project, model deployment, role assignments | `aif-<environment>-<suffix>`, `<environment>-project`, `checklist-<model>`, or `--foundry-name`, `--foundry-project`, `--model-deployment` | yes (with the resource group; the soft-deleted account is purged) |
+| 1 | Microsoft Entra | App registration for the Foundry service principal, with a client secret valid for one year | `sp-<environment>-rayfin`, or `--service-principal` | yes |
 | 1 | Foundry | Nine versioned Skills, the `smc-powerbi-readonly` MCP connection, five agents `smc-native-*` | inside the project | yes (with the project) |
-| 2 | Fabric | Workspace (unless you pass `--workspace-id`) | `Semantic Model Checklist` | only with `--delete-workspace` |
-| 2 | Fabric | The Rayfin app item, created and deployed by `rayfin up`: protected static UI, SQL database, authentication, functions | `semantic-model-checklist-foundry` | yes |
-| 2 | Microsoft Entra | Single-page-app registration users sign in with (no secret, no implicit grant) | `sp-<environment>-rayfin-signin` | yes |
+| 2 | Fabric | Workspace (unless you pass `--workspace-id`) | `Semantic Model Checklist`, or `--workspace-name` | only with `--delete-workspace` |
+| 2 | Fabric | The Rayfin app item, created and deployed by `rayfin up`: protected static UI, SQL database, authentication, functions | `semantic-model-checklist-foundry`, or `--item-name` | yes |
+| 2 | Microsoft Entra | Single-page-app registration users sign in with (no secret, no implicit grant) | `<service principal name>-signin`, by default `sp-<environment>-rayfin-signin` | yes |
 | 2 | Rayfin | Secrets `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL_DEPLOYMENT`, `FOUNDRY_TENANT_ID`, `FOUNDRY_CLIENT_ID`, `FOUNDRY_CLIENT_SECRET`, `USER_AUTH_CLIENT_ID` | in the app item | yes (with the item) |
 
 The deployment never changes the semantic models you review, never grants anyone access to a workspace, never changes tenant settings,
@@ -48,7 +48,8 @@ configuration and sign-in are not touched. Set `AZD_CONFIG_DIR` yourself if you 
 ### Capacity and quota
 
 - The Fabric capacity must be **Active**. Rayfin runs on F2 or larger, a trial capacity, or P1+. Power BI Embedded (A) and Premium Per User cannot host it.
-  With neither `--capacity-id` nor `--workspace-id`, the script uses your only active capacity, or stops and lists them.
+  With none of `--capacity-name`, `--capacity-id` and `--workspace-id`, the script uses your only active capacity; with several, it asks which one when it is run in a terminal, and otherwise
+  (a pipeline) stops and lists them.
 - Model quota is checked for the chosen region: the default is 500 (thousand tokens per minute) of `gpt-5.4` GlobalStandard in Sweden Central.
   If you have less, pass `--model-capacity <n>` (the preflight tells you the free amount) or another `--location`. One checklist item uses roughly 100K tokens, so very
   small capacities make reviews slow or throttled.
@@ -82,13 +83,18 @@ at once, says so, and lists the environments that are recorded. Each script refu
 | Option | Default | Step | Meaning |
 |---|---|---|---|
 | `--subscription <id>` | required | 1 (2: optional) | Azure subscription that hosts the Foundry resources. Always explicit in step 1, so nothing is billed to a subscription by accident. Step 2 reads it from the recorded state, and checks it when given. |
-| `--capacity-id <guid>` | the only active capacity | 2 | Fabric capacity on which a **new** workspace is created. |
+| `--capacity-id <guid>` | the only active capacity | 2 | Fabric capacity on which a **new** workspace is created, by id. |
+| `--capacity-name <name>` | the only active capacity | 2 | The same, by the name of the capacity (the case of the letters does not matter). Not together with `--capacity-id`. With neither, and several active capacities, a terminal is asked which. |
 | `--workspace-id <guid>` | the workspace recorded for the environment | 2 | Deploy into an existing workspace. It must have a capacity. |
 | `--workspace-name <name>` | `Semantic Model Checklist` | 2 | Workspace to create, or reuse when one with exactly this name exists. |
 | `--item-name <name>` | `semantic-model-checklist-foundry`, or the name recorded | 2 | Name of the Rayfin app item in the workspace. |
 | `--environment <name>` | `smchecklist` | both | 3-20 lowercase letters or digits; prefixes every Azure and Entra name and selects the state folder. One environment per workspace. Give step 2 the one of step 1. |
 | `--location <region>` | `swedencentral` | 1 | Azure region of the Foundry resources. |
 | `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` | 1 | Model, version and capacity (thousand tokens per minute). |
+| `--model-deployment <name>` | `checklist-<model>`, for example `checklist-gpt-54` | 1 | Name of the model deployment the agents use. |
+| `--resource-group <name>` | `rg-<environment>-foundry` | 1 | Azure resource group to create. Teardown deletes all of it, so it must be one only this deployment uses. |
+| `--foundry-name <name>` | `aif-<environment>-<suffix>` | 1 | Microsoft Foundry account. It is the first part of the endpoint address, so it must be unique across Azure. |
+| `--foundry-project <name>` | `<environment>-project` | 1 | Microsoft Foundry project. |
 | `--service-principal <name>` | `sp-<environment>-rayfin`, or the name recorded | 1 | Name of the Foundry app registration; the sign-in app is `<name>-signin`. Step 2 takes the name from the recorded state. |
 | `--azd-path <path>` | `azd` on PATH | 1 | azd executable, 1.37+. |
 | `--skip-azure`, `--skip-agents` | | 1 | Skip the Azure resources and the service principal, or the Skills, MCP connection and agents. |
@@ -99,6 +105,32 @@ at once, says so, and lists the environments that are recorded. Each script refu
 | `--rayfin-login` | off | 2 | Use your own `rayfin login` session. By default the Rayfin CLI is authenticated with your Azure CLI sign-in. |
 | `--skip-preflight` | | both | Do not run the prerequisite checks. |
 | `--what-if` | | 1 | Preview Azure only. |
+
+### Choosing names and the capacity
+
+Everything is named from `--environment` unless you say otherwise, so most deployments need none of the options below. They are for naming conventions, and for a tenant with
+several Fabric capacities. Each one is optional.
+
+```powershell
+# Step 1: your own names for the Azure resources
+node scripts/provision.mjs --subscription <subscription-id> --environment contoso --resource-group rg-contoso-checklist --foundry-name contoso-checklist-ai --foundry-project checklist --model-deployment checklist-model
+
+# Step 2: the capacity, by name, and the name of the workspace that is created on it
+node scripts/deploy-rayfin.mjs --environment contoso --capacity-name "Contoso F8" --workspace-name "Contoso Model Checklist"
+```
+
+- **A name you choose is kept.** Step 1 records it with the environment, so a rerun without the option uses it again. Another resource group, Foundry account or project for the
+  same environment is refused before anything is created, because it would build a second set beside the first: use another `--environment`, or remove the first with
+  `node scripts/teardown.mjs --environment <name>`. A different `--model-deployment` is allowed (it is another deployment in the same account), as a different `--model` always was.
+- **Names are checked first.** A resource group takes up to 90 letters, digits and `-` `_` `.` `(` `)`, and does not end with a period; a Foundry account 2 to 64 lowercase letters, digits
+  and hyphens, starting and ending with a letter or digit; a Foundry project 2 to 64 letters, digits, `-` and `_`; a model deployment 2 to 64 letters, digits, `.` `_` and `-`.
+  The preflight then asks Azure whether a Foundry name you chose is free: it is the first part of the endpoint address, so it must be unique across Azure, and an account that was
+  deleted in the last 48 hours still holds its name until it is purged (teardown purges it). It also refuses a resource group you chose that already exists and is not this
+  environment's own, because teardown deletes the whole group with everything in it.
+- **The capacity** only matters when a workspace is created. `--capacity-name` and `--capacity-id` name the same thing (give one); with neither, and with several active capacities,
+  the script asks which one when it runs in a terminal, before it creates anything. A rerun uses the workspace recorded for the environment and asks nothing.
+- **The workspace** named by `--workspace-name` is reused when one with exactly that name exists, and created otherwise. `--workspace-id` uses a workspace you already have.
+- **What cannot be chosen:** the names of the five agents (`smc-native-*`), of the Skills and of the Power BI MCP connection. The app looks the agents up by these names.
 
 ### What each phase does
 
@@ -142,7 +174,7 @@ Prefer the script: it also records the workspace and item for teardown and puts 
 
 ### Re-running
 
-Every phase is idempotent, and state is reused: run the same command again to update. Without `--workspace-id` or `--capacity-id`, a rerun of step 2 uses the workspace recorded for the environment. A recorded environment cannot be reused with another subscription.
+Every phase is idempotent, and state is reused: run the same command again to update. Without `--workspace-id`, `--capacity-name` or `--capacity-id`, a rerun of step 2 uses the workspace recorded for the environment. A recorded environment cannot be reused with another subscription.
 `rayfin up` adds the app's hosting URL to `allowedRedirectUris` in the tracked `rayfin-app/rayfin/rayfin.yml`; the script puts that file back afterwards, so your working tree stays clean (the next deployment adds the URL again). To change code
 only: run step 2 (`node scripts/deploy-rayfin.mjs --environment <name>`). To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
 `--skip-skills` to reuse registered Skill versions, `--republish` to publish agents whose definition did not change, `--render-only` to regenerate the local declarations without cloud writes).

@@ -28,6 +28,15 @@ param modelCapacity int = 500
 @description('Entra object ID of the person or pipeline that deploys and creates agents. Receives Azure AI User on the Foundry account.')
 param deployerPrincipalId string
 
+@description('Name of the Foundry account. It is also the first part of the endpoint and must be unique across Azure. Empty: aif-<environmentName>-<suffix>.')
+param accountName string = ''
+
+@description('Name of the Foundry project. Empty: <environmentName>-project.')
+param projectName string = ''
+
+@description('Name of the model deployment the agents use. Empty: checklist-<model name without dots>.')
+param modelDeploymentName string = ''
+
 @description('Entra object ID of the service principal the Rayfin function uses to call the agents. Optional until it is created by the deploy script.')
 param appPrincipalId string = ''
 
@@ -59,6 +68,9 @@ module foundry 'modules/foundry.bicep' = {
     deployerPrincipalId: deployerPrincipalId
     deployerPrincipalType: deployerPrincipalType
     appPrincipalId: appPrincipalId
+    accountName: accountName
+    projectName: projectName
+    modelDeploymentName: modelDeploymentName
     tags: tags
   }
 }

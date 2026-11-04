@@ -17,7 +17,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { az, azJson, azTsv, azureToken, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
-import { discoverCapacity, formatChecks, runPreflight } from './preflight.mjs';
+import { nameProblems } from './lib/names.mjs';
+import { askChoice, canAsk } from './lib/prompt.mjs';
+import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, pickCapacity, runPreflight } from './preflight.mjs';
 
 const appDir = path.join(root, 'rayfin-app');
 export const DEFAULT_ITEM_NAME = 'semantic-model-checklist-foundry';
@@ -31,19 +33,24 @@ export const PHASES = {
 };
 
 // Options that belong to one step only. Each step refuses the other's and says which script takes it; deploy.mjs accepts both.
-export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
-export const STEP_TWO_OPTIONS = ['capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
+export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
+export const STEP_TWO_OPTIONS = ['capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
 
 const OPTION_HELP = {
   subscription: ['--subscription <id>', 'Azure subscription that will host the Foundry resources.'],
   'subscription-step-two': ['--subscription <id>', 'Azure subscription of step 1. It is read from the recorded state; give it only to have it checked.'],
-  'capacity-id': ['--capacity-id <guid>', 'Fabric capacity (F2+/trial) on which a new workspace is created.'],
+  'capacity-id': ['--capacity-id <guid>', 'Fabric capacity (F2+/trial), by id, on which a new workspace is created.'],
+  'capacity-name': ['--capacity-name <name>', 'Fabric capacity, by its name (any letter case), instead of --capacity-id.'],
   'workspace-id': ['--workspace-id <guid>', 'Deploy into an existing Fabric workspace instead of creating one.'],
   'workspace-name': ['--workspace-name <name>', 'Name of the workspace to create/reuse (default "Semantic Model Checklist").'],
   'item-name': ['--item-name <name>', `Name of the Rayfin app item in the workspace (default "${DEFAULT_ITEM_NAME}", or the one recorded for the environment).`],
   environment: ['--environment <name>', 'Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.'],
   location: ['--location <region>', 'Azure region (default "swedencentral").'],
   model: ['--model <name>', 'Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).'],
+  'model-deployment': ['--model-deployment <name>', 'Name of the model deployment the agents use (default "checklist-<model>", for example "checklist-gpt-54").'],
+  'resource-group': ['--resource-group <name>', 'Azure resource group to create (default "rg-<environment>-foundry"). Teardown deletes all of it, so it must be one only this deployment uses.'],
+  'foundry-name': ['--foundry-name <name>', 'Microsoft Foundry account (default "aif-<environment>-<suffix>"). It starts the endpoint address, so it must be unique across Azure.'],
+  'foundry-project': ['--foundry-project <name>', 'Microsoft Foundry project (default "<environment>-project").'],
   'service-principal': ['--service-principal <name>', 'Entra app registration name (default "sp-<environment>-rayfin", or the one recorded); the sign-in app is "<name>-signin".'],
   'azd-path': ['--azd-path <path>', 'azd executable (1.37+), if the one on PATH is older.'],
   'skip-azure': ['--skip-azure', 'Skip the Azure resources and the Entra service principal.'],
@@ -59,12 +66,12 @@ const OPTION_HELP = {
 
 const HELP_LAYOUT = {
   all: {
-    usage: 'Usage: node scripts/deploy.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy -- --subscription <id> [options]',
+    usage: 'Usage: node scripts/deploy.mjs --subscription <id> [--capacity-name <name> | --capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy -- --subscription <id> [options]',
     about: 'Both steps in order: step 1 (scripts/provision.mjs: Azure, Microsoft Entra, Microsoft Foundry), then step 2\n(scripts/deploy-rayfin.mjs: the Fabric app, created and deployed with the Rayfin CLI). Each step can also be run on its own.',
     sections: [
       ['Required', ['subscription']],
-      ['Fabric target (one of; with neither, the only active Fabric capacity you can use is picked)', ['capacity-id', 'workspace-id']],
-      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
+      ['Fabric target (one of; with none, the only active Fabric capacity you can use is picked, and with several a terminal asks which)', ['capacity-id', 'capacity-name', 'workspace-id']],
+      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
     ],
   },
   provision: {
@@ -72,14 +79,14 @@ const HELP_LAYOUT = {
     about: 'Step 1 of 2. Provisions everything outside Fabric: the Azure resource group with the Microsoft Foundry account, project and model\ndeployment, the Microsoft Entra service principal, and the Foundry Skills, Power BI MCP connection and five agents. It records what\nstep 2 needs in infra/.deployment/<environment>/state.json. Step 2 (scripts/deploy-rayfin.mjs) then creates and deploys the Fabric app.',
     sections: [
       ['Required', ['subscription']],
-      ['Options', ['environment', 'location', 'model', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
+      ['Options', ['environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
     ],
   },
   rayfin: {
-    usage: 'Usage: node scripts/deploy-rayfin.mjs [--environment <name>] [--capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy:rayfin -- [options]',
+    usage: 'Usage: node scripts/deploy-rayfin.mjs [--environment <name>] [--capacity-name <name> | --capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy:rayfin -- [options]',
     about: 'Step 2 of 2. Creates and deploys the Fabric app with the Rayfin CLI (rayfin up): workspace, protected UI, database, authentication and\nfunctions. Then it registers the app\'s Microsoft sign-in and sets the Rayfin secrets (Foundry endpoint, model deployment, service\nprincipal, sign-in client id) from what step 1 (scripts/provision.mjs) recorded in infra/.deployment/<environment>/state.json, so use\nthe same --environment as in step 1.',
     sections: [
-      ['Fabric target (one of; with neither, the workspace recorded for the environment, or else the only active capacity you can use)', ['capacity-id', 'workspace-id']],
+      ['Fabric target (one of; with none, the workspace recorded for the environment, or else the only active capacity you can use, and with several a terminal asks which)', ['capacity-id', 'capacity-name', 'workspace-id']],
       ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
     ],
   },
@@ -108,7 +115,7 @@ export function parseArgs(argv, phase = 'all') {
   const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
-  const values = new Set(['subscription', 'capacity-id', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'service-principal', 'azd-path']);
+  const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -158,17 +165,51 @@ export function ensureServicePrincipal(options, state) {
   return { displayName, tenantId, clientId: appId, objectId, clientSecret: secret };
 }
 
+// The Azure resources whose names an option can choose: [option, the name step 1 records for it, what it is]. A resource group, Foundry account or project cannot be
+// renamed, so it is never changed in place.
+const RESOURCE_NAMES = [
+  ['resourceGroup', 'resourceGroupName', 'resource group'],
+  ['foundryName', 'accountName', 'Foundry account'],
+  ['foundryProject', 'projectName', 'Foundry project'],
+];
+const flagFor = (key) => `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+
+// A name chosen on the first run is kept on every later run, and another name for the same environment is refused: it would build a second set of resources beside
+// the first. With no option nothing is recorded or applied, and the template names everything from the environment, as before.
+export function applyRecordedNames(options, state) {
+  const azure = state.azure ?? {};
+  for (const [key, recordedKey, label] of RESOURCE_NAMES) {
+    if (options[key] === undefined) options[key] = azure.chosen?.[key];
+    else if (azure[recordedKey] && azure[recordedKey] !== options[key]) {
+      throw new Error(`The environment "${options.environment}" already has the ${label} "${azure[recordedKey]}", so ${flagFor(key)} ${options[key]} would build a second set beside it. Use another --environment, or remove this one first: node scripts/teardown.mjs --environment ${options.environment}`);
+    }
+  }
+  options.modelDeployment ??= azure.chosen?.modelDeployment;
+}
+
+// The names that were chosen with an option, to be kept for the reruns.
+export const chosenNames = (options) => Object.fromEntries(['resourceGroup', 'foundryName', 'foundryProject', 'modelDeployment'].filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
+
+// What infra/main.bicep is given. A name is only passed when one was chosen; the template makes the others from the environment name.
+export function azureParameters(options, principal, appPrincipalId = '') {
+  return [
+    `environmentName=${options.environment}`, `location=${options.location}`, `modelName=${options.model}`,
+    `modelVersion=${options.modelVersion}`, `modelCapacity=${options.modelCapacity}`,
+    `deployerPrincipalId=${principal.id}`, `deployerPrincipalType=${principal.type}`, `appPrincipalId=${appPrincipalId}`,
+    ...(options.resourceGroup ? [`resourceGroupName=${options.resourceGroup}`] : []),
+    ...(options.foundryName ? [`accountName=${options.foundryName}`] : []),
+    ...(options.foundryProject ? [`projectName=${options.foundryProject}`] : []),
+    ...(options.modelDeployment ? [`modelDeploymentName=${options.modelDeployment}`] : []),
+  ];
+}
+
 function deployAzure(options, state) {
   const principal = currentPrincipal();
   if (!options.whatIf) {
     state.servicePrincipal = ensureServicePrincipal(options, state);
     saveState(options.environment, state);
   }
-  const parameters = [
-    `environmentName=${options.environment}`, `location=${options.location}`, `modelName=${options.model}`,
-    `modelVersion=${options.modelVersion}`, `modelCapacity=${options.modelCapacity}`,
-    `deployerPrincipalId=${principal.id}`, `deployerPrincipalType=${principal.type}`, `appPrincipalId=${state.servicePrincipal?.objectId ?? ''}`,
-  ];
+  const parameters = azureParameters(options, principal, state.servicePrincipal?.objectId ?? '');
   const base = ['--subscription', options.subscription, '--location', options.location, '--template-file', path.join(root, 'infra', 'main.bicep'), '--parameters', ...parameters];
   if (options.whatIf) {
     step('Azure what-if');
@@ -180,7 +221,8 @@ function deployAzure(options, state) {
   step('Provisioning Azure resources (resource group, Foundry account/project, model deployment, RBAC)');
   const outputs = azJson(['deployment', 'sub', 'create', '--name', `${options.environment}-foundry`, ...base, '--query', 'properties.outputs']);
   const values = Object.fromEntries(Object.entries(outputs).map(([key, entry]) => [key, entry.value]));
-  state.azure = { subscription: options.subscription, ...values };
+  const chosen = chosenNames(options);
+  state.azure = { subscription: options.subscription, ...values, ...(Object.keys(chosen).length ? { chosen } : {}) };
   saveState(options.environment, state);
   log(`Resource group: ${values.resourceGroupName}\nFoundry project endpoint: ${values.projectEndpoint}\nModel deployment: ${values.modelDeploymentName}`);
   return values;
@@ -200,15 +242,16 @@ async function workspacesNamed(request, name) {
 }
 
 // Returns the workspace to deploy into and whether this run created it (teardown only deletes a workspace the deployment created).
-// Without --workspace-id the workspace is looked up by name and created on the capacity (--capacity-id, or the only active one you can use).
+// Without --workspace-id the workspace is looked up by name and created on the capacity (--capacity-id, --capacity-name, or the only active one you can use).
 export async function ensureWorkspace(options, deps = {}) {
   const request = deps.fabric ?? fabric;
   const say = deps.log ?? log;
   if (options.workspaceId) return { id: options.workspaceId, created: false };
   let capacityId = options.capacityId;
   if (!capacityId) {
-    const picked = await discoverCapacity({ fabric: request });
-    if (!picked.capacity) throw new Error(`${picked.reason}\nPass --capacity-id <id> (to create a workspace) or --workspace-id <id>.`);
+    const capacities = await listCapacities(request);
+    const picked = options.capacityName ? findCapacityByName(capacities, options.capacityName) : pickCapacity(capacities);
+    if (!picked.capacity) throw new Error(options.capacityName ? picked.reason : `${picked.reason}\nPass --capacity-name <name>, --capacity-id <id> (to create a workspace) or --workspace-id <id>.`);
     capacityId = picked.capacity.id;
     say(`Using the Fabric capacity "${picked.capacity.displayName}" (${picked.capacity.sku}, ${picked.capacity.region}).`);
   }
@@ -220,6 +263,20 @@ export async function ensureWorkspace(options, deps = {}) {
   if (created.status >= 300) throw new Error(`Creating the Fabric workspace failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 400)}`);
   say(`Created the Fabric workspace "${options.workspaceName}" (${created.json.id}).`);
   return { id: created.json.id, name: options.workspaceName, created: true };
+}
+
+// With several capacities to choose from and nobody saying which, a person at the terminal is asked once, before anything is created; returns the id they chose.
+// Nothing is asked when a workspace or a capacity was named, when only one capacity can be used, or when no person is there (a pipeline, a test): the script then
+// goes on to name the options that choose one. The preflight reports a capacity that cannot be listed, so a failure to list it is not reported here.
+export async function askForCapacity(options, deps = {}) {
+  if (!(deps.interactive ?? canAsk()) || options.workspaceId || options.capacityId || options.capacityName) return undefined;
+  let usable;
+  try { usable = eligibleCapacities(await listCapacities(deps.fabric ?? fabric)).sort((a, b) => String(a.displayName).localeCompare(String(b.displayName))); } catch { return undefined; }
+  if (usable.length < 2) return undefined;
+  const index = await (deps.ask ?? askChoice)('More than one Fabric capacity can host the workspace. Which one should it be created on?', usable.map((capacity) => `${describeCapacity(capacity)} ${capacity.id}`));
+  if (index === undefined) throw new Error('No Fabric capacity was chosen. Run again and choose one, or pass --capacity-name <name>, --capacity-id <id> or --workspace-id <id>.');
+  (deps.log ?? log)(`Using the Fabric capacity "${usable[index].displayName}" (${usable[index].sku}, ${usable[index].region}).`);
+  return usable[index].id;
 }
 
 function rayfinCli() {
@@ -630,7 +687,7 @@ export function nextStepAfterProvision(options) {
     `\nDone. Azure and Microsoft Foundry are provisioned for the environment "${options.environment}"; what step 2 needs is recorded in infra/.deployment/${options.environment}/state.json.`,
     '\nNext, create and deploy the Fabric app with the Rayfin CLI (rayfin up), then register its sign-in and set its secrets:',
     `  node scripts/deploy-rayfin.mjs${flag}`,
-    'Add --capacity-id <guid> to create the workspace on a capacity you choose, or --workspace-id <guid> to deploy into a workspace you already have.',
+    'Add --capacity-name <name> or --capacity-id <guid> to create the workspace on a capacity you choose, or --workspace-id <guid> to deploy into a workspace you already have.',
   ];
 }
 
@@ -639,6 +696,9 @@ export async function runDeployment(argv, phase = 'all') {
   const options = parseArgs(argv, phase);
   if (options.help || (phase !== 'rayfin' && !options.subscription)) { console.log(helpText(phase)); process.exitCode = options.help ? 0 : 1; return; }
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
+  const badNames = nameProblems(options);
+  if (badNames.length) throw new Error(badNames.join('\n'));
+  if (options.capacityId && options.capacityName) throw new Error('Give --capacity-id or --capacity-name, not both.');
   if (phase === 'provision') options.skipRayfin = true;
   if (phase === 'rayfin') Object.assign(options, { skipAzure: true, skipAgents: true });
   if (options.whatIf && options.skipAzure) throw new Error('--what-if cannot be combined with --skip-azure; it previews Azure only and never deploys Rayfin.');
@@ -649,16 +709,20 @@ export async function runDeployment(argv, phase = 'all') {
   }
   // A rerun keeps the names of the environment unless another is given, so the sign-in app always follows the service principal.
   options.servicePrincipal ??= state.servicePrincipal?.displayName;
+  // The same holds for the names chosen with --resource-group, --foundry-name, --foundry-project and --model-deployment.
+  if (!options.skipAzure) applyRecordedNames(options, state);
   // Fail before any cloud call if the sign-in app name could not be used later; step 1 checks it too, because step 2 cannot rename the service principal.
   if (!options.whatIf && (phase === 'provision' || (!options.skipRayfin && !options.skipSignin))) userSignInDisplayName(options);
   if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
     throw new Error('This environment belongs to a different subscription. Choose another --environment rather than overwriting its deployment state.');
   }
   // A rerun updates the workspace the environment was deployed into, unless another target is named.
-  if (!options.workspaceId && !options.capacityId && state.rayfin?.workspaceId) {
+  if (!options.workspaceId && !options.capacityId && !options.capacityName && state.rayfin?.workspaceId) {
     options.workspaceId = state.rayfin.workspaceId;
     log(`Reusing the Fabric workspace recorded for this environment (${options.workspaceId}).`);
   }
+  // With several capacities and nobody saying which, a person at the terminal is asked now, so that the rest can run unattended.
+  if (!options.skipRayfin && !options.whatIf) options.capacityId = (await askForCapacity(options)) ?? options.capacityId;
   azTsv(['account', 'show', '--query', 'id']);
   if (!options.skipPreflight) {
     step('Checking prerequisites');

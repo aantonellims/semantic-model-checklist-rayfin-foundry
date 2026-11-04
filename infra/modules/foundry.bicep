@@ -9,18 +9,24 @@ param deployerPrincipalId string
 param deployerPrincipalType string
 param appPrincipalId string
 param tags object
+@description('Name of the Foundry account. It is also the first part of the endpoint and must be unique across Azure. Empty: aif-<environmentName>-<suffix>.')
+param accountName string = ''
+@description('Name of the Foundry project. Empty: <environmentName>-project.')
+param projectName string = ''
+@description('Name of the model deployment the agents use. Empty: checklist-<model name without dots>.')
+param modelDeploymentName string = ''
 
 var suffix = take(uniqueString(subscription().id, resourceGroup().id, environmentName), 6)
-var accountName = 'aif-${environmentName}-${suffix}'
-var projectName = '${environmentName}-project'
+var accountResourceName = empty(accountName) ? 'aif-${environmentName}-${suffix}' : accountName
+var projectResourceName = empty(projectName) ? '${environmentName}-project' : projectName
 // The deployment name is what agents reference; keep it stable and independent of the model version.
-var modelDeploymentName = 'checklist-${replace(modelName, '.', '')}'
+var deploymentResourceName = empty(modelDeploymentName) ? 'checklist-${replace(modelName, '.', '')}' : modelDeploymentName
 
 // Built-in role "Azure AI User" (renamed "Foundry User"): create and run agents in the project.
 var azureAiUserRoleId = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
 
 resource account 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
-  name: accountName
+  name: accountResourceName
   location: location
   tags: tags
   kind: 'AIServices'
@@ -31,7 +37,7 @@ resource account 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
     type: 'SystemAssigned'
   }
   properties: {
-    customSubDomainName: accountName
+    customSubDomainName: accountResourceName
     allowProjectManagement: true
     // Entra ID only: no API keys exist for this account.
     disableLocalAuth: true
@@ -41,7 +47,7 @@ resource account 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
 
 resource project 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' = {
   parent: account
-  name: projectName
+  name: projectResourceName
   location: location
   tags: tags
   identity: {
@@ -55,7 +61,7 @@ resource project 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' = {
 
 resource modelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
   parent: account
-  name: modelDeploymentName
+  name: deploymentResourceName
   sku: {
     name: modelSkuName
     capacity: modelCapacity

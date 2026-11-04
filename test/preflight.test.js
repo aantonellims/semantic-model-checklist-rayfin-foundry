@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ELIGIBLE_SKU, MIN_AZD, atLeast, discoverCapacity, eligibleCapacities, formatChecks, listCapacities, nodeNewer, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
+  ELIGIBLE_SKU, MIN_AZD, atLeast, describeCapacity, discoverCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, nodeNewer, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
 } from '../scripts/preflight.mjs';
 
 const capacity = (overrides = {}) => ({ id: '00000000-0000-4000-8000-000000000a01', displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3', ...overrides });
@@ -197,4 +197,94 @@ test('a Fabric token that cannot be issued is explained by the tenant to sign in
   const fabric = result.checks.find((entry) => entry.id === 'fabric');
   assert.equal(fabric.status, 'fail');
   assert.match(fabric.fix, /az login --tenant tenant-1/);
+});
+
+test('a capacity is found by its name, whatever the letters, and the reason says what is wrong otherwise', () => {
+  const list = [capacity({ id: 'a', displayName: 'Contoso-F8' }), capacity({ id: 'b', displayName: 'Contoso-F64', sku: 'F64' }), capacity({ id: 'c', displayName: 'Sleepy', state: 'Inactive' }), capacity({ id: 'd', displayName: 'Reports', sku: 'PP3' })];
+  assert.equal(findCapacityByName(list, ' contoso-f64 ').capacity.id, 'b');
+  assert.match(findCapacityByName(list, 'nope').reason, /No Fabric capacity you can use is called "nope"\. The ones that can be used are:\n {2}- Contoso-F8 \(F8, West US 3\) a\n {2}- Contoso-F64 \(F64, West US 3\) b$/);
+  assert.match(findCapacityByName(list, 'Sleepy').reason, /Sleepy is Inactive\. Resume it in the Azure portal/);
+  assert.match(findCapacityByName(list, 'Reports').reason, /Reports is PP3, which cannot host Fabric items/);
+  assert.match(findCapacityByName([...list, capacity({ id: 'e', displayName: 'CONTOSO-f8' })], 'contoso-f8').reason, /More than one Fabric capacity is called "contoso-f8"[^]*--capacity-id[^]*Contoso-F8[^]*CONTOSO-f8/);
+  assert.match(findCapacityByName([], 'x').reason, /^No Fabric capacity you can use is called "x"\.$/);
+  assert.equal(describeCapacity(capacity()), 'cap-one (F8, West US 3)');
+});
+
+test('the capacity check also follows a capacity that was named', async () => {
+  const options = { ...baseOptions, capacityId: undefined, capacityName: 'CAP-ONE' };
+  const fabricOf = async (scenario, withOptions = options) => (await runPreflight(withOptions, scenario)).checks.find((entry) => entry.id === 'fabric');
+  const fine = await fabricOf(deps(healthy()));
+  assert.equal(fine.status, 'ok');
+  assert.match(fine.detail, /cap-one \(F8, West US 3\)/);
+  const missing = await fabricOf(deps(healthy()), { ...options, capacityName: 'nope' });
+  assert.equal(missing.status, 'fail');
+  assert.match(missing.detail, /No Fabric capacity you can use is called "nope"/);
+  assert.match(missing.fix, /--capacity-name/);
+  const paused = await fabricOf(deps(healthy(), { fabric: capacities([capacity({ state: 'Inactive' })]) }));
+  assert.equal(paused.status, 'fail');
+  assert.match(paused.detail, /is Inactive/);
+  // With several capacities and nothing said, the fix names the options that choose one.
+  const several = await fabricOf(deps(healthy(), { fabric: capacities([capacity({ id: 'a' }), capacity({ id: 'b' })]) }), { ...baseOptions, capacityId: undefined });
+  assert.match(several.fix, /--capacity-name <name>, --capacity-id <id> or --workspace-id <id>/);
+});
+
+test('a resource group that was chosen must not belong to someone else, because teardown deletes all of it', async () => {
+  const options = { ...baseOptions, resourceGroup: 'rg-contoso-ai' };
+  const groupOf = (tags) => ok(JSON.stringify({ name: 'rg-contoso-ai', ...(tags ? { tags } : {}) }));
+  const look = async (answer, withOptions = options) => {
+    const scenario = deps(healthy({ 'az group show': answer }));
+    const result = await runPreflight(withOptions, scenario);
+    return { entry: result.checks.find((item) => item.id === 'group'), result, scenario };
+  };
+  const missing = await look(failed("(ResourceGroupNotFound) Resource group 'rg-contoso-ai' could not be found."));
+  assert.equal(missing.entry.status, 'ok');
+  assert.match(missing.entry.detail, /does not exist yet and will be created/);
+  assert.ok(missing.scenario.calls.some((line) => line.startsWith('az group show --name rg-contoso-ai --subscription sub-1')));
+  const own = await look(groupOf({ workload: 'semantic-model-checklist', environment: 'envx' }));
+  assert.equal(own.entry.status, 'ok');
+  assert.match(own.entry.detail, /this environment's own/);
+  for (const tags of [{ owner: 'someone' }, { workload: 'semantic-model-checklist', environment: 'another' }, undefined]) {
+    const foreign = await look(groupOf(tags));
+    assert.equal(foreign.entry.status, 'fail', JSON.stringify(tags));
+    assert.match(foreign.entry.detail, /already exists and is not this deployment's/);
+    assert.match(foreign.entry.fix, /teardown deletes that whole group/);
+    assert.equal(foreign.result.ok, false);
+  }
+  const unreadable = await look(failed('Authorization failed'));
+  assert.equal(unreadable.entry.status, 'warn');
+  assert.equal(unreadable.result.ok, true, 'a group that could not be looked at does not stop the deployment');
+  // Nothing is looked up for a group nobody chose, or when step 2 runs alone.
+  assert.equal((await runPreflight(baseOptions, deps(healthy()))).checks.some((item) => item.id === 'group'), false);
+  assert.equal((await runPreflight({ ...options, skipAzure: true, skipAgents: true }, deps(healthy()))).checks.some((item) => item.id === 'group'), false);
+});
+
+test('a Foundry name that was chosen must be free across Azure, which Azure is asked, unless it is the environment\'s own', async () => {
+  const options = { ...baseOptions, foundryName: 'contoso-checklist' };
+  const look = async (reply, extra = {}) => {
+    const scenario = deps(healthy({ 'az rest': reply }), extra);
+    const result = await runPreflight(options, scenario);
+    return { entry: result.checks.find((item) => item.id === 'foundry-name'), result, scenario };
+  };
+  const free = await look(ok(JSON.stringify({ isSubdomainAvailable: true, subdomainName: 'contoso-checklist' })));
+  assert.equal(free.entry.status, 'ok');
+  const asked = free.scenario.calls.find((line) => line.startsWith('az rest'));
+  assert.match(asked, /--method post --url https:\/\/management\.azure\.com\/subscriptions\/sub-1\/providers\/Microsoft\.CognitiveServices\/checkDomainAvailability\?api-version=2023-05-01/);
+  assert.match(asked, /"subdomainName":"contoso-checklist"/);
+  const taken = await look(ok(JSON.stringify({ isSubdomainAvailable: false, reason: "Please pick a different name. The subdomain name is not available as it's already used by a resource." })));
+  assert.equal(taken.entry.status, 'fail');
+  assert.match(taken.entry.detail, /contoso-checklist cannot be used: Please pick a different name/);
+  assert.match(taken.entry.fix, /unique across Azure/);
+  assert.equal(taken.result.ok, false);
+  assert.match((await look(ok(JSON.stringify({ isSubdomainAvailable: false, reason: 'Sub domain name should not contain reserved words.' })))).entry.detail, /reserved words/);
+  assert.match((await look(ok(JSON.stringify({ isSubdomainAvailable: false })))).entry.detail, /Azure says it is not available/);
+  const unreachable = await look(failed('Forbidden'));
+  assert.equal(unreachable.entry.status, 'warn');
+  assert.equal(unreachable.result.ok, true, 'a name that could not be checked does not stop the deployment');
+  // The account of this environment is not "taken": a rerun is never refused by its own name.
+  const own = await look(failed('must not be asked'), { state: { azure: { subscription: 'sub-1', accountName: 'contoso-checklist' } } });
+  assert.equal(own.entry.status, 'ok');
+  assert.match(own.entry.detail, /this environment's own account/);
+  assert.equal(own.scenario.calls.some((line) => line.startsWith('az rest')), false);
+  // Nothing is asked about a name nobody chose.
+  assert.equal((await runPreflight(baseOptions, deps(healthy()))).checks.some((item) => item.id === 'foundry-name'), false);
 });
