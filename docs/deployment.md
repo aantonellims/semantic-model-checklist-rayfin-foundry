@@ -191,7 +191,7 @@ az login --tenant <tenant id>                    # once; the sign-in lives in th
 az account set --subscription <subscription id>
 ```
 
-Use that same terminal for every step, the check and the teardown. The second half of the [end-user run](validation.md#a-fresh-clone-followed-as-an-end-user-and-what-it-showed-2026-11-04) (step 2, the approval, the check, the browser run and the teardown) was done this way, with a copy of the profile after another account had signed in. Step 1 (which also runs azd and publishes the agents) was run with the default profile: the code hands the variable on to azd and to every other command it starts, but step 1 itself was not run with a profile of its own.
+Use that same terminal for every step, the check and the teardown. The second half of the [first end-user run](validation.md#a-fresh-clone-followed-as-an-end-user-and-what-it-showed-2026-11-04) (step 2, the approval, the check, the browser run and the teardown) was done this way, with a copy of the profile after another account had signed in, and so was all of the [second one](validation.md#a-second-fresh-deployment-and-a-preflight-that-looked-at-the-wrong-tenant-2026-11-04-evening), step 1 included (it also runs azd and publishes the agents: the code hands the variable on to azd and to every other command it starts, and step 1 finished at the first try).
 
 ### Where state lives
 
