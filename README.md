@@ -8,7 +8,9 @@ plain-language findings with **what to do**, a copy-only **fix preview**, and a 
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
 
-![Results of a review, with the verdict bar and the sign-off column](docs/img/rayfin-02-results-and-signoff.png)
+![A finished review of 79 checks: the verdict bar, the jump-to-a-section bar and the Done sign-off column](docs/img/rayfin-02-results-and-signoff.png)
+
+<sub>Screenshot of the real interface with a stand-in backend and a fictitious sign-in; the findings are those of a real review of Microsoft's public `ManufacturingOpsAIReady` sample model. More in [docs/usage.md](docs/usage.md).</sub>
 
 > **Preview services.** Rayfin (Fabric Apps) and the Foundry Microsoft Copilot harness are preview features. This repository pins the
 > versions it was built and verified with, and its deployment script checks what it publishes. Behavior can still change upstream.
@@ -123,7 +125,7 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 ### 5. Open the app
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
-model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes roughly 30 to 60 minutes and
+model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about an hour on a small model (68 minutes were measured for all 79 checks), longer on a large one, and
 needs the browser tab to stay open; **Resume** continues one that was interrupted. See [docs/usage.md](docs/usage.md).
 
 ## Update, move, remove
