@@ -103,6 +103,7 @@ function scenario(change = {}) {
       if (line.startsWith('cognitiveservices account show')) return answer(world.account);
       if (line.startsWith('cognitiveservices account deployment show')) return answer(world.modelDeployment);
       if (line.startsWith('role assignment list')) return answer(world.roles);
+      if (line.startsWith('account show')) return world.signedInTenant === undefined ? { status: 1, stdout: '', stderr: 'ERROR: unscripted account show' } : { status: 0, stdout: `${world.signedInTenant}\n`, stderr: '' };
       return { status: 1, stdout: '', stderr: `ERROR: unscripted ${line}` };
     },
     graph: (method, route) => {
@@ -187,6 +188,44 @@ test('nothing recorded means nothing is checked, and the message names the step 
     assert.match(result.checks[0].detail, /environment "testenv"/);
     assert.deepEqual(s.calls, [], 'no cloud call was made');
   }
+});
+
+const TENANT = '11111111-2222-4333-8444-555555555555';
+const OTHER_TENANT = '99999999-8888-4777-8666-555555555555';
+const inTenant = () => ({ ...stateFixture(), servicePrincipal: { ...stateFixture().servicePrincipal, tenantId: TENANT } });
+
+test('a sign-in to another tenant is reported first and once, and nothing is looked for in the wrong place', async () => {
+  const result = await run({ state: inTenant(), signedInTenant: OTHER_TENANT });
+  assert.equal(result.ok, false);
+  assert.deepEqual(statuses(result), { state: 'ok', tenant: 'fail' });
+  assert.equal(byId(result).tenant.detail, `signed in to the tenant ${OTHER_TENANT}, but the environment "testenv" is in the tenant ${TENANT}, so the other checks would look in the wrong place`);
+  assert.equal(byId(result).tenant.fix, `az account set --subscription ${SUB}   (or, when "az account list" no longer shows that subscription: az login --tenant ${TENANT})`);
+  assert.deepEqual(result.calls, ['az account show --query tenantId'], 'no other call was made');
+  assert.match(formatSmoke(result.checks), /\[FAIL\] Azure CLI tenant[^]*az account set --subscription 00000000-0000-4000-8000-0000000000aa[^]*az login --tenant 11111111-2222-4333-8444-555555555555/);
+});
+
+test('the tenant is no problem when it is the same, in another letter case, or cannot be read, and an environment recorded without one is not asked', async () => {
+  for (const signedInTenant of [TENANT, TENANT.toUpperCase(), undefined]) {
+    const result = await run({ state: inTenant(), signedInTenant });
+    assert.equal(result.ok, true, String(signedInTenant));
+    assert.ok(!('tenant' in statuses(result)), 'a tenant that is right adds no line to the report');
+    assert.equal(result.calls.includes('az account show --query tenantId'), true);
+  }
+  const unrecorded = await run({ signedInTenant: OTHER_TENANT });
+  assert.equal(unrecorded.ok, true);
+  assert.ok(!unrecorded.calls.some((call) => call.startsWith('az account show')));
+});
+
+test('a failed command is reported with what it said, not only that it failed', async () => {
+  const s = scenario();
+  const failed = Object.assign(new Error('az rest --method GET failed (exit 1).\nWARNING: a warning\nERROR: Request failed with status code 429'), { detail: 'WARNING: a warning\nERROR: Request failed with status code 429' });
+  s.deps.graph = () => { throw failed; };
+  const result = await runSmoke({ environment: 'testenv', skipApp: true }, s.deps);
+  assert.equal(byId(result).secret.status, 'fail');
+  assert.equal(byId(result).secret.detail, 'az rest --method GET failed (exit 1): ERROR: Request failed with status code 429');
+
+  s.deps.graph = () => { throw new Error('plain failure\nsecond line'); };
+  assert.equal(byId(await runSmoke({ environment: 'testenv', skipApp: true }, s.deps)).secret.detail, 'plain failure', 'an error that is not a failed command is reported as before');
 });
 
 test('Azure problems are named: tags, provisioning, API keys, the model deployment and the role of the agent identity', async () => {

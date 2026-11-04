@@ -16,7 +16,7 @@
 // Every step is idempotent: run it again to update.
 import fs from 'node:fs';
 import path from 'node:path';
-import { az, azJson, azTsv, azureToken, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
+import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
 import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
@@ -362,7 +362,7 @@ export function withoutHostingUrls(before, after) {
   return matched === original.length && added.length && added.every((line) => /^\s*-\s+https:\/\/\S+\s*$/.test(line)) ? before : undefined;
 }
 
-async function deployRayfin(options, state) {
+async function deployRayfin(options, state, assertTenant = () => {}) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
   const workspace = await ensureWorkspace(options);
   const workspaceId = workspace.id;
@@ -370,6 +370,8 @@ async function deployRayfin(options, state) {
   saveState(options.environment, state);
   const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
   const cli = rayfinCli();
+  // Installing the dependencies of a fresh clone takes minutes, which is time for another terminal to sign in elsewhere: the token below must be the right tenant's.
+  assertTenant();
   const env = rayfinEnv(options);
   const configFile = path.join(appDir, 'rayfin', 'rayfin.yml');
   const configBefore = fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : undefined;
@@ -396,6 +398,7 @@ async function deployRayfin(options, state) {
   if (options.skipSignin) log('\nSkipping the user sign-in app (--skip-signin): the USER_AUTH_CLIENT_ID secret is left unchanged.');
   else {
     step('Configuring user sign-in (Microsoft Entra app registration used by the browser)');
+    assertTenant();
     try {
       signIn = await ensureUserSignIn(options, state, receipt.deployment?.hostingUrl);
     } catch (error) {
@@ -534,11 +537,16 @@ export function signInInstructions({ displayName, clientId, tenantId, consentInP
   ];
 }
 
-// Microsoft Graph v1.0 through `az rest`; returns the parsed JSON body (null for an empty response).
-export function graphRequest(method, route, body) {
+// An answer that asking again will not change: not allowed, not found, a bad request, or a sign-in that has to be redone.
+const FINAL_GRAPH_ERROR = /\b(400|401|403|404)\b|Forbidden|Unauthorized|Authorization_RequestDenied|Insufficient privileges|Request_ResourceNotFound|ResourceNotFound|BadRequest|AADSTS\d+|az login/i;
+
+// Microsoft Graph v1.0 through `az rest`; returns the parsed JSON body (null for an empty response). A read that fails for a moment (Graph asking to wait, the network, the token
+// cache held by another az process) is asked again, as a check of a deployment once failed on one such read and passed on the next. A write is never repeated, because it may have
+// gone through: the steps that make one are safe to run again.
+export function graphRequest(method, route, body, { attempts = 3, wait, run = azJson } = {}) {
   const args = ['rest', '--method', method, '--url', `${GRAPH_URL}${route}`];
   if (body !== undefined) args.push('--headers', 'Content-Type=application/json', '--body', JSON.stringify(body));
-  return azJson(args);
+  return method === 'GET' ? withAttempts(() => run(args), { attempts, wait, retryable: (error) => !FINAL_GRAPH_ERROR.test(String(error?.message)) }) : run(args);
 }
 
 // Creates the enterprise application (service principal) so consent can be given; returns false when it already existed.
@@ -739,9 +747,18 @@ export async function runDeployment(argv, phase = 'all') {
     options.workspaceId = state.rayfin.workspaceId;
     log(`Reusing the Fabric workspace recorded for this environment (${options.workspaceId}).`);
   }
-  // With several capacities and nobody saying which, a person at the terminal is asked now, so that the rest can run unattended.
-  if (!options.skipRayfin && !options.whatIf) options.capacityId = (await askForCapacity(options)) ?? options.capacityId;
   azTsv(['account', 'show', '--query', 'id']);
+  // The subscription of the deployment is selected before anything else: the tokens for Fabric and Microsoft Graph, and every az command that is not given --subscription, go to
+  // the tenant of the default subscription, and an `az login` adds an account and makes it the default. A subscription that cannot be selected is reported by the preflight.
+  exec('az', ['account', 'set', '--subscription', options.subscription], { allowFailure: true });
+  // The tenant this deployment belongs to: the one it was provisioned in (a rerun), else the one of the subscription. An `az login` to another tenant while a step runs would
+  // send every later call there, so it is looked at again after each long step.
+  let tenantId = state.servicePrincipal?.tenantId;
+  const assertTenant = () => { if (tenantId) ensureTenant(tenantId, { environment: options.environment, subscription: options.subscription }); else tenantId = activeTenant(); };
+  assertTenant();
+  // With several capacities and nobody saying which, a person at the terminal is asked now, so that the rest can run unattended. The capacities listed are those of the tenant
+  // of the default subscription, which is why this comes after the subscription of the deployment is selected.
+  if (!options.skipRayfin && !options.whatIf) options.capacityId = (await askForCapacity(options)) ?? options.capacityId;
   if (!options.skipPreflight) {
     step('Checking prerequisites');
     const preflight = await runPreflight(options, { state });
@@ -757,6 +774,7 @@ export async function runDeployment(argv, phase = 'all') {
   }
   if (!state.azure) throw new Error('No Azure deployment recorded for this environment. Run without --skip-azure first.');
   if (!options.skipAgents) {
+    assertTenant();
     step('Deploying versioned native Skills, authenticated MCP and Microsoft Copilot harness agents');
     exec(process.execPath, [
       path.join(root, 'scripts', 'deploy-agents.mjs'), '--environment', options.environment,
@@ -765,11 +783,12 @@ export async function runDeployment(argv, phase = 'all') {
     state.native = loadState(options.environment).native;
   }
   if (!options.skipRayfin) {
+    if (!options.skipAzure || !options.skipAgents) assertTenant();
     if (phase === 'rayfin') {
       log(`Using what step 1 recorded for "${options.environment}": the Foundry project ${state.azure.projectEndpoint}.`);
       if (!Object.keys(state.native?.agents ?? {}).length) log('\nWARNING: no Foundry agents are recorded for this environment. The app will say its agents are not ready until step 1 (scripts/provision.mjs) has published them.');
     }
-    const result = await deployRayfin(options, state);
+    const result = await deployRayfin(options, state, assertTenant);
     const smoked = options.skipSmoke ? undefined : checkDeployedApp(options);
     if (smoked === false) {
       process.exitCode = 1;

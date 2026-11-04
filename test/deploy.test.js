@@ -9,7 +9,7 @@ import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
-  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup,
+  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
 
@@ -556,7 +556,17 @@ const fakeAzScript = () => `
   const args = process.argv.slice(2);
   if (args[0] === '--fake-probe') { console.log('FAKE-AZ'); process.exit(0); }
   fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: 'az', args }) + '\\n');
-  if (args[0] === 'account' && args[1] === 'show') { console.log(process.env.FAKE_SUBSCRIPTION); process.exit(0); }
+  if (args[0] === 'account' && args[1] === 'show') {
+    if (!args.includes('tenantId')) { console.log(process.env.FAKE_SUBSCRIPTION); process.exit(0); }
+    // The tenant of the default subscription: FAKE_DEFAULT_TENANT until a subscription is selected with "az account set" (a profile whose default is elsewhere), then the
+    // recorded one, unless FAKE_ACTIVE_TENANT says another. With FAKE_SWITCH_AFTER=n it moves there after n reads, as an "az login" in another terminal does.
+    const entries = fs.readFileSync(process.env.FAKE_LOG, 'utf8').split('\\n').filter(Boolean).map((line) => JSON.parse(line));
+    const reads = entries.filter((entry) => (entry.args ?? []).includes('tenantId')).length;
+    const selected = entries.some((entry) => entry.tool === 'az' && entry.args[0] === 'account' && entry.args[1] === 'set');
+    const moved = !process.env.FAKE_SWITCH_AFTER || reads > Number(process.env.FAKE_SWITCH_AFTER);
+    console.log(process.env.FAKE_DEFAULT_TENANT && !selected ? process.env.FAKE_DEFAULT_TENANT : (moved && process.env.FAKE_ACTIVE_TENANT ? process.env.FAKE_ACTIVE_TENANT : '${TENANT}'));
+    process.exit(0);
+  }
   if (args[0] === 'account' && args[1] === 'get-access-token') { console.log('fake-token'); process.exit(0); }
   if (args[0] === 'account' && args[1] === 'set') process.exit(0);
   if (args[0] === 'rest') {
@@ -787,6 +797,81 @@ test('end to end (sandbox): a sign-in app name with spaces survives the command 
     assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.map((app) => app.displayName), ['Contoso Rayfin_1.0-signin']);
     assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn.displayName, 'Contoso Rayfin_1.0-signin');
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a sign-in to another tenant stops the deployment, from the start or in the middle, and a rerun in the right tenant continues', () => {
+  const box = makeSandbox();
+  const OTHER_TENANT = '99999999-8888-4777-8666-555555555555';
+  const describe = (entry) => `${entry.tool} ${entry.args.join(' ')}`;
+  try {
+    // The environment was provisioned in TENANT and the Azure CLI is signed in to another one (an `az login` since): nothing is created, requested or sent.
+    const wrong = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT });
+    assert.equal(wrong.status, 1);
+    assert.match(wrong.stderr, new RegExp(`signed in to the tenant ${OTHER_TENANT}, but the environment "signin" belongs to the tenant ${TENANT}`));
+    assert.ok(wrong.stderr.includes(`\n  az account set --subscription ${SUBSCRIPTION}\nOtherwise sign in again:\n  az login --tenant ${TENANT}`), 'the way back is printed, the one without a browser first');
+    assert.deepEqual(takeCalls(box).map(describe), ['az account show --query id -o tsv', `az account set --subscription ${SUBSCRIPTION}`, 'az account show --query tenantId -o tsv'], 'no token, no Graph call, no Rayfin command');
+
+    // In the middle: the sign-in moves after the app was deployed (what happened during the end-user run: the Graph calls and the secrets would have gone to the other tenant).
+    const midRun = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '2' });
+    assert.equal(midRun.status, 1);
+    assert.match(midRun.stderr, new RegExp(`signed in to the tenant ${OTHER_TENANT}, but the environment "signin" belongs to the tenant ${TENANT}`));
+    const stopped = takeCalls(box);
+    assert.equal(stopped.filter((entry) => entry.tool === 'rayfin' && entry.args.includes('--yes')).length, 1, 'the app had been deployed');
+    assert.deepEqual(graphCalls(stopped), [], 'but nothing was sent to the other tenant');
+    assert.deepEqual(secretsSet(stopped), []);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).rayfin.hostingUrl, HOSTING, 'the deployed app was recorded, so that the rerun continues');
+
+    const rerun = runDeploy(box, []);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    const finished = takeCalls(box);
+    assert.ok(graphCalls(finished).length > 0 && secretsSet(finished).length > 0, 'the rerun configured the sign-in and the secrets');
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn.displayName, 'sp-signin-rayfin-signin');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): the deployment selects its own subscription first, so a default subscription in another tenant does not stop it', () => {
+  const box = makeSandbox();
+  const OTHER_TENANT = '99999999-8888-4777-8666-555555555555';
+  try {
+    // An account of another tenant is the default (it was the last one signed in), and the subscription of the deployment is still in the profile.
+    const result = runDeploy(box, [], { FAKE_DEFAULT_TENANT: OTHER_TENANT });
+    assert.equal(result.status, 0, result.stderr);
+    const entries = takeCalls(box);
+    const first = entries.slice(0, 3).map((entry) => `${entry.tool} ${entry.args.join(' ')}`);
+    assert.deepEqual(first, ['az account show --query id -o tsv', `az account set --subscription ${SUBSCRIPTION}`, 'az account show --query tenantId -o tsv'], 'selected before the tenant is looked at');
+    assert.ok(secretsSet(entries).length > 0, 'the deployment went through');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('a Graph read that fails for a moment is asked again, and a write or an answer that will not change is not', () => {
+  const calls = [];
+  const waits = [];
+  const wait = (ms) => waits.push(ms);
+  const scripted = (...outcomes) => (args) => { calls.push(args); const next = outcomes.shift(); if (next instanceof Error) throw next; return next; };
+  const failed = (reason) => new Error(`az rest --method GET failed (exit 1).\n${reason}`);
+  const reset = () => { calls.length = 0; waits.length = 0; };
+
+  assert.deepEqual(graphRequest('GET', '/applications?$top=1', undefined, { run: scripted(failed('ERROR: Too Many Requests'), failed(''), { value: [1] }), wait }), { value: [1] });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0], ['rest', '--method', 'GET', '--url', 'https://graph.microsoft.com/v1.0/applications?$top=1']);
+  assert.deepEqual(waits, [2000, 4000]);
+
+  reset();
+  assert.throws(() => graphRequest('GET', '/x', undefined, { run: scripted(failed('1'), failed('2'), failed('3')), wait }), /\n3$/, 'the last error is kept');
+  assert.equal(calls.length, 3);
+
+  for (const reason of ['ERROR: Forbidden: Insufficient privileges to complete the operation.', 'ERROR: Request_ResourceNotFound', 'ERROR: Bad Request 400', 'AADSTS70043: the refresh token has expired', "ERROR: Please run 'az login' to setup account."]) {
+    reset();
+    assert.throws(() => graphRequest('GET', '/x', undefined, { run: scripted(failed(reason)), wait }), (error) => error.message.includes(reason));
+    assert.equal(calls.length, 1, `${reason}: asking again cannot change it`);
+    assert.deepEqual(waits, []);
+  }
+
+  reset();
+  assert.throws(() => graphRequest('POST', '/servicePrincipals', { appId: 'a' }, { run: scripted(failed('ERROR: Too Many Requests'), { id: 'b' }), wait }), /Too Many Requests/);
+  assert.equal(calls.length, 1, 'a write may have gone through, so it is never repeated');
+  assert.deepEqual(calls[0].slice(0, 8), ['rest', '--method', 'POST', '--url', 'https://graph.microsoft.com/v1.0/servicePrincipals', '--headers', 'Content-Type=application/json', '--body']);
+  assert.equal(calls[0][8], '{"appId":"a"}');
 });
 
 function withEnv(vars, work) {

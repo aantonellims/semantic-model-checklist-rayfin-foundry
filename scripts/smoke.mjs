@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { az, azureToken, exec, fabric, isMain, loadState, log, odataString, root, sleep } from './lib/cli.mjs';
+import { az, azureToken, exec, fabric, isMain, loadState, log, odataString, root, sameTenant, sleep, tenantLogin, tenantSelect } from './lib/cli.mjs';
 import { DEFAULT_ENVIRONMENT, graphRequest, normalizeHostingOrigin, POWER_BI_RESOURCE_APP_ID, SIGNIN_SCOPES, tenantConsentInPlace } from './deploy.mjs';
 import { listCapacities } from './preflight.mjs';
 
@@ -55,7 +55,15 @@ export function parseSmokeArgs(argv) {
 }
 
 const check = (id, label, status, detail, fix) => ({ id, label, status, detail, ...(fix ? { fix } : {}) });
-const firstLine = (error) => String(error instanceof Error ? error.message : error).replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line))?.trim() ?? 'failed';
+const reasonLines = (value) => String(value ?? '').replace(/\r/g, '').split('\n').map((line) => line.trim()).filter((line) => line && !/^WARNING/.test(line));
+// The first line of an error, and for a command that failed ("az rest --method GET failed (exit 1).") what the command said, which follows that line: the check of a
+// deployment once reported such a failure with no cause at all.
+const firstLine = (error) => {
+  const [summary = 'failed'] = reasonLines(error instanceof Error ? error.message : error);
+  const detail = error instanceof Error ? reasonLines(error.detail) : [];
+  const cause = (detail.find((line) => /^ERROR/i.test(line)) ?? detail.at(-1))?.slice(0, 300);
+  return cause && !summary.includes(cause) ? `${summary.replace(/\.$/, '')}: ${cause}` : summary;
+};
 // The Azure CLI ends a usage error with documentation links: the message is its ERROR line, else the last line that is not a warning or a link.
 const lastLine = (result) => {
   const lines = (result.stderr || result.stdout || '').replace(/\r/g, '').split('\n').map((line) => line.trim()).filter((line) => line && !/^WARNING/.test(line));
@@ -184,6 +192,17 @@ export async function runSmoke(options, deps = {}) {
   const { azure, servicePrincipal, rayfin } = state;
   const subscription = azure.subscription;
   checks.push(check('state', 'Recorded deployment', 'ok', `environment "${options.environment}"`));
+
+  // A sign-in to another tenant (an `az login` since the deployment) would make every check below look in the wrong place and fail with "not found": say so once, and stop.
+  if (servicePrincipal.tenantId) {
+    const signedIn = run(['account', 'show', '--query', 'tenantId', '-o', 'tsv']);
+    const current = signedIn.status === 0 ? String(signedIn.stdout).trim() : '';
+    if (current && !sameTenant(current, servicePrincipal.tenantId)) {
+      checks.push(check('tenant', 'Azure CLI tenant', 'fail', `signed in to the tenant ${current}, but the environment "${options.environment}" is in the tenant ${servicePrincipal.tenantId}, so the other checks would look in the wrong place`,
+        `${tenantSelect(subscription)}   (or, when "az account list" no longer shows that subscription: ${tenantLogin(servicePrincipal.tenantId)})`));
+      return done();
+    }
+  }
 
   await attempt('group', 'Azure resource group', async () => {
     const group = readJson(run(['group', 'show', '--name', azure.resourceGroupName, '--subscription', subscription, '-o', 'json']), `resource group ${azure.resourceGroupName}`);

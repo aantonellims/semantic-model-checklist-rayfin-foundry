@@ -21,6 +21,36 @@ export function isMain(moduleUrl, entry = process.argv[1]) {
 // Parentheses must be quoted too: az.cmd expands %* inside an IF (...) block, where an unquoted ")" ends the block early.
 const quote = (value) => (/[\s"&|<>^()]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value);
 
+// A failure is shown to a person and may be pasted into a report: a token or a password that a tool printed with its error never gets that far.
+const SECRET_PATTERNS = [
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '[token hidden]'],
+  [/\bBearer\s+[\w.~+/=-]{16,}/gi, 'Bearer [token hidden]'],
+  [/("(?:password|secret|secretText|clientSecret|client_secret|accessToken|access_token|refreshToken|refresh_token|token)"\s*:\s*")(?:[^"\\]|\\.)*(")/gi, '$1[hidden]$2'],
+];
+export const hideSecrets = (text) => SECRET_PATTERNS.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), String(text ?? ''));
+
+const linesOf = (text) => String(text ?? '').replace(/\r/g, '').split('\n').filter((line) => line.trim());
+
+// The error in the JSON a tool writes to stdout: {"status":"error","error":"…","hint":"…"} is how the Rayfin CLI fails with --json.
+function jsonFailure(stdout) {
+  const text = String(stdout ?? '');
+  const documents = [...text.split('\n').reverse().map((line) => line.trim()).filter((line) => line.startsWith('{')), ...(text.includes('{') ? [text.slice(text.indexOf('{'))] : [])];
+  for (const document of documents) {
+    let parsed;
+    try { parsed = JSON.parse(document); } catch { continue; }
+    const message = typeof parsed?.error === 'string' ? parsed.error : (parsed?.error?.message ?? parsed?.message);
+    if (typeof message === 'string' && message.trim()) return [hideSecrets(message.trim()).slice(0, 1500), typeof parsed.hint === 'string' ? parsed.hint.trim() : ''].filter(Boolean).join('\n');
+  }
+  return undefined;
+}
+
+// Why a command failed. Most tools say so on stderr, and the last lines of it are used (warnings left out). The Rayfin CLI with --json says it on stdout and leaves stderr
+// empty, so a failure of `rayfin up` used to show only "failed (exit 1)": with nothing useful on stderr, the error of the JSON on stdout is shown, else the last lines of stdout.
+export function failureDetail({ stdout, stderr } = {}) {
+  const fromStderr = linesOf(stderr).filter((line) => !/^WARNING/.test(line)).slice(-12);
+  return hideSecrets(fromStderr.length ? fromStderr.join('\n') : (jsonFailure(stdout) ?? linesOf(stdout).slice(-12).map((line) => hideSecrets(line).slice(0, 300)).join('\n')));
+}
+
 export function exec(command, args, { cwd = root, input, env, capture = true, allowFailure = false } = {}) {
   const windows = process.platform === 'win32';
   // On Windows the line goes through cmd.exe, so the command itself needs quoting too: the default Node.js folder, "C:\Program Files\nodejs", has a space.
@@ -31,7 +61,8 @@ export function exec(command, args, { cwd = root, input, env, capture = true, al
   });
   if (result.error) throw result.error;
   if (result.status !== 0 && !allowFailure) {
-    throw new Error(`${command} ${args.slice(0, 3).join(' ')} failed (exit ${result.status}).\n${(result.stderr || '').replace(/\r/g, '').split('\n').filter((l) => l && !/^WARNING/.test(l)).slice(-12).join('\n')}`);
+    const detail = failureDetail(result);
+    throw Object.assign(new Error(`${command} ${args.slice(0, 3).join(' ')} failed (exit ${result.status}).\n${detail}`), { status: result.status, detail });
   }
   return result;
 }
@@ -46,16 +77,46 @@ export const odataString = (value) => `'${String(value).replace(/'/g, "''")}'`;
 export const sleep = async (ms) => { await new Promise((resolve) => setTimeout(resolve, ms)); };
 const blockingSleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// A token request can fail for a moment (another az process holding the token cache, a network blip); a few attempts hide that.
-export function azureToken(resource, { attempts = 3, wait = blockingSleep, read = azTsv } = {}) {
+// Runs a call that can fail for a moment (another az process holding the token cache, a network blip, a service asking to wait) again, up to `attempts` times in all,
+// waiting a little longer each time; the last error is kept. `retryable` can say that an error will not change by being asked again.
+export function withAttempts(work, { attempts = 3, wait = blockingSleep, retryable = () => true } = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return read(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']);
+      return work();
     } catch (error) {
-      if (attempt >= attempts) throw error;
+      if (attempt >= attempts || !retryable(error)) throw error;
       wait(2000 * attempt);
     }
   }
+}
+
+// A token request can fail for a moment; a few attempts hide that.
+export function azureToken(resource, { attempts = 3, wait = blockingSleep, read = azTsv } = {}) {
+  return withAttempts(() => read(['account', 'get-access-token', '--resource', resource, '--query', 'accessToken']), { attempts, wait });
+}
+
+// ---------- the tenant of the Azure CLI ----------
+// The tenant the Azure CLI is signed in to now: that of its default subscription.
+export const activeTenant = () => azTsv(['account', 'show', '--query', 'tenantId']);
+export const sameTenant = (left, right) => String(left ?? '').trim().toLowerCase() === String(right ?? '').trim().toLowerCase();
+export const tenantLogin = (tenant) => `az login --tenant ${tenant}`;
+// An `az login` adds an account to the profile and makes it the default; it does not remove the earlier one, so selecting the subscription of the deployment again is
+// usually all it takes to go back, and needs no browser.
+export const tenantSelect = (subscription) => `az account set --subscription ${subscription}`;
+
+// An `az login` in any terminal changes the sign-in of every az command of the user. When it moves to another tenant while a deployment runs, or between two runs, the tokens
+// for Fabric and Microsoft Graph and every az command go to that tenant, which answers "not found" for things that exist (a workspace that was created a minute before, an
+// app registration). This stops with the cause, before the next call is made. Nothing is checked for an environment that has no recorded tenant yet.
+export function ensureTenant(expected, { environment, subscription, read = activeTenant } = {}) {
+  if (!expected) return;
+  const current = String(read() ?? '').trim();
+  if (!current || sameTenant(current, expected)) return;
+  throw Object.assign(new Error([
+    `The Azure CLI is signed in to the tenant ${current}, but ${environment ? `the environment "${environment}"` : 'this deployment'} belongs to the tenant ${expected}.`,
+    'An "az login" in this terminal or in another one changes the tenant of every az command and of the tokens used for Fabric and Microsoft Graph, which then answer "not found". Go back to the right tenant and run the same command again (it continues where it stopped).',
+    ...(subscription ? [`If "az account list" still shows the subscription ${subscription}, this selects it again:`, `  ${tenantSelect(subscription)}`, 'Otherwise sign in again:'] : ['Sign in again:']),
+    `  ${tenantLogin(expected)}`,
+  ].join('\n')), { code: 'TENANT_CHANGED' });
 }
 export const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

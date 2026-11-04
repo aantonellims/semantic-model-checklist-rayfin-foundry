@@ -199,6 +199,61 @@ test('an environment without recorded state, or with a partly recorded one, is h
   assert.deepEqual(planTeardown({ rayfin: { workspaceId: WS, workspaceCreated: true } }, options({ deleteWorkspace: true })).map((planned) => planned.id), ['fabric-workspace']);
 });
 
+test('a sign-in to another tenant stops the teardown before anything is deleted or taken for "already gone", and the preview needs no sign-in', async () => {
+  const TENANT = '11111111-2222-4333-8444-555555555555';
+  const OTHER = '99999999-8888-4777-8666-555555555555';
+  const inTenant = () => stateFor({ servicePrincipal: { displayName: 'sp-envx-rayfin', clientId: 'foundry-app', clientSecret: 'FAKE-SECRET', tenantId: TENANT } });
+
+  // Another tenant answers "not found" for the workspace and the app registrations, which would count as deleted, and the state with the only copy of the secret would go.
+  const wrong = harness();
+  await assert.rejects(teardown(options({ yes: true }), { ...wrong.deps(inTenant()), tenant: () => OTHER }), (error) => {
+    assert.match(error.message, new RegExp(`signed in to the tenant ${OTHER}, but the environment "envx" belongs to the tenant ${TENANT}`));
+    assert.ok(error.message.includes(`az account set --subscription ${SUB}`) && error.message.includes(`az login --tenant ${TENANT}`));
+    assert.ok(!error.message.includes('FAKE-SECRET'));
+    return true;
+  });
+  assert.deepEqual(wrong.calls, [], 'nothing was looked up or deleted');
+  assert.deepEqual(wrong.removed, [], 'the local state is still there');
+
+  const right = harness();
+  const result = await teardown(options({ yes: true }), { ...right.deps(inTenant()), tenant: () => TENANT.toUpperCase() });
+  assert.equal(result.ok, true);
+  assert.deepEqual(right.removed, ['envx']);
+
+  const preview = harness();
+  const planned = await teardown(options(), { ...preview.deps(inTenant()), tenant: () => { throw new Error('the preview must not ask az'); } });
+  assert.equal(planned.dryRun, true);
+  assert.deepEqual(preview.calls, []);
+});
+
+test('a sign-in to another tenant in the middle of the teardown stops the steps after it, so that the app registrations are not taken for gone and the state stays', async () => {
+  const TENANT = '11111111-2222-4333-8444-555555555555';
+  const OTHER = '99999999-8888-4777-8666-555555555555';
+  const state = stateFor({ servicePrincipal: { displayName: 'sp-envx-rayfin', clientId: 'foundry-app', clientSecret: 'FAKE-SECRET', tenantId: TENANT } });
+  // The steps are the app item, what is beside it, the resource group and the two app registrations: the sign-in moves while the resource group is being deleted, which takes minutes.
+  const scenario = harness();
+  let reads = 0;
+  const deps = { ...scenario.deps(state), tenant: () => (++reads >= 4 ? OTHER : TENANT) };
+  const result = await teardown(options({ yes: true }), deps);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.results.map((entry) => [entry.id, entry.ok]), [['fabric-item', true], ['fabric-related', true], ['azure', true], ['entra-signin', false]]);
+  assert.match(result.results.at(-1).outcome, new RegExp(`signed in to the tenant ${OTHER}, but the environment "envx" belongs to the tenant ${TENANT}`));
+  assert.ok(!scenario.calls.some((call) => call.startsWith('ad app')), 'the app registrations were not looked up, so they were not taken for gone');
+  assert.deepEqual(scenario.removed, [], 'the state, with the only copy of the secret, is kept');
+  const text = scenario.logs.join('\n');
+  assert.match(text, /The steps after it were not run\./);
+  assert.match(text, /Some steps failed\. The local deployment state was kept/);
+  assert.ok(!text.includes('FAKE-SECRET'));
+
+  // A sign-in that stays right changes nothing, and one more read happens before each step after the first.
+  reads = 0;
+  const steady = harness();
+  const finished = await teardown(options({ yes: true }), { ...steady.deps(state), tenant: () => { reads++; return TENANT; } });
+  assert.equal(finished.ok, true);
+  assert.equal(reads, 5, 'once before the first step, then once before each of the other four');
+  assert.deepEqual(steady.removed, ['envx']);
+});
+
 test('the Rayfin deployment record is cleaned only of the item that was deleted', () => {
   const dir = mkdtempSync(join(tmpdir(), 'smc-record-'));
   const file = join(dir, '.deployments.json');
