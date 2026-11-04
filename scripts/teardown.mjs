@@ -6,7 +6,7 @@
 // recorded before it is deleted, so a stale or edited state file cannot make this delete something else.
 import fs from 'node:fs';
 import path from 'node:path';
-import { az, azureToken, fabric, isMain, loadState, log, root, statePaths } from './lib/cli.mjs';
+import { az, azureToken, ensureTenant, fabric, isMain, loadState, log, root, statePaths } from './lib/cli.mjs';
 
 const HELP = `Usage: node scripts/teardown.mjs --environment <name> [--yes] [options]
 
@@ -188,18 +188,29 @@ export async function teardown(options, deps = {}) {
     say('\nNothing was deleted. Run again with --yes to delete the resources above.');
     return { ok: true, results: [], dryRun: true };
   }
+  // A resource that cannot be found counts as already deleted, so a sign-in to another tenant (an `az login` since the deployment) must stop the teardown here, before the
+  // Fabric items and the app registrations of the deployment are mistaken for ones that are gone and the local state, with the only copy of the secret, is removed.
+  const checkTenant = () => ensureTenant(state.servicePrincipal?.tenantId, { environment: options.environment, subscription: state.azure?.subscription, read: deps.tenant });
+  checkTenant();
   const run = deps.az ?? ((args) => az(args, { allowFailure: true }));
   const request = deps.fabric ?? ((method, route) => fabric(method, route, undefined, { token: azureToken('https://api.fabric.microsoft.com') }));
   const results = [];
-  for (const planned of steps) {
+  for (const [index, planned] of steps.entries()) {
     say(`\n==> ${planned.label}`);
     try {
+      // The first step follows the check above. One step can take minutes (the resource group), which is time for an `az login` elsewhere, so each step after it is
+      // checked again: the app registrations are the last to go, and another tenant would answer "does not exist" for them.
+      if (index > 0) checkTenant();
       const outcome = await planned.run({ az: run, fabric: request, say });
       results.push({ id: planned.id, ok: true, outcome });
       say(`  ${outcome}`);
     } catch (error) {
       results.push({ id: planned.id, ok: false, outcome: error instanceof Error ? error.message : String(error) });
       say(`  FAILED: ${results.at(-1).outcome}`);
+      if (error?.code === 'TENANT_CHANGED') {
+        say('  The steps after it were not run.');
+        break;
+      }
     }
   }
   const ok = results.every((result) => result.ok);
