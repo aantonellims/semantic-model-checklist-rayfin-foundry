@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import {
@@ -61,6 +61,20 @@ describe('Foundry-backed Fabric checklist', () => {
     expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Open full report' })).toBeEnabled();
     expect(screen.queryByText('Loading app...')).toBeNull();
+  });
+
+  it('offers a jump to each section of a review once it has several, with how many checks of each have a verdict', async () => {
+    store.saved.sections = [
+      sections[0],
+      { id: 's9', title: 'AI Readiness', scope: 'model', items: [{ id: 'i78', text: 'The Q&A setting is on', critical: true }] },
+    ];
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const jump = screen.getByRole('navigation', { name: 'Checklist sections' });
+    expect(within(jump).getAllByRole('button').map((chip) => chip.getAttribute('aria-label'))).toEqual([
+      'Semantic Model Optimization: 1 of 1 assessed',
+      'AI Readiness: 0 of 1 assessed',
+    ]);
   });
 
   it('loads the chosen model through the current typed function contract with canonical portal URLs and a user token', async () => {

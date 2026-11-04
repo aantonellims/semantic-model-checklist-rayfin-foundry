@@ -7,6 +7,7 @@ import { Hero } from '@/Hero';
 import { getRayfinClient } from '@/lib/rayfin-client';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
+import { SectionNav } from '@/SectionNav';
 import {
   approvalFrom, array, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
   sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
@@ -633,6 +634,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             </div>
           </div>
         </section>
+        <SectionNav sections={sections} results={results} />
         {approval && !!results.length && <RemediationSummary approval={approval} />}
         {sections.map((section) => (
           <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}

@@ -2,6 +2,7 @@ import { Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
 import { checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { StatusBadge } from '@/status';
+import { assessedIn, sectionAnchor } from '@/sections';
 import { button, card, compact } from '@/ui';
 
 type Props = {
@@ -16,12 +17,12 @@ type Props = {
 
 /** One section of the checklist: its checks, their verdicts, and the controls to run them and mark them done. */
 export function CheckSection({ section, results, selected, signoffs, unverified, pending, busy, staleInputs, canRun, onSelect, onOpen, onRun, onSignoff }: Props) {
-  const assessedHere = section.items.filter((item) => results.some((result) => result.itemId === item.id && result.status !== 'error')).length;
+  const assessedHere = assessedIn(section, results);
   return (
-    <section className={`${card} rise overflow-hidden`}>
+    <section id={sectionAnchor(section)} className={`${card} rise overflow-hidden`}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-slate-100 bg-slate-50/70 px-5 py-3.5">
         <div className="min-w-0 flex-1">
-          <h2 className="text-base font-semibold text-slate-900">{section.title}</h2>
+          <h2 tabIndex={-1} className="text-base font-semibold text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{section.title}</h2>
           <div className="mt-1.5 flex items-center gap-3">
             <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-200" aria-hidden>
               <div className={`h-full rounded-full transition-[width] duration-500 ${section.items.length && assessedHere === section.items.length ? 'bg-emerald-500' : 'bg-primary'}`} style={{ width: `${section.items.length ? (assessedHere / section.items.length) * 100 : 0}%` }} />
