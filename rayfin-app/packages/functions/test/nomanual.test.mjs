@@ -20,10 +20,10 @@ beforeEach(() => { globalThis.fetch = async () => respond([]); });
 afterEach(() => { globalThis.fetch = originalFetch; });
 after(() => rmSync(resourceDir(), { recursive: true, force: true }));
 
-test('no checklist item of this edition is left to a person: none of the 75 is flagged manual or tells the agent to answer manual', () => {
+test('no checklist item of this edition is left to a person: none of them is flagged manual or tells the agent to answer manual', () => {
   const all = sections();
   const items = all.flatMap((section) => section.items);
-  assert.ok(items.length >= 75, `${items.length} items`);
+  assert.ok(items.length >= 79, `${items.length} items`);
   for (const item of items) {
     const { how, manual } = foundryGuidance(item.id);
     assert.notEqual(manual, true, `${item.id} is flagged manual`);

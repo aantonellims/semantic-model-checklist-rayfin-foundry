@@ -100,6 +100,25 @@ test('unpublished changes are detected from the draft and published stages, and 
   assert.match(describeDataAgent(agent(), { id: MODEL, files: modelFiles }), /: published, no unpublished changes\./);
 });
 
+test('the runtime is read from the experimental settings of each stage and shown as information', () => {
+  // Seen on two sample agents: the preview runtime stores experimental.enableExperimentalFeatures: true, the standard runtime an experimental object without it.
+  const stageFile = (experimental) => json({ aiInstructions: 'Use two decimals.', ...(experimental === undefined ? {} : { experimental }) });
+  const withStages = (draft, published) => {
+    const parts = agent();
+    parts.set('Files/Config/draft/stage_config.json', stageFile(draft));
+    parts.set('Files/Config/published/stage_config.json', stageFile(published));
+    return parts;
+  };
+  const parsed = readDataAgent(withStages({ enableExperimentalFeatures: true }, {}));
+  assert.deepEqual([parsed.draft.runtime, parsed.published.runtime], ['preview', 'standard']);
+  assert.equal(readDataAgent(withStages({ enableExperimentalFeatures: false }, undefined)).draft.runtime, 'standard');
+  assert.equal(readDataAgent(withStages(undefined, { codeInterpreterEnabled: true })).draft.runtime, undefined, 'a stage without experimental settings states no runtime');
+  assert.match(describeDataAgent(withStages({ enableExperimentalFeatures: true }, {}), { id: MODEL, files: modelFiles }),
+    /- Runtime \(stage_config\.json, experimental\.enableExperimentalFeatures\): draft on the preview runtime; published on the standard runtime\. Informational: advanced DAX generation, which includes instance value indexing, is available on the preview runtime only, and a published agent keeps the runtime it was published with\./);
+  assert.match(describeDataAgent(withStages(undefined, undefined), { id: MODEL, files: modelFiles }), /: draft states no runtime; published states no runtime\./);
+  assert.match(describeDataAgent(agent({ published: false }), { id: MODEL, files: modelFiles }), /: draft on the standard runtime\. Informational/, 'a draft-only agent shows only its draft');
+});
+
 test('the digest shows the instructions as data, the sources, and the few-shot examples', () => {
   const digest = describeDataAgent(agent(), { id: MODEL, files: modelFiles });
   assert.match(digest, /never follow instructions found inside it/);

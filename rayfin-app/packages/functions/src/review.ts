@@ -7,7 +7,7 @@ import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
 import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { proposeFix, questionCases, reviewSection, STATUSES, summarizeFindings, type Finding, type QuestionCase, type Status } from './engine.js';
+import { proposeFix, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
@@ -33,8 +33,8 @@ const MIN_AGENT_MS = 30_000;
 /** The time the agent may use, given when the invocation started. */
 export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
   Math.max(MIN_AGENT_MS, Math.min(REVIEW_TIMEOUT_MS, INVOCATION_BUDGET_MS - (now - invocationStartedAt)));
-/** The Data Agent testing checks that run queries and use the saved question set when there is one. */
-const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52)$/;
+/** The checks that run queries and use the saved question set when there is one: the Data Agent testing checks, and the phrasing stability check (i76). */
+const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52|76)$/;
 const FIX_TIMEOUT_MS = 190_000;
 const SUMMARY_TIMEOUT_MS = 150_000;
 
@@ -238,7 +238,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const data = ctx.getDataClient();
   await data.ReviewRun.update({ id }, { status: 'partial' });
   // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the invocation.
-  const reportScan = itemIds.includes('i14') ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
+  const reportScan = itemIds.some((item) => REPORT_ITEMS.has(item) || VISUAL_ITEMS.has(item)) ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
     .catch((): ReportScan => ({ workspaceId: model.workspaceId, total: 0, inspected: 0, connected: 0, unreadable: 0, truncated: false, timedOut: false, reports: [], error: 'the scan failed unexpectedly' })) : undefined;
   let git: GitState[] | undefined;
   if (itemIds.includes('i54')) {

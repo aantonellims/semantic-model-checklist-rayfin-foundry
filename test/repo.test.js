@@ -125,13 +125,14 @@ test('the README and the deployment guide give the two steps in order, and every
   }
 });
 
-test('the bundled checklist has the 75 checks the README and the guides state: 57 for any model and 18 that need a Data Agent', async () => {
+test('the bundled checklist has the checks the README and the guides state: those for any model and those that need a Data Agent', async () => {
   const { loadChecklist } = await import(pathToFileURL(join(root, functions, 'src/core/checklist.js')).href);
   const sections = loadChecklist(join(root, functions, 'resources/checklist.md'), join(root, functions, 'resources/checklist-extra.md'));
   const count = (scope) => sections.filter((section) => section.scope === scope).reduce((total, section) => total + section.items.length, 0);
-  assert.deepEqual([count('model'), count('dataagent')], [57, 18]);
-  assert.match(read('README.md'), /\b75 checks\b/);
-  assert.match(read('README.md'), /57 checks apply to any model; 18 more/);
+  const [anyModel, dataAgent] = [count('model'), count('dataagent')];
+  assert.match(read('README.md'), new RegExp(`\\b${anyModel + dataAgent} checks\\b`));
+  assert.match(read('README.md'), new RegExp(`${anyModel} checks apply to any model; ${dataAgent} more`));
+  for (const doc of ['README.md', 'docs/architecture.md']) assert.doesNotMatch(read(doc), /\b(?:75|57) (?:checks|items)\b/, `${doc} still states an old count`);
 });
 
 test('the shared engine code and the bundled resources are tracked files of the app, not copies made at build time', () => {

@@ -22,4 +22,11 @@
 - [ ] Cross-check at least 3 answers with an independent calculation (a different path through the model) and flag mismatches
 - [ ] Generated queries run fast (under 1 second cold) and without timeouts; flag slow patterns
 - [ ] List questions the model cannot answer well or that map to several measures, and recommend the fix (measure, synonym, description or instruction)
+- [ ] Answers are stable across phrasings: the same business question asked three ways (formal, conversational, and with an abbreviation or a synonym) reaches the same measure, filters and result
+- [ ] Filter values and business terms resolve: what users type (categories, regions, product names, a period such as "holiday season") maps to real values or to a defined range
+
+## AI Readiness
+**Added by this tool. Sources: Microsoft Learn "Semantic model best practices for data agent" (instance value indexing and the Q&A setting, report visual metadata). No Data Agent is needed.**
+- [ ] ⚠️Instance value indexing can work: the Q&A setting is on for the model (Microsoft will replace it when Q&A retires in December 2026)
+- [ ] Reports connected to the model have descriptive visual titles, including hidden pages and hidden visuals (the data agent reads visual metadata to generate DAX)
 

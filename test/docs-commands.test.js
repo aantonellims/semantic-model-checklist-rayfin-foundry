@@ -47,7 +47,7 @@ function words(text) {
   });
 }
 
-const SCRIPTS = new Set(['preflight', 'provision', 'deploy-rayfin', 'deploy', 'deploy-agents', 'teardown', 'smoke', 'acceptance', 'review']);
+const SCRIPTS = new Set(['preflight', 'provision', 'deploy-rayfin', 'deploy', 'deploy-agents', 'teardown', 'smoke', 'acceptance', 'review', 'coverage', 'check-upstream']);
 
 test('every command of a script that the README and the guides show is accepted by that script', () => {
   const seen = new Map();

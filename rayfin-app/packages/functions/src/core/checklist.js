@@ -10,7 +10,8 @@ const EXTRA_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..',
  * @typedef {{id: string, title: string, scope: string, notes: string[], items: ChecklistItem[]}} ChecklistSection
  */
 
-// Parses the upstream markdown checklist into sections of items.
+// Parses the upstream markdown checklist into sections of items. A section of the published checklist is about a Data Agent when its title says so;
+// a section added by this tool says it with a line of its own, `<!-- scope: dataagent -->` (or `<!-- scope: model -->`), anywhere inside the section.
 /** @returns {ChecklistSection[]} */
 export function parseChecklist(markdown) {
   /** @type {ChecklistSection[]} */
@@ -25,6 +26,11 @@ export function parseChecklist(markdown) {
       const scope = /Data Agent Configuration|Testing and Validation/i.test(h[1]) ? 'dataagent' : 'model';
       current = { id: `s${sections.length + 1}`, title: h[1], scope, notes: [], items: [] };
       sections.push(current);
+      continue;
+    }
+    const marker = /^<!--\s*scope:\s*(dataagent|model)\s*-->\s*$/i.exec(line);
+    if (marker && current) {
+      current.scope = marker[1].toLowerCase();
       continue;
     }
     const item = /^- \[ \]\s+(.*)$/.exec(line);
@@ -55,7 +61,7 @@ export function itemTitle(item) {
 }
 
 // Upstream checklist plus this tool's extra sections, shown right after "Semantic Model Optimization".
-const EXTRA_ORDER = [/^DAX Best Practices/i, /^Question-to-DAX/i];
+const EXTRA_ORDER = [/^DAX Best Practices/i, /^Question-to-DAX/i, /^AI Readiness/i];
 
 /** @returns {ChecklistSection[]} */
 export function loadChecklist(file = DEFAULT_FILE, extra = EXTRA_FILE) {

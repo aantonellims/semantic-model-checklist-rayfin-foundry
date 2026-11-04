@@ -65,9 +65,9 @@ const sections = scoped(dataAgent?.url ?? '');
 const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
 const wanted = itemList === 'all' ? [...valid] : itemList.split(',');
 if (wanted.some((id) => !valid.has(id))) throw new Error('Unknown item ID, or a Data Agent item without --data-agent.');
-// Mirrors the app: the reports connected to the model are scanned with the signed-in user's access and handed to the report-measure check.
-const reportScan = wanted.includes('i14') ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: az('https://api.fabric.microsoft.com') }) : undefined;
-if (reportScan) console.log(`Report scan: ${reportScan.inspected} of ${reportScan.total} reports inspected, ${reportScan.connected} connected, ${reportScan.reports.flatMap((report) => report.measures).length} report-level measures${reportScan.error ? `, error: ${reportScan.error}` : ''}`);
+// Mirrors the app: the reports connected to the model are scanned with the signed-in user's access and handed to the report-measure and the visual-title checks.
+const reportScan = wanted.some((id) => engine.REPORT_ITEMS.has(id) || engine.VISUAL_ITEMS.has(id)) ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: az('https://api.fabric.microsoft.com') }) : undefined;
+if (reportScan) console.log(`Report scan: ${reportScan.inspected} of ${reportScan.total} reports inspected, ${reportScan.connected} connected, ${reportScan.reports.flatMap((report) => report.measures).length} report-level measures, ${reportScan.reports.reduce((total, report) => total + (report.visuals?.data ?? 0), 0)} visuals that show data${reportScan.error ? `, error: ${reportScan.error}` : ''}`);
 const git = wanted.includes('i54') ? await Promise.all([
   ...(dataAgent ? [readGitConnection(az('https://api.fabric.microsoft.com'), dataAgent.workspaceId, 'Data Agent')] : []),
   ...(dataAgent?.workspaceId.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [readGitConnection(az('https://api.fabric.microsoft.com'), model.workspaceId, 'Semantic model')]),
@@ -148,8 +148,9 @@ if (after !== before) throw new Error('The live source definition changed during
 console.log(`Source definition unchanged: ${before}`);
 const reportDir = rest.includes('--report-dir') ? rest[rest.indexOf('--report-dir') + 1] : undefined;
 if (reportDir) {
-  const { renderReportHtml } = await import('../src/reportHtml.js');
-  const { renderReport } = await import('../src/reportMarkdown.js');
+  const core = (name) => import(pathToFileURL(path.join(dist, 'src', 'core', name)).href);
+  const { renderReportHtml } = await core('reportHtml.js');
+  const { renderReport } = await core('reportMarkdown.js');
   const report = { sections: checkedSections, results: Object.fromEntries(findings), info, summary };
   fs.mkdirSync(reportDir, { recursive: true });
   fs.writeFileSync(path.join(reportDir, 'readiness-report.html'), renderReportHtml(report));

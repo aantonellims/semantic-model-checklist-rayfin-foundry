@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS } from '../dist/engine.js';
+import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS } from '../dist/engine.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS } from '../dist/prepForAi.js';
 import { loadChecklist } from '../dist/core/checklist.js';
@@ -17,6 +17,7 @@ const CARRIES = [
   ['the Prep for AI configuration', /Prep for AI configuration (of this task|in the task)|in the Prep for AI configuration of this task|task's Prep for AI configuration|overlap analysis in the digest|from the AI data schema|AI data schema marks/, (item) => PREP_FOR_AI_ITEMS.has(item.id)],
   ['the Data Agent digest', /Data Agent digest/, (item, section) => section.scope === 'dataagent' || DATA_AGENT_ITEMS.has(item.id)],
   ['the report-level measures', /report-level measures/, (item) => REPORT_ITEMS.has(item.id)],
+  ['the report visuals', /snapshot of the report visuals/, (item) => VISUAL_ITEMS.has(item.id)],
   ['the Git connection', /Git connection/, (item) => GIT_ITEMS.has(item.id)],
   ['the findings so far', /findings of this review so far/, (item) => FINDINGS_ITEMS.has(item.id)],
 ];
@@ -38,6 +39,7 @@ test('an item that is handed a digest or a scan has guidance that says what to d
     [PREP_FOR_AI_ITEMS, /Prep for AI configuration|AI data schema|verified answers?|AI instructions|synonyms|digest/i, 'the Prep for AI configuration'],
     [DATA_AGENT_ITEMS, /Data Agent digest/, 'the Data Agent digest'],
     [REPORT_ITEMS, /report-level measures/, 'the report scan'],
+    [VISUAL_ITEMS, /snapshot of the report visuals/, 'the report visuals'],
     [GIT_ITEMS, /Git connection/, 'the Git connection'],
     [FINDINGS_ITEMS, /findings of this review so far/, 'the findings so far'],
   ];
