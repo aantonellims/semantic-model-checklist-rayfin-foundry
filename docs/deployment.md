@@ -125,8 +125,9 @@ node scripts/deploy-rayfin.mjs --environment contoso --capacity-name "Contoso F8
 - **Names are checked first.** A resource group takes up to 90 letters, digits and `-` `_` `.` `(` `)`, and does not end with a period; a Foundry account 2 to 64 lowercase letters, digits
   and hyphens, starting and ending with a letter or digit; a Foundry project 2 to 64 letters, digits, `-` and `_`; a model deployment 2 to 64 letters, digits, `.` `_` and `-`.
   The preflight then asks Azure whether a Foundry name you chose is free: it is the first part of the endpoint address, so it must be unique across Azure, and an account that was
-  deleted in the last 48 hours still holds its name until it is purged (teardown purges it). It also refuses a resource group you chose that already exists and is not this
-  environment's own, because teardown deletes the whole group with everything in it.
+  deleted in the last 48 hours still holds its name until it is purged (teardown purges it); an account of this environment that is already there is recognised as its own. A resource group you chose
+  that already exists and is not this environment's own is refused, because teardown deletes the whole group with everything in it. The deployment itself makes the same check
+  before it creates anything, so `--skip-preflight` does not get around it, and a group it cannot read is refused as well.
 - **The capacity** only matters when a workspace is created. `--capacity-name` and `--capacity-id` name the same thing (give one); with neither, and with several active capacities,
   the script asks which one when it runs in a terminal, before it creates anything. A rerun uses the workspace recorded for the environment and asks nothing.
 - **The workspace** named by `--workspace-name` is reused when one with exactly that name exists, and created otherwise. `--workspace-id` uses a workspace you already have.

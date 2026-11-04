@@ -19,7 +19,7 @@ import path from 'node:path';
 import { az, azJson, azTsv, azureToken, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
-import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, pickCapacity, runPreflight } from './preflight.mjs';
+import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
 
 const appDir = path.join(root, 'rayfin-app');
 export const DEFAULT_ITEM_NAME = 'semantic-model-checklist-foundry';
@@ -203,8 +203,26 @@ export function azureParameters(options, principal, appPrincipalId = '') {
   ];
 }
 
+// A resource group that was chosen must be one this deployment owns. The template tags the group it deploys to, replacing the tags the group had, and teardown deletes a
+// group that carries those tags, with everything in it, so a group that belongs to someone else must never get that far. This holds when the preflight was skipped, and a
+// lookup that fails stops the deployment instead of letting it through. Without --resource-group the group is made from the environment name and nothing is looked up.
+export function ensureOwnResourceGroup(options, run = (args) => az(args, { allowFailure: true })) {
+  const name = options.resourceGroup;
+  if (!name) return;
+  const reason = (result) => String(result.stderr || result.error?.message || '').replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line)) ?? `exit ${result.status}`;
+  const exists = run(['group', 'exists', '--name', name, '--subscription', options.subscription, '-o', 'tsv']);
+  if (exists.status !== 0) throw new Error(`Could not check whether the resource group "${name}" exists, so nothing was deployed: ${reason(exists)}`);
+  if (String(exists.stdout).trim().toLowerCase() !== 'true') return;
+  const shown = run(['group', 'show', '--name', name, '--subscription', options.subscription, '-o', 'json']);
+  if (shown.status !== 0) throw new Error(`Could not read the tags of the resource group "${name}", so nothing was deployed: ${reason(shown)}`);
+  if (!ownsResourceGroup(JSON.parse(shown.stdout || '{}').tags ?? {}, options.environment)) {
+    throw new Error(`The resource group "${name}" already exists and is not this deployment's (it is not tagged workload=semantic-model-checklist, environment=${options.environment}). The deployment tags the group it uses and teardown deletes that whole group, so it is not used: choose another --resource-group.`);
+  }
+}
+
 function deployAzure(options, state) {
   const principal = currentPrincipal();
+  ensureOwnResourceGroup(options);
   if (!options.whatIf) {
     state.servicePrincipal = ensureServicePrincipal(options, state);
     saveState(options.environment, state);

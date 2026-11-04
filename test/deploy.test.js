@@ -9,7 +9,7 @@ import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
-  applyRecordedNames, askForCapacity, azureParameters, chosenNames,
+  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
 
@@ -1474,6 +1474,32 @@ test('end to end (sandbox): the workspace is created on the capacity that --capa
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });
 
+test('a resource group that was chosen is only used when it is the deployment\'s own, even when the preflight is skipped, and a lookup that fails stops the deployment', () => {
+  const options = { resourceGroup: 'rg-x', subscription: SUBSCRIPTION, environment: 'envx' };
+  const ours = JSON.stringify({ tags: { workload: 'semantic-model-checklist', environment: 'envx' } });
+  const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+  const scripted = (answers) => {
+    const calls = [];
+    return { calls, run: (args) => { calls.push(args.join(' ')); return answers[args[1]] ?? { status: 1, stdout: '', stderr: `unscripted: ${args.join(' ')}` }; } };
+  };
+  // Not chosen: nothing is looked up, so a deployment without the option behaves as it always did.
+  ensureOwnResourceGroup({ environment: 'envx', subscription: SUBSCRIPTION }, () => { throw new Error('must not run'); });
+  // Not there yet: it will be created.
+  const absent = scripted({ exists: done('false\n') });
+  ensureOwnResourceGroup(options, absent.run);
+  assert.deepEqual(absent.calls, [`group exists --name rg-x --subscription ${SUBSCRIPTION} -o tsv`]);
+  // There, and this environment's own (a rerun).
+  ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: done(ours) }).run);
+  // There, and somebody else's: the template would replace its tags with ours, and teardown would then delete it, so it is never used.
+  for (const tags of [{ owner: 'someone' }, { workload: 'semantic-model-checklist', environment: 'another' }, undefined]) {
+    assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: done(JSON.stringify(tags ? { tags } : {})) }).run),
+      /The resource group "rg-x" already exists and is not this deployment's[^]*teardown deletes that whole group[^]*choose another --resource-group/, JSON.stringify(tags));
+  }
+  // A lookup that fails does not let it through.
+  assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: { status: 1, stdout: '', stderr: 'ERROR: AuthorizationFailed' } }).run), /Could not check whether the resource group "rg-x" exists, so nothing was deployed: ERROR: AuthorizationFailed/);
+  assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: { status: 1, stdout: '', stderr: 'Forbidden' } }).run), /Could not read the tags of the resource group "rg-x", so nothing was deployed: Forbidden/);
+});
+
 test('Azure what-if hands the chosen names to the template, and only those', () => {
   const dir = mkdtempSync(join(tmpdir(), 'smc-deploy-names-'));
   const calls = join(dir, 'calls.jsonl');
@@ -1486,20 +1512,26 @@ test('Azure what-if hands the chosen names to the template, and only those', () 
       console.log(args.includes('--query') ? '00000000-0000-0000-0000-000000000001' : JSON.stringify({user:{type:'user'}}));
     } else if (args[0] === 'ad' && args[1] === 'signed-in-user') console.log('00000000-0000-0000-0000-000000000002');
     else if (args.includes('what-if')) console.log('No changes (preview fixture).');
+    else if (args[0] === 'group' && args[1] === 'exists') console.log(process.env.FAKE_GROUP ? 'true' : 'false');
+    else if (args[0] === 'group' && args[1] === 'show') console.log(JSON.stringify({ tags: process.env.FAKE_GROUP === 'ours' ? { workload: 'semantic-model-checklist', environment: 'nametest' } : { owner: 'someone' } }));
     else if (!(args[0] === 'account' && args[1] === 'set')) { console.error('Unexpected call'); process.exit(1); }
   `);
   const windows = process.platform === 'win32';
   writeFileSync(join(dir, windows ? 'az.cmd' : 'az'), windows
     ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
     : `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
-  const preview = (extra) => {
+  const attempt = (extra, group) => {
     writeFileSync(calls, '');
     const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/provision.mjs', import.meta.url)),
       '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'nametest', '--what-if', '--skip-preflight', ...extra], {
-      cwd: new URL('..', import.meta.url), env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` }, encoding: 'utf8',
+      cwd: new URL('..', import.meta.url), env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, ...(group ? { FAKE_GROUP: group } : {}) }, encoding: 'utf8',
     });
+    return { result, commands: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
+  };
+  const preview = (extra, group) => {
+    const { result, commands } = attempt(extra, group);
     assert.equal(result.status, 0, result.stderr);
-    return readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((args) => args.includes('what-if'));
+    return commands.find((args) => args.includes('what-if'));
   };
   try {
     const plain = preview([]);
@@ -1508,5 +1540,14 @@ test('Azure what-if hands the chosen names to the template, and only those', () 
     const chosen = preview(['--resource-group', 'rg-contoso-ai', '--foundry-name', 'contoso-checklist', '--foundry-project', 'checklist-project', '--model-deployment', 'gpt-checklist']);
     for (const entry of ['resourceGroupName=rg-contoso-ai', 'accountName=contoso-checklist', 'projectName=checklist-project', 'modelDeploymentName=gpt-checklist']) assert.ok(chosen.includes(entry), entry);
     assert.equal(existsSync(new URL('../infra/.deployment/nametest/state.json', import.meta.url)), false, 'a what-if records nothing');
+
+    // The preflight is skipped here, and the deployment still never takes over a group that is not its own.
+    const group = ['--resource-group', 'rg-contoso-ai'];
+    assert.ok(preview(group, 'ours').includes('resourceGroupName=rg-contoso-ai'), 'a group that is this environment\'s own is used');
+    const foreign = attempt(group, 'foreign');
+    assert.equal(foreign.result.status, 1);
+    assert.match(foreign.result.stderr, /The resource group "rg-contoso-ai" already exists and is not this deployment's[^]*choose another --resource-group/);
+    assert.equal(foreign.commands.some((args) => args.includes('what-if')), false, 'nothing was previewed or deployed');
+    assert.equal(attempt([], 'foreign').commands.some((args) => args[0] === 'group'), false, 'without --resource-group no group is looked up');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

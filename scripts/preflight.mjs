@@ -79,6 +79,18 @@ export async function discoverCapacity({ fabric: request = fabric } = {}) {
   return pickCapacity(await listCapacities(request));
 }
 
+// ---------- resource group ----------
+// A resource group is this deployment's own when it carries the tags the template puts on it. Teardown deletes a group on the same evidence, with everything in it.
+export const ownsResourceGroup = (tags, environment) => tags?.workload === 'semantic-model-checklist' && tags?.environment === environment;
+
+// What az says about a resource group: its tags when it exists, that it does not, or why that could not be told.
+export function lookUpResourceGroup(run, name, subscription) {
+  const shown = run('az', ['group', 'show', '--name', name, '--subscription', subscription, '-o', 'json']);
+  if (shown.status === 0) return { exists: true, tags: JSON.parse(shown.stdout || '{}').tags ?? {} };
+  const reason = String(shown.stderr || '').replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line)) || shown.error?.message || 'az group show failed';
+  return /ResourceGroupNotFound|could not be found/i.test(reason) ? { exists: false } : { error: reason };
+}
+
 // ---------- model quota ----------
 export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', location }) {
   const row = (usages ?? []).find((usage) => usage?.name?.value === `OpenAI.${sku}.${model}`);
@@ -194,15 +206,14 @@ export async function runPreflight(options, deps = {}) {
     // Only for names that were chosen: the default names are made from the environment, so they are this deployment's own.
     if (options.resourceGroup) {
       await attempt('group', 'Resource group', async () => {
-        const shown = run('az', ['group', 'show', '--name', options.resourceGroup, '--subscription', options.subscription, '-o', 'json']);
-        if (shown.status !== 0) {
-          const reason = String(shown.stderr || shown.error?.message || '').replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line)) ?? 'az group show failed';
-          if (/ResourceGroupNotFound|could not be found/i.test(reason)) return check('group', 'Resource group', 'ok', `${options.resourceGroup} does not exist yet and will be created`);
-          return check('group', 'Resource group', 'warn', `could not look for ${options.resourceGroup} (${reason})`, 'The deployment fails if the name belongs to a group that is not this deployment\'s.');
+        const group = lookUpResourceGroup(run, options.resourceGroup, options.subscription);
+        if (group.error) {
+          return check('group', 'Resource group', 'fail', `could not look for ${options.resourceGroup} (${group.error})`,
+            'The deployment only uses a group it can show to be its own, so a group it cannot read stops it. Check that you can read resource groups in this subscription, then run again.');
         }
-        const tags = JSON.parse(shown.stdout || '{}').tags ?? {};
-        // The deployment tags the group it uses, and teardown deletes a group only when it carries these tags, but then deletes all of it.
-        return tags.workload === 'semantic-model-checklist' && tags.environment === options.environment
+        if (!group.exists) return check('group', 'Resource group', 'ok', `${options.resourceGroup} does not exist yet and will be created`);
+        // The deployment tags the group it uses, and teardown deletes a group that carries these tags, with everything in it.
+        return ownsResourceGroup(group.tags, options.environment)
           ? check('group', 'Resource group', 'ok', `${options.resourceGroup} is this environment's own and will be updated`)
           : check('group', 'Resource group', 'fail', `${options.resourceGroup} already exists and is not this deployment's (it is not tagged workload=semantic-model-checklist, environment=${options.environment})`,
             'Choose another --resource-group: the deployment tags the group it uses, and teardown deletes that whole group with everything in it.');
@@ -216,10 +227,15 @@ export async function runPreflight(options, deps = {}) {
           '--headers', 'Content-Type=application/json', '--body', JSON.stringify({ subdomainName: options.foundryName, type: 'Microsoft.CognitiveServices/accounts' }), '-o', 'json']);
         if (answered.status !== 0) return check('foundry-name', 'Foundry name', 'warn', `could not ask Azure whether ${options.foundryName} is free`, 'Azure refuses a name that is taken when it creates the account.');
         const answer = JSON.parse(answered.stdout || '{}');
-        return answer.isSubdomainAvailable === true
-          ? check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is free`)
-          : check('foundry-name', 'Foundry name', 'fail', `${options.foundryName} cannot be used: ${answer.reason ?? 'Azure says it is not available'}`,
-            'Choose another --foundry-name. It is the first part of the Foundry endpoint address, so it must be unique across Azure.');
+        if (answer.isSubdomainAvailable === true) return check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is free`);
+        // Taken, but perhaps by this deployment's own account: a rerun, a run from another machine, or one whose state was not saved. It is then in the group the deployment uses.
+        const groupName = options.resourceGroup ?? deps.state?.azure?.resourceGroupName ?? `rg-${options.environment}-foundry`;
+        const account = run('az', ['cognitiveservices', 'account', 'show', '--name', options.foundryName, '--resource-group', groupName, '--subscription', options.subscription, '-o', 'json']);
+        if (account.status === 0 && ownsResourceGroup(lookUpResourceGroup(run, groupName, options.subscription).tags, options.environment)) {
+          return check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is this environment's own account, in ${groupName}`);
+        }
+        return check('foundry-name', 'Foundry name', 'fail', `${options.foundryName} cannot be used: ${answer.reason ?? 'Azure says it is not available'}`,
+          'Choose another --foundry-name. It is the first part of the Foundry endpoint address, so it must be unique across Azure.');
       });
     }
   }

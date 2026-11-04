@@ -251,8 +251,9 @@ test('a resource group that was chosen must not belong to someone else, because 
     assert.equal(foreign.result.ok, false);
   }
   const unreadable = await look(failed('Authorization failed'));
-  assert.equal(unreadable.entry.status, 'warn');
-  assert.equal(unreadable.result.ok, true, 'a group that could not be looked at does not stop the deployment');
+  assert.equal(unreadable.entry.status, 'fail');
+  assert.match(unreadable.entry.detail, /could not look for rg-contoso-ai \(Authorization failed\)/);
+  assert.equal(unreadable.result.ok, false, 'a group that cannot be read is never used, because the deployment could not show it to be its own');
   // Nothing is looked up for a group nobody chose, or when step 2 runs alone.
   assert.equal((await runPreflight(baseOptions, deps(healthy()))).checks.some((item) => item.id === 'group'), false);
   assert.equal((await runPreflight({ ...options, skipAzure: true, skipAgents: true }, deps(healthy()))).checks.some((item) => item.id === 'group'), false);
@@ -260,9 +261,9 @@ test('a resource group that was chosen must not belong to someone else, because 
 
 test('a Foundry name that was chosen must be free across Azure, which Azure is asked, unless it is the environment\'s own', async () => {
   const options = { ...baseOptions, foundryName: 'contoso-checklist' };
-  const look = async (reply, extra = {}) => {
-    const scenario = deps(healthy({ 'az rest': reply }), extra);
-    const result = await runPreflight(options, scenario);
+  const look = async (reply, extra = {}, more = {}, withOptions = options) => {
+    const scenario = deps(healthy({ 'az rest': reply, ...more }), extra);
+    const result = await runPreflight(withOptions, scenario);
     return { entry: result.checks.find((item) => item.id === 'foundry-name'), result, scenario };
   };
   const free = await look(ok(JSON.stringify({ isSubdomainAvailable: true, subdomainName: 'contoso-checklist' })));
@@ -285,6 +286,26 @@ test('a Foundry name that was chosen must be free across Azure, which Azure is a
   assert.equal(own.entry.status, 'ok');
   assert.match(own.entry.detail, /this environment's own account/);
   assert.equal(own.scenario.calls.some((line) => line.startsWith('az rest')), false);
+
+  // Taken, but by this environment's own account: found in the group the deployment uses, whose tags show it is this deployment's. That is a rerun whose state was not
+  // saved (the deployment stopped after the account was created), or one from another machine, or the standalone preflight of a deployed environment.
+  const takenAnswer = ok(JSON.stringify({ isSubdomainAvailable: false, reason: 'Please pick a different name. It is already used by a resource.' }));
+  const groupTagged = (name, tags) => ok(JSON.stringify({ name, tags }));
+  const ours = { workload: 'semantic-model-checklist', environment: 'envx' };
+  const unsaved = await look(takenAnswer, {}, { 'az cognitiveservices account show': ok(JSON.stringify({ name: 'contoso-checklist' })), 'az group show': groupTagged('rg-envx-foundry', ours) });
+  assert.equal(unsaved.entry.status, 'ok');
+  assert.match(unsaved.entry.detail, /this environment's own account, in rg-envx-foundry/);
+  assert.ok(unsaved.scenario.calls.some((line) => line.startsWith('az cognitiveservices account show --name contoso-checklist --resource-group rg-envx-foundry --subscription sub-1')));
+  const inChosenGroup = await look(takenAnswer, {}, { 'az cognitiveservices account show': ok('{}'), 'az group show': groupTagged('rg-contoso-ai', ours) }, { ...options, resourceGroup: 'rg-contoso-ai' });
+  assert.match(inChosenGroup.entry.detail, /in rg-contoso-ai/, 'the group that was chosen is the one looked in');
+  const recorded = await look(takenAnswer, { state: { azure: { subscription: 'sub-1', resourceGroupName: 'rg-recorded' } } }, { 'az cognitiveservices account show': ok('{}'), 'az group show': groupTagged('rg-recorded', ours) });
+  assert.match(recorded.entry.detail, /in rg-recorded/, 'else the group the state recorded');
+  // An account that is not in that group, or in a group that is not this deployment's, is somebody else's and the name stays taken.
+  const elsewhere = await look(takenAnswer, {}, { 'az cognitiveservices account show': failed('ResourceNotFound'), 'az group show': groupTagged('rg-envx-foundry', ours) });
+  assert.equal(elsewhere.entry.status, 'fail');
+  const foreignGroup = await look(takenAnswer, {}, { 'az cognitiveservices account show': ok('{}'), 'az group show': groupTagged('rg-envx-foundry', { owner: 'someone' }) });
+  assert.equal(foreignGroup.entry.status, 'fail');
+  assert.match(foreignGroup.entry.detail, /contoso-checklist cannot be used: Please pick a different name/);
   // Nothing is asked about a name nobody chose.
   assert.equal((await runPreflight(baseOptions, deps(healthy()))).checks.some((item) => item.id === 'foundry-name'), false);
 });
