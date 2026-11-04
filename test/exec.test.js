@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync, rmdirSync, symlinkSync, unlinkSync, wr
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { azureToken, ensureTenant, exec, fabric, failureDetail, hideSecrets, isMain, withAttempts } from '../scripts/lib/cli.mjs';
+import { azureToken, ensureTenant, exec, explainFailure, fabric, failureDetail, hideSecrets, isMain, withAttempts } from '../scripts/lib/cli.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -226,4 +226,33 @@ test('a sign-in to another tenant stops the deployment with the command that fix
   assert.equal(reads, 0, 'with no recorded tenant az is not even asked');
   assert.doesNotThrow(() => ensureTenant(recorded, { read: () => '' }), 'a tenant that cannot be read is not a different one');
   assert.throws(() => ensureTenant(recorded, { read: () => { throw new Error('az account show failed (exit 1).'); } }), /az account show failed/, 'a sign-in that is gone is reported by az itself');
+});
+
+test('a step that failed is explained by a sign-in that moved to another tenant, and only by that', () => {
+  const recorded = '11111111-2222-4333-8444-555555555555';
+  const other = '99999999-8888-4777-8666-555555555555';
+  const failed = Object.assign(new Error('node cli.js up --yes failed (exit 1).\nFabric API error: 404\n   Details: The provided workspace was not found\n   RootActivityId: x\n   Verify the target'), { status: 1 });
+  const moved = () => ensureTenant(recorded, { environment: 'envx', subscription: 'sub-1', read: () => other });
+  const same = () => ensureTenant(recorded, { environment: 'envx', read: () => recorded });
+
+  // Moved: the cause is what is reported (and it can be told by its code), with the first lines of the failure under it, and the failure itself as its cause.
+  assert.throws(() => explainFailure(failed, moved), (error) => {
+    assert.equal(error.code, 'TENANT_CHANGED');
+    assert.equal(error.cause, failed);
+    assert.match(error.message, new RegExp(`^The Azure CLI is signed in to the tenant ${other}, but the environment "envx" belongs to the tenant ${recorded}\\.`));
+    assert.match(error.message, /az login --tenant 11111111-2222-4333-8444-555555555555\n\nThe step that stopped had failed with:\n {2}node cli\.js up --yes failed \(exit 1\)\.\n {2}Fabric API error: 404\n {2}Details: The provided workspace was not found$/);
+    assert.ok(!error.message.includes('RootActivityId'), 'only the first three lines');
+    return true;
+  });
+  const long = new Error(`failed ${'x'.repeat(500)}`);
+  assert.throws(() => explainFailure(long, moved), (error) => error.message.split('\n').every((line) => line.length < 600) && !error.message.includes('x'.repeat(301)), 'a long line is cut');
+  assert.throws(() => explainFailure('a plain string', moved), /had failed with:\n {2}a plain string$/, 'whatever was thrown');
+
+  // Not moved: the original error is thrown as it is, with its code and status.
+  assert.throws(() => explainFailure(failed, same), (error) => error === failed && error.status === 1);
+  // The check cannot tell (az itself is not working): the original error is not replaced by the check's.
+  assert.throws(() => explainFailure(failed, () => { throw new Error('az account show failed (exit 1).'); }), (error) => error === failed);
+  // An error that already is about the tenant is not looked at again, or wrapped.
+  const already = Object.assign(new Error('the tenant changed'), { code: 'TENANT_CHANGED' });
+  assert.throws(() => explainFailure(already, () => { throw new Error('must not be asked'); }), (error) => error === already);
 });

@@ -16,7 +16,7 @@
 // Every step is idempotent: run it again to update.
 import fs from 'node:fs';
 import path from 'node:path';
-import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
+import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, explainFailure, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
 import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
@@ -261,9 +261,12 @@ async function workspacesNamed(request, name) {
 
 // Returns the workspace to deploy into and whether this run created it (teardown only deletes a workspace the deployment created).
 // Without --workspace-id the workspace is looked up by name and created on the capacity (--capacity-id, --capacity-name, or the only active one you can use).
+// deps.assertTenant is called before the workspace is created: every request here takes its own token, so a sign-in that moved to another tenant meanwhile would
+// otherwise create the workspace there, on a capacity of that tenant.
 export async function ensureWorkspace(options, deps = {}) {
   const request = deps.fabric ?? fabric;
   const say = deps.log ?? log;
+  const assertTenant = deps.assertTenant ?? (() => {});
   if (options.workspaceId) return { id: options.workspaceId, created: false };
   let capacityId = options.capacityId;
   if (!capacityId) {
@@ -277,6 +280,7 @@ export async function ensureWorkspace(options, deps = {}) {
   if (matches.length > 1) throw new Error('More than one workspace has this name. Select the intended target with --workspace-id.');
   const found = matches[0];
   if (found) { say(`Using the existing Fabric workspace "${found.displayName}" (${found.id}).`); return { id: found.id, name: found.displayName, created: false }; }
+  assertTenant();
   const created = await request('POST', '/workspaces', { displayName: options.workspaceName, capacityId });
   if (created.status >= 300) throw new Error(`Creating the Fabric workspace failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 400)}`);
   say(`Created the Fabric workspace "${options.workspaceName}" (${created.json.id}).`);
@@ -364,7 +368,9 @@ export function withoutHostingUrls(before, after) {
 
 async function deployRayfin(options, state, assertTenant = () => {}) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
-  const workspace = await ensureWorkspace(options);
+  // Before the first Fabric call: a workspace that is looked up, or created, with a token of another tenant is looked up, or created, there.
+  assertTenant();
+  const workspace = await ensureWorkspace(options, { assertTenant });
   const workspaceId = workspace.id;
   state.rayfin = recordWorkspace(state.rayfin, workspace);
   saveState(options.environment, state);
@@ -756,6 +762,10 @@ export async function runDeployment(argv, phase = 'all') {
   let tenantId = state.servicePrincipal?.tenantId;
   const assertTenant = () => { if (tenantId) ensureTenant(tenantId, { environment: options.environment, subscription: options.subscription }); else tenantId = activeTenant(); };
   assertTenant();
+  // A long step that fails is looked at once more: when the sign-in has moved to another tenant meanwhile, that is the cause to report, not the "not found" it was answered.
+  const guarded = async (work) => {
+    try { return await work(); } catch (error) { return explainFailure(error, assertTenant); }
+  };
   // With several capacities and nobody saying which, a person at the terminal is asked now, so that the rest can run unattended. The capacities listed are those of the tenant
   // of the default subscription, which is why this comes after the subscription of the deployment is selected.
   if (!options.skipRayfin && !options.whatIf) options.capacityId = (await askForCapacity(options)) ?? options.capacityId;
@@ -768,7 +778,7 @@ export async function runDeployment(argv, phase = 'all') {
   exec('az', ['account', 'set', '--subscription', options.subscription]);
 
   if (!options.skipAzure) {
-    const outputs = deployAzure(options, state);
+    const outputs = await guarded(() => deployAzure(options, state));
     if (options.whatIf) process.exit(0);
     if (!outputs) process.exit(1);
   }
@@ -776,19 +786,18 @@ export async function runDeployment(argv, phase = 'all') {
   if (!options.skipAgents) {
     assertTenant();
     step('Deploying versioned native Skills, authenticated MCP and Microsoft Copilot harness agents');
-    exec(process.execPath, [
+    await guarded(() => exec(process.execPath, [
       path.join(root, 'scripts', 'deploy-agents.mjs'), '--environment', options.environment,
       ...(options.azdPath ? ['--azd', options.azdPath] : []),
-    ], { capture: false });
+    ], { capture: false }));
     state.native = loadState(options.environment).native;
   }
   if (!options.skipRayfin) {
-    if (!options.skipAzure || !options.skipAgents) assertTenant();
     if (phase === 'rayfin') {
       log(`Using what step 1 recorded for "${options.environment}": the Foundry project ${state.azure.projectEndpoint}.`);
       if (!Object.keys(state.native?.agents ?? {}).length) log('\nWARNING: no Foundry agents are recorded for this environment. The app will say its agents are not ready until step 1 (scripts/provision.mjs) has published them.');
     }
-    const result = await deployRayfin(options, state, assertTenant);
+    const result = await guarded(() => deployRayfin(options, state, assertTenant));
     const smoked = options.skipSmoke ? undefined : checkDeployedApp(options);
     if (smoked === false) {
       process.exitCode = 1;

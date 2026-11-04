@@ -812,7 +812,8 @@ test('end to end (sandbox): a sign-in to another tenant stops the deployment, fr
     assert.deepEqual(takeCalls(box).map(describe), ['az account show --query id -o tsv', `az account set --subscription ${SUBSCRIPTION}`, 'az account show --query tenantId -o tsv'], 'no token, no Graph call, no Rayfin command');
 
     // In the middle: the sign-in moves after the app was deployed (what happened during the end-user run: the Graph calls and the secrets would have gone to the other tenant).
-    const midRun = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '2' });
+    // The tenant is read at the start, at the start of the Rayfin step, before the Rayfin token is requested, and before the sign-in step: it moves after the third read.
+    const midRun = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '3' });
     assert.equal(midRun.status, 1);
     assert.match(midRun.stderr, new RegExp(`signed in to the tenant ${OTHER_TENANT}, but the environment "signin" belongs to the tenant ${TENANT}`));
     const stopped = takeCalls(box);
@@ -827,6 +828,55 @@ test('end to end (sandbox): a sign-in to another tenant stops the deployment, fr
     assert.ok(graphCalls(finished).length > 0 && secretsSet(finished).length > 0, 'the rerun configured the sign-in and the secrets');
     assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn.displayName, 'sp-signin-rayfin-signin');
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): the tenant is checked before the first Fabric call of step 2, and a step that fails after the sign-in moved is explained by it', () => {
+  const box = makeSandbox();
+  const OTHER_TENANT = '99999999-8888-4777-8666-555555555555';
+  const tenantReads = (entries) => entries.filter((entry) => entry.tool === 'az' && entry.args.includes('tenantId')).length;
+  const changed = new RegExp(`signed in to the tenant ${OTHER_TENANT}, but the environment "signin" belongs to the tenant ${TENANT}`);
+  try {
+    // The sign-in moves right after the first check: the second one, at the start of the Rayfin step, stops it before a token is requested or the Rayfin CLI is run.
+    const early = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '1' });
+    assert.equal(early.status, 1);
+    assert.match(early.stderr, changed);
+    assert.doesNotMatch(early.stderr, /The step that stopped had failed with/, 'nothing had failed: the check stopped it');
+    const entries = takeCalls(box);
+    assert.equal(tenantReads(entries), 2);
+    assert.deepEqual(entries.filter((entry) => entry.tool === 'rayfin' || entry.args.includes('get-access-token')), [], 'no token was requested and the Rayfin CLI did not run');
+
+    // The sign-in moves after the last check before the deployment, and the deployment fails with what the other tenant answers: the cause is reported, and the failure under it.
+    const failing = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '3', FAKE_RAYFIN_UP_EXIT: '1' });
+    assert.equal(failing.status, 1);
+    assert.match(failing.stderr, changed);
+    assert.match(failing.stderr, /az login --tenant 11111111-2222-4333-8444-555555555555\n\nThe step that stopped had failed with:\n[^]*up --yes failed \(exit 1\)\.\n {2}fake rayfin: the deployment failed/);
+    assert.equal(tenantReads(takeCalls(box)), 4, 'the three checks, and one more after the failure');
+
+    // The same failure with the sign-in where it was: the error is the one the step gave, with no tenant in it.
+    const sameTenant = runDeploy(box, [], { FAKE_RAYFIN_UP_EXIT: '1' });
+    assert.equal(sameTenant.status, 1);
+    assert.match(sameTenant.stderr, /up --yes failed \(exit 1\)\.\nfake rayfin: the deployment failed/);
+    assert.doesNotMatch(sameTenant.stderr, /signed in to the tenant|The step that stopped/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('a workspace is not created, or even looked for, with a sign-in that has moved: the tenant is checked right before the creating call', async () => {
+  const options = { capacityId: activeCapacity.id, workspaceName: 'Semantic Model Checklist' };
+  const fresh = fabricFake();
+  const seen = [];
+  await ensureWorkspace(options, { fabric: fresh.request, log: quietLog, assertTenant: () => seen.push(fresh.calls.map((call) => call.method)) });
+  assert.deepEqual(seen, [['GET']], 'once, after the look-up by name and right before the POST');
+  assert.equal(fresh.calls.at(-1).method, 'POST');
+
+  const moved = fabricFake();
+  await assert.rejects(ensureWorkspace(options, { fabric: moved.request, log: quietLog, assertTenant: () => { throw new Error('signed in to another tenant'); } }), /signed in to another tenant/);
+  assert.equal(moved.calls.some((call) => call.method === 'POST'), false, 'nothing was created');
+
+  // Nothing is created in these two, so nothing is asked.
+  const forbidden = () => { throw new Error('the tenant must not be asked when nothing is created'); };
+  const reuse = fabricFake({ workspaces: [{ id: WORKSPACE, displayName: 'Semantic Model Checklist' }] });
+  assert.equal((await ensureWorkspace(options, { fabric: reuse.request, log: quietLog, assertTenant: forbidden })).created, false);
+  assert.deepEqual(await ensureWorkspace({ workspaceId: WORKSPACE }, { fabric: fabricFake().request, log: quietLog, assertTenant: forbidden }), { id: WORKSPACE, created: false });
 });
 
 test('end to end (sandbox): the deployment selects its own subscription first, so a default subscription in another tenant does not stop it', () => {

@@ -118,6 +118,21 @@ export function ensureTenant(expected, { environment, subscription, read = activ
     `  ${tenantLogin(expected)}`,
   ].join('\n')), { code: 'TENANT_CHANGED' });
 }
+
+// A step that fails while the sign-in has moved to another tenant fails with whatever that tenant answers ("workspace not found", "does not exist", "could not authenticate"),
+// which hides the cause. Called with the error of a failed step and the check above: when the check finds the tenant changed, that is what is reported, with how the step
+// failed under it; otherwise (or when the check itself cannot tell) the original error is thrown unchanged. Never returns.
+export function explainFailure(error, check) {
+  if (error?.code === 'TENANT_CHANGED') throw error;
+  try {
+    check();
+  } catch (changed) {
+    if (changed?.code !== 'TENANT_CHANGED') throw error;
+    const failed = String(error?.message ?? error).replace(/\r/g, '').split('\n').filter((line) => line.trim()).slice(0, 3).map((line) => `  ${line.trim().slice(0, 300)}`).join('\n');
+    throw Object.assign(new Error(`${changed.message}${failed ? `\n\nThe step that stopped had failed with:\n${failed}` : ''}`), { code: 'TENANT_CHANGED', cause: error });
+  }
+  throw error;
+}
 export const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ---------- Fabric REST ----------
