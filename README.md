@@ -75,6 +75,8 @@ cd semantic-model-checklist-rayfin-foundry
 az login          # the account that has the Azure, Entra and Fabric access above; add --tenant <tenant id> if you have several
 ```
 
+If you use several Azure accounts on this machine, `az account show` has to be the one that owns your subscription: the preflight below stops, with the one command that fixes it (`az account set --subscription <id>`), when it is not, instead of looking at the wrong tenant.
+
 ### 3. Check, provision, deploy
 
 ```powershell
@@ -113,8 +115,8 @@ to start answering, and connections to it can time out for a minute or two: the 
 The names are checked before anything is created, a Foundry name that is already taken and a resource group that belongs to someone else are refused, and a name you chose is kept for the reruns of that environment.
 [docs/deployment.md](docs/deployment.md#choosing-names-and-the-capacity) has the rules and an example.
 
-On a clean machine step 1 takes about **12 minutes** (Azure and Entra 3, Foundry Skills and agents 9) and step 2 about **5** (the app's dependencies and the
-Rayfin deployment); a rerun that changes nothing takes a few minutes. Each script prints what it does.
+On a clean machine step 1 takes **12 to 16 minutes** (Azure and Entra about 3, the Foundry Skills and agents the rest) and step 2 **7 to 8** (the app's dependencies and the
+Rayfin deployment; about 5 when the dependencies are already installed); a rerun that changes nothing takes a few minutes. Each script prints what it does.
 
 | Step | Phase | What is created |
 |---|---|---|

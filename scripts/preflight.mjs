@@ -4,7 +4,7 @@
 // It accepts the options of scripts/deploy.mjs (see its --help), which cover both steps (scripts/provision.mjs and scripts/deploy-rayfin.mjs), and only reads: it never creates or changes a resource.
 import fs from 'node:fs';
 import path from 'node:path';
-import { azureToken, exec, fabric, GUID, isMain, log, root } from './lib/cli.mjs';
+import { azureToken, exec, fabric, GUID, isMain, log, root, sameTenant, tenantLogin, tenantSelect } from './lib/cli.mjs';
 
 export const MIN_AZD = [1, 37, 0];
 export const MIN_AZ = [2, 50, 0];
@@ -159,6 +159,10 @@ export async function runPreflight(options, deps = {}) {
   });
   if (checks.at(-1)?.status === 'fail') return summarize(checks);
 
+  // The Azure CLI sends its calls to Microsoft Entra and to Fabric, and takes its tokens, for the tenant of its default subscription, not of the one that was asked about.
+  // With another account as the default (several accounts on one machine) the checks below would be made against that tenant: they could report capacities that are not
+  // the ones the deployment will use. The deployment scripts select the subscription before they run this; run on its own, it says so and stops here.
+  let wrongTenant = false;
   if (options.subscription) {
     await attempt('subscription', 'Subscription', async () => {
       let subscription;
@@ -168,13 +172,19 @@ export async function runPreflight(options, deps = {}) {
         return check('subscription', 'Subscription', 'fail', `${options.subscription} is not available to ${account.user?.name}`,
           'List yours with: az account list -o table   (and az login --tenant <tenant id> if it is in another tenant)');
       }
-      return subscription.state === 'Enabled'
-        ? check('subscription', 'Subscription', 'ok', `${subscription.name} (${subscription.id})`)
-        : check('subscription', 'Subscription', 'fail', `${subscription.name} is ${subscription.state}`, 'Choose an enabled subscription.');
+      if (subscription.state !== 'Enabled') return check('subscription', 'Subscription', 'fail', `${subscription.name} is ${subscription.state}`, 'Choose an enabled subscription.');
+      if (subscription.tenantId && account.tenantId && !sameTenant(subscription.tenantId, account.tenantId)) {
+        wrongTenant = true;
+        return check('subscription', 'Subscription', 'fail',
+          `${subscription.name} (${subscription.id}) is in the tenant ${subscription.tenantId}, but the default subscription of the Azure CLI is in the tenant ${account.tenantId} (${account.user?.name ?? 'unknown account'}): the checks of Microsoft Entra and Fabric would be made there`,
+          `${tenantSelect(options.subscription)}   (or, if "az account list" no longer shows it: ${tenantLogin(subscription.tenantId)}), then run this again`);
+      }
+      return check('subscription', 'Subscription', 'ok', `${subscription.name} (${subscription.id})`);
     });
   } else {
     checks.push(check('subscription', 'Subscription', 'warn', `none given; the default is ${account.name}`, 'Pass --subscription <id> to deploy.'));
   }
+  if (wrongTenant) return summarize(checks);
 
   if (phases.azure && !options.whatIf) {
     await attempt('entra', 'Microsoft Entra', async () => {
