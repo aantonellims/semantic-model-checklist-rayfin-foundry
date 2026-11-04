@@ -9,7 +9,9 @@ import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
+  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup,
 } from '../scripts/deploy.mjs';
+import { nameProblems } from '../scripts/lib/names.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
   assert.equal(parseArgs([]).grantAdminConsent, undefined);
@@ -624,7 +626,7 @@ function makeSandbox({ tenant = newTenant() } = {}) {
   box.stateFile = join(stateDir, 'state.json');
   // The copy resolves its repo root from its own location, so it reads and writes only the state inside the sandbox.
   mkdirSync(join(box.repo, 'scripts', 'lib'), { recursive: true });
-  for (const file of ['deploy.mjs', 'provision.mjs', 'deploy-rayfin.mjs', 'preflight.mjs', join('lib', 'cli.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
+  for (const file of ['deploy.mjs', 'provision.mjs', 'deploy-rayfin.mjs', 'preflight.mjs', join('lib', 'cli.mjs'), join('lib', 'names.mjs'), join('lib', 'prompt.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
   writeFileSync(box.stateFile, JSON.stringify({
     azure: { subscription: SUBSCRIPTION, projectEndpoint: 'https://example.invalid/api/projects/p', modelDeploymentName: 'model' },
     servicePrincipal: { displayName: 'sp-signin-rayfin', tenantId: TENANT, clientId: 'foundry-app', objectId: 'foundry-object', clientSecret: SECRET },
@@ -1266,4 +1268,286 @@ test('end to end (sandbox): a workspace created by a run whose rayfin up failed 
     assert.equal(recorded().itemId, '00000000-0000-4000-8000-0000000000cc');
     assert.equal(JSON.parse(readFileSync(fabricFile, 'utf8')).workspaces.length, 1, 'no second workspace');
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+// ---------- choosing the names and the capacity ----------
+test('the names and the capacity are options, and each belongs to its own step', () => {
+  const one = parseArgs(['--resource-group', 'rg-contoso-ai', '--foundry-name', 'contoso-checklist', '--foundry-project', 'checklist', '--model-deployment', 'gpt-checklist'], 'provision');
+  assert.deepEqual([one.resourceGroup, one.foundryName, one.foundryProject, one.modelDeployment], ['rg-contoso-ai', 'contoso-checklist', 'checklist', 'gpt-checklist']);
+  assert.equal(parseArgs(['--capacity-name', 'Contoso F8', '--workspace-name', 'Contoso Checklist'], 'rayfin').capacityName, 'Contoso F8');
+  // Nothing is chosen unless asked: the template names everything from the environment, as it always did.
+  const bare = parseArgs([]);
+  for (const key of ['resourceGroup', 'foundryName', 'foundryProject', 'modelDeployment', 'capacityName', 'capacityId']) assert.equal(bare[key], undefined, key);
+  for (const option of ['resource-group', 'foundry-name', 'foundry-project', 'model-deployment']) {
+    assert.throws(() => parseArgs([`--${option}`, 'x'], 'rayfin'), new RegExp(`--${option} is not an option of scripts/deploy-rayfin\\.mjs \\(step 2\\)[^]*scripts/provision\\.mjs`));
+    assert.throws(() => parseArgs([`--${option}`]), /Missing value/);
+  }
+  assert.throws(() => parseArgs(['--capacity-name', 'x'], 'provision'), /--capacity-name is not an option of scripts\/provision\.mjs \(step 1\)[^]*scripts\/deploy-rayfin\.mjs/);
+  assert.throws(() => parseArgs(['--capacity-name']), /Missing value/);
+});
+
+test('chosen names are checked before anything is created, and a name that was not chosen is not', () => {
+  assert.deepEqual(nameProblems({}), []);
+  assert.deepEqual(nameProblems({ resourceGroup: 'rg-contoso_ai.(prod)', foundryName: 'contoso-checklist-01', foundryProject: 'Checklist_1', modelDeployment: 'checklist-gpt-5.4' }), []);
+  // The names that the deployment makes itself pass its own rules.
+  assert.deepEqual(nameProblems({ resourceGroup: 'rg-smchecklist-foundry', foundryName: 'aif-smchecklist-hemv7s', foundryProject: 'smchecklist-project', modelDeployment: 'checklist-gpt-54' }), []);
+  const bad = nameProblems({ resourceGroup: 'my group.', foundryName: 'Contoso_AI', foundryProject: 'a', modelDeployment: '-x' });
+  assert.equal(bad.length, 4);
+  assert.match(bad[0], /--resource-group "my group\." is not a valid name: use up to 90 letters/);
+  assert.match(bad[1], /--foundry-name "Contoso_AI" is not a valid name: use 2 to 64 lowercase letters, digits and hyphens/);
+  assert.match(bad[2], /--foundry-project "a" is not a valid name/);
+  assert.match(bad[3], /--model-deployment "-x" is not a valid name/);
+  // The longest name accepted and the shortest refused, for each.
+  assert.deepEqual([90, 91].map((length) => nameProblems({ resourceGroup: 'g'.repeat(length) }).length), [0, 1]);
+  assert.deepEqual([1, 2, 64, 65].map((length) => nameProblems({ foundryName: 'a'.repeat(length) }).length), [1, 0, 0, 1]);
+  assert.deepEqual([1, 2, 64, 65].map((length) => nameProblems({ foundryProject: 'p'.repeat(length) }).length), [1, 0, 0, 1]);
+  assert.deepEqual([1, 2, 64, 65].map((length) => nameProblems({ modelDeployment: 'd'.repeat(length) }).length), [1, 0, 0, 1]);
+  assert.equal(nameProblems({ foundryName: '-bad' }).length + nameProblems({ foundryName: 'bad-' }).length, 2, 'a Foundry name neither starts nor ends with a hyphen');
+});
+
+test('names that were chosen are kept for the reruns, and another name for the same environment is refused', () => {
+  const state = { azure: { resourceGroupName: 'rg-a', accountName: 'acct-a', projectName: 'proj-a', modelDeploymentName: 'dep-a', chosen: { resourceGroup: 'rg-a', foundryName: 'acct-a', modelDeployment: 'dep-a' } } };
+  const rerun = { environment: 'envx' };
+  applyRecordedNames(rerun, state);
+  assert.deepEqual([rerun.resourceGroup, rerun.foundryName, rerun.foundryProject, rerun.modelDeployment], ['rg-a', 'acct-a', undefined, 'dep-a'], 'what was chosen is kept; the project was not chosen, so it is still made from the environment');
+  const again = { environment: 'envx', resourceGroup: 'rg-a', foundryName: 'acct-a', foundryProject: 'proj-a' };
+  applyRecordedNames(again, state);
+  assert.equal(again.foundryProject, 'proj-a', 'the recorded name may be given again');
+  assert.throws(() => applyRecordedNames({ environment: 'envx', resourceGroup: 'rg-b' }, state), /already has the resource group "rg-a", so --resource-group rg-b would build a second set beside it[^]*another --environment[^]*teardown\.mjs --environment envx/);
+  assert.throws(() => applyRecordedNames({ environment: 'envx', foundryName: 'acct-b' }, state), /already has the Foundry account "acct-a"/);
+  assert.throws(() => applyRecordedNames({ environment: 'envx', foundryProject: 'proj-b' }, state), /already has the Foundry project "proj-a"/);
+  const other = { environment: 'envx', modelDeployment: 'dep-b' };
+  applyRecordedNames(other, state);
+  assert.equal(other.modelDeployment, 'dep-b', 'another model deployment is just another deployment');
+  // Provisioned without these options, or not at all: nothing is added, so the template names everything as it always did.
+  for (const earlier of [{ azure: { resourceGroupName: 'rg-x', accountName: 'aif-x', projectName: 'x-project', modelDeploymentName: 'checklist-gpt-54' } }, {}]) {
+    const options = { environment: 'envx' };
+    applyRecordedNames(options, earlier);
+    assert.deepEqual(chosenNames(options), {});
+  }
+  assert.deepEqual(chosenNames({ resourceGroup: 'rg', foundryName: undefined, foundryProject: 'p', modelDeployment: 'd', location: 'x' }), { resourceGroup: 'rg', foundryProject: 'p', modelDeployment: 'd' });
+});
+
+test('infra/main.bicep is given a name only when one was chosen, and the template takes every parameter the script passes', () => {
+  const principal = { id: 'object-id', type: 'User' };
+  const base = { environment: 'envx', location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500' };
+  const plain = azureParameters(base, principal, 'app-object-id');
+  assert.deepEqual(plain, ['environmentName=envx', 'location=swedencentral', 'modelName=gpt-5.4', 'modelVersion=2026-03-05', 'modelCapacity=500', 'deployerPrincipalId=object-id', 'deployerPrincipalType=User', 'appPrincipalId=app-object-id']);
+  const chosen = azureParameters({ ...base, resourceGroup: 'rg-a', foundryName: 'acct-a', foundryProject: 'proj-a', modelDeployment: 'dep-a' }, principal);
+  assert.deepEqual(chosen.slice(plain.length), ['resourceGroupName=rg-a', 'accountName=acct-a', 'projectName=proj-a', 'modelDeploymentName=dep-a']);
+  assert.equal(chosen[7], 'appPrincipalId=', 'no service principal yet');
+
+  const main = readFileSync(new URL('../infra/main.bicep', import.meta.url), 'utf8');
+  const module = readFileSync(new URL('../infra/modules/foundry.bicep', import.meta.url), 'utf8');
+  for (const entry of chosen) assert.match(main, new RegExp(`^param ${entry.split('=')[0]} `, 'm'), `${entry.split('=')[0]} is a parameter of main.bicep`);
+  for (const name of ['accountName', 'projectName', 'modelDeploymentName']) {
+    assert.match(main, new RegExp(`^param ${name} string = ''`, 'm'), `${name} is empty by default in main.bicep`);
+    assert.match(main, new RegExp(`^\\s+${name}: ${name}\\s*$`, 'm'), `main.bicep hands ${name} to the module`);
+    assert.match(module, new RegExp(`^param ${name} string = ''`, 'm'), `${name} is empty by default in the module`);
+  }
+  // Without a chosen name the template makes the same names as before.
+  assert.match(module, /empty\(accountName\) \? 'aif-\$\{environmentName\}-\$\{suffix\}' : accountName/);
+  assert.match(module, /empty\(projectName\) \? '\$\{environmentName\}-project' : projectName/);
+  assert.match(module, /empty\(modelDeploymentName\) \? 'checklist-\$\{replace\(modelName, '\.', ''\)\}' : modelDeploymentName/);
+  assert.match(main, /^param resourceGroupName string = 'rg-\$\{environmentName\}-foundry'/m);
+});
+
+test('a capacity can be named instead of given by its id, and the reason is clear when it cannot be used', async () => {
+  const messages = [];
+  const capacities = [activeCapacity, { ...activeCapacity, id: '00000000-0000-4000-8000-000000000a02', displayName: 'Contoso-F64', sku: 'F64' }];
+  const named = fabricFake({ capacities });
+  const workspace = await ensureWorkspace({ capacityName: 'contoso-f64', workspaceName: 'W' }, { fabric: named.request, log: (message) => messages.push(message) });
+  assert.equal(workspace.created, true);
+  assert.equal(named.calls.find((call) => call.method === 'POST').body.capacityId, '00000000-0000-4000-8000-000000000a02', 'the capacity with that name, whatever the letters');
+  assert.match(messages[0], /Using the Fabric capacity "Contoso-F64" \(F64, West US 3\)/);
+
+  const refuses = async (list, name, reason) => {
+    const fake = fabricFake({ capacities: list });
+    await assert.rejects(ensureWorkspace({ capacityName: name, workspaceName: 'W' }, { fabric: fake.request, log: quietLog }), reason);
+    assert.equal(fake.calls.some((call) => call.method === 'POST'), false, 'nothing was created');
+  };
+  await refuses(capacities, 'nope', /No Fabric capacity you can use is called "nope"\. The ones that can be used are:\n[^]*cap-one[^]*Contoso-F64/);
+  await refuses([{ ...activeCapacity, state: 'Inactive' }], 'cap-one', /cap-one is Inactive\. Resume it/);
+  await refuses([{ ...activeCapacity, sku: 'PP3' }], 'cap-one', /cap-one is PP3, which cannot host Fabric items/);
+  await refuses([activeCapacity, { ...activeCapacity, id: 'b' }], 'cap-one', /More than one Fabric capacity is called "cap-one"[^]*--capacity-id/);
+  await refuses([], 'nope', /No Fabric capacity you can use is called "nope"\.$/);
+});
+
+test('a person at the terminal is asked which capacity when several can be used, and nobody else is', async () => {
+  const several = fabricFake({ capacities: [activeCapacity, { ...activeCapacity, id: 'b', displayName: 'a-first' }, { ...activeCapacity, id: 'c', displayName: 'paused', state: 'Inactive' }] });
+  const asked = [];
+  const messages = [];
+  const ask = async (question, choices) => { asked.push({ question, choices }); return 1; };
+  assert.equal(await askForCapacity({}, { fabric: several.request, interactive: true, ask, log: (message) => messages.push(message) }), activeCapacity.id, 'the second one of the list');
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].question, /Which one should it be created on\?/);
+  assert.deepEqual(asked[0].choices, ['a-first (F8, West US 3) b', `cap-one (F8, West US 3) ${activeCapacity.id}`], 'sorted by name, and only the ones that can be used');
+  assert.match(messages[0], /Using the Fabric capacity "cap-one" \(F8, West US 3\)/);
+
+  const never = async () => { throw new Error('nobody should be asked'); };
+  const quiet = { fabric: several.request, interactive: true, ask: never, log: quietLog };
+  for (const options of [{ workspaceId: WORKSPACE }, { capacityId: activeCapacity.id }, { capacityName: 'cap-one' }]) assert.equal(await askForCapacity(options, quiet), undefined, JSON.stringify(options));
+  assert.equal(await askForCapacity({}, { ...quiet, interactive: false }), undefined, 'no terminal: a pipeline is never waited for');
+  assert.equal(await askForCapacity({}, { ...quiet, fabric: fabricFake({ capacities: [activeCapacity] }).request }), undefined, 'one capacity needs no question');
+  assert.equal(await askForCapacity({}, { ...quiet, fabric: fabricFake().request }), undefined, 'none to choose from: the preflight explains');
+  assert.equal(await askForCapacity({}, { ...quiet, fabric: async () => ({ status: 403, json: {} }) }), undefined, 'a list that cannot be read is for the preflight to report');
+  await assert.rejects(askForCapacity({}, { ...quiet, ask: async () => undefined }), /No Fabric capacity was chosen[^]*--capacity-name[^]*--capacity-id[^]*--workspace-id/);
+});
+
+test('end to end (sandbox): a name that is not valid, or that renames what is already provisioned, is refused before any cloud call', () => {
+  const box = makeSandbox();
+  try {
+    const bad = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--foundry-name', 'Bad_Name', '--skip-preflight']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /--foundry-name "Bad_Name" is not a valid name/);
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    state.azure = { ...state.azure, resourceGroupName: 'rg-first', accountName: 'aif-first', projectName: 'first-project' };
+    writeFileSync(box.stateFile, JSON.stringify(state));
+    const renamed = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--resource-group', 'rg-second', '--skip-preflight']);
+    assert.equal(renamed.status, 1);
+    assert.match(renamed.stderr, /The environment "signin" already has the resource group "rg-first", so --resource-group rg-second would build a second set beside it/);
+    for (const [flag, value, what] of [['--foundry-name', 'aif-second', 'Foundry account "aif-first"'], ['--foundry-project', 'second-project', 'Foundry project "first-project"']]) {
+      const result = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', flag, value, '--skip-preflight']);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, new RegExp(`already has the ${what}`));
+    }
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+
+    const both = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--capacity-id', ID_A, '--capacity-name', 'cap', '--skip-preflight']);
+    assert.equal(both.status, 1);
+    assert.match(both.stderr, /Give --capacity-id or --capacity-name, not both/);
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): the workspace is created on the capacity that --capacity-name names, and an unclear choice stops before anything is created', () => {
+  const box = makeSandbox();
+  try {
+    const fabricFile = join(box.dir, 'fabric.json');
+    const stub = join(box.dir, 'fabric-stub.mjs');
+    const capacity = (id, displayName, sku = 'F8') => ({ id, displayName, sku, state: 'Active', region: 'West US 3' });
+    writeFileSync(fabricFile, JSON.stringify({ capacities: [capacity(ID_A, 'Team-F8'), capacity(ID_B, 'Team-F64', 'F64')], workspaces: [] }));
+    writeFileSync(stub, `
+      import fs from 'node:fs';
+      const file = process.env.FAKE_FABRIC;
+      const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      globalThis.fetch = async (url, init = {}) => {
+        const route = String(url).replace('https://api.fabric.microsoft.com/v1', '').split('?')[0];
+        const method = init.method ?? 'GET';
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (method === 'GET' && route === '/capacities') return reply(200, { value: data.capacities });
+        if (method === 'GET' && route === '/workspaces') return reply(200, { value: data.workspaces });
+        if (method === 'POST' && route === '/workspaces') {
+          const body = JSON.parse(init.body);
+          const workspace = { id: '00000000-0000-4000-8000-' + String(data.workspaces.length + 1).padStart(12, '0'), displayName: body.displayName, capacityId: body.capacityId };
+          data.workspaces.push(workspace);
+          fs.writeFileSync(file, JSON.stringify(data));
+          return reply(201, workspace);
+        }
+        return reply(404, { route });
+      };
+    `);
+    const run = (args) => spawnSync(process.execPath, ['--import', pathToFileURL(stub).href, join(box.repo, 'scripts', 'deploy-rayfin.mjs'),
+      '--environment', 'signin', '--skip-preflight', '--skip-smoke', '--workspace-name', 'Named Capacity Test', ...args], {
+      cwd: box.repo, encoding: 'utf8', env: { ...process.env, ...sandboxVars(box, { FAKE_FABRIC: fabricFile }) },
+    });
+    const workspaces = () => JSON.parse(readFileSync(fabricFile, 'utf8')).workspaces.map((workspace) => [workspace.displayName, workspace.capacityId]);
+
+    // Two capacities and nothing said: not run from a terminal, so nothing is asked and the three ways to choose are named.
+    const unclear = run([]);
+    assert.equal(unclear.status, 1);
+    assert.match(unclear.stderr, /More than one Fabric capacity is active and usable[^]*Team-F8[^]*Team-F64[^]*--capacity-name <name>, --capacity-id <id>[^]*--workspace-id <id>/);
+    assert.deepEqual(workspaces(), [], 'no workspace was created');
+
+    const missing = run(['--capacity-name', 'Team-F128']);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /No Fabric capacity you can use is called "Team-F128"[^]*Team-F8[^]*Team-F64/);
+    assert.deepEqual(workspaces(), [], 'no workspace was created');
+
+    const named = run(['--capacity-name', 'team-f64']);
+    assert.equal(named.status, 0, named.stderr);
+    assert.match(named.stdout, /Using the Fabric capacity "Team-F64" \(F64, West US 3\)/);
+    assert.deepEqual(workspaces(), [['Named Capacity Test', ID_B]]);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).rayfin.workspaceCreated, true);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('a resource group that was chosen is only used when it is the deployment\'s own, even when the preflight is skipped, and a lookup that fails stops the deployment', () => {
+  const options = { resourceGroup: 'rg-x', subscription: SUBSCRIPTION, environment: 'envx' };
+  const ours = JSON.stringify({ tags: { workload: 'semantic-model-checklist', environment: 'envx' } });
+  const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+  const scripted = (answers) => {
+    const calls = [];
+    return { calls, run: (args) => { calls.push(args.join(' ')); return answers[args[1]] ?? { status: 1, stdout: '', stderr: `unscripted: ${args.join(' ')}` }; } };
+  };
+  // Not chosen: nothing is looked up, so a deployment without the option behaves as it always did.
+  ensureOwnResourceGroup({ environment: 'envx', subscription: SUBSCRIPTION }, () => { throw new Error('must not run'); });
+  // Not there yet: it will be created.
+  const absent = scripted({ exists: done('false\n') });
+  ensureOwnResourceGroup(options, absent.run);
+  assert.deepEqual(absent.calls, [`group exists --name rg-x --subscription ${SUBSCRIPTION} -o tsv`]);
+  // There, and this environment's own (a rerun).
+  ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: done(ours) }).run);
+  // There, and somebody else's: the template would replace its tags with ours, and teardown would then delete it, so it is never used.
+  for (const tags of [{ owner: 'someone' }, { workload: 'semantic-model-checklist', environment: 'another' }, undefined]) {
+    assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: done(JSON.stringify(tags ? { tags } : {})) }).run),
+      /The resource group "rg-x" already exists and is not this deployment's[^]*teardown deletes that whole group[^]*choose another --resource-group/, JSON.stringify(tags));
+  }
+  // A lookup that fails does not let it through.
+  assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: { status: 1, stdout: '', stderr: 'ERROR: AuthorizationFailed' } }).run), /Could not check whether the resource group "rg-x" exists, so nothing was deployed: ERROR: AuthorizationFailed/);
+  assert.throws(() => ensureOwnResourceGroup(options, scripted({ exists: done('true'), show: { status: 1, stdout: '', stderr: 'Forbidden' } }).run), /Could not read the tags of the resource group "rg-x", so nothing was deployed: Forbidden/);
+});
+
+test('Azure what-if hands the chosen names to the template, and only those', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-deploy-names-'));
+  const calls = join(dir, 'calls.jsonl');
+  const fake = join(dir, 'fake-az.cjs');
+  writeFileSync(fake, `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+    if (args[0] === 'account' && args[1] === 'show') {
+      console.log(args.includes('--query') ? '00000000-0000-0000-0000-000000000001' : JSON.stringify({user:{type:'user'}}));
+    } else if (args[0] === 'ad' && args[1] === 'signed-in-user') console.log('00000000-0000-0000-0000-000000000002');
+    else if (args.includes('what-if')) console.log('No changes (preview fixture).');
+    else if (args[0] === 'group' && args[1] === 'exists') console.log(process.env.FAKE_GROUP ? 'true' : 'false');
+    else if (args[0] === 'group' && args[1] === 'show') console.log(JSON.stringify({ tags: process.env.FAKE_GROUP === 'ours' ? { workload: 'semantic-model-checklist', environment: 'nametest' } : { owner: 'someone' } }));
+    else if (!(args[0] === 'account' && args[1] === 'set')) { console.error('Unexpected call'); process.exit(1); }
+  `);
+  const windows = process.platform === 'win32';
+  writeFileSync(join(dir, windows ? 'az.cmd' : 'az'), windows
+    ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`
+    : `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
+  const attempt = (extra, group) => {
+    writeFileSync(calls, '');
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/provision.mjs', import.meta.url)),
+      '--subscription', '00000000-0000-0000-0000-000000000001', '--environment', 'nametest', '--what-if', '--skip-preflight', ...extra], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, ...(group ? { FAKE_GROUP: group } : {}) }, encoding: 'utf8',
+    });
+    return { result, commands: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
+  };
+  const preview = (extra, group) => {
+    const { result, commands } = attempt(extra, group);
+    assert.equal(result.status, 0, result.stderr);
+    return commands.find((args) => args.includes('what-if'));
+  };
+  try {
+    const plain = preview([]);
+    assert.ok(plain.includes('environmentName=nametest'));
+    assert.ok(!plain.some((arg) => /^(resourceGroupName|accountName|projectName|modelDeploymentName)=/.test(arg)), 'nothing chosen, nothing passed: the template makes the names');
+    const chosen = preview(['--resource-group', 'rg-contoso-ai', '--foundry-name', 'contoso-checklist', '--foundry-project', 'checklist-project', '--model-deployment', 'gpt-checklist']);
+    for (const entry of ['resourceGroupName=rg-contoso-ai', 'accountName=contoso-checklist', 'projectName=checklist-project', 'modelDeploymentName=gpt-checklist']) assert.ok(chosen.includes(entry), entry);
+    assert.equal(existsSync(new URL('../infra/.deployment/nametest/state.json', import.meta.url)), false, 'a what-if records nothing');
+
+    // The preflight is skipped here, and the deployment still never takes over a group that is not its own.
+    const group = ['--resource-group', 'rg-contoso-ai'];
+    assert.ok(preview(group, 'ours').includes('resourceGroupName=rg-contoso-ai'), 'a group that is this environment\'s own is used');
+    const foreign = attempt(group, 'foreign');
+    assert.equal(foreign.result.status, 1);
+    assert.match(foreign.result.stderr, /The resource group "rg-contoso-ai" already exists and is not this deployment's[^]*choose another --resource-group/);
+    assert.equal(foreign.commands.some((args) => args.includes('what-if')), false, 'nothing was previewed or deployed');
+    assert.equal(attempt([], 'foreign').commands.some((args) => args[0] === 'group'), false, 'without --resource-group no group is looked up');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

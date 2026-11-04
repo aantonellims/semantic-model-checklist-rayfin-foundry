@@ -89,10 +89,29 @@ Each script runs the prerequisite checks of its own half first and stops before 
 a problem it finds is the script's exit code. It can ask the deployed app itself only after a one-time `az login --scope …`, and says so in a warning until then. The address of a new app can take a few minutes
 to start answering, and connections to it can time out for a minute or two: the check asks again several times, and if the address has not answered by then it says so in a warning; open the link a few minutes later, or run the check again.
 
-- **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`).
+- **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`). It also takes the names of what it creates (see below).
 - **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.
-  If your Fabric account can use more than one active capacity, add `--capacity-id <guid>`; to use a workspace you already have, add `--workspace-id <guid>`.
+  If your Fabric account can use more than one active capacity, the script asks which one when you run it in a terminal; to choose without being asked, add `--capacity-name <name>` or `--capacity-id <guid>`.
+  To use a workspace you already have, add `--workspace-id <guid>`; `--workspace-name <name>` names the one it creates.
 - **One command instead of two:** `node scripts/deploy.mjs --subscription <id>` takes the options of both steps and runs them in order.
+
+**Choose your own names.** Everything is named from `--environment` unless you say otherwise, so you can leave all of this out. Each option is optional, and the default applies when you do not give it.
+
+| What | Option | Default |
+|---|---|---|
+| Azure resource group (teardown deletes all of it) | `--resource-group <name>` | `rg-<environment>-foundry` |
+| Microsoft Foundry account (starts its endpoint address, so unique across Azure) | `--foundry-name <name>` | `aif-<environment>-<suffix>` |
+| Foundry project | `--foundry-project <name>` | `<environment>-project` |
+| Model deployment the agents use | `--model-deployment <name>` | `checklist-gpt-54` |
+| Model, version and quota | `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` |
+| Azure region | `--location <region>` | `swedencentral` |
+| Microsoft Entra app registration (the sign-in app adds `-signin`) | `--service-principal <name>` | `sp-<environment>-rayfin` |
+| Fabric capacity for a new workspace | `--capacity-name <name>` or `--capacity-id <guid>` | the only active one; with several, you are asked |
+| Fabric workspace | `--workspace-name <name>`, or `--workspace-id <guid>` for one you have | `Semantic Model Checklist` |
+| Rayfin app item | `--item-name <name>` | `semantic-model-checklist-foundry` |
+
+The names are checked before anything is created, a Foundry name that is already taken and a resource group that belongs to someone else are refused, and a name you chose is kept for the reruns of that environment.
+[docs/deployment.md](docs/deployment.md#choosing-names-and-the-capacity) has the rules and an example.
 
 On a clean machine step 1 takes about **12 minutes** (Azure and Entra 3, Foundry Skills and agents 9) and step 2 about **5** (the app's dependencies and the
 Rayfin deployment); a rerun that changes nothing takes a few minutes. Each script prints what it does.

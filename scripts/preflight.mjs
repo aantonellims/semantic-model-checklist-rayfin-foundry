@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks everything the deployment needs before it creates anything, and says how to fix what is missing.
-//   node scripts/preflight.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [options]
+//   node scripts/preflight.mjs --subscription <id> [--capacity-name <name> | --capacity-id <guid> | --workspace-id <guid>] [options]
 // It accepts the options of scripts/deploy.mjs (see its --help), which cover both steps (scripts/provision.mjs and scripts/deploy-rayfin.mjs), and only reads: it never creates or changes a resource.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,6 +32,24 @@ const check = (id, label, status, detail, fix) => ({ id, label, status, detail, 
 // ---------- Fabric capacity ----------
 export const eligibleCapacities = (capacities) => capacities.filter((capacity) => capacity.state === 'Active' && ELIGIBLE_SKU.test(String(capacity.sku)));
 
+export const describeCapacity = (capacity) => `${capacity.displayName} (${capacity.sku}, ${capacity.region})`;
+const listedCapacities = (capacities) => capacities.map((capacity) => `  - ${describeCapacity(capacity)} ${capacity.id}`).join('\n');
+
+// The capacity that --capacity-name names: the same name, whatever the letter case. Says what is wrong when there is none, more than one, or it cannot host the app.
+export function findCapacityByName(capacities, name) {
+  const wanted = String(name).trim().toLowerCase();
+  const matches = capacities.filter((capacity) => String(capacity.displayName).trim().toLowerCase() === wanted);
+  if (matches.length > 1) return { reason: `More than one Fabric capacity is called "${name}"; choose one by its id with --capacity-id:\n${listedCapacities(matches)}` };
+  if (!matches.length) {
+    const usable = eligibleCapacities(capacities);
+    return { reason: `No Fabric capacity you can use is called "${name}".${usable.length ? ` The ones that can be used are:\n${listedCapacities(usable)}` : ''}` };
+  }
+  const [capacity] = matches;
+  if (!ELIGIBLE_SKU.test(String(capacity.sku))) return { reason: `${capacity.displayName} is ${capacity.sku}, which cannot host Fabric items. Use an F2+, trial or P1+ capacity.` };
+  if (capacity.state !== 'Active') return { reason: `${capacity.displayName} is ${capacity.state}. Resume it in the Azure portal, then run again.` };
+  return { capacity };
+}
+
 export async function listCapacities(request = fabric) {
   const all = [];
   let continuation;
@@ -44,12 +62,11 @@ export async function listCapacities(request = fabric) {
   return all;
 }
 
-// Picks the capacity for a new workspace when --capacity-id was not given: the only active one the caller can use.
+// Picks the capacity for a new workspace when neither --capacity-id nor --capacity-name was given: the only active one the caller can use.
 export function pickCapacity(capacities) {
   const usable = eligibleCapacities(capacities);
   if (usable.length === 1) return { capacity: usable[0] };
-  const describe = (capacity) => `${capacity.displayName} (${capacity.sku}, ${capacity.region}) ${capacity.id}`;
-  if (usable.length > 1) return { reason: `More than one Fabric capacity is active and usable, so none was picked for you:\n${usable.map((capacity) => `  - ${describe(capacity)}`).join('\n')}` };
+  if (usable.length > 1) return { reason: `More than one Fabric capacity is active and usable, so none was picked for you:\n${listedCapacities(usable)}` };
   const paused = capacities.filter((capacity) => ELIGIBLE_SKU.test(String(capacity.sku)));
   return {
     reason: paused.length
@@ -60,6 +77,18 @@ export function pickCapacity(capacities) {
 
 export async function discoverCapacity({ fabric: request = fabric } = {}) {
   return pickCapacity(await listCapacities(request));
+}
+
+// ---------- resource group ----------
+// A resource group is this deployment's own when it carries the tags the template puts on it. Teardown deletes a group on the same evidence, with everything in it.
+export const ownsResourceGroup = (tags, environment) => tags?.workload === 'semantic-model-checklist' && tags?.environment === environment;
+
+// What az says about a resource group: its tags when it exists, that it does not, or why that could not be told.
+export function lookUpResourceGroup(run, name, subscription) {
+  const shown = run('az', ['group', 'show', '--name', name, '--subscription', subscription, '-o', 'json']);
+  if (shown.status === 0) return { exists: true, tags: JSON.parse(shown.stdout || '{}').tags ?? {} };
+  const reason = String(shown.stderr || '').replace(/\r/g, '').split('\n').find((line) => line.trim() && !/^WARNING/.test(line)) || shown.error?.message || 'az group show failed';
+  return /ResourceGroupNotFound|could not be found/i.test(reason) ? { exists: false } : { error: reason };
 }
 
 // ---------- model quota ----------
@@ -173,6 +202,44 @@ export async function runPreflight(options, deps = {}) {
     }
   }
 
+  if (phases.azure && options.subscription) {
+    // Only for names that were chosen: the default names are made from the environment, so they are this deployment's own.
+    if (options.resourceGroup) {
+      await attempt('group', 'Resource group', async () => {
+        const group = lookUpResourceGroup(run, options.resourceGroup, options.subscription);
+        if (group.error) {
+          return check('group', 'Resource group', 'fail', `could not look for ${options.resourceGroup} (${group.error})`,
+            'The deployment only uses a group it can show to be its own, so a group it cannot read stops it. Check that you can read resource groups in this subscription, then run again.');
+        }
+        if (!group.exists) return check('group', 'Resource group', 'ok', `${options.resourceGroup} does not exist yet and will be created`);
+        // The deployment tags the group it uses, and teardown deletes a group that carries these tags, with everything in it.
+        return ownsResourceGroup(group.tags, options.environment)
+          ? check('group', 'Resource group', 'ok', `${options.resourceGroup} is this environment's own and will be updated`)
+          : check('group', 'Resource group', 'fail', `${options.resourceGroup} already exists and is not this deployment's (it is not tagged workload=semantic-model-checklist, environment=${options.environment})`,
+            'Choose another --resource-group: the deployment tags the group it uses, and teardown deletes that whole group with everything in it.');
+      });
+    }
+    if (options.foundryName) {
+      await attempt('foundry-name', 'Foundry name', async () => {
+        if (deps.state?.azure?.accountName === options.foundryName) return check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is this environment's own account`);
+        const answered = run('az', ['rest', '--method', 'post', '--url',
+          `https://management.azure.com/subscriptions/${options.subscription}/providers/Microsoft.CognitiveServices/checkDomainAvailability?api-version=2023-05-01`,
+          '--headers', 'Content-Type=application/json', '--body', JSON.stringify({ subdomainName: options.foundryName, type: 'Microsoft.CognitiveServices/accounts' }), '-o', 'json']);
+        if (answered.status !== 0) return check('foundry-name', 'Foundry name', 'warn', `could not ask Azure whether ${options.foundryName} is free`, 'Azure refuses a name that is taken when it creates the account.');
+        const answer = JSON.parse(answered.stdout || '{}');
+        if (answer.isSubdomainAvailable === true) return check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is free`);
+        // Taken, but perhaps by this deployment's own account: a rerun, a run from another machine, or one whose state was not saved. It is then in the group the deployment uses.
+        const groupName = options.resourceGroup ?? deps.state?.azure?.resourceGroupName ?? `rg-${options.environment}-foundry`;
+        const account = run('az', ['cognitiveservices', 'account', 'show', '--name', options.foundryName, '--resource-group', groupName, '--subscription', options.subscription, '-o', 'json']);
+        if (account.status === 0 && ownsResourceGroup(lookUpResourceGroup(run, groupName, options.subscription).tags, options.environment)) {
+          return check('foundry-name', 'Foundry name', 'ok', `${options.foundryName} is this environment's own account, in ${groupName}`);
+        }
+        return check('foundry-name', 'Foundry name', 'fail', `${options.foundryName} cannot be used: ${answer.reason ?? 'Azure says it is not available'}`,
+          'Choose another --foundry-name. It is the first part of the Foundry endpoint address, so it must be unique across Azure.');
+      });
+    }
+  }
+
   if (phases.agents) {
     await attempt('azd', 'Azure Developer CLI', async () => {
       const azd = options.azdPath ?? 'azd';
@@ -205,6 +272,12 @@ export async function runPreflight(options, deps = {}) {
         return check('fabric', 'Fabric workspace', 'ok', `"${workspace.json.displayName}"${capacity ? ` on ${capacity.displayName} (${capacity.sku})` : ''}`);
       }
       const capacities = await listCapacities(request);
+      if (options.capacityName) {
+        const found = findCapacityByName(capacities, options.capacityName);
+        return found.capacity
+          ? check('fabric', 'Fabric capacity', 'ok', describeCapacity(found.capacity))
+          : check('fabric', 'Fabric capacity', 'fail', found.reason, 'Pass --capacity-name with the name of one of the capacities you can use (node scripts/preflight.mjs lists them), or --capacity-id <id>, or --workspace-id <id>.');
+      }
       if (options.capacityId) {
         const chosen = capacities.find((capacity) => capacity.id.toLowerCase() === options.capacityId.toLowerCase());
         if (!chosen) return check('fabric', 'Fabric capacity', 'fail', `capacity ${options.capacityId} is not in the list of capacities you can use`, 'List yours with: node scripts/preflight.mjs, or in the Fabric admin portal (Capacity settings). You must be a capacity contributor.');
@@ -215,7 +288,7 @@ export async function runPreflight(options, deps = {}) {
       const picked = pickCapacity(capacities);
       return picked.capacity
         ? check('fabric', 'Fabric capacity', 'ok', `${picked.capacity.displayName} (${picked.capacity.sku}, ${picked.capacity.region}) is the only active one and will be used`)
-        : check('fabric', 'Fabric capacity', 'fail', picked.reason, 'Pass --capacity-id <id> or --workspace-id <id>.');
+        : check('fabric', 'Fabric capacity', 'fail', picked.reason, 'Pass --capacity-name <name>, --capacity-id <id> or --workspace-id <id> (in a terminal, deploy.mjs and deploy-rayfin.mjs ask which capacity instead).');
     });
 
     await attempt('rayfin', 'Rayfin CLI', async () => {
@@ -251,7 +324,7 @@ async function main() {
   const { parseArgs } = await import('./deploy.mjs');
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
-    console.log('Usage: node scripts/preflight.mjs --subscription <id> [--capacity-id <guid> | --workspace-id <guid>] [--location <region>] [--model <name>] [--model-capacity <n>] [--azd-path <path>]\nSame options as scripts/deploy.mjs; nothing is created.');
+    console.log('Usage: node scripts/preflight.mjs --subscription <id> [--capacity-name <name> | --capacity-id <guid> | --workspace-id <guid>] [--location <region>] [--model <name>] [--model-capacity <n>] [--azd-path <path>]\nSame options as scripts/deploy.mjs; nothing is created.');
     return;
   }
   const result = await runPreflight(options);
