@@ -261,12 +261,14 @@ async function workspacesNamed(request, name) {
 
 // Returns the workspace to deploy into and whether this run created it (teardown only deletes a workspace the deployment created).
 // Without --workspace-id the workspace is looked up by name and created on the capacity (--capacity-id, --capacity-name, or the only active one you can use).
-// deps.assertTenant is called before the workspace is created: every request here takes its own token, so a sign-in that moved to another tenant meanwhile would
-// otherwise create the workspace there, on a capacity of that tenant.
+// deps.assertTenant is called before the workspace is created, with the token that creates it already in hand: every request takes its own token, and a sign-in that moved to
+// another tenant meanwhile would otherwise create the workspace there, on a capacity of that tenant. The token is taken first and the request is sent with it, so a workspace
+// that is created is created in the tenant that was checked, wherever the sign-in goes next (deps.token replaces how the token is taken, for the tests).
 export async function ensureWorkspace(options, deps = {}) {
   const request = deps.fabric ?? fabric;
   const say = deps.log ?? log;
   const assertTenant = deps.assertTenant ?? (() => {});
+  const takeToken = deps.token ?? (deps.fabric ? () => undefined : () => azureToken('https://api.fabric.microsoft.com'));
   if (options.workspaceId) return { id: options.workspaceId, created: false };
   let capacityId = options.capacityId;
   if (!capacityId) {
@@ -280,8 +282,9 @@ export async function ensureWorkspace(options, deps = {}) {
   if (matches.length > 1) throw new Error('More than one workspace has this name. Select the intended target with --workspace-id.');
   const found = matches[0];
   if (found) { say(`Using the existing Fabric workspace "${found.displayName}" (${found.id}).`); return { id: found.id, name: found.displayName, created: false }; }
+  const token = takeToken();
   assertTenant();
-  const created = await request('POST', '/workspaces', { displayName: options.workspaceName, capacityId });
+  const created = await request('POST', '/workspaces', { displayName: options.workspaceName, capacityId }, token ? { token } : undefined);
   if (created.status >= 300) throw new Error(`Creating the Fabric workspace failed (HTTP ${created.status}): ${JSON.stringify(created.json).slice(0, 400)}`);
   say(`Created the Fabric workspace "${options.workspaceName}" (${created.json.id}).`);
   return { id: created.json.id, name: options.workspaceName, created: true };
@@ -367,13 +370,15 @@ export function withoutHostingUrls(before, after) {
 }
 
 // The workspace to deploy into, looked up or created, and recorded. Every request of the look-up takes its own token, so what it found is only this deployment's if the sign-in
-// stayed in its tenant: that is checked before the first request, before a workspace is created, and before anything is recorded (a workspace of another tenant that was
-// recorded would be reused by the rerun, which looks nothing up again and would then ask the Rayfin CLI for it). With a workspace id given nothing is looked up, and only the
-// first check is made.
+// stayed in its tenant: that is checked before the first request, before a workspace is created (with the token that creates it in hand, see ensureWorkspace), and, for one that
+// was only looked up, before it is recorded (a workspace of another tenant that was recorded would be reused by the rerun, which looks nothing up again and would then ask the
+// Rayfin CLI for it). With a workspace id given nothing is looked up, and only the first check is made. A workspace that this run just created is recorded without another
+// check: the one before its creation already told which tenant it is in, it must be recorded as created for teardown to delete it, and the check before the Rayfin token
+// catches a sign-in that moved after it.
 export async function resolveWorkspace(options, state, { assertTenant = () => {}, ensure = ensureWorkspace, save = (current) => saveState(options.environment, current) } = {}) {
   assertTenant();
   const workspace = await ensure(options, { assertTenant });
-  if (!options.workspaceId) assertTenant();
+  if (!options.workspaceId && !workspace.created) assertTenant();
   state.rayfin = recordWorkspace(state.rayfin, workspace);
   save(state);
   return workspace;

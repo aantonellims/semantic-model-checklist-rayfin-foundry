@@ -893,6 +893,14 @@ test('what was looked up for the workspace is recorded only when the sign-in is 
   assert.deepEqual(kept.rayfin, { workspaceId: WORKSPACE, workspaceCreated: true });
   assert.equal(saved.length, 1);
 
+  // A workspace this run just created is recorded as created even when the sign-in moves right after it (no second check: the one before its creation said which tenant it
+  // is in, and teardown must be able to delete it); the check before the Rayfin token stops the run after that.
+  checks.length = 0;
+  const created = {};
+  await resolveWorkspace(options, created, { assertTenant: moves(1), ensure: async () => ({ ...found, created: true }), save: () => {} });
+  assert.deepEqual(created.rayfin, { workspaceId: WORKSPACE, workspaceCreated: true });
+  assert.equal(checks.length, 1, 'only the first check');
+
   // The look-up is given the check too (it makes it before it creates anything), and a workspace id that was given needs no look-up and so no second check.
   let given;
   checks.length = 0;
@@ -934,6 +942,20 @@ test('a workspace is not created, or even looked for, with a sign-in that has mo
   const reuse = fabricFake({ workspaces: [{ id: WORKSPACE, displayName: 'Semantic Model Checklist' }] });
   assert.equal((await ensureWorkspace(options, { fabric: reuse.request, log: quietLog, assertTenant: forbidden })).created, false);
   assert.deepEqual(await ensureWorkspace({ workspaceId: WORKSPACE }, { fabric: fabricFake().request, log: quietLog, assertTenant: forbidden }), { id: WORKSPACE, created: false });
+
+  // The token that creates the workspace is taken before the check, and the request is sent with it: a workspace that is created is created in the tenant that was checked,
+  // wherever the sign-in goes after the check. The look-up before it takes no token of its own here (a test double), and a token that cannot be taken creates nothing.
+  const order = [];
+  const request = async (method, route, body, opts) => {
+    order.push(method === 'GET' ? 'GET' : `${method} ${route} with ${opts?.token}`);
+    return method === 'GET' ? { status: 200, json: { value: [] } } : { status: 201, json: { id: WORKSPACE } };
+  };
+  const made = await ensureWorkspace(options, { fabric: request, log: quietLog, token: () => { order.push('token'); return 'T1'; }, assertTenant: () => order.push('check') });
+  assert.deepEqual(order, ['GET', 'token', 'check', 'POST /workspaces with T1']);
+  assert.deepEqual(made, { id: WORKSPACE, name: 'Semantic Model Checklist', created: true });
+  const unavailable = fabricFake();
+  await assert.rejects(ensureWorkspace(options, { fabric: unavailable.request, log: quietLog, token: () => { throw new Error('no token'); }, assertTenant: forbidden }), /no token/);
+  assert.equal(unavailable.calls.some((call) => call.method === 'POST'), false);
 });
 
 test('end to end (sandbox): the deployment selects its own subscription first, so a default subscription in another tenant does not stop it', () => {
