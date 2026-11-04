@@ -366,14 +366,23 @@ export function withoutHostingUrls(before, after) {
   return matched === original.length && added.length && added.every((line) => /^\s*-\s+https:\/\/\S+\s*$/.test(line)) ? before : undefined;
 }
 
+// The workspace to deploy into, looked up or created, and recorded. Every request of the look-up takes its own token, so what it found is only this deployment's if the sign-in
+// stayed in its tenant: that is checked before the first request, before a workspace is created, and before anything is recorded (a workspace of another tenant that was
+// recorded would be reused by the rerun, which looks nothing up again and would then ask the Rayfin CLI for it). With a workspace id given nothing is looked up, and only the
+// first check is made.
+export async function resolveWorkspace(options, state, { assertTenant = () => {}, ensure = ensureWorkspace, save = (current) => saveState(options.environment, current) } = {}) {
+  assertTenant();
+  const workspace = await ensure(options, { assertTenant });
+  if (!options.workspaceId) assertTenant();
+  state.rayfin = recordWorkspace(state.rayfin, workspace);
+  save(state);
+  return workspace;
+}
+
 async function deployRayfin(options, state, assertTenant = () => {}) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
-  // Before the first Fabric call: a workspace that is looked up, or created, with a token of another tenant is looked up, or created, there.
-  assertTenant();
-  const workspace = await ensureWorkspace(options, { assertTenant });
+  const workspace = await resolveWorkspace(options, state, { assertTenant });
   const workspaceId = workspace.id;
-  state.rayfin = recordWorkspace(state.rayfin, workspace);
-  saveState(options.environment, state);
   const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
   const cli = rayfinCli();
   // Installing the dependencies of a fresh clone takes minutes, which is time for another terminal to sign in elsewhere: the token below must be the right tenant's.
@@ -406,9 +415,10 @@ async function deployRayfin(options, state, assertTenant = () => {}) {
     step('Configuring user sign-in (Microsoft Entra app registration used by the browser)');
     assertTenant();
     try {
-      signIn = await ensureUserSignIn(options, state, receipt.deployment?.hostingUrl);
+      signIn = await ensureUserSignIn(options, state, receipt.deployment?.hostingUrl, { graph: tenantGuardedGraph(assertTenant) });
     } catch (error) {
-      throw new Error(`${error instanceof Error ? error.message : error}\nThe Rayfin app is deployed, but the Rayfin secrets were not updated in this run. Fix the problem above and run again (every step is idempotent), or use --skip-signin.`);
+      // The code of the error is kept, so that a change of tenant is still recognised as one (and not explained again) by the caller.
+      throw Object.assign(new Error(`${error instanceof Error ? error.message : error}\nThe Rayfin app is deployed, but the Rayfin secrets were not updated in this run. Fix the problem above and run again (every step is idempotent), or use --skip-signin.`), { cause: error }, error?.code ? { code: error.code } : {});
     }
   }
 
@@ -554,6 +564,13 @@ export function graphRequest(method, route, body, { attempts = 3, wait, run = az
   if (body !== undefined) args.push('--headers', 'Content-Type=application/json', '--body', JSON.stringify(body));
   return method === 'GET' ? withAttempts(() => run(args), { attempts, wait, retryable: (error) => !FINAL_GRAPH_ERROR.test(String(error?.message)) }) : run(args);
 }
+
+// The Graph transport of the sign-in app with the tenant checked before every request that writes: each `az rest` takes its own token, so a sign-in that moved to another tenant
+// in the seconds between the reads and a write would otherwise create the app registration there, and record it as this deployment's.
+export const tenantGuardedGraph = (assertTenant, graph = graphRequest) => (method, route, body) => {
+  if (method !== 'GET') assertTenant();
+  return graph(method, route, body);
+};
 
 // Creates the enterprise application (service principal) so consent can be given; returns false when it already existed.
 async function ensureSignInServicePrincipal(graph, clientId, say, wait) {

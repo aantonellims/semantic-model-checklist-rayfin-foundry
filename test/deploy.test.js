@@ -9,7 +9,7 @@ import {
   parseArgs, ensureServicePrincipal, ensureUserSignIn, ensureWorkspace, receiptItemId, withoutHostingUrls, DEFAULT_ITEM_NAME, normalizeHostingOrigin, resolveSignInScopes,
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
-  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest,
+  applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest, resolveWorkspace, tenantGuardedGraph,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
 
@@ -857,7 +857,64 @@ test('end to end (sandbox): the tenant is checked before the first Fabric call o
     assert.equal(sameTenant.status, 1);
     assert.match(sameTenant.stderr, /up --yes failed \(exit 1\)\.\nfake rayfin: the deployment failed/);
     assert.doesNotMatch(sameTenant.stderr, /signed in to the tenant|The step that stopped/);
+    takeCalls(box);   // the fake az counts the reads of the tenant in this log
+
+    // The sign-in moves after the app was deployed, in the seconds before the sign-in app is first written: nothing is created in the other tenant, no secret is set, and the
+    // report is the change of tenant (once: the note that the app is deployed is kept, and the failure is not explained a second time).
+    const beforeWrite = runDeploy(box, [], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '4' });
+    assert.equal(beforeWrite.status, 1);
+    assert.match(beforeWrite.stderr, changed);
+    assert.match(beforeWrite.stderr, /The Rayfin app is deployed, but the Rayfin secrets were not updated in this run/);
+    assert.doesNotMatch(beforeWrite.stderr, /The step that stopped had failed with/);
+    const writes = takeCalls(box);
+    assert.ok(graphCalls(writes).length > 0 && graphCalls(writes).every((call) => call.method === 'GET'), 'it had only read when the write was refused');
+    assert.deepEqual(secretsSet(writes), []);
+    assert.deepEqual(JSON.parse(readFileSync(box.tenant, 'utf8')).apps, [], 'no app registration was created');
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn, undefined);
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('what was looked up for the workspace is recorded only when the sign-in is still in the deployment\'s tenant, and the Graph writes of the sign-in app are refused when it is not', async () => {
+  // A workspace found by name with a sign-in that moved would be the other tenant's: recorded, it would be reused by the rerun, which looks nothing up again.
+  const options = { workspaceName: 'Semantic Model Checklist', environment: 'envx' };
+  const found = { id: WORKSPACE, name: 'Semantic Model Checklist', created: false };
+  const checks = [];
+  const saved = [];
+  const moves = (after) => () => { checks.push('check'); if (checks.length > after) throw Object.assign(new Error('signed in to another tenant'), { code: 'TENANT_CHANGED' }); };
+  const state = {};
+  await assert.rejects(resolveWorkspace(options, state, { assertTenant: moves(1), ensure: async () => found, save: (current) => saved.push(current) }), /another tenant/);
+  assert.equal(state.rayfin, undefined, 'nothing was recorded');
+  assert.deepEqual(saved, []);
+  assert.equal(checks.length, 2, 'before the look-up, and after it');
+
+  checks.length = 0;
+  const kept = {};
+  assert.deepEqual(await resolveWorkspace(options, kept, { assertTenant: moves(2), ensure: async () => ({ ...found, created: true }), save: (current) => saved.push(current) }), { ...found, created: true });
+  assert.deepEqual(kept.rayfin, { workspaceId: WORKSPACE, workspaceCreated: true });
+  assert.equal(saved.length, 1);
+
+  // The look-up is given the check too (it makes it before it creates anything), and a workspace id that was given needs no look-up and so no second check.
+  let given;
+  checks.length = 0;
+  await resolveWorkspace(options, {}, { assertTenant: moves(9), ensure: async (_, deps) => { given = deps; return found; }, save: () => {} });
+  assert.equal(typeof given.assertTenant, 'function');
+  assert.equal(checks.length, 2);
+  checks.length = 0;
+  await resolveWorkspace({ ...options, workspaceId: WORKSPACE }, {}, { assertTenant: moves(9), ensure: async () => ({ id: WORKSPACE, created: false }), save: () => {} });
+  assert.equal(checks.length, 1, 'only the first check');
+  assert.equal((await resolveWorkspace(options, {}, { ensure: async () => found, save: () => {} })).id, WORKSPACE, 'with no check given nothing is checked');
+
+  // A Graph read goes straight through; every write is preceded by the check, and a refused one is never sent.
+  const sent = [];
+  const graph = tenantGuardedGraph(moves(0), (method, route, body) => { sent.push(`${method} ${route}`); return { body }; });
+  checks.length = 0;
+  assert.deepEqual(graph('GET', '/applications'), { body: undefined });
+  assert.equal(checks.length, 0);
+  for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) assert.throws(() => graph(method, '/applications', { x: 1 }), /another tenant/, method);
+  assert.deepEqual(sent, ['GET /applications'], 'a write that was refused was not sent');
+  assert.equal(checks.length, 4);
+  const open = tenantGuardedGraph(() => {}, (method, route, body) => ({ method, route, body }));
+  assert.deepEqual(open('POST', '/servicePrincipals', { appId: 'a' }), { method: 'POST', route: '/servicePrincipals', body: { appId: 'a' } });
 });
 
 test('a workspace is not created, or even looked for, with a sign-in that has moved: the tenant is checked right before the creating call', async () => {
