@@ -13,7 +13,7 @@ import {
   sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { StatusBadge } from '@/status';
 import { toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -302,20 +302,58 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         prepared = response.questionsReady === true;
         applyReview(response);
       };
-      // A step that never answered says nothing about its checks: the server may have saved some of them. Ask it what it kept, then repeat
+      // A step that never answered says nothing about its checks: the server may have saved some of them, or may still be running them (a platform
+      // failure ends the request, not the step). Ask it what it kept, wait for the step to finish if it can still be running, then repeat
       // only what is missing, one check per step, and once. A second silence ends the run with a message that says how to carry on.
-      const recoverLostStep = async (batch: Item[], title: string, lost: unknown) => {
-        setBusy(`The server did not answer for ${batch.map((item) => item.id).join(', ')}. Checking what it saved...`);
-        await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
-        try {
-          const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+      // `before` holds the stamp of each check's saved verdict when the step was sent: a verdict the step saved has another one, whatever it said
+      // before (a check that is run again already has a verdict, and so may one that failed earlier).
+      const recoverLostStep = async (batch: Item[], title: string, lost: unknown, startedAt: number, before: Map<string, string | undefined>) => {
+        const names = batch.map((item) => item.id).join(', ');
+        const rowOf = (item: Item) => latest.find((result) => result.itemId === item.id);
+        // Without stamps (a server that sends none) a verdict counts as saved by the step once it is not an execution error.
+        const saved = (item: Item) => {
+          const row = rowOf(item);
+          return !!row && (row.updatedAt === undefined ? row.status !== 'error' : row.updatedAt !== before.get(item.id));
+        };
+        const stillRunning = () => batch.filter((item) => !saved(item));
+        const toRepeat = () => batch.filter((item) => !saved(item) || rowOf(item)?.status === 'error');
+        const elapsed = () => recoveryTiming.now() - startedAt;
+        const readSaved = async (timeoutMs = 60_000) => {
+          const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
           latest = validateResults(state.results, sections);
           prepared = state.questionsReady === true;
           applyReview(state);
+        };
+        setBusy(`The server did not answer for ${names}. Checking what it saved...`);
+        await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
+        try {
+          await readSaved();
         } catch {
           throw lost;
         }
-        for (const item of batch.filter((candidate) => !latest.some((result) => result.itemId === candidate.id && result.status !== 'error'))) {
+        let lastReadFailed = false;
+        while (stillRunning().length && elapsed() < recoveryTiming.stepCeilingMs) {
+          setBusy(`The server did not answer for ${names}. Waiting for the step to finish on the server...`);
+          await new Promise((resolve) => setTimeout(resolve, Math.min(recoveryTiming.pollMs, recoveryTiming.stepCeilingMs - elapsed())));
+          if (stopped()) return;
+          try {
+            await readSaved(Math.min(60_000, Math.max(5_000, recoveryTiming.stepCeilingMs - elapsed())));
+            lastReadFailed = false;
+          } catch (failure) {
+            // A session that ended says so now, not after the wait; any other failure is tried again at the next look.
+            if (isSessionLost(failure)) throw failure;
+            lastReadFailed = true;
+          }
+        }
+        // Nothing is repeated on what was read before a read that failed: the step may have saved its verdicts since.
+        if (lastReadFailed) {
+          try {
+            await readSaved();
+          } catch {
+            throw lost;
+          }
+        }
+        for (const item of toRepeat()) {
           if (stopped()) return;
           if (dependent(item) && !prepared) continue;
           setBusy(`Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
@@ -330,11 +368,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       };
       const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
         setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
+        const startedAt = recoveryTiming.now();
+        const before = new Map(batch.map((item) => [item.id, latest.find((result) => result.itemId === item.id)?.updatedAt]));
         try {
           await callStep(batch);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
-          await recoverLostStep(batch, title, failure);
+          await recoverLostStep(batch, title, failure, startedAt, before);
         }
       };
       for (const section of sections) {

@@ -41,6 +41,14 @@ describe('recognising a step that never answered', () => {
     ]) expect(isStepLost(new Error(text)), text).toBe(true);
   });
 
+  it('treats the platform\'s own report that its request to the function host failed as a lost step', () => {
+    for (const text of [
+      "The request for workload 'FuncSet' of capacity '00000000-0000-0000-0000-000000000000' failed.",
+      "UserThrown: The request for workload 'FuncSet' of capacity '00000000-0000-0000-0000-000000000000' failed.",
+      "The request for workload 'BaaS' of capacity 'abc' failed",
+    ]) expect(isStepLost(new Error(text)), text).toBe(true);
+  });
+
   it('treats the server\'s own report that a step ran out of time as a lost step, but not the other answers it gives about time', () => {
     for (const text of [
       'The step did not finish in time (+0s started; +9s model loaded). Whatever it saved is kept.',
@@ -58,6 +66,8 @@ describe('recognising a step that never answered', () => {
     expect(isStepLost(new Error('UserThrown: HTTP Error 401'))).toBe(false);
     for (const text of [
       'Foundry is busy.', 'HTTP Error 403', 'HTTP Error 404', 'HTTP Error 500: the function failed',
+      "The request for workload 'FuncSet' of capacity 'C8D0' was refused: the capacity is paused.",
+      'The request for the workload failed.',
       'Your Microsoft account does not have access to this semantic model (any more). Ask for access, then load the model again.',
       'This step timed out. Saved results are safe; retry the unfinished check.',
       'The agent did not finish within the time available for one step. Completed results are saved; run the check again.',
