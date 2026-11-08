@@ -16,9 +16,10 @@ export function isSessionLost(error: unknown): boolean {
 }
 
 /**
- * A step the server never answered: the browser gave up waiting, the connection dropped or the gateway failed, or the server itself
- * reports that the step ran out of time before it could answer. Nothing says whether the step ran, so the page asks the server what
- * it saved before it decides what to repeat. A lost session is a different problem.
+ * A step the server never answered: the browser gave up waiting, the connection dropped or the gateway failed, the platform reports
+ * that its request to the function host failed, or the server itself reports that the step ran out of time before it could answer.
+ * Nothing says whether the step ran, so the page asks the server what it saved before it decides what to repeat. A lost session is
+ * a different problem.
  */
 export function isStepLost(error: unknown): boolean {
   // The page's own explanations quote the reason of an earlier failure, which can read like a lost step; they are final.
@@ -26,12 +27,21 @@ export function isStepLost(error: unknown): boolean {
   const text = error.message.replace(/^UserThrown:\s*/, '').trim();
   return /\btimed out after \d+\s*ms\b/i.test(text)
     || /^The step did not finish in time\b/.test(text)
+    // Seen on 2026-11-08: Fabric ended the request about two minutes in with this text while the step went on, finished and saved its verdict.
+    || /^The request for workload '[^']+' of capacity '[^']+' failed\.?$/i.test(text)
     || /^(?:TypeError:\s*)?(?:failed to fetch|load failed|network request failed|networkerror when attempting to fetch resource\.?)$/i.test(text)
     || /^HTTP Error (?:408|500|502|503|504)$/.test(text);
 }
 
 /** How long the page waits before it repeats a step that never answered, so that a slow server step finishes (or is stopped) first. */
 export const LOST_STEP_PAUSE_MS = 15_000;
+
+/**
+ * After a request is lost the step can still be running: the server stops a step by itself after 230 s and the platform aborts any call at
+ * 250 s, so the page looks for the step's verdicts every `pollMs` until `stepCeilingMs` have passed since the step was sent, and repeats
+ * only what is still missing then. (An object, with the clock in it, so that the tests can shorten and control the waits.)
+ */
+export const recoveryTiming = { pollMs: 10_000, stepCeilingMs: 240_000, now: () => Date.now() };
 
 /** A check whose step did not answer even when repeated on its own; the message already says what to do next. */
 export class LostStepError extends Error {}

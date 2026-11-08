@@ -3,7 +3,11 @@ import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
 
 export type Item = { id: string; text: string; critical: boolean; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
-export type Finding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean };
+export type Finding = {
+  itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean;
+  /** When the server last saved this verdict: a changed stamp is how the page tells that a step wrote it, whatever the verdict was before. */
+  updatedAt?: string;
+};
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
 export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
 export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
@@ -83,6 +87,7 @@ export function findingsFrom(value: unknown): Finding[] {
     return {
       itemId: string(item.itemId), status: string(item.status), headline: string(item.headline),
       evidence: string(item.evidence), recommendation: string(item.recommendation), fixable: item.fixable === true,
+      ...(typeof item.updatedAt === 'string' && item.updatedAt ? { updatedAt: item.updatedAt } : {}),
     };
   });
 }

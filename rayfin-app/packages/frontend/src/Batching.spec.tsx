@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import type { Finding, Section } from '@/review-data';
-import { peekInterruptedReview } from '@/session-recovery';
+import { peekInterruptedReview, recoveryTiming } from '@/session-recovery';
 import { api, authSettings, finding, getClient, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -16,6 +16,10 @@ const done = 'Done. Open a finding or the full report.';
 beforeEach(() => {
   resetHarness();
   sessionStorage.clear();
+  // No waiting for a step that may still be running unless a test asks for it.
+  recoveryTiming.pollMs = 0;
+  recoveryTiming.stepCeilingMs = 0;
+  recoveryTiming.now = () => Date.now();
 });
 
 const sectionOf = (ids: string[], id = 's1', name = title): Section => ({
@@ -427,6 +431,224 @@ describe('a step that never answers', () => {
     await screen.findByText(done);
     expect(requested()).toEqual([['i01', 'i02'], ['i01'], ['i02']]);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('a step that the platform gave up on while the server went on with it', () => {
+  const platform = () => new Error("The request for workload 'FuncSet' of capacity '00000000-0000-0000-0000-000000000000' failed.");
+  const before = '2026-11-08T19:00:00.000Z';
+  const after = '2026-11-08T19:05:00.000Z';
+  const stamped = (itemId: string, status: string, updatedAt: string): Finding => ({ ...finding(itemId, status), updatedAt });
+  /** The step finishes, and the server saves its verdicts, in the middle of the page's `nth` look at what is saved (counted from this call). */
+  function savesAtLook(nth: number, save: () => void) {
+    let looks = 0;
+    const saved = api.reviewState.invoke.getMockImplementation()!;
+    api.reviewState.invoke.mockImplementation(async (...args: Parameters<typeof saved>) => {
+      if (++looks === nth) save();
+      return saved(...args);
+    });
+  }
+  /** Every look at what is saved after the first one fails with `failure`. */
+  function looksFailAfterTheFirst(failure: Error) {
+    let looks = 0;
+    const saved = api.reviewState.invoke.getMockImplementation()!;
+    api.reviewState.invoke.mockImplementation(async (...args: Parameters<typeof saved>) => {
+      if (++looks > 1) throw failure;
+      return saved(...args);
+    });
+  }
+  /** A clock the specs move by hand, so that no spec depends on how fast the machine is. The page reads it through `recoveryTiming.now`. */
+  function fakeClock() {
+    let now = 0;
+    recoveryTiming.now = () => now;
+    return { passes: (milliseconds: number) => { now += milliseconds; } };
+  }
+  /** Runs `then` before each look at what is saved: how much time a look takes, in the specs that move the clock. */
+  function beforeEachLook(then: () => void) {
+    const saved = api.reviewState.invoke.getMockImplementation()!;
+    api.reviewState.invoke.mockImplementation(async (...args: Parameters<typeof saved>) => {
+      then();
+      return saved(...args);
+    });
+  }
+
+  it('treats the platform\'s report that its request failed as a step that never answered', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02'], ['i01'], ['i02']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('waits for the step to save its verdicts and repeats nothing', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    const statesBefore = api.reviewState.invoke.mock.calls.length;
+    // The platform answered at once with its failure; the step finishes and saves while the page is looking, as it did on 2026-11-08.
+    savesAtLook(3, () => { store.saved = { ...store.saved, results: ['i01', 'i02', 'i03'].map((id) => finding(id, 'pass')) }; });
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(api.reviewState.invoke.mock.calls.length - statesBefore).toBeGreaterThan(2);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says that it is waiting while it looks for the verdicts', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01'])];
+    const saved = latch();
+    answerWith((ids, call) => {
+      if (call === 1) {
+        void saved.opened.then(() => { store.saved = { ...store.saved, results: ids.map((id) => finding(id, 'pass')) }; });
+        throw platform();
+      }
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByText('The server did not answer for i01. Waiting for the step to finish on the server...')).toBeVisible();
+    await act(async () => { saved.open(); });
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01']]);
+  });
+
+  it('repeats what the server kept nothing of once a step can no longer be running, one check per step', async () => {
+    recoveryTiming.stepCeilingMs = 60;
+    const clock = fakeClock();
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    beforeEachLook(() => clock.passes(20));
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i01'], ['i02'], ['i03']]);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not wait on top of a step that already took as long as a step can last', async () => {
+    recoveryTiming.stepCeilingMs = 200;
+    const clock = fakeClock();
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith((_ids, call) => {
+      if (call === 1) {
+        clock.passes(250);
+        throw new Error('Request timed out after 245000ms');
+      }
+      return [];
+    });
+    await openSavedReview();
+    const statesBefore = api.reviewState.invoke.mock.calls.length;
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02'], ['i01'], ['i02']]);
+    // One look when the step was lost and one at the end of the run: no polling in between.
+    expect(api.reviewState.invoke.mock.calls.length - statesBefore).toBe(2);
+  });
+
+  it('stops waiting when asked to stop after the current batch, and repeats nothing', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01', 'i02'], 's1', 'First section'), sectionOf(['i03'], 's2', 'Second section')];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByText('The server did not answer for i01, i02. Waiting for the step to finish on the server...')).toBeVisible();
+    press('Stop after current batch');
+    expect(await screen.findByText(/^Stopped after the current batch\./)).toBeVisible();
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not take the verdict a check already had for the verdict of the step that is being waited for', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    store.saved.results = [stamped('i01', 'pass', before), stamped('i02', 'pass', before)];
+    const saved = latch();
+    answerWith((_ids, call) => {
+      if (call === 1) {
+        void saved.opened.then(() => { store.saved = { ...store.saved, results: [stamped('i01', 'fail', after), stamped('i02', 'fail', after)] }; });
+        throw platform();
+      }
+      return [];
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    // Both checks already have a verdict, and it is not the step's: the page waits for the step instead of declaring the run done.
+    expect(await screen.findByText('The server did not answer for i01, i02. Waiting for the step to finish on the server...')).toBeVisible();
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+    await act(async () => { saved.open(); });
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(screen.getByText('fail: 2')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('stops waiting as soon as the step has saved its verdict, even an execution error, and repeats that check once', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01'])];
+    store.saved.results = [{ ...failedFinding('i01'), updatedAt: before }];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    savesAtLook(2, () => { store.saved = { ...store.saved, results: [{ ...failedFinding('i01'), updatedAt: after }] }; });
+    press('Retry failed checks');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01'], ['i01']]);
+    expect(screen.getByText('pass: 1')).toBeVisible();
+  });
+
+  it('reports a session that ended during the wait at once, and remembers the review', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    store.saved.sections = [sectionOf(['i01'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    looksFailAfterTheFirst(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Your Fabric session ended, so the app could not continue.');
+    expect(alert).toHaveTextContent('Choose Reconnect and resume');
+    expect(requested()).toEqual([['i01']]);
+    expect(peekInterruptedReview()).toBe(run.id);
+  });
+
+  it('repeats nothing on what it read before its looks began to fail', async () => {
+    recoveryTiming.stepCeilingMs = 60;
+    const clock = fakeClock();
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith((_ids, call) => {
+      if (call === 1) throw platform();
+      return [];
+    });
+    await openSavedReview();
+    looksFailAfterTheFirst(new Error('Failed to fetch'));
+    beforeEachLook(() => clock.passes(20));
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("The request for workload 'FuncSet'");
+    expect(alert).toHaveTextContent('Completed findings have been saved. Reload the app and choose Resume last review to continue.');
+    expect(requested()).toEqual([['i01', 'i02']]);
   });
 });
 
