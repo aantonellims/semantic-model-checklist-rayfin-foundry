@@ -410,7 +410,7 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
  * @param {string} dax
  */
 export function hasOrderBy(dax) {
-  const code = String(dax ?? '').replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, ' ');
+  const code = String(dax ?? '').replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, ' ');
   return /\bORDER\s+BY\b/i.test(code);
 }
 
@@ -418,7 +418,9 @@ const KEYWORDS = new Set(['evaluate', 'define', 'measure', 'column', 'table', 'v
 
 /**
  * The query with comments and string literals blanked out, so that nothing inside them is read as a name. Quoted table names and bracketed names
- * are scanned too, so that a comment marker inside one of them is not taken for a comment.
+ * are scanned too, so that a comment marker inside one of them is not taken for a comment. The engine ends a line comment only at a line feed (tried
+ * with a bare carriage return, U+0085, U+2028, U+2029, a vertical tab and a form feed: the rest of the line stayed a comment), and this reads the
+ * text after any of them as code: for a check that refuses what it finds, reading more is the cautious side.
  * @param {string} dax
  */
 function stripLiterals(dax) {

@@ -21,7 +21,7 @@ function toolData(result: unknown): unknown {
 
 export function readOnlyDax(query: unknown): string {
   if (typeof query !== 'string' || !query.trim() || query.length > 20_000) throw new Error('DAX must be a non-empty query of at most 20,000 characters.');
-  const start = query.replace(/^(?:\s+|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*(?:[\r\n\u0085\u2028\u2029]|$)|\/\*[\s\S]*?\*\/)*/, '');
+  const start = query.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/, '');
   if (!/^(EVALUATE|DEFINE)\b/i.test(start)) throw new Error('Only read-only EVALUATE/DEFINE DAX queries are allowed.');
   return query;
 }

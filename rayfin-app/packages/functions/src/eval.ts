@@ -968,7 +968,8 @@ const DAX_TOKENS = /\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*|"(?:[
  * The query the simulated assistant may run. Queries about the model itself would show it what the model hides, so only EVALUATE and DEFINE
  * queries on the objects it was told about are allowed: a query that names an object the AI schema hides is refused too, because an assistant
  * that uses such an object (an instruction or a description names it, say) would pass where Copilot, which cannot see it, would not.
- * A comment ends at any line break the engine may recognise, so that nothing after one is taken for a comment by the check and for code by the engine.
+ * The engine ends a line comment only at a line feed (verified with a bare carriage return, U+0085, U+2028 and U+2029: the rest stayed a comment), and the
+ * check reads the text after any of them as code: a check that refuses what it finds is on the cautious side when it reads more.
  */
 export function guardEvaluatorDax(query: unknown, hidden?: Parameters<typeof hiddenUsed>[1]): string {
   const dax = readOnlyDax(query);
