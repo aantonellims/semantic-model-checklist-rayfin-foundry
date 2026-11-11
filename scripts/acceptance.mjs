@@ -110,7 +110,7 @@ export function tableCommand(markdown, label) {
 const PASS_THROUGH = {
   environment: ['provision', 'deploy-rayfin', 'deploy', 'smoke', 'teardown', 'deploy-agents'],
   workspaceName: ['deploy-rayfin', 'deploy'],
-  capacityId: ['deploy-rayfin', 'deploy'],
+  capacityId: ['preflight', 'deploy-rayfin', 'deploy'],
   modelWrites: ['deploy-rayfin', 'deploy'],
   azdPath: ['preflight', 'provision', 'deploy'],
   location: ['preflight', 'provision', 'deploy'],

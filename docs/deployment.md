@@ -50,7 +50,7 @@ configuration and sign-in are not touched. Set `AZD_CONFIG_DIR` yourself if you 
 
 - The Fabric capacity must be **Active**. Rayfin runs on F2 or larger, a trial capacity, or P1+. Power BI Embedded (A) and Premium Per User cannot host it.
   With none of `--capacity-name`, `--capacity-id` and `--workspace-id`, the script uses your only active capacity; with several, it asks which one when it is run in a terminal, and otherwise
-  (a pipeline) stops and lists them.
+  (a pipeline) stops and lists them. The preflight only reads and never asks, so with several active capacities it also stops and lists them until you give it the same `--capacity-name` or `--capacity-id`.
 - Model quota is checked for the chosen region: the default is 500 (thousand tokens per minute) of `gpt-5.4` GlobalStandard in Sweden Central.
   If you have less, pass `--model-capacity <n>` (the preflight tells you the free amount) or another `--location`. One checklist item uses roughly 100K tokens, so very
   small capacities make reviews slow or throttled.

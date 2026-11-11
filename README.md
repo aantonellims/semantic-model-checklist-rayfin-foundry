@@ -121,6 +121,7 @@ to start answering, and connections to it can time out for a minute or two: the 
 - **Step 1** takes `--azd-path <path to azd 1.37 or newer>` if the `azd` on your PATH is older, `--location`, `--model-capacity` and `--environment <name>` (default `smchecklist`). It also takes the names of what it creates (see below).
 - **Step 2** reads what step 1 recorded in `infra/.deployment/<environment>/state.json`, so it needs no subscription; give it the same `--environment` as step 1.
   If your Fabric account can use more than one active capacity, the script asks which one when you run it in a terminal; to choose without being asked, add `--capacity-name <name>` or `--capacity-id <guid>`.
+  The preflight only reads and never asks, so it stops and lists the capacities until you give it the same option.
   To use a workspace you already have, add `--workspace-id <guid>`; `--workspace-name <name>` names the one it creates.
 - **One command instead of two:** `node scripts/deploy.mjs --subscription <id>` takes the options of both steps and runs them in order.
 

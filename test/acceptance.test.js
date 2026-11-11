@@ -74,7 +74,8 @@ test('the plan is the README\'s commands with only names added, and the options 
   assert.equal(shown(plan.steps[5]), `node scripts/deploy-rayfin.mjs --environment ${ENV} --workspace-name "${WORKSPACE}"`, 'a name with spaces is shown quoted');
 
   const machine = buildPlan(README, { ...planOptions, azdPath: 'C:\\tools\\azd.exe', capacityId: CAP, location: 'westeurope', modelCapacity: '100' });
-  assert.deepEqual(argvOf(machine, 'preflight'), ['--subscription', SUB, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
+  assert.deepEqual(argvOf(machine, 'preflight'), ['--subscription', SUB, '--capacity-id', CAP, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100'],
+    'the preflight only reads and never asks which capacity, so it is given the one chosen, like step 2');
   assert.deepEqual(argvOf(machine, 'provision'), ['--subscription', SUB, '--environment', ENV, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
   assert.deepEqual(argvOf(machine, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE, '--capacity-id', CAP], 'the options of step 1 never reach step 2, which refuses them');
   assert.deepEqual(machine.steps.find((step) => step.id === 'deploy-rayfin').added, [['--environment', ENV], ['--workspace-name', WORKSPACE], ['--capacity-id', CAP]]);
@@ -241,11 +242,11 @@ test('the options a machine needs reach only the commands that take them, and th
     const report = await h.run();
     assert.equal(report.result, 'PASS', formatReport(report));
     assert.deepEqual(ran(h.calls).slice(0, 3), [
-      'run preflight --subscription <id> --azd-path /tools/azd',
+      'run preflight --subscription <id> --capacity-id ' + CAP + ' --azd-path /tools/azd',
       'run provision --subscription <id> --environment team1 --azd-path /tools/azd',
       'run deploy-rayfin --environment team1 --workspace-name Acceptance team1 --capacity-id ' + CAP,
     ]);
-    assert.deepEqual(report.differences.slice(0, 4), ['--azd-path', '--environment', '--workspace-name', '--capacity-id']);
+    assert.deepEqual(report.differences.slice(0, 4), ['--capacity-id', '--azd-path', '--environment', '--workspace-name']);
   } finally { h.finish(); }
 });
 
