@@ -307,14 +307,26 @@ export function isQuickWin(item: PlanItem, proposals: readonly Proposal[]): bool
   return item.proposable && QUICK_ROUTES.includes(item.route) && (proposalFor(item, proposals)?.stale ?? true);
 }
 
-/** What the user chose for each proposal; a proposal nobody touched follows its default, so a refreshed list never undoes a choice. */
+/**
+ * What the user chose for each proposal; a proposal nobody touched follows its default, so a refreshed list never undoes a choice.
+ * A choice belongs to the proposal as it was made, by its id and the moment it was made: the server keeps the id of an item's proposal when the
+ * proposal is made again, and what the user agreed to for the old edits says nothing about the new ones.
+ */
 export type Choices = Readonly<Record<string, boolean>>;
+
+export const choiceKey = (proposal: Pick<Proposal, 'id' | 'createdAt'>): string => `${proposal.id}:${proposal.createdAt}`;
 
 export function isSelectable(proposal: Proposal): boolean {
   return !proposal.stale && !proposal.draft && !proposal.noChange && proposal.ops.length > 0 && (proposal.risk === 'safe' || proposal.risk === 'review');
 }
 export function isSelected(proposal: Proposal, choices: Choices): boolean {
-  return isSelectable(proposal) && (choices[proposal.id] ?? proposal.risk === 'safe');
+  return isSelectable(proposal) && (choices[choiceKey(proposal)] ?? proposal.risk === 'safe');
+}
+/** The choices that still belong to a proposal of the list; the very same object when there is nothing to drop. */
+export function keptChoices(choices: Choices, proposals: readonly Proposal[]): Choices {
+  const live = new Set(proposals.map(choiceKey));
+  const kept = Object.entries(choices).filter(([key]) => live.has(key));
+  return kept.length === Object.keys(choices).length ? choices : Object.fromEntries(kept);
 }
 export function selectedProposals(proposals: readonly Proposal[], choices: Choices): Proposal[] {
   return proposals.filter((proposal) => isSelected(proposal, choices));

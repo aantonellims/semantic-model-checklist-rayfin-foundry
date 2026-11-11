@@ -1202,6 +1202,42 @@ describe('detect', () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// what it asks of Fabric
+
+describe('what it asks of Fabric', () => {
+  it('sends only the requests it needs: it reads, and it updates the definition of the one model; it never creates, deletes or touches another item', async () => {
+    const world = makeWorld({ fabric: { readMode: 'lro', writeMode: 'lro', polls: 1 } });
+    const catalog = withCatalog(world.fake, [{ id: MODEL_ID, displayName: 'Sales' }, { id: '33333333-3333-4333-8333-333333333333', displayName: 'Other' }]);
+    const seen = [];
+    const spy = async (url, init = {}) => { seen.push(`${String(init.method ?? 'GET').toUpperCase()} ${new URL(url).pathname}`); return catalog(url, init); };
+    const backup = await world.run(['backup', ...world.base, '--folder', world.folder], { fetch: spy });
+    assert.equal(backup.code, 0, backup.all);
+    const verify = await world.run(['verify', ...world.base, '--folder', world.folder, '--model', 'Sales'], { fetch: spy });
+    assert.equal(verify.code, 2, verify.all);
+    const applied = await world.run(['apply', ...world.base, '--folder', world.folder, '--model', MODEL_ID], { fetch: spy });
+    assert.equal(applied.code, 0, applied.all);
+    const [saved] = backupsOf(world).filter((name) => name.endsWith('-before-apply'));
+    const restored = await world.run(['restore', ...world.base, '--folder', join(world.backups, saved, 'Sales.SemanticModel')], { fetch: spy });
+    assert.equal(restored.code, 0, restored.all);
+
+    const id = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+    const allowed = [
+      new RegExp(`^GET /v1/workspaces/${WORKSPACE_ID}/semanticModels$`),
+      new RegExp(`^GET /v1/workspaces/${WORKSPACE_ID}/semanticModels/${MODEL_ID}$`),
+      new RegExp(`^POST /v1/workspaces/${WORKSPACE_ID}/semanticModels/${MODEL_ID}/(getDefinition|updateDefinition)$`),
+      new RegExp(`^GET /v1/operations/${id}$`),
+      new RegExp(`^GET /v1/operations/${id}/result$`),
+    ];
+    const all = [...seen, ...world.fake.calls.map((call) => `${call.method} ${call.pathname}`)];
+    assert.ok(all.length > 20, 'the commands did talk to Fabric');
+    for (const request of all) assert.ok(allowed.some((pattern) => pattern.test(request)), `not a request this tool may send: ${request}`);
+    assert.ok(!all.some((request) => /^(DELETE|PUT|PATCH) /.test(request)));
+    assert.equal(world.fake.updates.length, 2, 'one update to apply and one to restore');
+    for (const update of world.fake.updates) assert.deepEqual(Object.keys(update.body), ['definition'], 'nothing but the definition is sent');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // the program itself, as a pipeline runs it
 
 function runNode(args, { env = {}, cwd } = {}) {

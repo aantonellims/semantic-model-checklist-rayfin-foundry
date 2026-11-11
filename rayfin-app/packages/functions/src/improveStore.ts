@@ -107,12 +107,15 @@ function parseOps(value: unknown): ChangeOp[] {
   }).slice(0, 500);
 }
 
+/** A proposal keeps its edits exactly, so one with more edits than this is refused when it is made, never cut short when it is read back. */
+export const MAX_EDITS = 500;
+
 function parseEdits(value: unknown): ProposedOp[] {
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value) || value.length > MAX_EDITS) return [];
   return value.flatMap((entry): ProposedOp[] => {
     if (!isRecord(entry) || typeof entry.path !== 'string' || typeof entry.oldStr !== 'string' || typeof entry.newStr !== 'string') return [];
     return [{ path: entry.path, oldStr: entry.oldStr, newStr: entry.newStr, replaceAll: entry.replaceAll === true }];
-  }).slice(0, 500);
+  });
 }
 
 function parseDraft(value: unknown): DraftText | undefined {
@@ -286,6 +289,10 @@ export interface OperationRecord {
   finalized: boolean;
   /** Fingerprint of the review snapshot when the operation started. */
   baseFingerprint: string;
+  /** For a restore, the backup that is put back (the operation makes a backup of its own first). */
+  restoresBackupId?: string;
+  /** Who is advancing the operation right now: a second call, from this page or another tab, waits instead of running the same step again. */
+  lease?: { id: string; until: number };
 }
 
 const targetArtifact = (id: string) => `improve-target-${id}`;
@@ -303,10 +310,13 @@ export async function loadOperation(ctx: StoreContext, runId: string): Promise<O
     const kind = oneOf(value.kind, ['apply', 'restore'] as const);
     if (!kind) return undefined;
     const strings = (list: unknown) => Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === 'string').slice(0, 200) : [];
+    const lease = isRecord(value.lease) && typeof value.lease.id === 'string' && Number.isFinite(value.lease.until) ? { id: text(value.lease.id, 64), until: Number(value.lease.until) } : undefined;
     return {
       operation: value.operation, kind, actor: text(value.actor, 200), items: strings(value.items), proposalIds: strings(value.proposalIds),
       summary: text(value.summary, 500), expectedFingerprint: text(value.expectedFingerprint, 64), finalized: value.finalized === true,
       baseFingerprint: text(value.baseFingerprint, 64),
+      ...(typeof value.restoresBackupId === 'string' && value.restoresBackupId ? { restoresBackupId: text(value.restoresBackupId, 36) } : {}),
+      ...(lease ? { lease } : {}),
     };
   } catch {
     return undefined;

@@ -127,6 +127,7 @@ export type Backend = ReturnType<typeof createBackend>;
 /** A stateful stand-in for the improve functions: it keeps the state, creates proposals, and walks an operation through the steps of a script. */
 export function createBackend(initial: Partial<StatePayload> = {}) {
   let sequence = 0;
+  let stamped = 0;
   const backend = {
     state: statePayload(initial),
     calls: [] as Call[],
@@ -173,7 +174,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   define('improvePropose', (input) => {
     const item = backend.state.plan.find((candidate) => candidate.itemId === input.itemId);
     if (!item) throw new Error('That item is not in the plan.');
-    const made = backend.propose(item);
+    // Like the server: a proposal that is made again keeps the id of its item, and is stamped with the moment it was made.
+    const made = { ...backend.propose(item), createdAt: new Date(Date.UTC(2026, 10, 11, 11, 0, ++stamped)).toISOString() };
     backend.state.proposals = [...backend.state.proposals.filter((candidate) => candidate.itemId !== item.itemId), made];
     item.proposalId = made.id;
     return answer({ proposalId: made.id });

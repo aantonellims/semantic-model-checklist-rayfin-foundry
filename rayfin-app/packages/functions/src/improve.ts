@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { parseModelUrl } from './core/fabric.js';
@@ -22,7 +22,7 @@ import { deterministicId, writeArtifact, type StoreContext } from './store.js';
 import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAuth.js';
 import {
   addChange, contextText, deleteOperationTarget, deleteProposals, findBackup, itemsOf, listBackups, listChangeRecords, listChanges, listProposals,
-  loadOperation, loadOperationTarget, loadPackedBackup, parseContext, proposalId, readContext, saveBackup, saveContext, saveOperation, saveOperationTarget,
+  loadOperation, loadOperationTarget, loadPackedBackup, MAX_EDITS, parseContext, proposalId, readContext, saveBackup, saveContext, saveOperation, saveOperationTarget,
   saveProposal, type BackupInfo, type ChangeOp, type ChangeRecord, type OperationRecord, type StoredProposal,
 } from './improveStore.js';
 
@@ -33,6 +33,8 @@ export const hooks: { fetch?: typeof fetch; sleep?: (ms: number) => Promise<void
 
 /** One advance of an operation must leave time for saving its outcome inside the platform's 250 s. */
 const ADVANCE_BUDGET_MS = 170_000;
+/** How long a call that is advancing an operation keeps others away: its budget and what it needs to save its outcome. A call that died frees the operation after this. */
+const LEASE_MS = ADVANCE_BUDGET_MS + 30_000;
 const MAX_APPLY_PROPOSALS = 40;
 const DIFF_HTML_LIMIT = 300_000;
 /** A bundle bigger than this cannot be handed back by a function call. */
@@ -58,6 +60,16 @@ export function modelWrites(ctx: Pick<StoreContext, 'Secrets'>): { enabled: bool
 const applyContext = (token: string) => ({
   token, ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.sleep ? { sleep: hooks.sleep } : {}), ...(hooks.now ? { now: hooks.now } : {}),
 });
+
+/**
+ * The fingerprint of a definition with every TMDL file in the canonical form Fabric stores it in. What an export would have made and what Fabric holds
+ * after a pipeline applied it can differ in whitespace, order and flag spelling, and are the same model: they have the same canonical fingerprint.
+ */
+function canonicalFingerprint(parts: Part[]): string {
+  return fingerprintParts(parts.map((part) => /\.tmdl$/i.test(part.path)
+    ? definition.partFromText(part.path, definition.canonicalizeTmdl(Buffer.from(part.payload, 'base64').toString('utf8'))) as Part
+    : part));
+}
 
 /** What an update of this definition could harm (an incremental refresh policy): read once per version of the model, because every answer of this page carries it. */
 const risksByVersion = new Map<string, { blocked: string[]; warnings: string[] }>();
@@ -200,6 +212,7 @@ type Fix = Awaited<ReturnType<typeof proposeFix>>;
 
 function editProposal(files: Map<string, string>, result: Fix): Pick<StoredProposal, 'summary' | 'risk' | 'warnings' | 'ops' | 'files' | 'diffHtml' | 'noChange' | 'edits'> {
   const nothing = (reason: string) => ({ summary: '', risk: 'none' as const, warnings: result.warnings, ops: [], files: [], diffHtml: '', noChange: reason, edits: [] });
+  if (result.ops.length > MAX_EDITS) return nothing(`The agent made ${result.ops.length} separate edits, more than the ${MAX_EDITS} that one proposal can hold exactly. Ask again for a smaller part of the change.`);
   let replayed: Map<string, string>;
   try {
     replayed = replayOps(files, result.ops).files;
@@ -325,7 +338,7 @@ export async function improveExport(ctx: StoreContext, runId: string, proposalId
   const backup = await storeBackup(ctx, runId, live, { workspaceId, modelId, displayName: info.displayName }, 'export', 'Before exporting for CI/CD');
   await addChange(ctx, runId, {
     kind: 'export', outcome: 'info', actor: identity.name, summary: `Exported ${chosen.length} proposal${chosen.length === 1 ? '' : 's'} for CI/CD`,
-    detail: `items:${chosen.map((proposal) => proposal.itemId).join(',')}`, backupId: backup.id, fingerprintBefore: current, fingerprintAfter: fingerprintParts(proposed),
+    detail: `items:${chosen.map((proposal) => proposal.itemId).join(',')}`, backupId: backup.id, fingerprintBefore: current, fingerprintAfter: canonicalFingerprint(proposed),
   });
   return JSON.stringify({
     state: await buildState(ctx, runId),
@@ -397,7 +410,7 @@ export async function improveRestore(ctx: StoreContext, runId: string, backupId:
   await saveOperationTarget(ctx, runId, String(operation.id), packParts(target));
   await saveOperation(ctx, runId, {
     operation: withoutTarget(operation), kind: 'restore', actor: identity.name, items: [], proposalIds: [], summary: `Restored the backup "${backup.label}"`,
-    expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: fingerprintFiles(files),
+    expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: fingerprintFiles(files), restoresBackupId: backupId,
   });
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }
@@ -426,27 +439,29 @@ async function rebaseline(ctx: StoreContext, runId: string, identity: UserIdenti
   if (addressed.length) await data.ReviewRun.update({ id: runId }, { status: 'ready' });
 }
 
-/** The items whose findings an operation made out of date: what was applied, or what a restore undid since its backup. */
+/** The items whose findings an operation made out of date: what was applied, or what a restore undid since the backup that it puts back. */
 async function itemsToRecheck(ctx: StoreContext, runId: string, record: OperationRecord, records: ChangeRecord[]): Promise<string[]> {
   if (record.kind === 'apply') return record.items;
-  const backupId = typeof record.operation.backupId === 'string' ? record.operation.backupId : '';
-  const backup = backupId ? (await listBackups(ctx, runId)).find((entry) => entry.id === backupId) : undefined;
-  const since = backup ? backup.createdAt : '';
+  const restored = record.restoresBackupId ? (await listBackups(ctx, runId)).find((entry) => entry.id === record.restoresBackupId) : undefined;
+  const since = restored ? restored.createdAt : '';
   return [...new Set(records.filter((entry) => entry.kind === 'apply' && entry.outcome === 'succeeded' && entry.at >= since).flatMap((entry) => itemsOf(entry.detail)))];
 }
 
-/** Saves the outcome of an operation that has ended. Repeating it is safe: until it has finished once, the operation is not "done" for the page. */
-async function finalize(ctx: StoreContext, runId: string, record: OperationRecord, identity: UserIdentity, info: { id: string; displayName: string }, target: Part[]): Promise<void> {
+/**
+ * Saves the outcome of an operation that has ended. `current` is the model as Fabric holds it now, which is what the review describes from here on
+ * (Fabric may store the text it was sent in its own canonical form). Repeating it is safe: until it has finished once, the operation is not "done" for the page.
+ */
+async function finalize(ctx: StoreContext, runId: string, record: OperationRecord, identity: UserIdentity, info: { id: string; displayName: string }, current: Part[]): Promise<void> {
   const operation = record.operation;
   const succeeded = operation.state === 'done';
   const backupId = typeof operation.backupId === 'string' ? operation.backupId : '';
   if (succeeded) {
     const addressed = await itemsToRecheck(ctx, runId, record, await listChangeRecords(ctx, runId));
-    await rebaseline(ctx, runId, identity, info, target, addressed);
+    await rebaseline(ctx, runId, identity, info, current, addressed);
     if (record.kind === 'apply') await deleteProposals(ctx, runId, record.proposalIds);
     await addChange(ctx, runId, {
       kind: record.kind, outcome: 'succeeded', actor: record.actor, summary: record.summary, detail: addressed.length ? `items:${addressed.join(',')}` : '',
-      backupId, fingerprintBefore: record.baseFingerprint, fingerprintAfter: record.expectedFingerprint,
+      backupId, fingerprintBefore: record.baseFingerprint, fingerprintAfter: canonicalFingerprint(current),
     });
   } else {
     await addChange(ctx, runId, {
@@ -469,29 +484,54 @@ export async function improveAdvance(ctx: StoreContext, runId: string, operation
   const record = await loadOperation(ctx, runId);
   if (!record || String(record.operation.id) !== operationId) throw new Error('That change was not found for this review.');
   if (record.finalized) return JSON.stringify({ state: await buildState(ctx, runId, { finishedOperation: true }) });
-  const target = unpackParts(await loadOperationTarget(ctx, runId, operationId));
-  const label = record.kind === 'apply' ? `Before applying ${record.proposalIds.length} proposal${record.proposalIds.length === 1 ? '' : 's'}` : 'Before restoring a backup';
-  const deps = {
-    saveBackup: async (parts: Part[], reason: string) => {
-      const saved = await storeBackup(ctx, runId, parts, { workspaceId, modelId, displayName: info.displayName }, reason === 'before-restore' ? 'before-restore' : 'before-apply', label);
-      return { id: saved.id, fingerprint: saved.fingerprint };
-    },
-    loadBackup: async (id: string) => definition.backupToParts(definition.unpackBackup(await loadPackedBackup(ctx, runId, id))),
-    // A change that is cut short by the platform's time limit continues from the last state the page could see.
-    onProgress: async (progress: Record<string, unknown>) => { await saveOperation(ctx, runId, { ...record, operation: withoutTarget(progress) }); },
+  // Another call is advancing this operation (the page asked again after the platform cut a request short, or a second tab did): it waits instead of running the same step twice.
+  const busy = async () => JSON.stringify({ state: await buildState(ctx, runId) });
+  if (record.lease && record.lease.until > startedAt) return await busy();
+  const lease = { id: randomUUID(), until: startedAt + LEASE_MS };
+  await saveOperation(ctx, runId, { ...record, lease });
+  if ((await loadOperation(ctx, runId))?.lease?.id !== lease.id) return await busy();
+  const release = async () => {
+    const latest = await loadOperation(ctx, runId);
+    if (latest?.lease?.id === lease.id) await saveOperation(ctx, runId, { ...latest, lease: undefined });
   };
-  let operation = record.operation;
-  if (!isEnded(operation)) {
-    const advanced = await definition.advanceOperation(applyContext(userToken), { ...operation, targetParts: target as definition.Part[] }, deps, { deadline: startedAt + ADVANCE_BUDGET_MS }) as Record<string, unknown>;
-    operation = withoutTarget(advanced);
-    await saveOperation(ctx, runId, { ...record, operation });
+  try {
+    const { lease: _expired, ...base } = record;
+    const target = unpackParts(await loadOperationTarget(ctx, runId, operationId));
+    const label = record.kind === 'apply' ? `Before applying ${record.proposalIds.length} proposal${record.proposalIds.length === 1 ? '' : 's'}` : 'Before restoring a backup';
+    const deps = {
+      saveBackup: async (parts: Part[], reason: string) => {
+        const saved = await storeBackup(ctx, runId, parts, { workspaceId, modelId, displayName: info.displayName }, reason === 'before-restore' ? 'before-restore' : 'before-apply', label);
+        return { id: saved.id, fingerprint: saved.fingerprint };
+      },
+      loadBackup: async (id: string) => definition.backupToParts(definition.unpackBackup(await loadPackedBackup(ctx, runId, id))),
+      // A change that is cut short by the platform's time limit continues from the last state the page could see.
+      onProgress: async (progress: Record<string, unknown>) => { await saveOperation(ctx, runId, { ...base, lease, operation: withoutTarget(progress) }); },
+    };
+    let operation = record.operation;
+    if (!isEnded(operation)) {
+      const advanced = await definition.advanceOperation(applyContext(userToken), { ...operation, targetParts: target as definition.Part[] }, deps, { deadline: startedAt + ADVANCE_BUDGET_MS }) as Record<string, unknown>;
+      operation = withoutTarget(advanced);
+      await saveOperation(ctx, runId, { ...base, operation });
+    }
+    let review: unknown;
+    if (isEnded(operation)) {
+      // After an apply the review must describe the model as Fabric holds it, which can differ from the text that was sent; a restore was verified to be exactly the backup.
+      let current = target;
+      if (operation.state === 'done' && record.kind === 'apply') {
+        try {
+          current = await definition.getDefinition(applyContext(userToken), workspaceId, modelId) as Part[];
+        } catch {
+          // The text that was sent stands in for it: Reload settles the difference.
+        }
+      }
+      await finalize(ctx, runId, { ...base, operation }, identity, info, current);
+      if (operation.state === 'done') review = JSON.parse(await reviewState(ctx, runId));
+    }
+    return JSON.stringify({ state: await buildState(ctx, runId, { finishedOperation: true }), ...(review ? { review } : {}) });
+  } catch (error) {
+    await release().catch(() => undefined);
+    throw error;
   }
-  let review: unknown;
-  if (isEnded(operation)) {
-    await finalize(ctx, runId, { ...record, operation }, identity, info, target);
-    if (operation.state === 'done') review = JSON.parse(await reviewState(ctx, runId));
-  }
-  return JSON.stringify({ state: await buildState(ctx, runId, { finishedOperation: true }), ...(review ? { review } : {}) });
 }
 
 // ---- Reload ----
@@ -505,7 +545,10 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
     JSON.stringify({ state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched, message });
   if (liveFingerprint === current) return await answer('unchanged', 'The model in Fabric is the same as the one that was reviewed. There is nothing to reload.');
   const records = await listChangeRecords(ctx, runId);
-  const expected = records.find((entry) => (entry.kind === 'export' || entry.kind === 'apply') && entry.fingerprintAfter === liveFingerprint && entry.fingerprintBefore === current);
+  // What an export would have made and what Fabric holds after a pipeline applied it are the same model even when Fabric stored the text in its own form.
+  const liveCanonical = canonicalFingerprint(live);
+  const expected = records.find((entry) => (entry.kind === 'export' || entry.kind === 'apply') && entry.fingerprintBefore === current
+    && (entry.fingerprintAfter === liveCanonical || entry.fingerprintAfter === liveFingerprint));
   if (!expected) {
     return await answer('different', 'The model in Fabric was changed by something other than the proposals you exported, so the checks no longer describe it. Load the model again to start a new review.');
   }
@@ -514,7 +557,7 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
   await deleteProposals(ctx, runId, addressed.map((itemId) => proposalId(runId, itemId)));
   await addChange(ctx, runId, {
     kind: 'reload', outcome: 'succeeded', actor: identity.name, summary: `Reloaded the model after ${expected.kind === 'export' ? 'the exported change was applied' : 'a change'}`,
-    detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveFingerprint,
+    detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveCanonical,
   });
   return JSON.stringify({
     state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: 'expected',

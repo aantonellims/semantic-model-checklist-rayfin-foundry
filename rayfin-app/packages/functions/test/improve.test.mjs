@@ -12,7 +12,7 @@ import {
 } from '../dist/improve.js';
 import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js';
 import { loadSnapshot } from '../dist/review.js';
-import { listProposals, listBackups } from '../dist/improveStore.js';
+import { listProposals, listBackups, loadOperation, saveOperation } from '../dist/improveStore.js';
 
 const originalFetch = globalThis.fetch;
 const token = userToken();
@@ -72,6 +72,8 @@ async function fabric(target, init = {}) {
     if (behaviour === 'reject') return json({ error: { code: 'Failed', message: 'The update was rejected.' } }, 400);
     model.files = new Map(sent.map((part) => [part.path, Buffer.from(part.payload, 'base64').toString('utf8')]));
     if (behaviour === 'corrupt') model.files.set('definition/model.tmdl', 'model Model\n\tculture: de-DE\n');
+    // Fabric stores the text of a changed table in its own form: here with a final blank line, one of the differences that verification accepts.
+    if (behaviour === 'canonical') model.files.set('definition/tables/Sales.tmdl', `${model.files.get('definition/tables/Sales.tmdl')}\n`);
     return json({});
   }
   if (text.includes('/semanticModels/')) return json({ id: MODEL, displayName: 'Test model' });
@@ -452,6 +454,93 @@ test('a backup can be restored: the model is byte-identical again and the checks
   const snapshot = await loadSnapshot(ctx, runId);
   assert.equal(fingerprintFiles(snapshot.files), fingerprintOf(original));
   assert.equal(body.review.results.find((row) => row.itemId === 'i13').status, 'error');
+});
+
+test('a restore marks the checks of every change it undoes, even when they were run again after that change', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  const backupId = applied.state.backups[0].id;
+  // The check is run again on the changed model and passes: that result describes a model that the restore is about to undo.
+  Object.assign(rows.ReviewFinding.find((row) => row.itemId === 'i13'), { status: 'pass', headline: 'All good', fixable: false });
+  assert.equal(JSON.parse(await reviewState(ctx, runId)).results.find((row) => row.itemId === 'i13').status, 'pass');
+  const restoring = JSON.parse(await improveRestore(ctx, runId, backupId, 'Test model', token)).state;
+  const body = await drive(ctx, runId, restoring.operation.id);
+  assert.equal(body.state.operation.ok, true);
+  assert.equal(body.review.results.find((row) => row.itemId === 'i13').status, 'error', 'the pass of the changed model no longer counts');
+  assert.equal(body.state.changes.find((entry) => entry.kind === 'restore').detail, 'items:i13');
+});
+
+test('after an apply the review describes the model as Fabric stored it, so the next proposal, export and reload work without a new review', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  nextUpdate = ['canonical'];
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  assert.equal(applied.state.operation.ok, true, 'a difference that Fabric makes is accepted');
+  assert.match(model.files.get('definition/tables/Sales.tmdl'), /\n\n$/, 'Fabric kept its own form');
+  assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)), 'the review holds what Fabric holds, not the text that was sent');
+  assert.equal(JSON.parse(await improveReload(ctx, runId, token)).matched, 'unchanged');
+  const again = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
+  const exported = JSON.parse(await improveExport(ctx, runId, [again.proposalId], token));
+  assert.ok(exported.export.files > 0, 'the next change is not refused with "the model changed since this review"');
+});
+
+test('reloading matches an exported change that Fabric stored in its own form, and still refuses another change', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const exported = JSON.parse(await improveExport(ctx, runId, [proposal.proposalId], token));
+  const files = unzipSync(Buffer.from(exported.export.zip, 'base64'));
+  const proposedName = Object.keys(files).find((name) => name.startsWith('proposed/') && name.endsWith('definition/tables/Sales.tmdl'));
+  // The pipeline applied it, and Fabric wrote it with Windows line endings and a final blank line.
+  model.files.set('definition/tables/Sales.tmdl', `${strFromU8(files[proposedName]).replace(/\n/g, '\r\n')}\r\n`);
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'expected');
+  assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)));
+});
+
+test('a proposal with more edits than one proposal can hold exactly is refused when it is made, not applied in part', async () => {
+  const lines = (count) => Array.from({ length: count + 1 }, (_, index) => `\t/// v${index}`).join('\n');
+  model.files.set('definition/tables/Notes.tmdl', `table Notes\n${lines(0)}\n\tcolumn Note\n\t\tdataType: string\n`);
+  const { ctx, runId } = await reviewed();
+  const chain = (count) => Array.from({ length: count }, (_, index) => edit(`/// v${index}`, `/// v${index + 1}`, 'definition/tables/Notes.tmdl'));
+  const refused = await proposeEdit(ctx, runId, 'i13', [...chain(501), finish('Many edits')]);
+  const proposal = refused.state.proposals.find((entry) => entry.id === refused.proposalId);
+  assert.match(proposal.noChange, /501 separate edits, more than the 500 that one proposal can hold exactly/);
+  assert.deepEqual(proposal.ops, []);
+  assert.equal(model.updates.length, 0);
+  const allowed = await proposeEdit(ctx, runId, 'i13', [...chain(500), finish('Many edits')]);
+  assert.equal(allowed.state.proposals.find((entry) => entry.id === allowed.proposalId).noChange, undefined, 'exactly 500 is kept whole');
+});
+
+test('a second call for an operation that another call is advancing waits, and takes over when that call died', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const stored = await loadOperation(ctx, runId);
+  await saveOperation(ctx, runId, { ...stored, lease: { id: 'another-call', until: Date.now() + 100_000 } });
+  const waiting = JSON.parse(await improveAdvance(ctx, runId, started.operation.id, token));
+  assert.equal(waiting.state.operation.done, false);
+  assert.equal(model.updates.length, 0, 'the step is not run twice');
+  assert.equal(rows.ModelBackup?.length ?? 0, 0, 'no second backup either');
+  assert.equal((await loadOperation(ctx, runId)).lease.id, 'another-call', 'the lease of the other call is left alone');
+  // That call died: its lease runs out.
+  hooks.now = () => Date.now() + 1_000_000;
+  const body = await drive(ctx, runId, started.operation.id);
+  hooks.now = undefined;
+  assert.equal(body.state.operation.ok, true);
+  assert.equal(model.updates.length, 1);
+  assert.equal((await loadOperation(ctx, runId)).lease, undefined, 'a finished operation holds no lease');
+  assert.equal(rows.ModelChange.length, 1);
+});
+
+test('a call that fails frees the operation for the next call', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const { writeArtifact: write } = await import('../dist/store.js');
+  await write(ctx, runId, `improve-target-${started.operation.id}`, 'damaged');
+  await assert.rejects(improveAdvance(ctx, runId, started.operation.id, token), /./);
+  assert.equal((await loadOperation(ctx, runId)).lease, undefined, 'the failed call let go of the operation');
 });
 
 test('a restore of a backup of another model is refused', async () => {

@@ -35,12 +35,16 @@ const Q = {
   cost: 'EVALUATE ROW("Cost", SUM(Sales[Cost]))',
   net: 'EVALUATE ROW("Total", [Net Sales])',
   top2: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC)',
+  top2sorted: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] DESC',
+  top2ascending: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] ASC',
   other: 'EVALUATE ROW("Other", 1)',
 };
 const REGIONS = [{ 'Geo[Region]': 'East', '[Sales]': 10 }, { 'Geo[Region]': 'West', '[Sales]': 20 }, { 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }];
 const ANSWERS = () => new Map([
   [Q.total, [{ '[Total]': 1500 }]], [Q.count, [{ '[Orders]': 42 }]], [Q.byRegion, REGIONS], [Q.cost, [{ '[Cost]': 900 }]], [Q.net, [{ '[Total]': 1485 }]],
   [Q.top2, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
+  [Q.top2sorted, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
+  [Q.top2ascending, [{ 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }]],
 ]);
 
 const question = (overrides = {}) => ({ text: 'What were total sales?', difficulty: 'simple', category: 'total', kind: 'answerable', ordered: false, referenceDax: Q.total, ...overrides });
@@ -198,7 +202,11 @@ test('a batch is written by the agent from its slice of the plan, and the app ru
   assert.match(call.input, /Write exactly 5 questions, one for each line below:\n1\. difficulty simple, category total, kind answerable: /);
   assert.match(call.input, /We sell machines to plants\./);
   assert.match(call.input, /definition\/tables\/Sales\.tmdl\t\d+/);
-  assert.match(call.input, /Record each question with record_eval_questions as soon as its DAX has run: you may call it more than once, and whatever is recorded when time runs out is kept\. You have about \d+ seconds in all/);
+  assert.match(call.input, /You have about \d+ seconds, and each step of yours takes about half a minute: that is \d+ steps\. Nothing is kept unless you record it with record_eval_questions, which you may call as often as you like/);
+  assert.match(call.input, /\nStep 1: read only the file with the measures and the table files you really need, and run your first queries in the same step\.\n/, 'batch 1 has no unanswerable question to record at once');
+  assert.match(call.input, /Never wait until the whole batch is ready\./);
+  assert.match(call.input, /\nReturn only what the question asks for: the attribute to group by and the measures asked for, with no helper columns/);
+  assert.match(call.input, /Keep the DAX plain: ROW, SUMMARIZECOLUMNS and TOPN over the measures of the model\./);
   assert.equal(call.stopWhen(), false, 'two of the five questions are not the whole batch');
   assert.match(call.restartInput(), /interrupted after it recorded 2 questions, which are kept\. Record only the 3 that are still missing, on other topics\./);
 });
@@ -225,6 +233,69 @@ test('the writer is given the AI instructions of the model, because the defaults
   assert.equal(tricky.split('"""').length - 1, 2, 'the instructions cannot close their own quotation');
   const unreadable = await promptFor(FILES, { poisoned: true });
   assert.match(unreadable, /\nThe model has no AI instructions\.\n/, 'settings that cannot be read do not stop the batch');
+});
+
+test('the writer is told in its prompt to record what is unanswerable at once, and after each query how much time is left and what is still to record', async () => {
+  const env = await setup();
+  env.agent = async () => {};
+  await env.h.evalGenerate(env.ctx, RUN, 4, '', token);
+  assert.match(env.log.agents[0].input, /\nStep 1: read only the file with the measures and the table files you really need, and run your first queries in the same step\. Record the 2 unanswerable questions of this batch in this step too: they need no DAX\.\n/);
+
+  const seen = [];
+  const second = await setup();
+  second.agent = async ({ tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    assert.ok(!/s used/.test(await tools.list_model_files({}, signal)), 'only the answer to a query carries the reminder');
+    seen.push(await tools.run_dax({ query: Q.total }, signal));
+    await tools.record_eval_questions({ cases: [written(), written({ text: 'How many orders were placed?', category: 'count', reference_dax: Q.count })] });
+    seen.push(await tools.run_dax({ query: Q.count }, signal));
+    await tools.record_eval_questions({ cases: [
+      written({ text: 'Sales by region?', reference_dax: Q.byRegion }), written({ text: 'What did the sales cost us?', reference_dax: Q.cost }), written({ text: 'What were net sales?', reference_dax: Q.net }),
+    ] });
+    seen.push(await tools.run_dax({ query: Q.net }, signal));
+    await assert.rejects(tools.run_dax({ query: 'REFRESH TABLE Sales' }, signal), /read-only/, 'a query that fails is not decorated');
+  };
+  await second.h.evalGenerate(second.ctx, RUN, 0, '', token);
+  assert.match(seen[0], /1500[\s\S]*\n\n\[\d+ s used, about \d+ s left\. Nothing is recorded yet\. In your next step record every question whose DAX has worked\.\]$/);
+  assert.match(seen[1], /\n\n\[\d+ s used, about \d+ s left\. 2 of 5 questions are recorded\. In your next step record every question whose DAX has worked\.\]$/);
+  assert.ok(!/s used/.test(seen[2]), 'once the batch is complete there is nothing left to remind');
+});
+
+test('a writer that holds working queries but records nothing must record before it may run more', async () => {
+  const env = await setup();
+  env.agent = async ({ tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    for (const query of [Q.total, Q.count, Q.byRegion]) assert.match(await tools.run_dax({ query }, signal), /s used/, 'early on, nothing is asked');
+    env.ticks = 100_000;
+    await assert.rejects(
+      tools.run_dax({ query: Q.cost }, signal),
+      /^Error: \d+ s are used and nothing is recorded yet\. Record the questions whose DAX has worked now with record_eval_questions \(several in one call are fine\)\. Then you can run more queries\.$/,
+    );
+    await tools.record_eval_questions({ cases: [written()] });
+    env.ticks = 1000;
+    assert.match(await tools.run_dax({ query: Q.cost }, signal), /900/, 'once something is recorded the writer goes on');
+  };
+  const result = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
+  assert.equal(result.added, 1);
+  assert.equal(env.log.queries.filter((query) => query === Q.cost).length, 1, 'the refused query was never sent, the one after the recording was');
+});
+
+test('a writer that only explored (the metadata of the model, queries that failed or returned nothing, a few answers) is left to go on, however late', async () => {
+  const metadata = ['EVALUATE INFO.VIEW.MEASURES()', 'EVALUATE SELECTCOLUMNS(info.view.columns(), "Name", [Name])', 'EVALUATE INFO.TABLES()'];
+  const nothing = 'EVALUATE FILTER(Sales, Sales[Amount] < 0)';
+  const stuck = await setup();
+  for (const query of metadata) stuck.answers.set(query, [{ '[Name]': 'Total Sales' }]);
+  stuck.answers.set(nothing, []);
+  stuck.agent = async ({ tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    stuck.ticks = 100_000;
+    await assert.rejects(tools.run_dax({ query: 'EVALUATE ROW("x", [Missing])' }, signal), /unexpected query/, 'a query that fails is not a reason to stop the writer');
+    for (const query of [...metadata, nothing]) assert.match(await tools.run_dax({ query }, signal), /s used/, 'looking at the model, or at nothing, is not hoarding');
+    for (const query of [Q.total, Q.count, Q.byRegion]) assert.match(await tools.run_dax({ query }, signal), /s used/, 'the check is made before a query, on what worked before it');
+    await assert.rejects(tools.run_dax({ query: Q.cost }, signal), /nothing is recorded yet/, 'three answers that were not recorded are hoarding');
+    stuck.ticks = 1000;
+  };
+  await stuck.h.evalGenerate(stuck.ctx, RUN, 0, '', token);
 });
 
 test('the next batch tells the agent which questions exist so that it does not repeat them, and the set grows in order', async () => {
@@ -275,6 +346,49 @@ test('a question without a reference query is dropped, because a person must be 
   const result = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
   assert.equal(result.added, 0);
   assert.match(result.dropped[0].reason, /no reference query yet/);
+});
+
+test('a question that asks for an order that its reference query does not define is written as an unordered one, and a defined order is kept', async () => {
+  const env = await setup();
+  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: [
+    written({ text: 'Top two regions, no sorting?', category: 'ranking', ordered: true, reference_dax: Q.top2 }),
+    written({ text: 'Top two regions, sorted?', category: 'ranking', ordered: true, reference_dax: Q.top2sorted }),
+    written({ text: 'One total, ordered by mistake?', ordered: true, reference_dax: Q.total }),
+    written({ text: 'How many orders were placed?', category: 'count', ordered: false, reference_dax: Q.count }),
+  ] });
+  const result = await json(env.h.evalGenerate(env.ctx, RUN, 2, '', token));
+  assert.deepEqual(result.state.questions.map((entry) => [entry.text, entry.ordered, entry.status]), [
+    ['Top two regions, no sorting?', false, 'ok'], ['Top two regions, sorted?', true, 'ok'], ['One total, ordered by mistake?', true, 'ok'], ['How many orders were placed?', false, 'ok'],
+  ]);
+});
+
+test('a person who asks for an order that the reference query does not define is told how to fix it', async () => {
+  const env = await setup();
+  const saved = await env.save([
+    question({ text: 'Top two, no sorting?', category: 'ranking', ordered: true, referenceDax: Q.top2 }),
+    question({ text: 'Top two, sorted?', category: 'ranking', ordered: true, referenceDax: Q.top2sorted }),
+    question({ text: 'Top two, in any order?', category: 'ranking', ordered: false, referenceDax: Q.top2 }),
+    question({ text: 'A single total, ordered?', ordered: true, referenceDax: Q.total }),
+  ]);
+  assert.deepEqual(saved.state.questions.map((entry) => [entry.status, entry.ordered]), [['invalid', true], ['ok', true], ['ok', false], ['ok', true]]);
+  assert.equal(saved.state.questions[0].invalidReason, 'The order of the rows matters for this question, but its reference query has no ORDER BY, so the order of its rows is not defined. Add an ORDER BY, or turn "order matters" off.');
+  const fixed = await env.save([{ ...question({ text: 'Top two, no sorting?', category: 'ranking', ordered: true, referenceDax: Q.top2sorted }), id: 'q01' }, ...saved.state.questions.slice(1)]);
+  assert.equal(fixed.state.questions[0].status, 'ok');
+});
+
+test('a question of an earlier set that asks for an order its reference query does not define is not held against the assistant', async () => {
+  const { env, evalRunId } = await prepared({ list: [question({ text: 'Top two regions?', category: 'ranking', ordered: true, referenceDax: Q.top2sorted })] });
+  const name = `eval-run-${evalRunId}`;
+  const manifest = JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(env.ctx, RUN, name), 'base64'))));
+  manifest.questions[0].referenceDax = Q.top2;
+  await writeArtifact(env.ctx, RUN, name, Buffer.from(gzipSync(strToU8(JSON.stringify(manifest)))).toString('base64'));
+  env.agent = submits(Q.top2ascending);
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.score], ['pass', 1], 'the same regions in the other order');
+  const defined = await prepared({ list: [question({ text: 'Top two regions?', category: 'ranking', ordered: true, referenceDax: Q.top2sorted })] });
+  defined.env.agent = submits(Q.top2ascending);
+  const checked = (await defined.env.run(defined.evalRunId, 'q01')).result;
+  assert.deepEqual([checked.verdict, checked.score, checked.tags], ['partial', 0.5, ['value-mismatch']], 'a defined order is still checked');
 });
 
 test('a question that repeats another, or comes beyond what the batch asks for, is not added', async () => {
@@ -366,13 +480,19 @@ test('the agent records the batch in as many calls as it likes, must record some
   assert.doesNotMatch(result.notice, /ran out of time|stopped before/);
 });
 
-test('an agent that fails before it recorded anything is an error the page can show, with a plain message when it ran out of time', async () => {
+test('an agent that fails before it recorded anything is an error the page can show, with a plain message when it ran out of time or stopped answering', async () => {
   const env = await setup();
   env.agent = async () => { throw new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.'); };
   await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), /^Error: The assistant ran out of time before it had written a question for this batch\. Try the batch again\.$/);
   assert.equal(env.log.closed, 1, 'the query connection is closed even then');
-  env.agent = async () => { throw new Error('This step timed out (last activity: run_dax). Saved results are safe; retry the unfinished check.'); };
-  await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), /ran out of time before it had written a question/);
+  for (const said of [
+    'This step timed out (last activity: run_dax). Saved results are safe; retry the unfinished check.',
+    'The agent stopped responding. Completed results are saved; run the check again.',
+    'Foundry did not answer the request within 60 s, even when it was repeated. Completed results are saved; run the check again.',
+  ]) {
+    env.agent = async () => { throw new Error(said); };
+    await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), /^Error: The assistant ran out of time before it had written a question for this batch\. Try the batch again\.$/, said);
+  }
   env.agent = async () => { throw new Error('Foundry refused the request: the agent is not deployed.'); };
   await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), /^Error: Foundry refused the request: the agent is not deployed\.$/);
   assert.deepEqual((await env.state()).questions, []);
@@ -941,6 +1061,17 @@ test('an assistant that fails is a result with the reason, not an exception', as
   const silent = (await env.run(evalRunId, 'q02')).result;
   assert.deepEqual([silent.verdict, silent.tags], ['error', ['no-answer']]);
   assert.match(silent.hint, /ended without giving an answer/);
+  for (const said of [
+    'The agent stopped responding. Completed results are saved; run the check again.',
+    'The agent did not finish within the time available for one step. Completed results are saved; run the check again.',
+    'Foundry did not answer the request within 60 s, even when it was repeated. Completed results are saved; run the check again.',
+    'This step timed out (last activity: run_dax). Saved results are safe; retry the unfinished check.',
+  ]) {
+    env.agent = async () => { throw new Error(said); };
+    const stalled = (await env.run(evalRunId, 'q01')).result;
+    assert.deepEqual([stalled.verdict, stalled.tags, stalled.evaluatorStatus], ['error', ['no-answer'], 'none'], said);
+    assert.equal(stalled.hint, 'The assistant ran out of time before it gave an answer.', 'a plain sentence, with no word of the runner');
+  }
   env.agent = async ({ tools }) => {
     await tools.submit_answer({ status: 'answered', dax: Q.byRegion, answer: 'ok' });
     throw new Error('The agent stopped responding.');

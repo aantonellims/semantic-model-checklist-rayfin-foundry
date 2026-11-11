@@ -19,7 +19,7 @@ import {
   toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput, type CleanQuestion,
 } from './core/questions.js';
 import {
-  compareResults, diagnose, displayColumns, gradeComparison, normalizeResult, scoreQuestion, summarizeRun, type AnswerStatus, type Normalized, type Verdict,
+  compareResults, diagnose, displayColumns, gradeComparison, hasOrderBy, normalizeResult, scoreQuestion, summarizeRun, type AnswerStatus, type Normalized, type Verdict,
 } from './core/comparator.js';
 import { questionsToMarkdown, runToCsv, runToMarkdown, safeFileName } from './core/evalReport.js';
 import { publicError } from './errors.js';
@@ -85,6 +85,12 @@ const QUESTION_AGENT_MS = 150_000;
 const STEP_DEADLINE_MS = 225_000;
 const QUESTION_DEADLINE_MS = 232_000;
 const DEFINITION_MS = 120_000;
+/** How far into its time a writer that has working queries may go without recording anything. */
+const HOARDING_SHARE = 0.4;
+/** How many working queries a writer may hold unrecorded (the batch size when that is smaller) before it is made to record them. */
+const HOARDING_QUERIES = 3;
+/** A look at the metadata of the model (INFO.VIEW.MEASURES and the like) is exploring: it answers no question, so there is nothing to record from it. */
+const METADATA_QUERY = /\bINFO\.[A-Z_.]+\s*\(/i;
 /** How long a query waits before it is sent a second time after the query service failed to answer it. */
 const RETRY_PAUSE_MS = 1_500;
 const SET_ARTIFACT = 'eval-set';
@@ -368,16 +374,25 @@ async function freeze(queries: EvalQueries, dax: string, label: string, deps: Ev
   return { ok: true, result, frozen: { columns: result.columns, rows, rowCount: result.rowCount, truncated: result.truncated, hash: hashRows(result.rows), frozenAt: iso(deps) } };
 }
 
-type Grounded = { ok: true; ground: Frozen; variants: Frozen[]; variantDax: string[]; crosscheck: string; ignored: boolean } | { ok: false; reason: string };
+type Grounded = { ok: true; ground: Frozen; variants: Frozen[]; variantDax: string[]; crosscheck: string; ignored: boolean; ordered: boolean } | { ok: false; reason: string };
+
+const UNDEFINED_ORDER = 'The order of the rows matters for this question, but its reference query has no ORDER BY, so the order of its rows is not defined. Add an ORDER BY, or turn "order matters" off.';
+
+/** Whether the order of the rows can be part of the answer: it can only when the query sorts them, or has no more than one row to sort. */
+const orderIsDefined = (dax: string, rows: number) => rows < 2 || hasOrderBy(dax);
 
 /**
  * Executes the queries of one answerable question and freezes the ground truth. The cross-check query has to agree with the reference one. A lenient
- * run (an agent wrote the question) drops an alternative or cross-check query that does not run; a strict one (a person wrote it) reports it.
+ * run (an agent wrote the question) drops an alternative or cross-check query that does not run, and stops asking for an order that the reference
+ * query does not define; a strict one (a person wrote it) reports both.
  */
 async function groundQuestion(queries: EvalQueries, question: CleanQuestion, lenient: boolean, deps: EvalDeps, signal: AbortSignal): Promise<Grounded> {
   if (!question.referenceDax) return { ok: false, reason: 'There is no reference query yet: write one, or delete the question.' };
   const reference = await freeze(queries, question.referenceDax, 'reference', deps, signal);
   if (!reference.ok) return reference;
+  const defined = orderIsDefined(question.referenceDax, reference.result.rows.length);
+  if (question.ordered && !defined && !lenient) return { ok: false, reason: UNDEFINED_ORDER };
+  const ordered = question.ordered && defined;
   const variants: Frozen[] = [];
   const variantDax: string[] = [];
   for (const [index, dax] of question.variantDax.entries()) {
@@ -395,11 +410,11 @@ async function groundQuestion(queries: EvalQueries, question: CleanQuestion, len
       if (!lenient) return { ok: false, reason: `The cross-check query did not run: ${run.reason}` };
       crosscheck = '';
       ignored = true;
-    } else if (gradeComparison(compareResults(reference.result, run.result, { ordered: question.ordered })).score < 0.75) {
+    } else if (gradeComparison(compareResults(reference.result, run.result, { ordered })).score < 0.75) {
       return { ok: false, reason: 'The cross-check query gives a different answer, so the expected answer cannot be trusted.' };
     }
   }
-  return { ok: true, ground: reference.frozen, variants, variantDax, crosscheck, ignored };
+  return { ok: true, ground: reference.frozen, variants, variantDax, crosscheck, ignored, ordered };
 }
 
 // ---- Runs ----
@@ -625,12 +640,14 @@ function aiInstructions(files: Map<string, string>, displayName: string): string
   }
 }
 
-/** Whether an agent run ended because its time was up (said in the words of the agent runner). */
-const ranOutOfTime = (error: unknown) => /did not finish within the time|timed out/i.test(messageOf(error));
+/** Whether an agent run ended because its time was up or the service stopped answering it (said in the words of the agent runner). */
+const ranOutOfTime = (error: unknown) => /did not finish within the time|timed out|stopped responding|did not answer the request/i.test(messageOf(error));
 
 function writerPrompt(batch: number, context: string, accepted: string[], files: Map<string, string>, displayName: string, instructions: string, timeoutMs: number): string {
   const plan = describeBatch(batch);
   const list = [...files].slice(0, MAX_FILE_LIST).map(([path, content]) => `${path}\t${content.length}`).join('\n');
+  const seconds = Math.round(timeoutMs / 1000);
+  const withoutDax = BATCH_PLAN[batch].questions.filter((slot) => slot.kind === 'unanswerable').length;
   return [
     `Write batch ${batch + 1} of ${BATCH_PLAN.length} of the evaluation questions: ${plan.title}.`,
     `Write exactly ${plan.count} questions, one for each line below:`, ...plan.lines, '',
@@ -638,8 +655,13 @@ function writerPrompt(batch: number, context: string, accepted: string[], files:
     accepted.length ? `Questions that are already accepted (do not repeat or rephrase them):\n${accepted.map((text) => `- ${text}`).join('\n')}` : 'No question has been accepted yet.',
     `Semantic model: "${displayName}". Files of its definition (path and size in characters):\n${list}`, '',
     instructionsBlock(instructions), '',
-    'Write and run the reference DAX of every answerable question with run_dax until it returns rows.',
-    `Record each question with record_eval_questions as soon as its DAX has run: you may call it more than once, and whatever is recorded when time runs out is kept. You have about ${Math.round(timeoutMs / 1000)} seconds in all, so read only what you need. Reply DONE when the batch is recorded.`,
+    `You have about ${seconds} seconds, and each step of yours takes about half a minute: that is ${Math.max(2, Math.floor(seconds / 35))} steps. Nothing is kept unless you record it with record_eval_questions, which you may call as often as you like, so work like this.`,
+    `Step 1: read only the file with the measures and the table files you really need, and run your first queries in the same step.${withoutDax ? ` Record the ${plural(withoutDax, 'unanswerable question')} of this batch in this step too: ${withoutDax === 1 ? 'it needs' : 'they need'} no DAX.` : ''}`,
+    'Next steps: write the DAX of every question that is left and run the queries together (several run_dax calls in one step). In the very next step record the questions whose DAX worked, together with the repaired queries. Never wait until the whole batch is ready.',
+    'Return only what the question asks for: the attribute to group by and the measures asked for, with no helper columns (sort keys, differences, parts of a ratio), because the assistant will return only what it was asked for and the two results are compared column by column.',
+    'If the order of the rows is part of the answer (a top N, a ranking, a time series), set ordered to true and end the query with ORDER BY on the ranking measure, descending, then on the name: TOPN alone does not sort its rows. Otherwise set ordered to false.',
+    ...(withoutDax ? ['An unanswerable question must have no close substitute in the model: search the model for its key words and their synonyms first (a question about suppliers is not unanswerable when the model has a vendors table or a manufacturer column).'] : []),
+    'Keep the DAX plain: ROW, SUMMARIZECOLUMNS and TOPN over the measures of the model. CURRENTGROUP, GROUPBY and nested iterators often fail here: if a query fails twice, replace the question with a simpler one of the same kind instead of debugging it. Reply DONE when the batch is recorded.',
   ].join('\n');
 }
 
@@ -713,14 +735,37 @@ async function generate(ctx: StoreContext, runId: string, batch: number, rawCont
   const complete = () => recorded.length >= wanted;
   let agentProblem = '';
   try {
+    /** The queries that worked and returned rows: what the writer could record. */
+    let working = 0;
     const access: ModelAccess = {
       workspaceId: target.workspaceId, modelId: target.modelId, loadDefinition: async () => files,
-      executeDax: (query, maxRows, signalIn) => executeWithRetry(queries, query, maxRows ?? MAX_GROUND_ROWS, signalIn ?? signal, deps) as Promise<{ rowCount: number; rows: unknown[] }>,
+      executeDax: async (query, maxRows, signalIn) => {
+        const result = await executeWithRetry(queries, query, maxRows ?? MAX_GROUND_ROWS, signalIn ?? signal, deps) as { rowCount: number; rows: unknown[] };
+        if (result.rowCount > 0 && !METADATA_QUERY.test(query)) working += 1;
+        return result;
+      },
     };
     const timeoutMs = Math.min(WRITER_AGENT_MS, agentBudget(started, deps.now()));
     const prompt = writerPrompt(batch, context, before.questions.map((question) => question.text), files, run.displayName, aiInstructions(files, run.displayName), timeoutMs);
+    const model = modelTools(access, files);
+    const agentStarted = deps.now();
+    /** Said after each query: the writer tends to keep exploring until its time is gone, so it is told how much is left and what is still to record. */
+    const reminder = (): string => {
+      if (complete()) return '';
+      const used = Math.max(0, Math.round((deps.now() - agentStarted) / 1000));
+      const left = Math.max(0, Math.round(timeoutMs / 1000) - used);
+      return `\n\n[${used} s used, about ${left} s left. ${recorded.length ? `${recorded.length} of ${wanted} questions are recorded.` : 'Nothing is recorded yet.'} In your next step record every question whose DAX has worked.]`;
+    };
     const tools: Record<string, ToolHandler> = {
-      ...modelTools(access, files),
+      ...model,
+      run_dax: async (args, signalIn) => {
+        const used = deps.now() - agentStarted;
+        // A writer that holds working queries but records nothing would lose them all when its time runs out: it records first.
+        if (!recorded.length && working >= Math.min(wanted, HOARDING_QUERIES) && used > timeoutMs * HOARDING_SHARE) {
+          throw new Error(`${Math.round(used / 1000)} s are used and nothing is recorded yet. Record the questions whose DAX has worked now with record_eval_questions (several in one call are fine). Then you can run more queries.`);
+        }
+        return `${await model.run_dax(args, signalIn)}${reminder()}`;
+      },
       // The writer records as it goes, so that a batch that runs out of time still keeps what was written.
       record_eval_questions: async ({ cases }) => {
         if (!Array.isArray(cases) || !cases.length) throw new Error('Record at least one question in cases.');
@@ -752,8 +797,8 @@ async function generate(ctx: StoreContext, runId: string, batch: number, rawCont
         else {
           keys.add(questionKey(question.text));
           fresh.push({
-            ...question, id: formatQuestionId(set.nextId++), variantDax: grounded?.variantDax ?? [], crosscheckDax: grounded?.crosscheck ?? '', status: 'ok', invalidReason: '',
-            ...(grounded ? { ground: grounded.ground } : {}), variantGround: grounded?.variants ?? [],
+            ...question, id: formatQuestionId(set.nextId++), ordered: grounded ? grounded.ordered : question.ordered, variantDax: grounded?.variantDax ?? [], crosscheckDax: grounded?.crosscheck ?? '',
+            status: 'ok', invalidReason: '', ...(grounded ? { ground: grounded.ground } : {}), variantGround: grounded?.variants ?? [],
           });
         }
       }
@@ -960,15 +1005,19 @@ async function askEvaluator(ctx: StoreContext, question: RunQuestion, aiText: st
     `Answer it as an AI assistant for Power BI would. Call get_ai_context first, write one DAX query, run it with run_dax, then call submit_answer once. You have about ${Math.round(timeoutMs / 1000)} seconds.`,
   ].join('\n');
   let problem = '';
+  let timedOut = false;
   try {
     await deps.runAgent(deps.foundry(ctx), {
       agent: AGENT_NAMES.evaluate, input: prompt, tools, timeoutMs, stopWhen: () => submitted.value !== undefined, maxRestarts: 2,
       restartInput: () => `${prompt}\n\nThe previous attempt was interrupted: start again.`,
     });
   } catch (error) {
-    problem = submitted.value ? '' : `The assistant did not finish: ${oneLine(publicError(error), 160)}`;
+    if (!submitted.value) {
+      timedOut = ranOutOfTime(error);
+      problem = timedOut ? '' : `The assistant did not finish: ${oneLine(publicError(error), 160)}`;
+    }
   }
-  return { submission: submitted.value, problem: submitted.value ? '' : problem || 'The assistant ended without giving an answer.' };
+  return { submission: submitted.value, timedOut, problem: submitted.value || timedOut ? '' : problem || 'The assistant ended without giving an answer.' };
 }
 
 const toTable = (result: Normalized): Table => {
@@ -1007,7 +1056,7 @@ async function evaluateQuestion(
         if (variant.ok) grounds.push(variant.result);
       }
     }
-    const { submission, problem } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps);
+    const { submission, problem, timedOut } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps);
     const status: AnswerStatus = submission?.status ?? 'none';
     let actual: Normalized | undefined;
     let error: string | undefined;
@@ -1016,7 +1065,9 @@ async function evaluateQuestion(
       if (run.ok) actual = run.result;
       else error = run.reason;
     }
-    const scored = scoreQuestion({ question, grounds, answer: { status, result: actual, error } });
+    // Runs of questions written before the order was checked: an order that the reference query does not define cannot be held against the assistant.
+    const ordered = question.ordered && orderIsDefined(question.referenceDax, grounds[0]?.rows.length ?? 0);
+    const scored = scoreQuestion({ question: { ...question, ordered }, grounds, answer: { status, result: actual, error } });
     const why = diagnose({
       question, verdict: scored.verdict, status, comparison: scored.comparison, error, referenceDax: question.referenceDax, evaluatorDax: submission?.dax ?? '', hidden: aiContext.hidden,
     });
@@ -1024,7 +1075,7 @@ async function evaluateQuestion(
     return {
       questionId: question.id, evalRunId: row.id, verdict: scored.verdict, score: scored.score, tags: why.tags, evaluatorStatus: status, answer: submission?.answer ?? '',
       assumptions: submission?.assumptions ?? '', evaluatorDax: submission?.dax ?? '', ...(best ? { expected: toTable(best) } : {}), ...(actual ? { actual: toTable(actual) } : {}),
-      hint: status === 'none' ? oneLine(`${why.hint} ${problem}`, 300) : why.hint, fix: why.fix, durationMs: Math.max(0, deps.now() - started), at: iso(deps), signature: question.signature,
+      hint: status !== 'none' ? why.hint : timedOut ? 'The assistant ran out of time before it gave an answer.' : oneLine(`${why.hint} ${problem}`, 300), fix: why.fix, durationMs: Math.max(0, deps.now() - started), at: iso(deps), signature: question.signature,
     };
   } finally {
     await queries.close().catch(() => undefined);

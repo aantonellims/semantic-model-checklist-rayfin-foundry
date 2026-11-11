@@ -46,6 +46,16 @@ see only the workspaces and models their own account can see, and need no local 
   on a copy, shown as a diff, and exported. Only a deployment made with `--model-writes enabled` lets the Improve page apply a change
   itself, with the user's own token, after a verified backup and a typed confirmation.
 
+**Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with 25 business questions before the final approval.
+
+![The Improve page: a safe change with its diff, a rename that needs review, a draft to paste in Prep data for AI, and the Apply bar](docs/img/rayfin-07-improve-proposals.png)
+
+![The Evaluate page: confidence, what to fix first, the breakdown, and the questions that failed with the reason](docs/img/rayfin-15-evaluate-results.png)
+
+![The final approval shows the evaluation first and asks for an explicit acceptance when the score is low](docs/img/rayfin-12-approval-evaluation.png)
+
+<sub>The same stand-in backend and fictitious sign-in as above; the model and the workspace names are the public sample's. More in [docs/usage.md](docs/usage.md).</sub>
+
 How it fits together:
 
 ```mermaid

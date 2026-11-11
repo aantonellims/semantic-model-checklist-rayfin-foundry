@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ImprovePage from '@/ImprovePage';
+import { forgetAllProposals, PROPOSAL_WAIT_MS, startedProposal } from '@/improve/in-flight';
 import { improveTiming } from '@/improve/timing';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import {
@@ -30,6 +31,13 @@ function hold() {
   return { promise, release };
 }
 
+/** The first argument of every call of a mock, in order. */
+const calls = (mock: ReturnType<typeof vi.fn>) => mock.mock.calls.map(([value]) => value);
+/** The values reported so far, waited for: they are sent by effects, which can run just after what the user sees changes. */
+const eventually = (mock: ReturnType<typeof vi.fn>, expected: unknown[]) => waitFor(() => expect(calls(mock)).toEqual(expected));
+/** Lets every effect run, and every wait of the page pass, before something is asserted about what did not happen. */
+const settled = (ms = 20) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+
 type Setup = { backend: Backend; props: ReturnType<typeof pageProps>; view: ReturnType<typeof render> };
 function setup(initial: Partial<StatePayload> = {}, overrides: Partial<PageProps> = {}, tune: (backend: Backend) => void = () => undefined): Setup {
   const backend = createBackend(initial);
@@ -51,11 +59,13 @@ const typeName = (value: string) => fireEvent.change(within(screen.getByRole('di
 
 const downloads: { blob: Blob; name: string }[] = [];
 const readBlob = (blob: Blob) => new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(blob); });
-const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs };
+const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs };
 
 beforeEach(() => {
   improveTiming.pollMs = 1;
   improveTiming.retryMs = 1;
+  improveTiming.recoverMs = 1;
+  forgetAllProposals();
   downloads.length = 0;
   let current: Blob | undefined;
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: vi.fn((blob: Blob) => { current = blob; return 'blob:test'; }) });
@@ -70,6 +80,8 @@ afterEach(() => {
   cleanup();
   improveTiming.pollMs = original.pollMs;
   improveTiming.retryMs = original.retryMs;
+  improveTiming.recoverMs = original.recoverMs;
+  forgetAllProposals();
   vi.restoreAllMocks();
 });
 
@@ -1579,12 +1591,6 @@ describe('structure and accessibility', () => {
 });
 
 describe('telling the shell what the page is doing', () => {
-  const calls = (mock: ReturnType<typeof vi.fn>) => mock.mock.calls.map(([value]) => value);
-  /** The values reported so far, waited for: they are sent by effects, which can run just after what the user sees changes. */
-  const eventually = (mock: ReturnType<typeof vi.fn>, expected: unknown[]) => waitFor(() => expect(calls(mock)).toEqual(expected));
-  /** Lets every effect run before something is asserted about what was not reported. */
-  const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
-
   describe('the number of proposals that wait, for the tab', () => {
     it('says it does not know while the plan loads, then counts every proposal that is not out of date', async () => {
       const reportCount = vi.fn();

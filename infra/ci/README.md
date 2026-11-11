@@ -130,7 +130,7 @@ az login
 node .smc/model-ci.mjs restore --workspace <workspace id> --folder <unzipped>/<timestamp>-before-apply/<Model>.SemanticModel
 ```
 
-Each backup is a folder `<timestamp>-<reason>` with the model folder (`<Name>.SemanticModel`, the layout of Power BI Desktop projects and of Fabric Git integration) and a `manifest.json` that lists every file with its SHA-256. The tool checks the manifest before it restores from such a folder.
+Each backup is a folder `<timestamp>-<reason>` with the model folder (`<Name>.SemanticModel`, the layout of Power BI Desktop projects and of Fabric Git integration) and a `manifest.json` that lists every file with its SHA-256. The tool checks the manifest before it restores from such a folder. Next to the backup folders it keeps one small file for each apply or restore, `<timestamp>-apply-operation.json` or `<timestamp>-restore-operation.json`, with the steps and messages of that run (no model content).
 
 ## The tool and its options
 
@@ -170,6 +170,7 @@ Options
 - **Permissions and security.** Workspace and item permissions, **members of security roles**, sensitivity labels, endorsement and the **refresh schedule** are not part of the definition and are neither backed up nor restored. After the first run on a model that uses row-level security, check that the role members are unchanged.
 - **Reports and other items** that use the model: a rename of a table, column or measure can break them. The app marks renames and DAX changes as needing review for this reason.
 - **A workspace connected to Git.** When the workspace is connected to Git, a change applied by the pipeline makes the workspace differ from its branch: sync the branch afterwards (or use the Fabric Git integration instead of this kit, which is Way 2 in the guide of the bundle).
+- **Line endings on your own computer.** Fabric stores TMDL with LF. A Windows checkout can have CRLF (the Git setting `core.autocrlf`): the tool then sends CRLF, Fabric rewrites it, and the check after the write accepts that difference. The check against changes made since the change was prepared is skipped in that case, because the folder is no longer byte for byte the proposal (the tool says so). The pipeline runs on Linux and is not affected; on your computer, check the model folder out with LF.
 - **More than one model per run**, other item types than semantic models, and workspaces other than the one in the variable.
 
 ## Troubleshooting

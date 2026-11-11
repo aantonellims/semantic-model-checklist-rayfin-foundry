@@ -6,5 +6,7 @@ export const improveTiming = {
   retryMs: 5_000,
   /** How many unanswered calls in a row end the wait. */
   maxLostCalls: 4,
+  /** Between two looks for a proposal that was being prepared when the page was left. */
+  recoverMs: 4_000,
   pause: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }),
 };

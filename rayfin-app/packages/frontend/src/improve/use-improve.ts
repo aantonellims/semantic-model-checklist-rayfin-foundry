@@ -4,6 +4,9 @@ import {
   type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Verification,
 } from '@/improve-data';
 import { downloadBase64 } from '@/improve/download';
+import {
+  arrivedText, forgetProposal, hasArrived, leftProposal, lookForProposal, missedText, settledProposal, startedProposal, type InFlight,
+} from '@/improve/in-flight';
 import { improveTiming } from '@/improve/timing';
 import { useShellReports } from '@/improve/use-shell-reports';
 import type { PageProps } from '@/page-contracts';
@@ -63,10 +66,15 @@ export function useImprove(props: PageProps) {
   const operationItems = useRef<string[]>([]);
 
   const [state, setState] = useState<ImproveState>();
+  /** What the page rendered last, for the code that runs between renders. */
+  const known = useRef<ImproveState>(undefined);
+  useEffect(() => { known.current = state; });
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState('');
   const [activity, setActivity] = useState<Activity>();
+  /** The proposal that was being prepared when the page was left, while the page looks for its result. */
+  const [recovering, setRecovering] = useState<InFlight>();
   const [driving, setDriving] = useState(false);
   const [working, setWorking] = useState('');
   const [progress, setProgress] = useState<Progress>();
@@ -94,10 +102,18 @@ export function useImprove(props: PageProps) {
 
   useEffect(() => {
     let active = true;
+    let locked = false;
+    const hold = () => { idle.current = false; locked = true; };
+    const release = () => {
+      if (!locked) return;
+      locked = false;
+      idle.current = true;
+    };
     void (async () => {
+      let first: ImproveState | undefined;
       try {
-        const answer = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 }));
-        if (active) setState(answer.state);
+        first = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state;
+        if (active) setState(first);
       } catch (failure) {
         if (active) {
           rememberIfLost(failure);
@@ -106,9 +122,45 @@ export function useImprove(props: PageProps) {
       } finally {
         if (active) setLoading(false);
       }
+      // A proposal that was being prepared when this review's page was left carried on, on the server, without anyone to ask for its result.
+      const entry = first && active ? leftProposal(runId) : undefined;
+      if (!first || !entry) return;
+      if (hasArrived(entry, first.proposals)) {
+        forgetProposal(runId);
+        say('plan', arrivedText(entry));
+        return;
+      }
+      hold();
+      setRecovering(entry);
+      setWorking(entry.itemId);
+      try {
+        const outcome = await lookForProposal({
+          entry, active: () => active,
+          load: async () => improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state,
+          onState: (next) => { if (active) setState(next); },
+        });
+        if (outcome === 'gone') return;
+        forgetProposal(runId);
+        if (outcome === 'arrived') say('plan', arrivedText(entry));
+        else report('plan', new Error(missedText(entry)));
+      } catch (failure) {
+        if (active) {
+          rememberIfLost(failure);
+          report('plan', failure);
+        }
+      } finally {
+        release();
+        if (active) {
+          setRecovering(undefined);
+          setWorking('');
+        }
+      }
     })();
-    return () => { active = false; };
-  }, [client, runId, attempt, report, rememberIfLost]);
+    return () => {
+      active = false;
+      release();
+    };
+  }, [client, runId, attempt, report, rememberIfLost, say]);
 
   function retryLoad() {
     setErrors((previous) => without(previous, 'load'));
@@ -149,21 +201,32 @@ export function useImprove(props: PageProps) {
     }
   }
 
-  async function proposeItem(itemId: string): Promise<void> {
-    await renewSessionBeforeLongCall(latest.current.client.auth);
+  /**
+   * Asks the agent for one proposal. It is remembered as in flight from the moment it is asked for, and forgotten when the call ends while the page
+   * is still open: a page that is left in between keeps it, because the server carries on without anyone to read the result.
+   */
+  async function proposeItem(itemId: string, title: string, queued: number): Promise<void> {
+    const before = known.current?.proposals.find((proposal) => proposal.itemId === itemId);
+    const entry: InFlight = { itemId, title, queued, startedAt: Date.now(), ...(before ? { before: { id: before.id, createdAt: before.createdAt } } : {}) };
+    startedProposal(runId, entry);
     try {
-      adopt(proposedFrom(await latest.current.client.functions.improvePropose.invoke({ runId, itemId }, { timeoutMs: 245_000 })).state);
-    } catch (failure) {
-      if (!isStepLost(failure)) throw failure;
-      await syncState();
-      throw new Error(LOST_PROPOSAL);
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      try {
+        adopt(proposedFrom(await latest.current.client.functions.improvePropose.invoke({ runId, itemId }, { timeoutMs: 245_000 })).state);
+      } catch (failure) {
+        if (!isStepLost(failure)) throw failure;
+        await syncState();
+        throw new Error(LOST_PROPOSAL);
+      }
+    } finally {
+      if (alive.current) settledProposal(runId, entry);
     }
   }
 
   function propose(itemId: string, title: string) {
     return act('plan', `The agent is working on "${title}". This can take a few minutes...`, async () => {
       setWorking(itemId);
-      await proposeItem(itemId);
+      await proposeItem(itemId, title, 0);
       say('plan', `A proposal for "${title}" is ready below.`);
     }, 'proposing');
   }
@@ -180,7 +243,7 @@ export function useImprove(props: PageProps) {
           title = item.title;
           setProgress({ index: index + 1, total: items.length, title });
           setWorking(item.itemId);
-          await proposeItem(item.itemId);
+          await proposeItem(item.itemId, item.title, items.length - index - 1);
           made += 1;
         }
       } catch (failure) {
@@ -403,13 +466,14 @@ export function useImprove(props: PageProps) {
   }, [driving]);
 
   // An operation that is not finished counts even when nothing carries it on right now (a page that was reloaded, a lost connection):
-  // the model may be half way through a change, and the change is only carried on while this page is open.
+  // the model may be half way through a change, and the change is only carried on while this page is open. So does a proposal the page is
+  // looking for: it is still being prepared, and leaving the page again would only lose track of it once more.
   const unfinished = state?.operation && !state.operation.done ? state.operation.kind : undefined;
-  const doing = unfinished ? operating(unfinished) : activity;
+  const doing = unfinished ? operating(unfinished) : recovering ? 'proposing' : activity;
   useShellReports(props, doing ? BUSY_REASON[doing] : null, state ? readyProposals(state.proposals) : null);
 
   return {
-    state, loading, busy, driving, working, progress, stopping, errors, notes, exported, finished, reloaded,
+    state, loading, busy, recovering, driving, working, progress, stopping, errors, notes, exported, finished, reloaded,
     retryLoad, propose, proposeAll, stopProposing, saveContext, discard, exportChanges, createBackup, downloadBackup, reloadModel,
     beginApply, beginRestore, continueOperation, dismissResult,
   };

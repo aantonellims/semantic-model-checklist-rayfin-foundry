@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  isSelected, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  choiceKey, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -14,6 +14,7 @@ import { PlanList } from '@/improve/PlanList';
 import { ProposalCard } from '@/improve/ProposalCard';
 import { ReloadCard } from '@/improve/ReloadCard';
 import { useImprove } from '@/improve/use-improve';
+import { lookingForText } from '@/improve/in-flight';
 import type { PageProps } from '@/page-contracts';
 import { checkTitle } from '@/review-data';
 import { button, card } from '@/ui';
@@ -71,8 +72,12 @@ function ImproveContent(props: PageProps) {
 
   const operation = state.operation;
   const pendingOperation = !!operation && !operation.done;
-  const working = !!improve.busy || shellBusy;
-  const selected = selectedProposals(state.proposals, choices);
+  // While the page looks for a proposal that was being prepared when it was left, it is as busy as when it asked for it: nothing else may start.
+  const working = !!improve.busy || !!improve.recovering || shellBusy;
+  // A choice that belongs to a proposal that is gone is dropped at once, so that nothing of it can reach another proposal.
+  const kept = keptChoices(choices, state.proposals);
+  if (kept !== choices) setChoices(kept);
+  const selected = selectedProposals(state.proposals, kept);
   const safe = selected.filter((proposal) => proposal.risk === 'safe').length;
   const canUseIdentity = signedIn && !working;
   const canApply = canUseIdentity && state.writes.enabled && !pendingOperation;
@@ -100,9 +105,9 @@ function ImproveContent(props: PageProps) {
   return (
     <div className="space-y-5">
       <ImproveHeader writes={state.writes} git={state.git} />
-      <div role="status" aria-live="polite" className="flex min-h-5 items-center gap-2 px-1 text-sm text-slate-600">
+      <div role="status" aria-live="polite" className="-mt-3 mb-2 flex min-h-5 items-center gap-2 px-1 text-sm text-slate-600">
         {working && <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />}
-        {improve.busy || (shellBusy ? 'The Review page is busy. Actions here are paused until it finishes.' : '')}
+        {improve.busy || (improve.recovering ? lookingForText(improve.recovering) : shellBusy ? 'The Review page is busy. Actions here are paused until it finishes.' : '')}
       </div>
       <ContextForm context={state.context} disabled={working || pendingOperation} error={improve.errors.context} note={improve.notes.context} runId={run.id} onSave={improve.saveContext} />
       <PlanList plan={state.plan} proposals={state.proposals} checked={results.length > 0} working={improve.working} progress={improve.progress} stopping={improve.stopping}
@@ -120,8 +125,8 @@ function ImproveContent(props: PageProps) {
         {state.proposals.length ? (
           <div className="space-y-4">
             {state.proposals.map((proposal) => (
-              <ProposalCard key={proposal.id} proposal={proposal} selected={isSelected(proposal, choices)} disabled={working || pendingOperation} locked={pendingOperation || improve.driving}
-                canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} onSelect={(on) => setChoices((previous) => ({ ...previous, [proposal.id]: on }))}
+              <ProposalCard key={choiceKey(proposal)} proposal={proposal} selected={isSelected(proposal, kept)} disabled={working || pendingOperation} locked={pendingOperation || improve.driving}
+                canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} onSelect={(on) => setChoices((previous) => ({ ...previous, [choiceKey(proposal)]: on }))}
                 onDiscard={() => void improve.discard(proposal.id).then((done) => { if (done) document.getElementById(proposalsId)?.focus(); })} onProposeAgain={() => void improve.propose(proposal.itemId, proposal.title)} />
             ))}
           </div>

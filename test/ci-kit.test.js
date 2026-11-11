@@ -47,6 +47,13 @@ function findBash() {
 }
 const bash = findBash();
 const powershells = ['pwsh', 'powershell'].filter((name) => works(name, ['-NoProfile', '-Command', 'exit 0']));
+
+/** The short (8.3) name of a folder that exists, as Windows spells many temporary folders; the path itself when there is none. */
+function shortPathOf(path) {
+  if (process.platform !== 'win32' || !powershells.length) return path;
+  const result = run(powershells[0], ['-NoProfile', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:SMC_PATH).ShortPath'], { env: { ...process.env, SMC_PATH: path } });
+  return (result.status === 0 && result.stdout.trim()) || path;
+}
 const scratch = mkdtempSync(join(tmpdir(), 'smc-ci-kit-'));
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
 const emptyGitConfig = join(scratch, 'empty-gitconfig');
@@ -104,11 +111,11 @@ function unpack(bytes, dir) {
   chmodSync(join(dir, 'apply-bundle.sh'), 0o755);
 }
 
-function makeBundle(dir, name = 'Sales', resources = stubResources()) {
+function makeBundle(dir, name = 'Sales', resources = stubResources(), proposed = PROPOSED(name)) {
   const bundle = buildBundle({
     model: { workspaceId: '11111111-2222-4333-8444-555555555555', modelId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', displayName: name },
     baseline: BASELINE(name),
-    proposed: PROPOSED(name),
+    proposed,
     changes: [{ proposalId: 'p-1', itemId: 'i30', title: 'Describe Amount', route: 'agent-editable', risk: 'safe', summary: 'Adds a description', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: 'Sales[Amount]' }] }],
     resources,
     now: '2026-11-11T10:32:07Z',
@@ -272,6 +279,20 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.match(out, /Dry run finished: nothing was changed\./);
       assert.deepEqual({ head: gitOk(world.cloneDir, ['rev-parse', 'HEAD']), branches: branches(world.cloneDir), files: filesIn(world.cloneDir), remote: remoteBranches(world) }, before);
       assert.equal(gitOk(world.cloneDir, ['status', '--porcelain']), '');
+    });
+
+    it(`${label}: it works when the clone is given by its short (8.3) name, the way %TEMP% and old shortcuts spell it`, { skip: process.platform === 'win32' ? false : 'only Windows has short names' }, async (t) => {
+      const world = makeWorld({ github: true });
+      const short = shortPathOf(world.cloneDir);
+      if (!short.includes('~')) return t.skip('this volume has no short names');
+      const result = await script.run(world, [script.flags.repo, script.host === 'bash' ? short.replace(/\\/g, '/') : short, script.flags.noPr]);
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.equal(subjects(world.cloneDir, 'main..HEAD').length, 3);
+      assert.ok(existsSync(join(world.cloneDir, 'Sales.SemanticModel', 'definition', 'tables', 'New Table.tmdl')));
+      assert.ok(existsSync(join(world.cloneDir, '.smc', 'model-ci.mjs')));
+      assert.ok(existsSync(join(world.cloneDir, '.github', 'workflows', 'apply-semantic-model.yml')));
+      assert.equal(gitOk(world.cloneDir, ['status', '--porcelain']), '');
+      return undefined;
     });
 
     it(`${label}: it creates the branch with the baseline, the changes and the kit, pushes it, and leaves everything else as it was`, async () => {
@@ -633,6 +654,11 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
   };
   const forward = (path) => path.replace(/\\/g, '/');
   const texts = (parts) => Object.fromEntries(parts.map((entry) => [entry.path, Buffer.from(entry.payload, 'base64').toString('utf8')]));
+  // What the app proposes: an edit in a file and a file added; the live model is never asked to lose a part.
+  const FLOW_PROPOSED = [
+    ...BASELINE('Sales').map((entry) => (entry.path.endsWith('/Sales.tmdl') ? part(entry.path, 'table Sales\n\n\t/// The amount.\n\tcolumn Amount\n\t\tdataType: decimal\n') : entry)),
+    part('definition/tables/New Table.tmdl', 'table New\n'),
+  ];
   let flow;
   let fake;
   let server;
@@ -657,7 +683,7 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
     const bundleDir = join(dir, 'bundle');
     mkdirSync(clone, { recursive: true });
     mkdirSync(bundleDir, { recursive: true });
-    makeBundle(bundleDir, 'Sales', realResources());
+    makeBundle(bundleDir, 'Sales', realResources(), FLOW_PROPOSED);
     gitOk(clone, ['init', '--initial-branch=main']);
     writeFileSync(join(clone, 'README.md'), 'hello\n');
     gitOk(clone, ['add', '-A']);
@@ -676,17 +702,17 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
     return { dir, clone, baseline, head: gitOk(clone, ['rev-parse', 'HEAD']) };
   }
 
-  /** One step of the workflow, as the runner starts a bash step: the script of the step, a file, bash with the options of the runner. */
+  /** One step of the workflow, as the runner starts a bash step: the script of the step, a file, bash with the options of the runner. Asynchronous: the stand-in of Fabric answers from this process. */
   function step(pattern, env) {
     const found = stepNamed(workflow, pattern);
     assert.ok(found?.run, `the workflow has a step like ${pattern}`);
     const script = join(flow.dir, `step-${++runs}.sh`);
     writeFileSync(script, found.run);
-    return run(bash, ['--noprofile', '--norc', '-e', '-o', 'pipefail', script], { cwd: flow.clone, env });
+    return runAsync(bash, ['--noprofile', '--norc', '-e', '-o', 'pipefail', script], { cwd: flow.clone, env });
   }
 
   /** The steps of a run that has something to run, in the order of the workflow, each with what the earlier ones left for it. */
-  function runFlow({ mode, ref = '', folder = '', from = flow.baseline, to = flow.head, event = 'push', model = '' }) {
+  async function runFlow({ mode, ref = '', folder = '', from = flow.baseline, to = flow.head, event = 'push', model = '' }) {
     const tmp = join(flow.dir, `run-${++runs}`);
     mkdirSync(tmp, { recursive: true });
     const output = join(tmp, 'output');
@@ -705,20 +731,25 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
     });
     const results = {};
     let outputs = {};
-    const go = (key, extra = {}) => { results[key] = step(NAMES[key], { ...env, ...extra }); return results[key].status === 0; };
-    const finish = () => {
-      step(NAMES.summary, { ...env, FOLDER: outputs.path ?? '' });
-      return { results, outputs, summary: readFileSync(summary, 'utf8'), backups: existsSync(join(flow.clone, 'backups')) ? readdirSync(join(flow.clone, 'backups')).sort() : [] };
+    const go = async (key, extra = {}) => { results[key] = await step(NAMES[key], { ...env, ...extra }); return results[key].status === 0; };
+    const finish = async () => {
+      await step(NAMES.summary, { ...env, FOLDER: outputs.path ?? '' });
+      const kept = existsSync(join(flow.clone, 'backups')) ? readdirSync(join(flow.clone, 'backups'), { withFileTypes: true }) : [];
+      return {
+        results, outputs, summary: readFileSync(summary, 'utf8'),
+        backups: kept.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(),
+        journals: kept.filter((entry) => entry.isFile()).map((entry) => entry.name.replace(/^\d{8}T\d{6}Z-/, '')).sort(),
+      };
     };
-    if (!go('check')) return finish();
+    if (!(await go('check'))) return finish();
     if (mode === 'restore' || (mode === 'verify' && ref)) gitOk(flow.clone, ['worktree', 'add', '--detach', 'smc-source', ref]);
-    if (!go('find')) return finish();
+    if (!(await go('find'))) return finish();
     outputs = Object.fromEntries(readFileSync(output, 'utf8').split('\n').filter(Boolean).map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
     const shared = { FOLDER: outputs.path, CHANGE_SET: outputs.change_set };
-    if ((mode === 'apply' || mode === 'restore') && !go('backup', shared)) return finish();
-    if (mode === 'apply' && !go('apply', shared)) return finish();
-    if (mode === 'restore' && !go('restore', shared)) return finish();
-    go('verify', shared);
+    if ((mode === 'apply' || mode === 'restore') && !(await go('backup', shared))) return finish();
+    if (mode === 'apply' && !(await go('apply', shared))) return finish();
+    if (mode === 'restore' && !(await go('restore', shared))) return finish();
+    await go('verify', shared);
     return finish();
   }
 
@@ -731,41 +762,42 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
   });
   after(async () => { await server?.close(); });
 
-  it('applies what a pull request merged: it finds the folder from the push, backs up, applies with the change set, verifies, and writes the summary', () => {
+  it('applies what a pull request merged: it finds the folder from the push, backs up, applies with the change set, verifies, and writes the summary', async () => {
     fake.setParts(BASELINE('Sales'));
     const written = fake.counts.updateDefinition;
-    const flowRun = runFlow({ mode: 'apply' });
+    const flowRun = await runFlow({ mode: 'apply' });
     for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
     assert.deepEqual(Object.keys(flowRun.results), ['check', 'find', 'backup', 'apply', 'verify']);
     assert.deepEqual(flowRun.outputs, { path: 'Sales.SemanticModel', change_set: '.smc/change-sets/Sales.SemanticModel.json' });
     assert.equal(fake.counts.updateDefinition - written, 1, 'one update');
-    assert.deepEqual(texts(fake.parts), texts(PROPOSED('Sales')), 'the live model is the proposed one');
+    assert.deepEqual(texts(fake.parts), texts(FLOW_PROPOSED), 'the live model is the proposed one');
     assert.match(flowRun.results.apply.stdout, /Applied: the live model "Sales" matches the folder\./);
     assert.doesNotMatch(flowRun.results.apply.stdout, /no check against changes made since/, 'the change set is what the check of the base is made from');
     assert.match(flowRun.results.verify.stdout, /The live model matches the folder/);
     assert.equal(flowRun.backups.length, 2);
     assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')).sort(), ['before-apply', 'manual']);
+    assert.deepEqual(flowRun.journals, ['apply-operation.json'], 'the progress of the operation is kept next to the backups, with no model content');
     for (const name of flowRun.backups) assert.ok(existsSync(join(flow.clone, 'backups', name, 'manifest.json')));
     for (const heading of ['## Semantic model: apply', '- Folder: `Sales.SemanticModel`', '- Started by: octo_cat', '### backup', '### apply', '### verify']) assert.ok(flowRun.summary.includes(heading), heading);
     assert.ok(!flowRun.summary.includes('### restore'));
     assert.ok(!everything(flowRun).includes(TOKEN), 'the token is nowhere');
   });
 
-  it('does nothing when it runs again after the change was applied, and finds the model by the id in the variable', () => {
-    fake.setParts(PROPOSED('Sales'));
+  it('does nothing when it runs again after the change was applied, and finds the model by the id in the variable', async () => {
+    fake.setParts(FLOW_PROPOSED);
     const written = fake.counts.updateDefinition;
-    const flowRun = runFlow({ mode: 'apply', model: MODEL_ID });
+    const flowRun = await runFlow({ mode: 'apply', model: MODEL_ID });
     for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
     assert.match(flowRun.results.apply.stdout, /Nothing to do: the live model already matches the folder\./);
     assert.equal(fake.counts.updateDefinition, written);
     assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')), ['manual'], 'only the backup of the first step');
   });
 
-  it('stops with exit code 2 and the annotation when the live model changed since the change was prepared, and writes nothing', () => {
+  it('stops with exit code 2 and the annotation when the live model changed since the change was prepared, and writes nothing', async () => {
     fake.setParts(BASELINE('Sales'));
     fake.mutate((parts) => parts.map((entry) => (entry.path === 'definition/model.tmdl' ? part(entry.path, 'model Model\n\tculture: de-DE\n') : entry)));
     const written = fake.counts.updateDefinition;
-    const flowRun = runFlow({ mode: 'apply' });
+    const flowRun = await runFlow({ mode: 'apply' });
     assert.equal(flowRun.results.apply.status, 2, everything(flowRun));
     assert.match(flowRun.results.apply.stdout, /::error::The live model is not the one these changes were prepared on\. Nothing was written\./);
     assert.match(flowRun.results.apply.stdout, /The model changed since the proposal was made, so nothing was written\./);
@@ -776,9 +808,9 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
     assert.ok(!everything(flowRun).includes(TOKEN));
   });
 
-  it('restores the version of a commit: it reads it from a second checkout, backs up what is there, writes it back, and verifies', () => {
-    fake.setParts(PROPOSED('Sales'));
-    const flowRun = runFlow({ mode: 'restore', ref: flow.baseline });
+  it('restores the version of a commit: it reads it from a second checkout, backs up what is there, writes it back, and verifies', async () => {
+    fake.setParts(FLOW_PROPOSED);
+    const flowRun = await runFlow({ mode: 'restore', ref: flow.baseline });
     for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
     assert.deepEqual(Object.keys(flowRun.results), ['check', 'find', 'backup', 'restore', 'verify']);
     assert.equal(flowRun.outputs.path, 'smc-source/Sales.SemanticModel');
@@ -789,24 +821,47 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
     assert.ok(!everything(flowRun).includes(TOKEN));
   });
 
-  it('compares from a push or by hand: exit code 2 and the annotation when the live model is not the folder, 0 when it is', () => {
+  it('compares from a push or by hand: exit code 2 and the annotation when the live model is not the folder, 0 when it is', async () => {
     fake.setParts(BASELINE('Sales'));
-    const differs = runFlow({ mode: 'verify', event: 'workflow_dispatch' });
+    const differs = await runFlow({ mode: 'verify', event: 'workflow_dispatch' });
     assert.equal(differs.results.verify.status, 2, everything(differs));
     assert.match(differs.results.verify.stdout, /::error::The live model is different from the folder in the repository\./);
     assert.match(differs.results.verify.stdout, /The live model is different from the folder/);
     assert.equal(differs.backups.length, 0, 'verify saves nothing');
-    fake.setParts(PROPOSED('Sales'));
+    fake.setParts(FLOW_PROPOSED);
     const written = fake.counts.updateDefinition;
-    const same = runFlow({ mode: 'verify', event: 'workflow_dispatch', folder: 'Sales.SemanticModel' });
+    const same = await runFlow({ mode: 'verify', event: 'workflow_dispatch', folder: 'Sales.SemanticModel' });
     assert.equal(same.results.verify.status, 0, everything(same));
     assert.equal(fake.counts.updateDefinition, written);
-    const older = runFlow({ mode: 'verify', event: 'workflow_dispatch', ref: flow.baseline });
+    const older = await runFlow({ mode: 'verify', event: 'workflow_dispatch', ref: flow.baseline });
     assert.equal(older.outputs.path, 'smc-source/Sales.SemanticModel');
     assert.equal(older.results.verify.status, 2, 'the live model is not the older version');
   });
 
-  it('stops before it signs in or reads anything from Fabric when a push changed two model folders, or none', () => {
+  it('refuses to remove a file of the live model, whatever the folder says, and writes nothing', async () => {
+    try {
+      rmSync(join(flow.clone, '.smc', 'change-sets'), { recursive: true });
+      rmSync(join(flow.clone, 'Sales.SemanticModel', 'definition', 'tables', 'Sales.tmdl'));
+      gitOk(flow.clone, ['add', '-A']);
+      gitOk(flow.clone, ['commit', '-m', 'drop a table by hand']);
+      const dropped = gitOk(flow.clone, ['rev-parse', 'HEAD']);
+      fake.setParts(FLOW_PROPOSED);
+      const written = fake.counts.updateDefinition;
+      const flowRun = await runFlow({ mode: 'apply', from: flow.head, to: dropped });
+      assert.equal(flowRun.results.apply.status, 1, everything(flowRun));
+      assert.match(flowRun.results.apply.stdout, /Stopped: The folder is missing 1 file that the live model has: definition\/tables\/Sales\.tmdl\. Nothing was written: this tool does not remove parts of a model when it applies\./);
+      assert.match(flowRun.results.apply.stdout, /no check against changes made since the change was prepared/, 'a change that has no change set says so');
+      assert.equal(flowRun.results.verify, undefined);
+      assert.equal(fake.counts.updateDefinition, written);
+      assert.deepEqual(texts(fake.parts), texts(FLOW_PROPOSED), 'the live model is untouched');
+      assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')), ['manual'], 'nothing was saved by the apply step');
+    } finally {
+      gitOk(flow.clone, ['reset', '--hard', flow.head]);
+      gitOk(flow.clone, ['clean', '-fdx']);
+    }
+  });
+
+  it('stops before it signs in or reads anything from Fabric when a push changed two model folders, or none', async () => {
     const second = join(flow.clone, 'Other.SemanticModel');
     try {
       cpSync(join(flow.clone, 'Sales.SemanticModel'), second, { recursive: true });
@@ -819,11 +874,11 @@ describe('the GitHub workflow, run step by step on a repository and a Fabric on 
       gitOk(flow.clone, ['commit', '-m', 'notes']);
       const none = gitOk(flow.clone, ['rev-parse', 'HEAD']);
       const calls = fake.calls.length;
-      const twoModels = runFlow({ mode: 'apply', from: flow.head, to: two });
-      assert.equal(twoModels.results.find?.status, 1, everything(twoModels));
+      const twoModels = await runFlow({ mode: 'apply', from: flow.head, to: two });
+      assert.equal(twoModels.results.find.status, 1, everything(twoModels));
       assert.match(twoModels.results.find.stderr, /More than one model folder was changed: Other\.SemanticModel, Sales\.SemanticModel\./);
       assert.equal(twoModels.results.backup, undefined);
-      const noModels = runFlow({ mode: 'apply', from: two, to: none });
+      const noModels = await runFlow({ mode: 'apply', from: two, to: none });
       assert.match(noModels.results.find.stderr, /None of the files this push changed is in a \*\.SemanticModel folder\./);
       assert.equal(fake.calls.length, calls, 'Fabric was not called');
     } finally {

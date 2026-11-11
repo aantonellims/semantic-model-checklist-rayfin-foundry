@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  HIGH_CONFIDENCE, MEDIUM_CONFIDENCE, TAGS, VERDICTS, compareResults, diagnose, displayColumns, normalizeCell, normalizeResult,
+  HIGH_CONFIDENCE, MEDIUM_CONFIDENCE, TAGS, VERDICTS, compareResults, diagnose, displayColumns, hasOrderBy, normalizeCell, normalizeResult,
   referencedObjects, scoreQuestion, summarizeRun,
 } from '../src/core/comparator.js';
 
@@ -99,6 +99,11 @@ const CASES = [
   ['an extra row next to everything expected', table(['Region', 'Sales'], ['East', 10]), sales(regions), {}, 'partial', 0.75],
   ['an extra row and an extra column', table(['Region', 'Sales'], ['East', 10]), sales(regions.map(([region, value]) => [region, value, 1]), ['Region', 'Sales', 'Rank']), {}, 'partial', 0.75],
   ['a missing number column', sales(regions), table(['Region'], ...regions.map(([region]) => [region])), {}, 'fail', 0],
+  ['a missing helper number column when everything else is right', table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank + 1])), sales(regions, ['Region', 'Sales']), {}, 'partial', 0.5],
+  ['a missing number column when one of the other values is wrong', table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank + 1])), sales([['East', 10], ['West', 21], ['North', 30], ['South', 40]], ['Region', 'Sales']), {}, 'fail', 0],
+  ['a missing number column when no number of the answer matches', table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank + 1])), table(['Region', 'Comment'], ...regions.map(([region]) => [region, 'ok'])), {}, 'fail', 0],
+  ['a sort key missing and a date column extra', table(['Quarter Number', 'Quarter', 'YTD'], [1, 'Q1', 135124], [2, 'Q2', 272644]), table(['Quarter', 'Quarter End Date', 'YTD'], ['Q1', '2025-03-31', 135124], ['Q2', '2025-06-30', 272644]), {}, 'partial', 0.5],
+  ['a difference missing next to the numbers that match', table(['Q1', 'Q2', 'Difference', 'Pct'], [28460, 29157, 697, 0.024490513000702742]), table(['Q1', 'Q2', 'Change %'], [28460, 29157, 0.024490513000702742]), {}, 'partial', 0.5],
   ['a missing label column when the numbers match', sales(regions), table(['Sales'], ...regions.map(([, value]) => [value])), {}, 'partial', 0.5],
   ['a missing label column when most rows are not there either', sales(regions), table(['Sales'], [10]), {}, 'fail', 0],
   ['no column that can be matched', sales(regions), table(['Comment'], ['hello']), {}, 'fail', 0],
@@ -160,6 +165,7 @@ test('columns that were not matched are named, and the numeric ones are told apa
   );
   assert.deepEqual(result.missingColumns, ['Sales', 'Profit']);
   assert.deepEqual(result.missingNumeric, ['Sales', 'Profit']);
+  assert.equal(result.matchedNumeric, 0);
   assert.deepEqual(result.extraColumns, ['Notes', 'Rank']);
   assert.ok(Math.abs(result.columnCoverage - 1 / 3) < 1e-9);
   const labels = compareResults(table(['Region', '[Sales]'], ['East', 1]), table(['[Sales]'], [1]));
@@ -373,6 +379,8 @@ test('a comparison turns into tags and a sentence about what is wrong', () => {
   assert.deepEqual(columns.tags, ['missing-columns']);
   assert.equal(columns.hint, 'The answer has no Sales column.');
   assert.match(columns.fix.map((entry) => entry.text).join(' '), /which columns an answer of this kind should show/);
+  const incomplete = diagnoseCase(finish(table(['Q1', 'Q2', 'Difference', 'Pct'], [28460, 29157, 697, 0.0245]), table(['Q1', 'Q2', 'Change %'], [28460, 29157, 0.0245])));
+  assert.deepEqual([incomplete.tags, incomplete.hint], [['missing-columns'], 'The answer has no Difference column. What it does show is right.']);
   const value = diagnoseCase(finish(sales(regions), sales([['East', 10], ['West', 20], ['North', 31.5], ['South', 40]])));
   assert.deepEqual(value.tags, ['value-mismatch']);
   assert.equal(value.hint, 'For North, Sales is 31.5 where 30 was expected.');
@@ -403,6 +411,23 @@ test('the explanation stays within its limits for every kind of answer', () => {
     assert.ok(found.fix.every((entry) => ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'].includes(entry.route) && entry.text.length <= 220));
   }
   assert.ok(diagnoseCase({ question: answerable, verdict: 'error', error: 'x'.repeat(5000) }).hint.length <= 300);
+});
+
+test('only an ORDER BY clause sorts the result of a query', () => {
+  for (const [dax, expected] of [
+    ['EVALUATE TOPN(5, Sales, [Amount], DESC)', false],
+    ['EVALUATE SUMMARIZECOLUMNS(Geo[Region], "S", [Sales])', false],
+    ['EVALUATE SUMMARIZECOLUMNS(Geo[Region], "S", [Sales]) ORDER BY [S] DESC', true],
+    ['evaluate t\norder   by Geo[Region]', true],
+    ['DEFINE VAR _x = 1 EVALUATE TOPN(3, T, [m], DESC, T[n], ASC)', false],
+    ['EVALUATE ROW("ORDER BY", 1)', false],
+    ["EVALUATE SUMMARIZECOLUMNS('Order By'[Name])", false],
+    ['EVALUATE SUMMARIZECOLUMNS(T[Order By])', false],
+    ['// ORDER BY later\nEVALUATE TOPN(3, T)', false],
+    ['/* ORDER BY */ EVALUATE T', false],
+    ['EVALUATE ADDCOLUMNS(T, "r", RANKX(T, [m], , DESC))', false],
+    ['', false], [undefined, false], [null, false],
+  ]) assert.equal(hasOrderBy(dax), expected, String(dax));
 });
 
 // ---- what a query refers to ----

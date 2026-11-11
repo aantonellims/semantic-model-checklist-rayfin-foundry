@@ -1,6 +1,7 @@
 import { ChevronDown, NotebookPen, Save } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { MAX_BUSINESS_CHARS, type Consumption, type ImproveContext, type Stability } from '@/improve-data';
+import { dropUnsavedDraft, keepUnsavedDraft, unsavedDraft } from '@/improve/context-draft';
 import { ErrorCallout, NoteLine, StepCard } from '@/improve/parts';
 import { button, field } from '@/ui';
 
@@ -43,16 +44,23 @@ export function ContextForm({ context, disabled, error, note, runId, onSave }: P
   const businessId = useId();
   const hintId = useId();
   const countId = useId();
-  const [draft, setDraft] = useState(context);
+  // What was typed and not saved when the page was left comes back, with the form open so that it is seen.
+  const [restored] = useState(() => unsavedDraft(runId));
+  const [draft, setDraft] = useState(restored ?? context);
   const savedKey = `${context.consumption}|${context.stability}|${context.business}`;
   const [seenKey, setSeenKey] = useState(savedKey);
-  const [open, setOpen] = useState(!context.business.trim());
+  const [open, setOpen] = useState(!!restored || !context.business.trim());
   // The saved answers are shown again whenever they change on the server, but unrelated updates never undo what is being typed.
   if (seenKey !== savedKey) {
     setSeenKey(savedKey);
     setDraft(context);
   }
   const dirty = draft.consumption !== context.consumption || draft.stability !== context.stability || draft.business !== context.business;
+  // Unsaved typing is kept for a page that comes back; once it is saved, or the same as what was saved, there is nothing to keep.
+  useEffect(() => {
+    if (dirty) keepUnsavedDraft(runId, draft);
+    else dropUnsavedDraft(runId);
+  }, [dirty, draft, runId]);
   const saved = context.business.trim() ? ` Saved: ${SAVED_AS.consumption[context.consumption]}, ${SAVED_AS.stability[context.stability]}.` : '';
   return (
     <StepCard id={headingId} step={1} title="Tell the agent about your model" body={{ id: bodyId, hidden: !open }}

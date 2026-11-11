@@ -29,7 +29,7 @@ const MAX_FIX = 3;
  * @typedef {{ expected: string, actual: string, by: 'header' | 'values' | 'scaled' | 'guess' }} Mapped
  * @typedef {{ row: string, column: string, expected: unknown, actual: unknown }} ValueMismatch
  * @typedef {{
- *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], extraColumns: string[],
+ *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], matchedNumeric: number, extraColumns: string[],
  *   expectedRows: number, actualRows: number, matchedRows: number, recall: number, precision: number, orderOk: boolean | null,
  *   missingRows: number[], extraRows: number[], valueMismatches: ValueMismatch[], unitMismatch: { factor: number } | null,
  * }} Comparison
@@ -316,6 +316,7 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
     columnCoverage: expected.columns.length ? pairs.length / expected.columns.length : 1,
     missingColumns: missingIndexes.map((e) => cleanColumnName(expected.columns[e])),
     missingNumeric: missingIndexes.filter((e) => expected.numeric[e]).map((e) => cleanColumnName(expected.columns[e])),
+    matchedNumeric: pairs.filter(({ e }) => expected.numeric[e]).length,
     extraColumns: actual.columns.filter((_, a) => !mappedActual.has(a)).map(cleanColumnName),
     expectedRows: expected.rows.length, actualRows: actual.rows.length, matchedRows,
     recall: expected.rows.length ? matchedRows / expected.rows.length : 1,
@@ -329,14 +330,17 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
 
 /**
  * What a comparison earns. Pass: every expected column and row is there, nothing extra, in order. Surplus (extra columns or rows, nothing
- * missing) and "partly right" (half the rows or more, or only a label column missing) are partial. A missing number or a wrong number is a fail.
+ * missing) and "partly right" (half the rows or more, or only a label column missing) are partial. A missing number or a wrong number is a fail,
+ * except that an answer which gives some of the expected numbers and gets all of them right is only incomplete: the expected result may carry
+ * columns the question never asked for, such as a sort key or a difference next to a percentage.
  * @param {Comparison} comparison
  * @returns {{ verdict: Verdict, score: number }}
  */
 export function gradeComparison(comparison) {
-  const { missingColumns, missingNumeric, extraColumns, recall, precision, orderOk, unitMismatch } = comparison;
+  const { missingColumns, missingNumeric, matchedNumeric, extraColumns, recall, precision, orderOk, unitMismatch, valueMismatches } = comparison;
   const fail = { verdict: /** @type {Verdict} */ ('fail'), score: SCORES.fail };
-  if (unitMismatch || missingNumeric.length) return fail;
+  const onlyIncomplete = matchedNumeric > 0 && recall === 1 && !valueMismatches.length;
+  if (unitMismatch || (missingNumeric.length && !onlyIncomplete)) return fail;
   const inOrder = orderOk !== false;
   if (!missingColumns.length && recall === 1 && inOrder) {
     return precision === 1 && !extraColumns.length ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.surplus };
@@ -382,6 +386,16 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
 }
 
 // ---- What a DAX query refers to ----
+
+/**
+ * Whether a query sorts its result. Only an ORDER BY clause does: TOPN picks rows without sorting them, and SUMMARIZECOLUMNS promises no order, so
+ * the order of the rows of such a query is whatever the engine returned that time.
+ * @param {string} dax
+ */
+export function hasOrderBy(dax) {
+  const code = String(dax ?? '').replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, ' ');
+  return /\bORDER\s+BY\b/i.test(code);
+}
 
 const KEYWORDS = new Set(['evaluate', 'define', 'measure', 'column', 'table', 'var', 'return', 'order', 'by', 'asc', 'desc', 'start', 'at', 'true', 'false', 'in', 'not', 'and', 'or', 'null']);
 
@@ -475,7 +489,10 @@ function describeComparison(c) {
     return `The numbers are ${direction} (${formatCell(first.actual)} instead of ${formatCell(first.expected)}): a percentage was given where a fraction is expected, or the other way round.`;
   }
   const parts = [];
-  if (c.missingColumns.length) parts.push(`The answer has no ${listNames(c.missingColumns)} column.`);
+  if (c.missingColumns.length) {
+    const rightSoFar = c.matchedNumeric > 0 && c.recall === 1 && !c.valueMismatches.length;
+    parts.push(`The answer has no ${listNames(c.missingColumns)} column.${rightSoFar ? ' What it does show is right.' : ''}`);
+  }
   if (c.valueMismatches.length) {
     const [first] = c.valueMismatches;
     const others = c.valueMismatches.length > 1 ? ` (and ${plural(c.valueMismatches.length - 1, 'other difference')})` : '';

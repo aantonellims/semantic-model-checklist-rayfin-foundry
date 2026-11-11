@@ -288,7 +288,9 @@ function Invoke-Main {
     }
 
     if (-not (Test-Path -LiteralPath $Repo -PathType Container)) { throw "The folder given with -Repo does not exist: $Repo" }
-    $script:RepoRoot = (Resolve-Path -LiteralPath $Repo).ProviderPath
+    # Made by GetFullPath, like every path it is compared with later (that turns a short name such as C:\Users\JOHNDO~1 into the long one, and not doing it fails every check of "inside the repository").
+    # Made by GetFullPath, like every path it is compared with later (that turns a short name such as C:\Users\JOHNDO~1 into the long one, and not doing it fails every check of "inside the repository").
+    $script:RepoRoot = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $Repo).ProviderPath)
     $inside = Invoke-Git @('rev-parse', '--is-inside-work-tree') -AllowFailure
     if ($inside.Code -ne 0 -or $inside.Text -ne 'true') {
         $said = ''
