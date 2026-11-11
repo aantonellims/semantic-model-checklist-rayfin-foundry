@@ -1,0 +1,521 @@
+import { after, afterEach, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { unzipSync, strFromU8 } from 'fflate';
+import { testStore, userToken, USER_OID } from './helpers/store.mjs';
+import { resourceDir } from '../dist/resources.js';
+import { deterministicId, readArtifact } from '../dist/store.js';
+import { prepareReview, reviewState } from '../dist/review.js';
+import {
+  hooks, improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore, improveSaveContext,
+  improveState, modelWrites,
+} from '../dist/improve.js';
+import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js';
+import { loadSnapshot } from '../dist/review.js';
+import { listProposals, listBackups } from '../dist/improveStore.js';
+
+const originalFetch = globalThis.fetch;
+const token = userToken();
+const WORKSPACE = '00000000-0000-0000-0000-000000000001';
+const MODEL = '00000000-0000-0000-0000-000000000002';
+const url = `https://app.powerbi.com/groups/${WORKSPACE}/modeling/${MODEL}`;
+const SALES = [
+  'table Sales', '\tlineageTag: t1', '', '\tcolumn ID', '\t\tdataType: int64', '\t\tlineageTag: c1', '\t\tsummarizeBy: sum', '\t\tsourceColumn: ID', '',
+  '\tcolumn Amount', '\t\tdataType: decimal', '\t\tlineageTag: c2', '\t\tsummarizeBy: sum', '\t\tsourceColumn: Amount', '',
+  "\tmeasure 'Total Sales' = SUM(Sales[Amount])", '\t\tformatString: #,0', '\t\tlineageTag: m1', '',
+].join('\n');
+const FILES = {
+  'definition.pbism': '{"version":"4.0","settings":{}}\n',
+  '.platform': '{"metadata":{"type":"SemanticModel","displayName":"Test model"}}\n',
+  'definition/database.tmdl': 'database Test\n\tcompatibilityLevel: 1604\n',
+  'definition/model.tmdl': 'model Model\n\tculture: en-US\n\nref table Sales\n',
+  'definition/tables/Sales.tmdl': SALES,
+  'Copilot/Instructions/instructions.md': 'Use [Total Sales] for revenue.\n',
+};
+const tool = (name, args, call_id = name) => ({ type: 'function_call', name, call_id, arguments: JSON.stringify(args) });
+const edit = (oldStr, newStr, path = 'definition/tables/Sales.tmdl') => tool('replace_in_model_file', { path, old_str: oldStr, new_str: newStr });
+const noSum = () => edit('column ID\n\t\tdataType: int64\n\t\tlineageTag: c1\n\t\tsummarizeBy: sum', 'column ID\n\t\tdataType: int64\n\t\tlineageTag: c1\n\t\tsummarizeBy: none');
+const describe = () => edit("\tmeasure 'Total Sales'", "\t/// Total sales amount. Use it for revenue questions.\n\tmeasure 'Total Sales'");
+const rewriteDax = () => edit('= SUM(Sales[Amount])', '= SUMX(Sales, Sales[Amount])');
+const retarget = () => edit('sourceColumn: ID', 'sourceColumn: Identifier');
+const finish = (summary = 'Makes the model easier for AI to read', warnings = []) => tool('finish_proposal', { summary, warnings });
+const draft = { target: 'AI instructions', title: 'Starter AI instructions', text: 'When users ask about revenue, use [Total Sales].', steps: ['Open Prep data for AI', 'Paste the text'], warnings: [] };
+
+let output;
+let model;
+let requests;
+let nextUpdate;
+
+const base64 = (text) => Buffer.from(text).toString('base64');
+const partsOf = (files) => [...files].map(([path, text]) => ({ path, payload: base64(text), payloadType: 'InlineBase64' }));
+const fingerprintOf = (files) => fingerprintFiles(new Map(files));
+
+/** A stand-in for Fabric: one semantic model whose parts are served by getDefinition and replaced by updateDefinition. */
+async function fabric(target, init = {}) {
+  const text = String(target);
+  requests.push({ url: text, method: init.method ?? 'GET', body: init.body });
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+  if (text.includes('api.powerbi.com')) return new Response('{}');
+  if (text.includes('login.microsoftonline.com')) return json({ access_token: 'test-token', expires_in: 3600 });
+  if (text.includes('/conversations?')) return json({ id: `conversation-${requests.length}` });
+  if (text.includes('/responses?')) return json({ status: 'completed', id: 'response', output: typeof JSON.parse(init.body).input === 'string' ? output : [] });
+  if (text.includes('/agents?')) return json({ data: [] });
+  if (text.endsWith('/getDefinition?format=TMDL')) {
+    model.reads++;
+    if (model.failReads) return json({ error: { message: 'boom' } }, 500);
+    return json({ definition: { parts: partsOf(model.files) } });
+  }
+  if (text.endsWith('/updateDefinition')) {
+    const sent = JSON.parse(init.body).definition.parts;
+    model.updates.push(sent.map((part) => part.path));
+    const behaviour = nextUpdate.shift() ?? 'apply';
+    if (behaviour === 'reject') return json({ error: { code: 'Failed', message: 'The update was rejected.' } }, 400);
+    model.files = new Map(sent.map((part) => [part.path, Buffer.from(part.payload, 'base64').toString('utf8')]));
+    if (behaviour === 'corrupt') model.files.set('definition/model.tmdl', 'model Model\n\tculture: de-DE\n');
+    return json({});
+  }
+  if (text.includes('/semanticModels/')) return json({ id: MODEL, displayName: 'Test model' });
+  if (text.includes('/workspaces/')) return json({ displayName: 'Test workspace' });
+  throw new Error(`Unexpected request: ${text}`);
+}
+
+beforeEach(() => {
+  output = [];
+  requests = [];
+  nextUpdate = [];
+  model = { files: new Map(Object.entries(FILES)), updates: [], reads: 0, failReads: false };
+  globalThis.fetch = fabric;
+  hooks.fetch = fabric;
+  hooks.sleep = async () => undefined;
+});
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  hooks.fetch = undefined;
+  hooks.sleep = undefined;
+  hooks.now = undefined;
+});
+after(() => rmSync(resourceDir(), { recursive: true, force: true }));
+
+/** A review of the stand-in model with a few findings, as the page would have after running the checks. */
+async function reviewed({ writes = 'enabled' } = {}) {
+  const store = testStore();
+  if (writes) store.ctx.Secrets.MODEL_WRITES = writes;
+  const { run } = JSON.parse(await prepareReview(store.ctx, url, '', token));
+  const finding = (itemId, status, fixable, headline = `Finding ${itemId}`) => store.rows.ReviewFinding.push({
+    id: deterministicId(`${run.id}:${itemId}`), owner_id: 'test-owner', runId: run.id, itemId, status, headline, evidence: '- evidence', recommendation: '- recommendation', fixable, updatedAt: new Date(),
+  });
+  finding('i01', 'pass', false);
+  finding('i04', 'warn', false);
+  finding('i09', 'warn', true);
+  finding('i13', 'warn', true);
+  finding('i30', 'fail', false);
+  finding('i78', 'warn', false);
+  return { ...store, runId: run.id };
+}
+
+const stateOf = async (ctx, runId) => JSON.parse(await improveState(ctx, runId)).state;
+const proposeEdit = async (ctx, runId, itemId, calls) => {
+  output = calls;
+  return JSON.parse(await improvePropose(ctx, runId, itemId));
+};
+/** Advances an operation the way the page does, until it is done. */
+async function drive(ctx, runId, operationId, limit = 12) {
+  let body;
+  for (let index = 0; index < limit; index++) {
+    body = JSON.parse(await improveAdvance(ctx, runId, operationId, token));
+    if (body.state.operation?.done) return body;
+  }
+  throw new Error(`The operation did not finish: ${JSON.stringify(body?.state.operation)}`);
+}
+
+test('direct changes are on only when the deployment says exactly "enabled"', () => {
+  assert.equal(modelWrites({ Secrets: { MODEL_WRITES: 'enabled' } }).enabled, true);
+  assert.equal(modelWrites({ Secrets: { MODEL_WRITES: ' Enabled ' } }).enabled, true);
+  for (const value of ['disabled', '', 'true', '1', 'yes', undefined]) {
+    const result = modelWrites({ Secrets: { MODEL_WRITES: value } });
+    assert.equal(result.enabled, false, String(value));
+    assert.match(result.reason, /switched off for this deployment/);
+  }
+  assert.equal(modelWrites({ Secrets: {} }).enabled, false, 'a missing secret means off');
+  assert.equal(modelWrites({ get Secrets() { throw new Error('missing'); } }).enabled, false, 'a secret proxy that throws means off');
+});
+
+test('the Improve state lists what the findings ask for by route, with what can be proposed', async () => {
+  const { ctx, runId } = await reviewed({ writes: null });
+  const state = await stateOf(ctx, runId);
+  assert.deepEqual(state.writes.enabled, false);
+  assert.match(state.writes.reason, /CI\/CD/);
+  assert.deepEqual(state.context, { consumption: 'both', stability: 'unknown', business: '' });
+  assert.deepEqual(state.plan.map((item) => [item.itemId, item.route, item.proposable, item.status]), [
+    ['i04', 'process', false, 'warn'], ['i09', 'agent-editable', true, 'warn'], ['i13', 'agent-editable', true, 'warn'], ['i78', 'service-only', false, 'warn'], ['i30', 'user-config', true, 'fail'],
+  ]);
+  assert.ok(state.plan.every((item) => typeof item.title === 'string' && item.title && typeof item.critical === 'boolean'));
+  assert.deepEqual([state.proposals, state.backups, state.changes, state.operation], [[], [], [], undefined]);
+});
+
+test('the business context is validated and kept per review', async () => {
+  const { ctx, runId } = await reviewed();
+  const saved = JSON.parse(await improveSaveContext(ctx, runId, JSON.stringify({ consumption: 'conversational', stability: 'stable', business: 'Sales are in EUR.' }))).state;
+  assert.deepEqual(saved.context, { consumption: 'conversational', stability: 'stable', business: 'Sales are in EUR.' });
+  assert.deepEqual((await stateOf(ctx, runId)).context, saved.context);
+  await assert.rejects(improveSaveContext(ctx, runId, '{"consumption":"both"}'), /how stable/);
+  await assert.rejects(improveSaveContext(ctx, runId, 'not json'), /not valid/);
+  await assert.rejects(improveSaveContext(ctx, 'missing-run', '{}'), /Load the semantic model/);
+});
+
+test('a proposal is an exact replay of the agent edits, classified by risk, with a diff, and replaced when proposed again', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposed = await proposeEdit(ctx, runId, 'i13', [noSum(), describe(), finish('Stops summing IDs and describes the measure', ['Check reports that sum ID'])]);
+  const proposal = proposed.state.proposals.find((entry) => entry.id === proposed.proposalId);
+  assert.equal(proposal.itemId, 'i13');
+  assert.equal(proposal.route, 'agent-editable');
+  assert.equal(proposal.risk, 'safe');
+  assert.equal(proposal.stale, false);
+  assert.equal(proposal.summary, 'Stops summing IDs and describes the measure');
+  assert.deepEqual(proposal.warnings, ['Check reports that sum ID']);
+  assert.deepEqual(proposal.ops.map((op) => [op.kind, op.risk]).sort(), [['description', 'safe'], ['summarizeBy', 'safe']]);
+  assert.deepEqual(proposal.files, [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 1 }]);
+  assert.match(proposal.diffHtml, /<style>.*summarizeBy: none/s);
+  assert.equal(proposal.edits, undefined, 'the replay data never reaches the page');
+  assert.equal(proposal.baseFingerprint, undefined);
+  assert.equal(proposed.state.plan.find((item) => item.itemId === 'i13').proposalId, proposal.id);
+  const again = await proposeEdit(ctx, runId, 'i13', [describe(), finish('Only the description')]);
+  assert.equal(again.proposalId, proposal.id);
+  assert.equal(again.state.proposals.length, 1);
+  assert.deepEqual(again.state.proposals[0].ops.map((op) => op.kind), ['description']);
+  assert.equal(model.updates.length, 0, 'proposing never writes to the model');
+});
+
+test('a change of DAX needs review and a change of a source column is never applied automatically', async () => {
+  const { ctx, runId } = await reviewed();
+  const review = (await proposeEdit(ctx, runId, 'i09', [rewriteDax(), finish('Rewrites the measure')])).state.proposals[0];
+  assert.equal(review.risk, 'review');
+  assert.deepEqual(review.ops.map((op) => [op.kind, op.risk]), [['dax', 'review']]);
+  const blocked = (await proposeEdit(ctx, runId, 'i13', [retarget(), finish('Points the column elsewhere')])).state.proposals.find((entry) => entry.itemId === 'i13');
+  assert.equal(blocked.risk, 'blocked');
+  assert.deepEqual(blocked.ops.map((op) => op.risk), ['blocked']);
+  assert.match(JSON.stringify(blocked.ops), /sourceColumn|source column/i);
+});
+
+test('a setting the user configures becomes a draft, a hopeless finding a no-change note, and neither can change the model', async () => {
+  const { ctx, runId } = await reviewed();
+  const drafted = (await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)])).state.proposals[0];
+  assert.deepEqual([drafted.route, drafted.risk, drafted.ops, drafted.files, drafted.diffHtml], ['user-config', 'none', [], [], '']);
+  assert.deepEqual(drafted.draft, draft);
+  const none = (await proposeEdit(ctx, runId, 'i09', [tool('no_change', { reason: 'The names come from the source.' })])).state.proposals.find((entry) => entry.itemId === 'i09');
+  assert.equal(none.noChange, 'The names come from the source.');
+  assert.equal(none.risk, 'none');
+  await assert.rejects(improvePropose(ctx, runId, 'i78'), /cannot propose a change for this finding \(Power BI service only\)/);
+  await assert.rejects(improvePropose(ctx, runId, 'i04'), /cannot propose a change for this finding \(Process\)/);
+  await assert.rejects(improvePropose(ctx, runId, 'i01'), /wait for a warning or a failure/);
+  await assert.rejects(improvePropose(ctx, runId, 'i99'), /wait for a warning or a failure/);
+  assert.equal(model.updates.length, 0);
+});
+
+test('a proposal made for an older version of the model is marked stale, and discarding removes it', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const { proposalId } = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, false);
+  const snapshot = await loadSnapshot(ctx, runId);
+  assert.equal(snapshot.files.size, Object.keys(FILES).length);
+  const stored = (await listProposals(ctx, runId))[0];
+  assert.equal(stored.baseFingerprint, fingerprintFiles(snapshot.files));
+  stored.baseFingerprint = 'f'.repeat(64);
+  const { writeArtifact } = await import('../dist/store.js');
+  await writeArtifact(ctx, runId, `improve-proposal-${proposalId}`, JSON.stringify(stored));
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, true);
+  const after = JSON.parse(await improveDiscard(ctx, runId, proposalId)).state;
+  assert.deepEqual(after.proposals, []);
+  assert.deepEqual(after.plan.find((item) => item.itemId === 'i13').proposalId, undefined);
+  await assert.rejects(improveDiscard(ctx, runId, ''), /Choose a proposal/);
+  assert.equal(rows.AgentArtifact.some((row) => row.name === `improve-proposal-${proposalId}`), false);
+});
+
+test('a backup of the live model is verified, stored, listed and downloadable as a ZIP in the PBIP layout', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const made = JSON.parse(await improveBackup(ctx, runId, token));
+  assert.equal(made.state.backups.length, 1);
+  const [backup] = made.state.backups;
+  assert.deepEqual([backup.id, backup.reason, backup.pristine, backup.partCount], [made.backupId, 'manual', true, Object.keys(FILES).length]);
+  assert.equal(backup.fingerprint, fingerprintParts(partsOf(model.files)));
+  assert.match(backup.label, /Backup taken by you \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\)/);
+  assert.deepEqual(made.state.changes.map((entry) => [entry.kind, entry.outcome, entry.actor]), [['backup', 'info', 'Test User']]);
+  const zip = JSON.parse(await improveBackupZip(ctx, runId, made.backupId));
+  assert.match(zip.filename, /^Test model-backup-\d{8}-\d{4}\.zip$/);
+  const files = unzipSync(Buffer.from(zip.zip, 'base64'));
+  assert.ok(files['Test model.SemanticModel/definition/tables/Sales.tmdl'] || Object.keys(files).some((name) => name.endsWith('definition/tables/Sales.tmdl')), Object.keys(files).join(', '));
+  assert.equal(rows.ModelBackup.length, 1);
+  await assert.rejects(improveBackupZip(ctx, runId, 'unknown'), /was not found for this review/);
+  const second = JSON.parse(await improveBackup(ctx, runId, token));
+  assert.equal(second.state.backups.find((entry) => entry.id === second.backupId).pristine, false);
+});
+
+test('a backup needs the account that started the review and a token that still has access', async () => {
+  const { ctx, runId } = await reviewed();
+  await assert.rejects(improveBackup(ctx, runId, userToken({ oid: '99999999-9999-4999-8999-999999999999' })), /different Microsoft account/);
+  await assert.rejects(improveBackup(ctx, runId, 'not-a-token'), /Sign in again/);
+  await assert.rejects(improveBackup(ctx, runId, userToken({ scp: undefined })), /signed-in user is required/);
+  const denied = async (target, init) => (String(target).includes('api.powerbi.com') ? new Response(null, { status: 403 }) : fabric(target, init));
+  globalThis.fetch = denied;
+  await assert.rejects(improveBackup(ctx, runId, token), /./);
+  assert.equal(model.updates.length, 0);
+  assert.equal(USER_OID.length, 36);
+});
+
+test('an export bundles the chosen proposals for a pull request, backs the live model up and records what it would change', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const second = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
+  const third = await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)]);
+  const body = JSON.parse(await improveExport(ctx, runId, [first.proposalId, second.proposalId, third.proposalId, 'gone'], token));
+  const bundle = body.export;
+  assert.match(bundle.filename, /\.zip$/);
+  assert.deepEqual(bundle.included.sort(), [first.proposalId, second.proposalId].sort());
+  assert.deepEqual(bundle.skipped.map((entry) => entry.reason).sort(), ['It is a draft for you to paste in Power BI, not a change to the model.', 'The proposal no longer exists.']);
+  assert.equal(bundle.baseFingerprint, fingerprintParts(partsOf(model.files)));
+  assert.ok(bundle.files >= 1);
+  const files = unzipSync(Buffer.from(bundle.zip, 'base64'));
+  const names = Object.keys(files);
+  for (const expected of ['README.md', 'change-set.json', 'PR-BODY.md', 'patch/changes.patch', '.smc/model-ci.mjs', '.smc/definition-apply.mjs', '.smc/fingerprint.mjs']) assert.ok(names.includes(expected), `${expected} is in the bundle: ${names.join(', ')}`);
+  const changeSet = JSON.parse(strFromU8(files['change-set.json']));
+  assert.equal(changeSet.base.fingerprint, bundle.baseFingerprint);
+  assert.equal(changeSet.changes.length, 2);
+  assert.deepEqual(changeSet.model, { workspaceId: WORKSPACE, modelId: MODEL, displayName: 'Test model' });
+  const proposedFolder = names.find((name) => name.startsWith('proposed/') && name.endsWith('definition/tables/Sales.tmdl'));
+  assert.match(strFromU8(files[proposedFolder]), /summarizeBy: none/);
+  assert.match(strFromU8(files[proposedFolder]), /\/\/\/ Total sales amount/);
+  const baselineFolder = names.find((name) => name.startsWith('baseline/') && name.endsWith('definition/tables/Sales.tmdl'));
+  assert.equal(strFromU8(files[baselineFolder]), SALES);
+  assert.equal(strFromU8(files[names.find((name) => name.startsWith('proposed/') && name.endsWith('Copilot/Instructions/instructions.md'))]), FILES['Copilot/Instructions/instructions.md'], 'untouched parts are carried over unchanged');
+  assert.equal(model.updates.length, 0, 'exporting never writes to the model');
+  assert.equal(body.state.backups[0].reason, 'export');
+  const change = body.state.changes[0];
+  assert.deepEqual([change.kind, change.outcome], ['export', 'info']);
+  assert.match(change.detail, /^items:i13,i09$/);
+  assert.equal(rows.ModelChange[0].fingerprintAfter.length, 64);
+  assert.equal(rows.ModelChange[0].fingerprintBefore, bundle.baseFingerprint);
+});
+
+test('an export refuses what cannot be exported: nothing chosen, drift, stale proposals and edits that cannot be combined', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  await assert.rejects(improveExport(ctx, runId, [], token), /None of the selected proposals can be exported/);
+  await assert.rejects(improveExport(ctx, runId, ['gone'], token), /The proposal no longer exists/);
+  await assert.rejects(improveExport(ctx, runId, 'x', token), /Choose the proposals/);
+  const conflicting = await proposeEdit(ctx, runId, 'i09', [noSum(), finish()]);
+  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId, conflicting.proposalId], token), /cannot be combined.*Export them separately/s);
+  model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// someone else was here\n`);
+  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId], token), /The model in Fabric changed since this review/);
+  const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);
+  model.files = new Map(Object.entries(FILES));
+  await assert.rejects(improveExport(ctx, runId, [blocked.proposalId], token), /never makes automatically/);
+});
+
+test('applying is refused unless the deployment allows it, the model name is typed and the proposals are current', async () => {
+  const off = await reviewed({ writes: null });
+  const offProposal = await proposeEdit(off.ctx, off.runId, 'i13', [noSum(), finish()]);
+  await assert.rejects(improveApply(off.ctx, off.runId, [offProposal.proposalId], 'Test model', token), /switched off for this deployment/);
+  await assert.rejects(improveRestore(off.ctx, off.runId, 'x', 'Test model', token), /switched off for this deployment/);
+  await assert.rejects(improveAdvance(off.ctx, off.runId, 'x', token), /switched off for this deployment/);
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const drafted = await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)]);
+  const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);
+  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], 'test model', token), /Type the exact name of the model/);
+  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], '', token), /Type the exact name of the model/);
+  await assert.rejects(improveApply(ctx, runId, [], 'Test model', token), /Choose at least one proposal/);
+  await assert.rejects(improveApply(ctx, runId, [drafted.proposalId], 'Test model', token), /draft for you to paste/);
+  await assert.rejects(improveApply(ctx, runId, [blocked.proposalId], 'Test model', token), /never makes automatically/);
+  await assert.rejects(improveApply(ctx, runId, ['gone'], 'Test model', token), /no longer exists/);
+  model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// changed\n`);
+  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], 'Test model', token), /The model in Fabric changed since this review/);
+  assert.equal(model.updates.length, 0, 'nothing was written by any refused request');
+  assert.deepEqual(await listBackups(ctx, runId), [], 'and no backup was made for one');
+});
+
+test('applying backs the live model up first, writes only the changed part, verifies it and re-baselines the review', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const second = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
+  rows.ReviewSignoff.push({ id: deterministicId(`signoff:${runId}:i13`), owner_id: 'test-owner', runId, itemId: 'i13', done: true, statusAtSignoff: 'warn', findingUpdatedAt: new Date(), updatedAt: new Date() });
+  rows.ReviewRun[0].status = 'complete';
+  const original = new Map(model.files);
+  const started = JSON.parse(await improveApply(ctx, runId, [first.proposalId, second.proposalId], 'Test model', token)).state;
+  assert.equal(started.operation.kind, 'apply');
+  assert.equal(started.operation.done, false);
+  assert.equal(model.updates.length, 0, 'starting an operation writes nothing');
+  await assert.rejects(improveApply(ctx, runId, [first.proposalId], 'Test model', token), /Another change is still in progress/);
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok, body.state.operation.done], ['done', true, true]);
+  assert.equal(body.state.operation.verification.ok, true);
+  assert.deepEqual(body.state.operation.verification.changedPaths, ['definition/tables/Sales.tmdl']);
+  assert.deepEqual(model.updates.length, 1);
+  assert.match(model.files.get('definition/tables/Sales.tmdl'), /summarizeBy: none[\s\S]*\/\/\/ Total sales amount/);
+  for (const [path, text] of original) if (path !== 'definition/tables/Sales.tmdl') assert.equal(model.files.get(path), text, `${path} is byte-identical`);
+  assert.equal(body.state.backups.length, 1);
+  assert.deepEqual([body.state.backups[0].reason, body.state.backups[0].pristine, body.state.backups[0].fingerprint], ['before-apply', true, fingerprintOf(original)]);
+  assert.deepEqual(body.state.proposals, [], 'applied proposals are gone');
+  assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['apply', 'succeeded']]);
+  assert.match(body.state.changes[0].detail, /^items:i13,i09$/);
+  assert.equal(body.state.changes[0].backupId, body.state.backups[0].id);
+  const snapshot = await loadSnapshot(ctx, runId);
+  assert.equal(fingerprintFiles(snapshot.files), fingerprintParts(partsOf(model.files)), 'the review now describes the model as it is');
+  const results = body.review.results;
+  for (const itemId of ['i13', 'i09']) assert.deepEqual([results.find((row) => row.itemId === itemId).status, results.find((row) => row.itemId === itemId).headline], ['error', 'The model changed. Run this check again.']);
+  assert.equal(results.find((row) => row.itemId === 'i30').status, 'fail', 'checks about other things keep their result');
+  assert.equal(rows.ReviewSignoff[0].done, false, 'a sign-off made on the old verdict is withdrawn');
+  assert.equal(rows.ReviewRun[0].status, 'ready', 'the executive summary no longer describes the model');
+  assert.equal(body.state.plan.some((item) => ['i13', 'i09'].includes(item.itemId)), false, 'findings to be re-run are not in the plan');
+  const repeated = JSON.parse(await improveAdvance(ctx, runId, started.operation.id, token));
+  assert.equal(repeated.state.operation.done, true, 'asking again after the end only reports it');
+  assert.equal(model.updates.length, 1);
+  assert.equal(rows.ModelChange.length, 1);
+  assert.equal(JSON.parse(await reviewState(ctx, runId)).results.find((row) => row.itemId === 'i13').status, 'error');
+});
+
+test('a change that Fabric rejects leaves the model untouched and says so', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const original = new Map(model.files);
+  nextUpdate = ['reject'];
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['failed', false]);
+  assert.match(body.state.operation.message, /./);
+  assert.deepEqual(model.files, original);
+  assert.equal(body.review, undefined);
+  assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['apply', 'failed']]);
+  assert.equal(body.state.proposals.length, 1, 'the proposal stays so the change can be tried again');
+  assert.equal((await stateOf(ctx, runId)).plan.find((item) => item.itemId === 'i13').status, 'warn');
+  const snapshot = await loadSnapshot(ctx, runId);
+  assert.equal(fingerprintFiles(snapshot.files), fingerprintOf(original), 'the review is unchanged');
+});
+
+test('an update that silently changes another part is detected and rolled back to the backup', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const original = new Map(model.files);
+  nextUpdate = ['corrupt', 'apply'];
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['failed', false]);
+  assert.match(body.state.operation.message, /rolled back/i);
+  assert.deepEqual(model.files, original, 'the model is exactly what it was');
+  assert.equal(model.updates.length, 2, 'the change, then the recovery');
+  assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['apply', 'rolled_back']]);
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i13').status, 'warn', 'the review is untouched');
+  assert.equal(body.state.backups[0].reason, 'before-apply');
+});
+
+test('a backup can be restored: the model is byte-identical again and the checks about what was undone are to be run again', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const original = new Map(model.files);
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  assert.notDeepEqual(model.files, original);
+  const backupId = applied.state.backups[0].id;
+  await assert.rejects(improveRestore(ctx, runId, backupId, 'wrong name', token), /Type the exact name/);
+  await assert.rejects(improveRestore(ctx, runId, 'unknown', 'Test model', token), /was not found for this review/);
+  const started = JSON.parse(await improveRestore(ctx, runId, backupId, 'Test model', token)).state;
+  assert.equal(started.operation.kind, 'restore');
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['done', true]);
+  assert.deepEqual(model.files, original);
+  assert.equal(body.state.backups.length, 2);
+  assert.deepEqual(body.state.backups.map((entry) => entry.reason).sort(), ['before-apply', 'before-restore']);
+  assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['restore', 'succeeded'], ['apply', 'succeeded']]);
+  const snapshot = await loadSnapshot(ctx, runId);
+  assert.equal(fingerprintFiles(snapshot.files), fingerprintOf(original));
+  assert.equal(body.review.results.find((row) => row.itemId === 'i13').status, 'error');
+});
+
+test('a restore of a backup of another model is refused', async () => {
+  const { ctx, runId } = await reviewed();
+  const made = JSON.parse(await improveBackup(ctx, runId, token));
+  const { readArtifact: read, writeArtifact: write } = await import('../dist/store.js');
+  const { unpackBackup, packBackup, makeBackup, backupToParts } = await import('../dist/core/definition-apply.js');
+  const pkg = unpackBackup(await read(ctx, runId, `backup-${made.backupId}`));
+  const foreign = makeBackup(backupToParts(pkg), { workspaceId: WORKSPACE, modelId: '00000000-0000-0000-0000-0000000000ff', displayName: 'Other', reason: 'manual', createdAt: new Date().toISOString() });
+  await write(ctx, runId, `backup-${made.backupId}`, packBackup(foreign));
+  await assert.rejects(improveRestore(ctx, runId, made.backupId, 'Test model', token), /belongs to a different model/);
+  await write(ctx, runId, `backup-${made.backupId}`, 'not a backup');
+  await assert.rejects(improveRestore(ctx, runId, made.backupId, 'Test model', token), /cannot be used/);
+  assert.equal(model.updates.length, 0);
+});
+
+test('an operation can only be advanced by the account that started the review, and only if it exists', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  await assert.rejects(improveAdvance(ctx, runId, started.operation.id, userToken({ oid: '99999999-9999-4999-8999-999999999999' })), /different Microsoft account/);
+  await assert.rejects(improveAdvance(ctx, runId, 'another-operation', token), /was not found for this review/);
+  assert.equal(model.updates.length, 0);
+  const { ctx: other, runId: otherRun } = await reviewed();
+  await assert.rejects(improveAdvance(other, otherRun, started.operation.id, token), /was not found for this review/);
+});
+
+test('an operation that is cut short continues where it was, and finishes only once its outcome is saved', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  let time = 1_000_000;
+  hooks.now = () => time;
+  // The first advance has no time at all, so it only reports where it is; the page asks again.
+  hooks.now = () => { time += 200_000; return time; };
+  const first = JSON.parse(await improveAdvance(ctx, runId, started.operation.id, token));
+  assert.equal(first.state.operation.done, false);
+  assert.equal(rows.ModelChange.length, 0);
+  hooks.now = undefined;
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.equal(body.state.operation.ok, true);
+  assert.equal(rows.ModelChange.length, 1);
+});
+
+test('reloading after the exported change was applied by another process matches it, re-baselines and marks the checks to be run again', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const unchanged = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(unchanged.matched, 'unchanged');
+  assert.match(unchanged.message, /same as the one that was reviewed/);
+  const exported = JSON.parse(await improveExport(ctx, runId, [proposal.proposalId], token));
+  const files = unzipSync(Buffer.from(exported.export.zip, 'base64'));
+  const proposedName = Object.keys(files).find((name) => name.startsWith('proposed/') && name.endsWith('definition/tables/Sales.tmdl'));
+  assert.equal((JSON.parse(await improveReload(ctx, runId, token))).matched, 'unchanged', 'nothing happened to the model yet');
+  model.files.set('definition/tables/Sales.tmdl', strFromU8(files[proposedName]));
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'expected');
+  assert.match(reloaded.message, /1 check need to be run again/);
+  assert.equal(reloaded.review.results.find((row) => row.itemId === 'i13').status, 'error');
+  assert.deepEqual(reloaded.state.proposals, []);
+  assert.deepEqual(reloaded.state.changes.map((entry) => entry.kind).sort(), ['export', 'reload']);
+  assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)));
+  assert.equal((JSON.parse(await improveReload(ctx, runId, token))).matched, 'unchanged');
+  assert.equal(rows.ModelChange.length, 2);
+});
+
+test('reloading a model that was changed by something else does not pretend the checks still describe it', async () => {
+  const { ctx, runId } = await reviewed();
+  model.files.set('definition/tables/Sales.tmdl', `${SALES}\n\tcolumn Region\n\t\tdataType: string\n`);
+  const before = await loadSnapshot(ctx, runId);
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'different');
+  assert.match(reloaded.message, /Load the model again to start a new review/);
+  assert.deepEqual([...(await loadSnapshot(ctx, runId)).files], [...before.files], 'the review keeps describing what it reviewed');
+  assert.equal(reloaded.review.results.find((row) => row.itemId === 'i13').status, 'warn');
+  model.failReads = true;
+  await assert.rejects(improveReload(ctx, runId, token), /./);
+});
+
+test('what the page receives never contains definition content or tokens', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const body = await drive(ctx, runId, started.operation.id);
+  const text = JSON.stringify(body);
+  assert.ok(!text.includes(token), 'the token is never echoed');
+  assert.ok(!text.includes(base64(FILES['definition/model.tmdl'])), 'the operation carries no definition parts');
+  assert.ok(!text.includes('targetParts'));
+  for (const request of requests) assert.ok(!String(request.url).includes(token));
+  const stored = await readArtifact(ctx, runId, 'improve-operation');
+  assert.ok(!stored.includes('targetParts') && !stored.includes('payload'), 'the saved operation record holds no parts');
+});
