@@ -122,7 +122,7 @@ export class FakeEval {
   readonly functions = {
     evalState: { invoke: vi.fn(async () => ({ state: clone(this.state) })) },
     evalGenerate: {
-      invoke: vi.fn(async (input: { runId: string; batch: number; context: string; userToken: string }) => {
+      invoke: vi.fn(async (input: { runId: string; batch: number; businessContext: string; userToken: string }) => {
         if (this.state.set.batchesDone.includes(input.batch)) {
           return { state: clone(this.state), added: 0, dropped: [], notice: `Batch ${input.batch + 1} of 5 was already written. Delete the questions you do not want to get a fresh set.` };
         }
@@ -130,7 +130,7 @@ export class FakeEval {
         this.state.questions.push(...added);
         if (!this.state.set.batchesDone.includes(input.batch)) this.state.set.batchesDone.push(input.batch);
         this.state.set.source = 'generated';
-        this.state.set.context = input.context;
+        this.state.set.context = input.businessContext;
         this.state.set.updatedAt = this.stamp();
         return { state: clone(this.state), added: added.length, dropped: this.dropped, notice: this.notice };
       }),

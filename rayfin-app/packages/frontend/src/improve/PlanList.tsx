@@ -11,6 +11,8 @@ type Props = {
   plan: PlanItem[]; proposals: Proposal[];
   /** Whether any check of the review has a result: it tells "nothing to do" from "nothing has been checked". */
   checked: boolean;
+  /** How many checks have to be run again because a change from this page made their result out of date: an empty plan is not "nothing to do" then. */
+  rerun: number;
   /** The item the agent is working on right now. */
   working: string; progress?: Progress; stopping: boolean;
   /** Something is running (here or in the shell): actions that start work are off. */
@@ -56,7 +58,7 @@ function Row({ item, proposal, working, disabled, canPropose, onPropose, onView,
 }
 
 /** Step 2: the findings that need action, by who can act on them, and the way to ask the agent about one of them or about all the quick ones. */
-export function PlanList({ plan, proposals, checked, working, progress, stopping, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
+export function PlanList({ plan, proposals, checked, rerun, working, progress, stopping, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
   const headingId = useId();
   const groups = groupPlan(plan);
   const quick = plan.filter((item) => isQuickWin(item, proposals));
@@ -76,10 +78,17 @@ export function PlanList({ plan, proposals, checked, working, progress, stopping
       {!canPropose && !!proposeBlock && <p className={callout.info}>{proposeBlock}</p>}
       {!plan.length && (
         <div className="space-y-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-8 text-center">
-          <p className="text-sm text-slate-600">
-            {checked ? 'Nothing needs action right now: every check passed or does not apply.' : 'No actionable findings yet: run the checks on the Review page.'}
-          </p>
-          {!checked && <button type="button" className={button} onClick={onGoToReview}><ListChecks className="size-4" aria-hidden />Go to the Review page</button>}
+          {rerun > 0 ? (
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-slate-900">The checks that were about your change must be run again on the Review page.</p>
+              <p className="text-sm text-slate-600">Their results were about the model as it was before the change.</p>
+            </div>
+          ) : (
+            <p className="text-sm text-slate-600">
+              {checked ? 'Nothing needs action right now: every check passed or does not apply.' : 'No actionable findings yet: run the checks on the Review page.'}
+            </p>
+          )}
+          {(rerun > 0 || !checked) && <button type="button" className={button} onClick={onGoToReview}><ListChecks className="size-4" aria-hidden />Open the Review page</button>}
         </div>
       )}
       {!!plan.length && (

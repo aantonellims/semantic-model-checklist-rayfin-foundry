@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  beyondRoutine, cleanQuestion, evalStateFrom, exportOutputFrom, gateFrom, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
+  beyondRoutine, cleanQuestion, evalStateFrom, exportOutputFrom, gateFrom, gateSignature, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
   parseQuestionCsv, percent, plural, previousRunOf, questionFrom, questionIssues, resultFrom, runQuestionOutputFrom, runSummaryFrom, safeFileName,
   saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, whyNotContinue, type EditableQuestion,
 } from '@/eval-data';
@@ -237,6 +237,26 @@ describe('the evaluation gate', () => {
   it('rejects a state it does not know, and a gate with no threshold', () => {
     expect(() => gateFrom({ state: 'maybe', threshold: 0.8 })).toThrow('The server returned an invalid evaluation state.');
     expect(() => gateFrom({ state: 'ok' })).toThrow('The server returned an invalid threshold.');
+  });
+
+  describe('telling that the shell’s copy of it is out of date', () => {
+    const at = (over: Parameters<typeof gate>[0] = {}) => evalState({ gate: gate({ state: 'ok', score: 0.9, runId: 'ev-1', finishedAt: NOW_TEXT, ackRequired: false, ...over }) });
+
+    it('is the same for two states with the same gate, whatever else they hold', () => {
+      expect(gateSignature(at())).toBe(gateSignature(at()));
+      expect(gateSignature(at())).toBe(gateSignature({ ...at(), questions: questions(3) }));
+    });
+
+    it.each([
+      ['state', { state: 'stale' as const }],
+      ['score', { score: 0.7 }],
+      ['run', { runId: 'ev-2' }],
+      ['finishing time', { finishedAt: '2026-11-11T09:00:00.000Z' }],
+      ['acknowledgement', { acknowledged: true }],
+      ['threshold', { threshold: 0.9 }],
+    ])('differs when the %s differs', (_what, over) => {
+      expect(gateSignature(at(over))).not.toBe(gateSignature(at()));
+    });
   });
 });
 

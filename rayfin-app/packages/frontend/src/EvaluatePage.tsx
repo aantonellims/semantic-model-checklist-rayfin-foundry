@@ -52,7 +52,7 @@ function Evaluation(props: PageProps) {
   };
 
   // Writing and running are driven from this page one call at a time, so they stop when the page is left: the shell asks before that happens.
-  const busyReason = ev.generation ? 'The assistant is writing the test questions.' : ev.runView ? 'The evaluation is answering the test questions.' : ev.looking ? LOOKING_REASON[ev.looking] : null;
+  const busyReason = ev.generation ? 'Test questions are being written.' : ev.runView ? 'Test questions are being answered.' : ev.looking ? LOOKING_REASON[ev.looking] : null;
   useEffect(() => { setBusy?.(busyReason); }, [busyReason, setBusy]);
 
   // A run that finished takes the reader to its results; the first render has nothing to show yet.
@@ -61,6 +61,19 @@ function Evaluation(props: PageProps) {
     shownFinish.current = ev.finishedTick;
     bringIntoView(stepHeading('results'));
   }, [ev.finishedTick]);
+
+  // The button that stops the waiting is gone once it has been used: the reader's place moves to what the page says about it.
+  const stoppedWaiting = useRef(false);
+  const caughtUpNote = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!stoppedWaiting.current || !ev.caughtUp) return;
+    stoppedWaiting.current = false;
+    caughtUpNote.current?.focus();
+  }, [ev.caughtUp]);
+  const stopWaiting = () => {
+    stoppedWaiting.current = true;
+    ev.stopLooking();
+  };
 
   if (!state) {
     return ev.loadError ? (
@@ -120,11 +133,11 @@ function Evaluation(props: PageProps) {
         {ev.looking && (
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm text-slate-600">
             <span className="inline-flex items-center gap-2"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{LOOKING_TEXT}</span>
-            <button type="button" className={`${button} ${compact}`} onClick={ev.stopLooking}>Stop waiting</button>
+            <button type="button" className={`${button} ${compact}`} onClick={stopWaiting}>Stop waiting</button>
           </p>
         )}
       </div>
-      {ev.caughtUp && <p role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{ev.caughtUp}</p>}
+      {ev.caughtUp && <p ref={caughtUpNote} tabIndex={-1} role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{ev.caughtUp}</p>}
       {!signedIn && (
         <div className={`${callout.warn} flex-wrap items-center`}>
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />

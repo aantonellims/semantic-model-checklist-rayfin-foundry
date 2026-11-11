@@ -168,7 +168,9 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
 
   define('improveState', () => answer());
   define('improveSaveContext', (input) => {
-    backend.state.context = JSON.parse(String(input.context)) as ImproveContext;
+    // The runtime reads a parameter named `context` as its own Fabric context, so the text travels as `contextJson`; the old name fails there like this.
+    if ('context' in input || typeof input.contextJson !== 'string') throw new Error("No connection binding found for fabric parameter 'context'");
+    backend.state.context = JSON.parse(input.contextJson) as ImproveContext;
     return answer();
   });
   define('improvePropose', (input) => {

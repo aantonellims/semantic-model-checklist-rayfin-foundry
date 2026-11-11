@@ -57,9 +57,9 @@ export const CONTINUE_LABEL = 'Continue the evaluation';
 /** What the page says while it waits for a step that was running when the page was left. */
 export const LOOKING_TEXT = 'The step you left was still running. Looking for its result…';
 export const LOOKING_REASON: Record<StepKind, string> = {
-  write: 'The assistant is still writing a batch of test questions.',
-  run: 'The assistant is still answering test questions.',
-  save: 'The server is still saving your changes to the questions.',
+  write: 'A batch of test questions is still being written.',
+  run: 'Test questions are still being answered.',
+  save: 'Your changes to the questions are still being saved.',
 };
 export const BLOCKED_WHILE_LOOKING = 'Wait until the step you left has finished, or choose Stop waiting.';
 export const STOPPED_LOOKING = 'You stopped waiting. The step you left may still be running on the server: what it saves shows up when you open this page again.';

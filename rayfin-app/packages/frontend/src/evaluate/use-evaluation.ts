@@ -223,7 +223,7 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
       await renewSessionBeforeLongCall(client.auth);
       const startedAt = recoveryTiming.now();
       try {
-        return generateOutputFrom(await withToken({}, (userToken) => client.functions.evalGenerate.invoke({ runId, batch, context, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
+        return generateOutputFrom(await withToken({}, (userToken) => client.functions.evalGenerate.invoke({ runId, batch, businessContext: context, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
       } catch (failure) {
         if (!isStepLost(failure)) throw failure;
         const wasDone = before.set.batchesDone.includes(batch);

@@ -66,9 +66,12 @@ export function useImprove(props: PageProps) {
   const operationItems = useRef<string[]>([]);
 
   const [state, setState] = useState<ImproveState>();
-  /** What the page rendered last, for the code that runs between renders. */
+  /** The latest state the page was given, kept the moment it arrives: code that runs between renders (a click that comes right after one) needs it before the next render. */
   const known = useRef<ImproveState>(undefined);
-  useEffect(() => { known.current = state; });
+  const show = useCallback((next: ImproveState) => {
+    known.current = next;
+    setState(next);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState('');
@@ -98,7 +101,7 @@ export function useImprove(props: PageProps) {
     setErrors((previous) => without(previous, area));
     setNotes((previous) => without(previous, area));
   }, []);
-  const adopt = useCallback((next: ImproveState) => { if (alive.current) setState(next); }, []);
+  const adopt = useCallback((next: ImproveState) => { if (alive.current) show(next); }, [show]);
 
   useEffect(() => {
     let active = true;
@@ -113,7 +116,7 @@ export function useImprove(props: PageProps) {
       let first: ImproveState | undefined;
       try {
         first = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state;
-        if (active) setState(first);
+        if (active) show(first);
       } catch (failure) {
         if (active) {
           rememberIfLost(failure);
@@ -137,7 +140,7 @@ export function useImprove(props: PageProps) {
         const outcome = await lookForProposal({
           entry, active: () => active,
           load: async () => improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state,
-          onState: (next) => { if (active) setState(next); },
+          onState: (next) => { if (active) show(next); },
         });
         if (outcome === 'gone') return;
         forgetProposal(runId);
@@ -160,7 +163,7 @@ export function useImprove(props: PageProps) {
       active = false;
       release();
     };
-  }, [client, runId, attempt, report, rememberIfLost, say]);
+  }, [client, runId, attempt, report, rememberIfLost, say, show]);
 
   function retryLoad() {
     setErrors((previous) => without(previous, 'load'));
@@ -266,7 +269,7 @@ export function useImprove(props: PageProps) {
 
   function saveContext(context: ImproveContext) {
     return act('context', 'Saving your answers...', async () => {
-      adopt(improveEnvelopeFrom(await client.functions.improveSaveContext.invoke({ runId, context: JSON.stringify(context) }, { timeoutMs: 60_000 })).state);
+      adopt(improveEnvelopeFrom(await client.functions.improveSaveContext.invoke({ runId, contextJson: JSON.stringify(context) }, { timeoutMs: 60_000 })).state);
       say('context', 'Your answers were saved. The agent uses them for the next proposals.');
     });
   }

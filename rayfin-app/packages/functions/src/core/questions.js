@@ -65,24 +65,24 @@ export const BATCH_PLAN = [
 ];
 
 const BRIEFS = {
-  total: 'one overall total, average or maximum of an important measure (a single row)',
-  count: 'one count of business entities (customers, orders, products...) with a clear definition',
+  total: 'one total, average or maximum of an important measure for a named period (a single row)',
+  count: 'one count of business entities (customers, orders, products...) with a clear definition; name a period when what is counted happens over time (orders, tickets)',
   filter: 'one total or count restricted by an explicit filter such as a region, a product group or a year',
   'group-by': {
-    simple: 'one measure broken down by one attribute (for example sales by region)',
-    medium: 'one measure broken down by one attribute with an explicit filter or period, or by two attributes',
+    simple: 'one measure broken down by one attribute, for a named period (for example sales by region in 2025)',
+    medium: 'one measure broken down by one attribute with an explicit filter, or by two attributes, for a named period',
   },
-  ranking: 'a top N or bottom N list; state N in the question and set ordered to true',
+  ranking: 'a top N or bottom N list for a named period; state N in the question and set ordered to true',
   time: {
-    medium: 'one measure over time (by month, quarter or year), or a year-to-date or same-period-last-year figure',
+    medium: 'one measure over time (by month, quarter or year) within a named range, or a year-to-date or same-period-last-year figure',
     complex: 'a trend, rolling window or period-over-period question that needs date logic',
   },
   comparison: {
     medium: 'a comparison of two groups or two periods (difference or percentage change)',
     complex: 'a comparison that combines two measures or two filtered groups over time (growth, gap, variance)',
   },
-  ratio: 'a rate, margin or share that divides one measure by another (percentage of total, ratio per customer)',
-  'multi-step': 'a question that needs more than one step, such as a threshold on a grouped total or an average of totals',
+  ratio: 'a rate, margin or share that divides one measure by another (percentage of total, ratio per customer), for a named period',
+  'multi-step': 'a question that needs more than one step, such as a threshold on a grouped total or an average of totals, for a named period',
   ambiguous: 'a question with a business term that can reasonably mean two different measures or periods; record the other accepted readings as variant_dax',
   unanswerable: 'a plausible business question about a metric or attribute the model does NOT contain (kind unanswerable, no DAX)',
 };
@@ -142,6 +142,29 @@ function oneLine(value) {
  */
 export function questionKey(text) {
   return String(text ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const MONTH_NAMES = 'january|february|march|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec';
+const PERIOD_PATTERNS = [
+  /\b(?:19|20)\d{2}\b/,
+  /\b[qh][1-4]\b/i,
+  /\b(?:first|second|third|fourth)\s+(?:quarter|half)\b/i,
+  new RegExp(`\\b(?:${MONTH_NAMES})\\b`, 'i'),
+  /\b(?:today|yesterday|tomorrow|tonight)\b/i,
+  /\b(?:this|current|last|past|previous|prior|next|latest|recent|same)\s+(?:\d+\s+)?(?:hour|day|week|month|quarter|year|fiscal year|period)s?\b/i,
+  /\b(?:last|past|previous|prior|next|trailing)\s+\d+\b/i,
+  /\b(?:year|month|quarter|week)[\s-]+to[\s-]+date\b|\b[ymqw]td\b/i,
+  /\b(?:since|until|during|between|all[\s-]time|to[\s-]date|ever)\b/i,
+];
+
+/**
+ * Whether the text of a question names the period it is about: a year, a quarter, a month, a window such as "the last 30 days", "this year" or
+ * "since 2020". "Overall", "in total" and a breakdown ("by month") do not: an assistant that was told which period to assume answers those for it.
+ * @param {unknown} text
+ */
+export function namesPeriod(text) {
+  const value = String(text ?? '');
+  return PERIOD_PATTERNS.some((pattern) => pattern.test(value));
 }
 
 /**

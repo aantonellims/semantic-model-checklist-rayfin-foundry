@@ -219,6 +219,22 @@ test('a column that is the same numbers times 100 is paired as a scaled column',
   assert.equal(compareResults(table(['[Margin]'], [25]), table(['[Margin %]'], [0.25])).mapping[0].by, 'scaled');
 });
 
+test('a question that names no period, answered for a period the assistant chose, says so when the numbers differ', () => {
+  const comparison = compareResults(table(['[Production Qty]'], [603222]), table(['[Production Qty]'], [23347]));
+  const base = { question: answerable, verdict: 'fail', status: 'answered', comparison, referenceDax: 'EVALUATE ROW("x", [Production Qty])', evaluatorDax: 'EVALUATE ROW("x", [Production Qty])' };
+  const chosen = "Used the model's default relative period of the last 30 days based on [Latest Date].";
+  const found = diagnoseCase({ ...base, periodUnnamed: true, assumptions: chosen });
+  assert.equal(found.hint, 'Production Qty is 23,347 where 603,222 was expected. The question names no period and the assistant says it chose one itself, so the expected answer may cover a different period.');
+  assert.deepEqual(found.fix.find((entry) => entry.route === 'process'), { route: 'process', text: 'Name the period in the question, or write its reference query for the period the AI instructions set by default.' });
+  assert.deepEqual(diagnoseCase({ ...base, periodUnnamed: true, assumptions: 'Applied a last-30-days filter.' }).hint.includes('names no period'), true, 'a window counted back from the latest date is a chosen period');
+  for (const other of [{ periodUnnamed: false, assumptions: chosen }, { periodUnnamed: true, assumptions: 'Used the Production Qty measure.' }, { periodUnnamed: true, assumptions: '' }, { assumptions: chosen }]) {
+    assert.ok(!diagnoseCase({ ...base, ...other }).hint.includes('names no period'), JSON.stringify(other));
+  }
+  const rightButWide = compareResults(table(['[Production Qty]'], [5]), table(['[Production Qty]', '[Rank]'], [5, 1]));
+  assert.ok(!diagnoseCase({ ...base, comparison: rightButWide, verdict: 'partial', periodUnnamed: true, assumptions: chosen }).hint.includes('names no period'), 'the numbers are right: the period was not the problem');
+  assert.ok(!diagnoseCase({ ...base, comparison: undefined, error: 'The query failed.', periodUnnamed: true, assumptions: chosen }).hint.includes('names no period'));
+});
+
 test('a small difference between two numbers is said to be possibly rounding', () => {
   const rounded = diagnoseCase(finish(table(['[Total]'], [10.2345]), table(['[Total]'], [10.23])));
   assert.equal(rounded.hint, 'Total is 10.23 where 10.2345 was expected. The difference is small and may come from rounding.');

@@ -1,10 +1,11 @@
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ImprovePage from '@/ImprovePage';
 import { forgetAllDrafts } from '@/improve/context-draft';
-import { forgetAllProposals, PROPOSAL_WAIT_MS, startedProposal, type InFlight } from '@/improve/in-flight';
+import { forgetAllProposals, leftProposal, PROPOSAL_WAIT_MS, startedProposal, type InFlight } from '@/improve/in-flight';
 import { improveTiming } from '@/improve/timing';
+import { useImprove } from '@/improve/use-improve';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import {
   RUN, SCRIPTS, WORKSPACE_ID, MODEL_ID, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
@@ -24,6 +25,13 @@ const staleProposal = (): ProposalPayload => proposal({ id: 'p-stale', itemId: '
 const OVERLAP = '"Rename 2 columns" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Describe 4 measures" (the lines it expects are no longer there)';
 const linked = (state: StatePayload): StatePayload => ({ ...state, plan: state.plan.map((item) => ({ ...item, ...(state.proposals.some((entry) => entry.itemId === item.itemId) ? { proposalId: state.proposals.find((entry) => entry.itemId === item.itemId)!.id } : {}) })) });
 const withProposals = (...entries: ProposalPayload[]) => linked(statePayload({ proposals: entries }));
+type Result = PageProps['results'][number];
+const PASSING: Result = { itemId: 'i01', status: 'pass', headline: 'Fine', evidence: '', recommendation: '', fixable: false };
+/** What the server leaves in the review for a check that a change from the Improve page made out of date, until the check runs again. */
+const OUT_OF_DATE: Result = {
+  itemId: 'i16', status: 'error', headline: 'The model changed. Run this check again.', fixable: false, recommendation: '',
+  evidence: 'The model was changed from the Improve page after this check ran, so its result no longer describes the model.',
+};
 
 /** A promise that the test settles, to hold a server call at a chosen moment. */
 function hold() {
@@ -226,9 +234,23 @@ describe('step 1: telling the agent about the model', () => {
     expect(await screen.findByText('Your answers were saved. The agent uses them for the next proposals.')).toBeVisible();
     const [call] = backend.functions.improveSaveContext.invoke.mock.calls;
     expect(call[0].runId).toBe('run-1');
-    expect(JSON.parse(call[0].context)).toEqual({ consumption: 'reports', stability: 'stable', business: 'Retail sales for the finance team.' });
+    expect(JSON.parse(call[0].contextJson)).toEqual({ consumption: 'reports', stability: 'stable', business: 'Retail sales for the finance team.' });
+    expect(call[1]).toEqual({ timeoutMs: 60_000 });
     expect(screen.getByRole('textbox', { name: /What is the model for/ })).toHaveValue('Retail sales for the finance team.');
     expect(screen.getByRole('button', { name: 'Save answers' })).toBeDisabled();
+  });
+
+  it('sends the answers as contextJson and as nothing else, because the runtime reads a parameter named context as its own Fabric context', async () => {
+    const { backend } = await ready();
+    fireEvent.change(screen.getByRole('textbox', { name: /What is the model for/ }), { target: { value: 'Retail.' } });
+    click('Save answers');
+    expect(await screen.findByText('Your answers were saved. The agent uses them for the next proposals.')).toBeVisible();
+    const [saved, ...others] = backend.named('improveSaveContext');
+    expect(others).toHaveLength(0);
+    expect(Object.keys(saved.input).sort()).toEqual(['contextJson', 'runId']);
+    expect(typeof saved.input.contextJson).toBe('string');
+    expect(JSON.parse(saved.input.contextJson as string)).toEqual({ consumption: 'both', stability: 'unknown', business: 'Retail.' });
+    expect(backend.state.context.business).toBe('Retail.');
   });
 
   it('limits the text to 2,000 characters and shows a failure to save next to the form', async () => {
@@ -359,15 +381,65 @@ describe('step 2: the plan', () => {
   it('says so, and offers the Review page, when no check has a result yet', async () => {
     const { props } = await ready({ plan: [] });
     expect(screen.getByText('No actionable findings yet: run the checks on the Review page.')).toBeVisible();
-    click('Go to the Review page');
+    click('Open the Review page');
     expect(props.goTo).toHaveBeenCalledWith('review');
     expect(screen.queryByRole('button', { name: 'Propose all quick wins' })).toBeNull();
   });
 
   it('says that nothing needs action when the checks ran and found nothing to do', async () => {
-    await ready({ plan: [] }, { results: [{ itemId: 'i01', status: 'pass', headline: 'Fine', evidence: '', recommendation: '', fixable: false }] });
+    await ready({ plan: [] }, { results: [PASSING] });
     expect(screen.getByText('Nothing needs action right now: every check passed or does not apply.')).toBeVisible();
-    expect(screen.queryByRole('button', { name: 'Go to the Review page' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open the Review page' })).toBeNull();
+  });
+
+  describe('when a change from this page made the results of some checks out of date', () => {
+    const planRegion = () => within(screen.getByRole('region', { name: 'Plan' }));
+
+    it('says that the checks about the change must be run again, instead of that nothing needs action, and offers the Review page', async () => {
+      const { props } = await ready({ plan: [] }, { results: [PASSING, OUT_OF_DATE] });
+      expect(planRegion().getByText('The checks that were about your change must be run again on the Review page.')).toBeVisible();
+      expect(planRegion().getByText('Their results were about the model as it was before the change.')).toBeVisible();
+      expect(screen.queryByText(/Nothing needs action right now/)).toBeNull();
+      expect(screen.queryByText(/No actionable findings yet/)).toBeNull();
+      expect(planRegion().queryByRole('button', { name: 'Propose all quick wins' })).toBeNull();
+      click('Open the Review page', planRegion());
+      expect(props.goTo).toHaveBeenCalledTimes(1);
+      expect(props.goTo).toHaveBeenCalledWith('review');
+    });
+
+    it('says it when every result of the review is out of date, as right after an apply that addressed them all', async () => {
+      await ready({ plan: [] }, { results: [OUT_OF_DATE, { ...OUT_OF_DATE, itemId: 'i17' }] });
+      expect(planRegion().getByText('The checks that were about your change must be run again on the Review page.')).toBeVisible();
+      expect(screen.queryByText(/Nothing needs action right now/)).toBeNull();
+    });
+
+    it('does not take another error for it: a check that could not run is not about a change', async () => {
+      await ready({ plan: [] }, { results: [PASSING, { ...OUT_OF_DATE, headline: 'The check could not run.', recommendation: '- **Run this check again** with the Re-run button.' }] });
+      expect(screen.getByText('Nothing needs action right now: every check passed or does not apply.')).toBeVisible();
+      expect(screen.queryByText(/must be run again/)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Open the Review page' })).toBeNull();
+    });
+
+    it('does not take that headline for it on a check that passed or failed', async () => {
+      await ready({ plan: [] }, { results: [{ ...OUT_OF_DATE, status: 'pass' }, { ...OUT_OF_DATE, itemId: 'i17', status: 'fail' }] });
+      expect(screen.getByText('Nothing needs action right now: every check passed or does not apply.')).toBeVisible();
+      expect(screen.queryByText(/must be run again/)).toBeNull();
+    });
+
+    it('leaves the plan as it is when there is something to propose: the findings that need action are listed, with no such message', async () => {
+      await ready({}, { results: [PASSING, OUT_OF_DATE] });
+      expect(screen.getByRole('button', { name: 'Propose: Measures have descriptions' })).toBeEnabled();
+      expect(screen.queryByText(/must be run again/)).toBeNull();
+      expect(screen.queryByText(/Nothing needs action right now/)).toBeNull();
+    });
+
+    it('goes away when the checks have run again, as the page is given the new results', async () => {
+      const { props, view } = await ready({ plan: [] }, { results: [OUT_OF_DATE] });
+      expect(screen.getByText('The checks that were about your change must be run again on the Review page.')).toBeVisible();
+      view.rerender(<ImprovePage {...props} results={[{ ...OUT_OF_DATE, status: 'pass', headline: 'Fine' }]} />);
+      expect(screen.getByText('Nothing needs action right now: every check passed or does not apply.')).toBeVisible();
+      expect(screen.queryByText(/must be run again/)).toBeNull();
+    });
   });
 
   it('shows an item whose proposal is out of date with a Propose again button', async () => {
@@ -2000,7 +2072,7 @@ describe('what was typed in step 1 and not saved', () => {
     expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
     click('Save answers');
     expect(await screen.findByText('Your answers were saved. The agent uses them for the next proposals.')).toBeVisible();
-    expect(JSON.parse(first.backend.functions.improveSaveContext.invoke.mock.calls[0][0].context)).toEqual({ consumption: 'reports', stability: 'changing', business: 'Retail sales and margin for the finance team.' });
+    expect(JSON.parse(first.backend.functions.improveSaveContext.invoke.mock.calls[0][0].contextJson)).toEqual({ consumption: 'reports', stability: 'changing', business: 'Retail sales and margin for the finance team.' });
   });
 
   it('comes back as many times as the page is left, until it is saved', async () => {
@@ -2177,6 +2249,7 @@ describe('coming back to a proposal that was being prepared when the page was le
 
     it('tells the new proposal of an item from the out-of-date one it replaces, which keeps its id', async () => {
       const { backend, props, gate } = await leaveMidProposal({ initial: withProposals(proposal({ stale: true })), button: 'Propose again: Measures have descriptions' });
+      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' });
       await comeBack(props);
       expect(screen.getByText(looking())).toBeVisible();
       expect(screen.getAllByText('Proposal is out of date').length).toBeGreaterThan(0);
@@ -2188,6 +2261,28 @@ describe('coming back to a proposal that was being prepared when the page was le
       expect(screen.queryByText('Describe 4 measures')).toBeNull();
       expect(article('Describe measures for i16').queryByText('Out of date', { selector: 'span' })).toBeNull();
       expect(screen.queryAllByText('Proposal is out of date')).toHaveLength(0);
+    });
+
+    it('remembers the proposal the item had before the call even when the call comes right after the page was given a newer state, before it rendered', async () => {
+      const gate = hold();
+      const backend = createBackend({});
+      backend.before = async (name) => { if (name === 'improvePropose') await gate.promise; };
+      const props = pageProps(backend);
+      const { result, unmount } = renderHook(() => useImprove(props));
+      await waitFor(() => expect(result.current.state).toBeDefined());
+      await settled();
+      expect(result.current.state?.proposals).toEqual([]);
+      backend.state = withProposals(proposal({ stale: true }));
+      // Inside one act scope nothing is rendered until it ends: the new state was given, and no effect has seen it yet when the call is made.
+      await act(async () => {
+        await result.current.reloadModel();
+        void result.current.propose('i16', 'Measures have descriptions');
+      });
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(1));
+      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' });
+      await act(async () => gate.release());
+      await waitFor(() => expect(leftProposal('run-1')).toBeUndefined());
+      unmount();
     });
 
     it('asks again when a look is not answered, without saying anything about it', async () => {
@@ -2403,9 +2498,9 @@ describe('telling the shell that the evaluation may be out of date', () => {
     typeName('Sales model');
     click('Restore this backup', within(screen.getByRole('dialog')));
   };
-  /** Holds the third answer of an operation, so that a test can look at what happens before and after its end. */
-  const holdThird = (third: ReturnType<typeof hold>) => (made: Backend) => {
-    made.before = async (name) => { if (name === 'improveAdvance' && made.named('improveAdvance').length === 3) await third.promise; };
+  /** Holds the answer of one step of an operation (the fourth is the last of a successful one), so that a test can look at what happens before and after it. */
+  const holdAdvance = (nth: number, gate: ReturnType<typeof hold>) => (made: Backend) => {
+    made.before = async (name) => { if (name === 'improveAdvance' && made.named('improveAdvance').length === nth) await gate.promise; };
   };
   /** Whether the call came after the review was handed over: the shell drops a read that was started before a reply that replaced the approval. */
   const cameAfter = (later: ReturnType<typeof vi.fn>, earlier: ReturnType<typeof vi.fn>) => expect(later.mock.invocationCallOrder[0]).toBeGreaterThan(earlier.mock.invocationCallOrder[0]);
@@ -2413,13 +2508,14 @@ describe('telling the shell that the evaluation may be out of date', () => {
   describe('after an apply or a restore', () => {
     it('asks once the apply was checked, and not before, after the refreshed review was handed over', async () => {
       const refreshGate = vi.fn();
-      const third = hold();
-      const { backend, props } = await ready(withProposals(proposal()), { refreshGate }, holdThird(third));
+      const last = hold();
+      const { backend, props } = await ready(withProposals(proposal()), { refreshGate }, holdAdvance(4, last));
       confirmApply();
-      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(3));
+      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(4));
       await settled();
       expect(refreshGate).not.toHaveBeenCalled();
-      await act(async () => third.release());
+      expect(props.applyReviewState).not.toHaveBeenCalled();
+      await act(async () => last.release());
       expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
       expect(refreshGate).toHaveBeenCalledTimes(1);
       expect(props.applyReviewState).toHaveBeenCalledTimes(1);
@@ -2477,16 +2573,29 @@ describe('telling the shell that the evaluation may be out of date', () => {
 
     it('asks all the same when the page was left while the last step was being answered: the model has changed', async () => {
       const refreshGate = vi.fn();
-      const third = hold();
-      const { backend, view } = await ready(withProposals(proposal()), { refreshGate }, holdThird(third));
+      const last = hold();
+      const { backend, view } = await ready(withProposals(proposal()), { refreshGate }, holdAdvance(4, last));
       confirmApply();
-      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(3));
+      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(4));
       view.unmount();
       expect(refreshGate).not.toHaveBeenCalled();
-      third.release();
+      last.release();
       await waitFor(() => expect(refreshGate).toHaveBeenCalledTimes(1));
       await settled();
       expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not ask when the page was left before the last step, as the operation is not finished and nothing carries it on', async () => {
+      const refreshGate = vi.fn();
+      const third = hold();
+      const { backend, view } = await ready(withProposals(proposal()), { refreshGate }, holdAdvance(3, third));
+      confirmApply();
+      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(3));
+      view.unmount();
+      third.release();
+      await settled(40);
+      expect(backend.named('improveAdvance')).toHaveLength(3);
+      expect(refreshGate).not.toHaveBeenCalled();
     });
 
     it('does not ask while the operation is not finished, when it could not start, or when the connection was lost on the way', async () => {

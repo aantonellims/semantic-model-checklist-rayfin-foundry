@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, choiceKey, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
-  isSelected, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
+  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
+  isSelected, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
 import { MODEL_ID, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
@@ -269,6 +269,26 @@ describe('the rules the page applies', () => {
     expect(readyProposals(ready)).toBe(5);
     expect(readyProposals([...ready, ...stale])).toBe(5);
     expect(readyProposals(stale)).toBe(0);
+  });
+
+  it('recognises a check that a change from this page made out of date: an error with the headline the server leaves for it, and nothing else', () => {
+    const left = { status: 'error', headline: 'The model changed. Run this check again.' };
+    expect(isOutOfDateCheck(left)).toBe(true);
+    expect(isOutOfDateCheck({ ...left, headline: '  the model changed.  Run this check again  ' })).toBe(true);
+    const others = [
+      { ...left, status: 'pass' }, { ...left, status: 'warn' }, { ...left, status: 'fail' }, { ...left, status: 'manual' }, { ...left, status: 'not_applicable' },
+      { ...left, headline: 'The check could not run.' }, { ...left, headline: '' }, { ...left, headline: 'The model changed since the proposal was made.' },
+      { ...left, headline: 'The model changed. Run this check again. Then look at the change log.' },
+    ];
+    for (const other of others) expect(isOutOfDateCheck(other), JSON.stringify(other)).toBe(false);
+  });
+
+  it('counts the checks that have to be run again after a change, and none when there is no such check', () => {
+    const left = { status: 'error', headline: 'The model changed. Run this check again.' };
+    expect(checksToRunAgain([])).toBe(0);
+    expect(checksToRunAgain([{ status: 'pass', headline: 'Fine' }, { status: 'error', headline: 'The check could not run.' }])).toBe(0);
+    expect(checksToRunAgain([left])).toBe(1);
+    expect(checksToRunAgain([left, { status: 'pass', headline: 'Fine' }, left, { status: 'error', headline: 'The check could not run.' }])).toBe(2);
   });
 
   it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {

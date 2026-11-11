@@ -225,6 +225,11 @@ test('the writer is given the AI instructions of the model, because the defaults
   const none = await promptFor(new Map([...FILES].filter(([path]) => !path.startsWith('Copilot/'))));
   assert.match(none, /\nThe model has no AI instructions\.\n/);
   assert.ok(!none.includes('AI instructions of the model owner'));
+  const periodRule = /\nName the period in every question that asks for a measure, in plain words \("in 2026", "in the last 30 days", "since the first record"\), and use the same period in its reference query\. "Overall", "in total", "so far" and a breakdown \("by plant", "by month"\) do not name a period\./;
+  assert.match(rules, periodRule);
+  assert.match(rules, /answers a question that names no period for the default period they set, not for all time: at most one question of the batch may leave the period out, to test that default/);
+  assert.match(none, periodRule, 'a model without instructions still gets questions that name their period');
+  assert.doesNotMatch(none, /at most one question of the batch may leave the period out/);
   const long = await promptFor(new Map([...FILES, ['Copilot/Instructions/instructions.md', `${'Rule. '.repeat(3000)}END`]]));
   assert.match(long, /\n\[cut here: read Copilot\/Instructions\/instructions\.md for the rest\]\n"""\n/);
   assert.ok(!long.includes('END') && long.length < 20_000, 'a very long set of instructions is cut');
@@ -1049,6 +1054,25 @@ test('either of the accepted readings of a question is a right answer', async ()
   const { result } = await env.run(evalRunId, 'q01');
   assert.deepEqual([result.verdict, result.score], ['pass', 1]);
   assert.deepEqual(result.expected.rows, [[1485]], 'the reading that matched is shown');
+});
+
+test('a result that differs for a question without a period, where the assistant says it chose one, points at the period', async () => {
+  const assumed = { assumptions: 'Used the default period of the last 30 days from the latest date.' };
+  const { env, evalRunId } = await prepared({ list: [
+    question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
+    question({ text: 'How many orders were placed in 2026?', category: 'count', referenceDax: Q.count }),
+    question({ text: 'How many orders were placed in total?', category: 'count', referenceDax: Q.count }),
+  ] });
+  env.agent = submits(Q.total, assumed);
+  const open = (await env.run(evalRunId, 'q01')).result;
+  assert.equal(open.verdict, 'fail');
+  assert.equal(open.hint, 'Orders is 1,500 where 42 was expected. The question names no period and the assistant says it chose one itself, so the expected answer may cover a different period.');
+  assert.ok(open.fix.some((entry) => entry.route === 'process' && /^Name the period in the question, or write its reference query for the period the AI instructions set by default\.$/.test(entry.text)));
+  const named = (await env.run(evalRunId, 'q02')).result;
+  assert.equal(named.verdict, 'fail');
+  assert.doesNotMatch(named.hint, /names no period/, 'the question named its period, so the assistant had no period to choose');
+  env.agent = submits(Q.total, { assumptions: 'Counted every order line.' });
+  assert.doesNotMatch((await env.run(evalRunId, 'q03')).result.hint, /names no period/, 'the assistant chose no period');
 });
 
 test('an assistant that fails is a result with the reason, not an exception', async () => {

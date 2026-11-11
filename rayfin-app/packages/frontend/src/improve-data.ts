@@ -1,4 +1,4 @@
-import { array, functionOutput, object, string } from '@/review-data';
+import { array, functionOutput, object, string, type Finding } from '@/review-data';
 
 /** Types and parsers for the Improve page: what the improve functions return (see the contracts of the improve* functions) and the pure rules the page applies to it. */
 
@@ -335,6 +335,18 @@ export function selectedProposals(proposals: readonly Proposal[], choices: Choic
 /** How many proposals wait for the user: the ones made on the model as it is now, so not the ones that have to be proposed again. */
 export function readyProposals(proposals: readonly Proposal[]): number {
   return proposals.filter((proposal) => !proposal.stale).length;
+}
+
+/**
+ * A check whose result a change from this page made out of date: until the check runs again, the server keeps it as an error with this headline
+ * (the improve functions write it after an apply). Any other error is a check that could not run, which is not the same thing.
+ */
+export function isOutOfDateCheck(finding: Pick<Finding, 'status' | 'headline'>): boolean {
+  return finding.status === 'error' && /^the model changed\.\s*run this check again\.?$/i.test(finding.headline.trim());
+}
+/** How many checks have to be run again on the Review page because a change from this page made their result out of date. */
+export function checksToRunAgain(findings: readonly Pick<Finding, 'status' | 'headline'>[]): number {
+  return findings.filter(isOutOfDateCheck).length;
 }
 
 /** The plain error of the server when proposals that change the same lines are chosen together: apply and export both say it. */

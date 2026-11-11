@@ -15,7 +15,7 @@ import { PowerBiQueries, readOnlyDax } from './powerbi.js';
 import { buildAiContext, renderAiContext } from './aiContext.js';
 import { fingerprintFiles } from './core/fingerprint.js';
 import {
-  BATCH_PLAN, MAX_CONTEXT, MAX_DAX, MAX_QUESTIONS, TARGET_COUNT, describeBatch, formatQuestionId, normalizeQuestionSet, questionKey, questionSignature,
+  BATCH_PLAN, MAX_CONTEXT, MAX_DAX, MAX_QUESTIONS, TARGET_COUNT, describeBatch, formatQuestionId, namesPeriod, normalizeQuestionSet, questionKey, questionSignature,
   toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput, type CleanQuestion,
 } from './core/questions.js';
 import {
@@ -659,6 +659,7 @@ function writerPrompt(batch: number, context: string, accepted: string[], files:
     `Step 1: read only the file with the measures and the table files you really need, and run your first queries in the same step.${withoutDax ? ` Record the ${plural(withoutDax, 'unanswerable question')} of this batch in this step too: ${withoutDax === 1 ? 'it needs' : 'they need'} no DAX.` : ''}`,
     'Next steps: write the DAX of every question that is left and run the queries together (several run_dax calls in one step). In the very next step record the questions whose DAX worked, together with the repaired queries. Never wait until the whole batch is ready.',
     'Return only what the question asks for: the attribute to group by and the measures asked for, with no helper columns (sort keys, differences, parts of a ratio), because the assistant will return only what it was asked for and the two results are compared column by column.',
+    `Name the period in every question that asks for a measure, in plain words ("in 2026", "in the last 30 days", "since the first record"), and use the same period in its reference query. "Overall", "in total", "so far" and a breakdown ("by plant", "by month") do not name a period.${instructions.trim() ? ' An assistant that follows the AI instructions above answers a question that names no period for the default period they set, not for all time: at most one question of the batch may leave the period out, to test that default, and its reference query then applies the default exactly as the instructions describe it.' : ''}`,
     'If the order of the rows is part of the answer (a top N, a ranking, a time series), set ordered to true and end the query with ORDER BY on the ranking measure, descending, then on the name: TOPN alone does not sort its rows. Otherwise set ordered to false.',
     ...(withoutDax ? ['An unanswerable question must have no close substitute in the model: search the model for its key words and their synonyms first (a question about suppliers is not unanswerable when the model has a vendors table or a manufacturer column).'] : []),
     'Keep the DAX plain: ROW, SUMMARIZECOLUMNS and TOPN over the measures of the model. CURRENTGROUP, GROUPBY and nested iterators often fail here: if a query fails twice, replace the question with a simpler one of the same kind instead of debugging it. Reply DONE when the batch is recorded.',
@@ -1070,6 +1071,7 @@ async function evaluateQuestion(
     const scored = scoreQuestion({ question: { ...question, ordered }, grounds, answer: { status, result: actual, error } });
     const why = diagnose({
       question, verdict: scored.verdict, status, comparison: scored.comparison, error, referenceDax: question.referenceDax, evaluatorDax: submission?.dax ?? '', hidden: aiContext.hidden,
+      periodUnnamed: !namesPeriod(question.text), assumptions: submission?.assumptions ?? '',
     });
     const best = grounds[scored.groundIndex ?? 0];
     return {
@@ -1213,7 +1215,7 @@ async function deleteAll(ctx: StoreContext, runId: string, deps: EvalDeps): Prom
 
 export interface EvalHandlers {
   evalState(ctx: StoreContext, runId: string): Promise<string>;
-  evalGenerate(ctx: StoreContext, runId: string, batch: number, context: string, userToken: string): Promise<string>;
+  evalGenerate(ctx: StoreContext, runId: string, batch: number, businessContext: string, userToken: string): Promise<string>;
   evalSaveQuestions(ctx: StoreContext, runId: string, questions: string, userToken: string): Promise<string>;
   evalStartRun(ctx: StoreContext, runId: string, userToken: string): Promise<string>;
   evalRunQuestion(ctx: StoreContext, runId: string, evalRunId: string, questionId: string, userToken: string): Promise<string>;
@@ -1229,7 +1231,7 @@ export function createEvalHandlers(overrides: Partial<EvalDeps> = {}): EvalHandl
   const deps: EvalDeps = { ...realDeps, ...overrides };
   return {
     evalState: async (ctx, runId) => JSON.stringify({ state: await assembleState(ctx, runId, deps) }),
-    evalGenerate: (ctx, runId, batch, context, userToken) => generate(ctx, runId, batch, context, userToken, deps),
+    evalGenerate: (ctx, runId, batch, businessContext, userToken) => generate(ctx, runId, batch, businessContext, userToken, deps),
     evalSaveQuestions: (ctx, runId, questions, userToken) => saveQuestions(ctx, runId, questions, userToken, deps),
     evalStartRun: (ctx, runId, userToken) => startRun(ctx, runId, userToken, deps),
     evalRunQuestion: (ctx, runId, evalRunId, questionId, userToken) => runQuestion(ctx, runId, evalRunId, questionId, userToken, deps),
@@ -1244,7 +1246,7 @@ export function createEvalHandlers(overrides: Partial<EvalDeps> = {}): EvalHandl
 const handlers = createEvalHandlers();
 
 export async function evalState(ctx: StoreContext, runId: string): Promise<string> { return handlers.evalState(ctx, runId); }
-export async function evalGenerate(ctx: StoreContext, runId: string, batch: number, context: string, userToken: string): Promise<string> { return handlers.evalGenerate(ctx, runId, batch, context, userToken); }
+export async function evalGenerate(ctx: StoreContext, runId: string, batch: number, businessContext: string, userToken: string): Promise<string> { return handlers.evalGenerate(ctx, runId, batch, businessContext, userToken); }
 export async function evalSaveQuestions(ctx: StoreContext, runId: string, questions: string, userToken: string): Promise<string> { return handlers.evalSaveQuestions(ctx, runId, questions, userToken); }
 export async function evalStartRun(ctx: StoreContext, runId: string, userToken: string): Promise<string> { return handlers.evalStartRun(ctx, runId, userToken); }
 export async function evalRunQuestion(ctx: StoreContext, runId: string, evalRunId: string, questionId: string, userToken: string): Promise<string> { return handlers.evalRunQuestion(ctx, runId, evalRunId, questionId, userToken); }

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EvaluatePage from '@/EvaluatePage';
 import type { EvalState } from '@/eval-data';
 import { forgetContext } from '@/evaluate/draft';
-import { forgetAllFlights, lookingTiming } from '@/evaluate/flights';
+import { forgetAllFlights, endedCount, flightOf, lookingTiming } from '@/evaluate/flights';
 import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, recoveryTiming, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
@@ -53,6 +53,15 @@ const step = (title: string) => screen.getByRole('heading', { name: title }).clo
 const rows = () => within(screen.getByRole('table', { name: 'Test questions' })).getAllByRole('row').slice(1);
 const batchesAsked = (fake: FakeEval) => fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.batch);
 const savedList = (fake: FakeEval, call = -1) => JSON.parse(fake.functions.evalSaveQuestions.invoke.mock.calls.at(call)![0].questions) as Record<string, unknown>[];
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+const finishedRun = () => screen.findByRole('button', { name: 'Run the evaluation again' });
+
+/** Shows the page again for the same evaluation, as the shell does when the person chooses the Evaluate tab again. */
+async function comeBack(props: PageProps, over: Partial<PageProps> = {}) {
+  const view = render(<EvaluatePage {...props} {...over} />);
+  await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+  return view;
+}
 
 /** Holds each call of `evalGenerate` until the spec opens its latch, so that the page can be looked at between batches. */
 function holdBatches(fake: FakeEval) {
@@ -178,7 +187,7 @@ describe('writing the questions', () => {
     await held.release(4);
     expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
     expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
-    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith({ runId: run.id, batch: 0, context: '', userToken: tokenPattern }, { timeoutMs: 245_000 });
+    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith({ runId: run.id, batch: 0, businessContext: '', userToken: tokenPattern }, { timeoutMs: 245_000 });
     expect(new Set(fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.userToken)).size).toBe(5);
     expect(rows()).toHaveLength(25);
     expect(screen.queryByText('Batch 5 of 5')).toBeNull();
@@ -207,7 +216,7 @@ describe('writing the questions', () => {
     expect(screen.getByText('39 / 2000')).toBeVisible();
     press('Generate 25 questions');
     await screen.findByText('Done: the assistant added 25 questions.');
-    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.context === 'A retailer. Fiscal year starts in July.')).toBe(true);
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.businessContext === 'A retailer. Fiscal year starts in July.')).toBe(true);
     expect(context).toHaveValue('A retailer. Fiscal year starts in July.');
   });
 
@@ -318,7 +327,7 @@ describe('writing the questions', () => {
     fake.functions.evalState.invoke.mockImplementation(async (...args) => {
       now += 20_000;
       // The step finishes on the server while the page is looking: the third look finds it.
-      if (++looks === 3) await original({ runId: run.id, batch: 0, context: '', userToken: 'server' });
+      if (++looks === 3) await original({ runId: run.id, batch: 0, businessContext: '', userToken: 'server' });
       return read(...args);
     });
     press('Generate 25 questions');
@@ -433,7 +442,7 @@ describe('writing the questions', () => {
     expect(fake.functions.evalSaveQuestions.invoke).toHaveBeenCalledTimes(1);
     expect(savedList(fake, 0)).toEqual([]);
     expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
-    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.context === 'A new context.')).toBe(true);
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.businessContext === 'A new context.')).toBe(true);
     expect(rows()).toHaveLength(25);
     expect(rows()[0]).toHaveTextContent(question(5).id);
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -1442,28 +1451,31 @@ describe('running the evaluation', () => {
 });
 
 describe('telling the shell what the page is busy with', () => {
+  /** The shell is told from an effect, which runs after the page shows what changed: the guard is awaited, never assumed. */
+  const busyWith = (props: PageProps, reason: string | null) => waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith(reason));
+
   it('says so while it writes questions, and that it is idle again once the writing has ended', async () => {
     const { fake, props } = await open();
-    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+    await busyWith(props, null);
     const held = holdBatches(fake);
     press('Generate 25 questions');
     await screen.findByText('Batch 1 of 5');
-    expect(props.setBusy).toHaveBeenLastCalledWith('The assistant is writing the test questions.');
+    await busyWith(props, 'Test questions are being written.');
     press('Stop after this batch');
     await held.release(0);
     expect(await screen.findByText(/^Stopped after 1 of 5 batches/)).toBeVisible();
-    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+    await busyWith(props, null);
   });
 
   it('says so while it answers the questions, from the moment the run starts until the answers are scored', async () => {
     const { fake, props } = await open(ready(2));
     const held = holdAnswers(fake);
     press('Run evaluation');
-    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith('The evaluation is answering the test questions.'));
+    await busyWith(props, 'Test questions are being answered.');
     await waitFor(() => expect(fake.inFlight).toBe(2));
     await held.release('q01', 'q02');
     await screen.findByRole('button', { name: 'Run the evaluation again' });
-    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+    await busyWith(props, null);
   });
 
   it('says it is busy while it writes a whole new set too, and not while it only empties the set', async () => {
@@ -1472,10 +1484,10 @@ describe('telling the shell what the page is busy with', () => {
     press('Write a new set of questions');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
     await screen.findByText('Batch 1 of 5');
-    expect(props.setBusy).toHaveBeenLastCalledWith('The assistant is writing the test questions.');
+    await busyWith(props, 'Test questions are being written.');
     for (const batch of ALL_BATCHES) await held.release(batch);
     await screen.findByText('Done: the assistant added 25 questions.');
-    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+    await busyWith(props, null);
   });
 
   it('says nothing about the quick actions, which are over before anyone could leave', async () => {
@@ -1871,5 +1883,443 @@ describe('reading the results', () => {
     expect(document.querySelectorAll('button:not([type])')).toHaveLength(0);
     expect([...document.querySelectorAll('svg')].every((icon) => icon.getAttribute('aria-hidden') === 'true')).toBe(true);
     expect(screen.getAllByRole('status')).not.toHaveLength(0);
+  });
+});
+
+describe('coming back to a step that was left running', () => {
+  const LOOKING = 'The step you left was still running. Looking for its result…';
+  const ids = (count: number) => questions(count).map((item) => item.id);
+  const finished = () => screen.findByRole('button', { name: 'Run the evaluation again' });
+  /** The state of an evaluation with 20 questions written, which leaves one batch to write. */
+  const fourBatches = () => ready(20, { set: { approved: true, source: 'generated', context: '', targetCount: 25, batchesDone: [0, 1, 2, 3] } });
+  /** Holds one call of a function until the spec lets it go, and then lets it through to the fake server, as a slow server would. */
+  function holdCall(fake: FakeEval, name: 'evalStartRun' | 'evalFinishRun' | 'evalSaveQuestions') {
+    const gate = latch();
+    const invoke = fake.functions[name].invoke as unknown as ReturnType<typeof vi.fn>;
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (...args: unknown[]) => {
+      await gate.opened;
+      return original(...args);
+    });
+    return { release: () => act(async () => gate.open()) };
+  }
+  /** Leaves the page while a batch is being written, and comes back to it. */
+  async function leaveWhileWriting(state: EvalState = evalState(), start = 'Generate 25 questions', batch = 'Batch 1 of 5') {
+    const { fake, props, unmount } = await open(state);
+    const held = holdBatches(fake);
+    press(start);
+    await screen.findByText(batch);
+    unmount();
+    const view = await comeBack(props);
+    return { fake, props, held, view };
+  }
+
+  it('waits for the batch that was being written when the page was left, then shows its questions and offers to write the rest', async () => {
+    const { fake, props, held } = await leaveWhileWriting();
+    expect(await screen.findByText(LOOKING)).toBeVisible();
+    for (const name of ['Generate 25 questions', 'Add my own question', 'Import CSV', 'Run evaluation']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Stop waiting' })).toBeEnabled();
+    expect(screen.getByText('Wait until the step you left has finished, or choose Stop waiting.')).toBeVisible();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith('A batch of test questions is still being written.'));
+    expect(screen.getByText('No questions yet')).toBeVisible();
+    await held.release(0);
+    expect(await screen.findByText('The batch you left has finished: the set holds 5 questions. Choose “Generate the remaining questions” to write the rest.')).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Stop waiting' })).toBeNull();
+    expect(rows()).toHaveLength(5);
+    expect(screen.getByRole('button', { name: 'Generate the remaining questions' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith(null));
+    expect(batchesAsked(fake)).toEqual([0]);
+  });
+
+  it('carries on with the remaining batches from the page that came back, and the notice goes away with the next step', async () => {
+    const { fake, held } = await leaveWhileWriting();
+    await screen.findByText(LOOKING);
+    await held.release(0);
+    await screen.findByText(/^The batch you left has finished/);
+    for (const batch of [1, 2, 3, 4]) await held.release(batch);
+    press('Generate the remaining questions');
+    expect(screen.queryByText(/^The batch you left has finished/)).toBeNull();
+    expect(await screen.findByText('Done: the assistant added 20 questions.')).toBeVisible();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+    expect(rows()).toHaveLength(25);
+  });
+
+  it('says that every batch is written when the one that was left was the last', async () => {
+    const { held } = await leaveWhileWriting(fourBatches(), 'Generate the remaining questions', 'Batch 5 of 5');
+    await screen.findByText(LOOKING);
+    await held.release(4);
+    expect(await screen.findByText('All 5 batches are written: the set holds 25 questions. Review them in step 2.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
+  });
+
+  it('shows what the step did without waiting when it ended while the page was away', async () => {
+    const { fake, props, unmount } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    unmount();
+    await held.release(0);
+    await waitFor(() => expect(endedCount(flightOf(run.id)!)).toBe(1));
+    await comeBack(props);
+    expect(await screen.findByText(/^The batch you left has finished: the set holds 5 questions\./)).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Stop waiting' })).toBeNull();
+    expect(rows()).toHaveLength(5);
+    expect(screen.getByRole('button', { name: 'Generate the remaining questions' })).toBeEnabled();
+    expect(batchesAsked(fake)).toEqual([0]);
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for the answers that were being given when the page was left, shows each as it is saved, and offers to carry on', async () => {
+    const { fake, props, unmount } = await open(ready(5));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    unmount();
+    await comeBack(props);
+    expect(await screen.findByText(LOOKING)).toBeVisible();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith('Test questions are still being answered.'));
+    const card = step('Step 3: Run the evaluation');
+    expect(within(card).getByText(/did not finish: 0 of 5 questions have an answer\./)).toBeVisible();
+    expect(within(card).getByRole('button', { name: 'Continue the evaluation' })).toBeDisabled();
+    expect(within(card).getByText('Wait until the step you left has finished, or choose Stop waiting.')).toBeVisible();
+    await held.release('q01');
+    expect(await within(card).findByText(/did not finish: 1 of 5 questions have an answer\./)).toBeVisible();
+    expect(screen.getByText(LOOKING)).toBeVisible();
+    await held.release('q02');
+    expect(await screen.findByText('The step you left has finished: 2 of 5 questions have an answer. Choose “Continue the evaluation” to answer the rest.')).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(within(card).getByRole('button', { name: 'Continue the evaluation' })).toBeEnabled();
+    expect(within(step('Step 4: Results')).getByText(/This run did not finish: 2 of 5 questions have an answer\./)).toBeVisible();
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).not.toHaveBeenCalled();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith(null));
+    await held.release('q03', 'q04', 'q05');
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(ids(5));
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a run that was being started when the page was left', async () => {
+    const { fake, props, unmount } = await open(ready(3));
+    const start = holdCall(fake, 'evalStartRun');
+    press('Run evaluation');
+    await screen.findByText('Reading the model as it is now...');
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    await start.release();
+    expect(await screen.findByText('The step you left has finished: 0 of 3 questions have an answer. Choose “Continue the evaluation” to answer the rest.')).toBeVisible();
+    expect(fake.asked()).toEqual([]);
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(ids(3));
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the results of a run whose answers were being scored when the page was left, and asks the shell to read the gate', async () => {
+    const refreshGate = vi.fn();
+    const { fake, props, unmount } = await open(ready(2), { refreshGate });
+    const scoring = holdCall(fake, 'evalFinishRun');
+    press('Run evaluation');
+    await screen.findByText('Scoring the answers...');
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    expect(refreshGate).not.toHaveBeenCalled();
+    await scoring.release();
+    expect(await screen.findByText('The evaluation finished while you were away. The results are in step 4.')).toBeVisible();
+    expect(within(step('Step 4: Results')).getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(2);
+    expect(refreshGate).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a save that was running when the page was left', async () => {
+    const stuck = question(2, { status: 'invalid', invalidReason: 'Broken.', ground: undefined });
+    const { fake, props, unmount } = await open(ready(0, { questions: [question(1), stuck] }));
+    const saving = holdCall(fake, 'evalSaveQuestions');
+    fireEvent.click(within(step('Step 2: Review the questions')).getByRole('button', { name: 'Check again' }));
+    await screen.findByText('Checking the questions...');
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith('Your changes to the questions are still being saved.'));
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('1 ready · 1 need attention');
+    await saving.release();
+    expect(await screen.findByText('The change you left has been saved.')).toBeVisible();
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('2 ready');
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).not.toHaveTextContent('need attention');
+  });
+
+  it('does not wait, and says nothing, when nothing was running when the page was left', async () => {
+    const { props, unmount } = await open(ready(3));
+    unmount();
+    await comeBack(props);
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.queryByText(/The step you left/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Stop waiting' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+  });
+
+  it('does not wait for a step that was sent more than four minutes ago', async () => {
+    const { props, unmount, fake } = await open();
+    holdBatches(fake);
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    unmount();
+    lookingTiming.now = () => Date.now() + 4 * 60_000 + 1;
+    await comeBack(props);
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.queryByText(/The step you left/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+  });
+
+  it('stops waiting when asked, leaves the page usable, and says that the step may still be running', async () => {
+    const { props, held } = await leaveWhileWriting();
+    await screen.findByText(LOOKING);
+    press('Stop waiting');
+    const note = await screen.findByText(/^You stopped waiting\. The step you left may still be running on the server/);
+    expect(note).toBeVisible();
+    await waitFor(() => expect(note).toHaveFocus());
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Stop waiting' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Add my own question' })).toBeEnabled();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith(null));
+    await held.release(0);
+    await sleep(30);
+    expect(screen.getByText('No questions yet')).toBeVisible();
+  });
+
+  it('stops waiting when the page is left again, asks for nothing more, and waits again the next time', async () => {
+    const { fake, props, held, view } = await leaveWhileWriting();
+    await screen.findByText(LOOKING);
+    view.unmount();
+    const asked = fake.functions.evalState.invoke.mock.calls.length;
+    await sleep(30);
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledTimes(asked);
+    await comeBack(props);
+    expect(await screen.findByText(LOOKING)).toBeVisible();
+    await held.release(0);
+    expect(await screen.findByText(/^The batch you left has finished/)).toBeVisible();
+    expect(batchesAsked(fake)).toEqual([0]);
+  });
+
+  it('says that nothing was saved when the step that was left running failed', async () => {
+    const { fake, props, unmount } = await open();
+    const failing = latch();
+    fake.functions.evalGenerate.invoke.mockImplementation(async () => {
+      await failing.opened;
+      throw new Error('UserThrown: The Foundry agent is busy.');
+    });
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    await act(async () => failing.open());
+    expect(await screen.findByText('Nothing new was saved by the step you left. You can try it again.')).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+  });
+
+  it('keeps looking when the step that was left lost its connection, until the server has finished it', async () => {
+    const { fake, props, unmount } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    const dropping = latch();
+    fake.functions.evalGenerate.invoke.mockImplementationOnce(async () => {
+      await dropping.opened;
+      throw new TypeError('Failed to fetch');
+    });
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    await act(async () => dropping.open());
+    const asked = fake.functions.evalState.invoke.mock.calls.length;
+    await waitFor(() => expect(fake.functions.evalState.invoke.mock.calls.length).toBeGreaterThan(asked + 2));
+    expect(screen.getByText(LOOKING)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeDisabled();
+    await original({ runId: run.id, batch: 0, businessContext: '', userToken: 'server' });
+    expect(await screen.findByText(/^The batch you left has finished: the set holds 5 questions\./)).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(rows()).toHaveLength(5);
+  });
+
+  it('stops waiting when the time for the step is over, and says that it did', async () => {
+    lookingTiming.forMs = 150;
+    const { props } = await leaveWhileWriting();
+    await screen.findByText(LOOKING);
+    expect(await screen.findByText(/is taking longer than expected, so the page stopped waiting/)).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith(null));
+  });
+
+  it('reports a session that ended while the page waited, with the way back', async () => {
+    const { fake, held } = await leaveWhileWriting();
+    await screen.findByText(LOOKING);
+    fake.functions.evalState.invoke.mockRejectedValue(unauthorized());
+    await held.release(0);
+    const card = step('Step 1: Write the test questions');
+    expect(await within(card).findByRole('alert')).toHaveTextContent(SESSION_ENDED);
+    expect(within(card).getByRole('button', { name: 'Reconnect' })).toBeVisible();
+    expect(screen.queryByText(LOOKING)).toBeNull();
+    expect(peekInterruptedReview()).toBe(run.id);
+    expect(screen.getByRole('button', { name: 'Add my own question' })).toBeEnabled();
+  });
+
+  it('tells a screen reader that it is waiting, in the status line that the page keeps for such messages', async () => {
+    await leaveWhileWriting();
+    const line = (await screen.findByText(LOOKING)).closest('[role="status"]');
+    expect(line).toHaveAttribute('aria-live', 'polite');
+    expect(within(line as HTMLElement).getByRole('button', { name: 'Stop waiting' })).toBeVisible();
+  });
+
+  it('asks no question again while it waits for the answers that were being given', async () => {
+    const { fake, props, unmount } = await open(ready(3));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    unmount();
+    await comeBack(props);
+    await screen.findByText(LOOKING);
+    await sleep(30);
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Continue the evaluation' });
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+  });
+});
+
+describe('keeping what was typed when the page is left', () => {
+  const box = () => screen.getByRole('textbox', { name: /Business context/ });
+
+  it('keeps the business context that was typed for the page that comes back, and counts it again', async () => {
+    const { props, unmount } = await open();
+    fireEvent.change(box(), { target: { value: 'A retailer. Fiscal year starts in July.' } });
+    unmount();
+    await comeBack(props);
+    expect(box()).toHaveValue('A retailer. Fiscal year starts in July.');
+    expect(screen.getByText('39 / 2000')).toBeVisible();
+  });
+
+  it('prefers what was typed to what the server holds, and shows what the server holds when nothing was typed', async () => {
+    const saved = ready(2, { set: { approved: true, source: 'generated', context: 'Saved context', targetCount: 25, batchesDone: ALL_BATCHES } });
+    const { props, unmount } = await open(saved);
+    expect(box()).toHaveValue('Saved context');
+    unmount();
+    const back = await comeBack(props);
+    expect(box()).toHaveValue('Saved context');
+    fireEvent.change(box(), { target: { value: 'Typed since.' } });
+    back.unmount();
+    await comeBack(props);
+    expect(box()).toHaveValue('Typed since.');
+  });
+
+  it('keeps a context that was cleared, rather than bringing the saved one back', async () => {
+    const saved = ready(2, { set: { approved: true, source: 'generated', context: 'Saved context', targetCount: 25, batchesDone: ALL_BATCHES } });
+    const { props, unmount } = await open(saved);
+    fireEvent.change(box(), { target: { value: '' } });
+    unmount();
+    await comeBack(props);
+    expect(box()).toHaveValue('');
+  });
+
+  it('sends the context that was kept with the questions it writes', async () => {
+    const { fake, props, unmount } = await open();
+    fireEvent.change(box(), { target: { value: 'Sales model for a retailer.' } });
+    unmount();
+    await comeBack(props);
+    press('Generate 25 questions');
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.businessContext === 'Sales model for a retailer.')).toBe(true);
+  });
+
+  it('starts from nothing for another model, and does not bring the text back to the first one', async () => {
+    const { props, unmount } = await open();
+    fireEvent.change(box(), { target: { value: 'Typed for the first model.' } });
+    unmount();
+    const other = await comeBack(props, { run: { ...run, id: 'run-2', displayName: 'Another model' } });
+    expect(box()).toHaveValue('');
+    other.unmount();
+    await comeBack(props);
+    expect(box()).toHaveValue('');
+  });
+});
+
+describe('keeping the shell’s evaluation gate up to date', () => {
+  it('asks the shell to read the gate again when a run finishes, and only then', async () => {
+    const refreshGate = vi.fn();
+    const { fake } = await open(ready(2), { refreshGate });
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    expect(refreshGate).not.toHaveBeenCalled();
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Run the evaluation again' });
+    expect(refreshGate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not ask while the gate stays what it was: writing, saving, and a run that is stopped', async () => {
+    const refreshGate = vi.fn();
+    const stuck = question(6, { status: 'invalid', invalidReason: 'Broken.', ground: undefined });
+    const { fake } = await open(ready(0, { questions: [...questions(5), stuck] }), { refreshGate });
+    fireEvent.click(within(step('Step 2: Review the questions')).getByRole('button', { name: 'Check again' }));
+    await screen.findByText('6 questions saved.');
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    press('Stop after the current questions');
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Continue the evaluation' });
+    expect(refreshGate).not.toHaveBeenCalled();
+  });
+
+  it('asks the shell to read the gate again after the evaluation data was deleted', async () => {
+    const refreshGate = vi.fn();
+    await open(finishedState(['pass', 'fail']), { refreshGate });
+    expect(refreshGate).not.toHaveBeenCalled();
+    press('Delete my evaluation data');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete my evaluation data' }));
+    expect(await screen.findByText('No questions yet')).toBeVisible();
+    expect(refreshGate).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks the shell to read the gate again when the page opens on an evaluation of a model that has changed since', async () => {
+    const refreshGate = vi.fn();
+    const state = finishedState(['pass', 'fail'], { gate: { state: 'stale', threshold: 0.8, score: 0.5, runId: 'ev-1', ackRequired: true, acknowledged: false } });
+    await open(state, { refreshGate });
+    expect(refreshGate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not ask when the page opens on an evaluation that is up to date, or on none', async () => {
+    const refreshGate = vi.fn();
+    const { unmount } = await open(finishedState(['pass', 'pass', 'pass', 'pass', 'fail']), { refreshGate });
+    unmount();
+    await open(evalState(), { refreshGate });
+    expect(refreshGate).not.toHaveBeenCalled();
+  });
+
+  it('does not load the evaluation again when the shell hands the page another way to read the gate', async () => {
+    const { fake, props, rerender } = await open(ready(2), { refreshGate: vi.fn() });
+    const later = vi.fn();
+    rerender(<EvaluatePage {...props} refreshGate={later} />);
+    await sleep(20);
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledTimes(1);
+    press('Run evaluation');
+    await finishedRun();
+    expect(later).toHaveBeenCalledTimes(1);
+  });
+
+  it('works in a shell that has no way to read the gate again', async () => {
+    const { fake } = await open(ready(2), { refreshGate: undefined });
+    press('Run evaluation');
+    await finishedRun();
+    expect(fake.asked()).toEqual(['q01', 'q02']);
   });
 });

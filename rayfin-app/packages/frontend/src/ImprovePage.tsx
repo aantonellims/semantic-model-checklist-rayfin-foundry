@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  choiceKey, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  checksToRunAgain, choiceKey, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -110,7 +110,7 @@ function ImproveContent(props: PageProps) {
         {improve.busy || (improve.recovering ? lookingForText(improve.recovering) : shellBusy ? 'The Review page is busy. Actions here are paused until it finishes.' : '')}
       </div>
       <ContextForm context={state.context} disabled={working || pendingOperation} error={improve.errors.context} note={improve.notes.context} runId={run.id} onSave={improve.saveContext} />
-      <PlanList plan={state.plan} proposals={state.proposals} checked={results.length > 0} working={improve.working} progress={improve.progress} stopping={improve.stopping}
+      <PlanList plan={state.plan} proposals={state.proposals} checked={results.length > 0} rerun={checksToRunAgain(results)} working={improve.working} progress={improve.progress} stopping={improve.stopping}
         disabled={working || pendingOperation} canPropose={foundryReady} proposeBlock={foundryReady ? '' : NOT_READY} error={improve.errors.plan} note={improve.notes.plan} runId={run.id}
         onPropose={(item) => void improve.propose(item.itemId, checkTitle(item.title))}
         onProposeAll={(items) => void improve.proposeAll(items.map((item) => ({ itemId: item.itemId, title: checkTitle(item.title) })))}

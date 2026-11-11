@@ -527,17 +527,21 @@ function comparisonTags(c) {
   return tags;
 }
 
+/** What the assistant says when it chose the period itself: a default, or a window counted back from the latest date. */
+const CHOSE_PERIOD = /\bdefault\b|\b(?:last|past|previous|trailing)[\s-]+\d+[\s-]+(?:day|week|month|quarter|year)s?\b/i;
+
 /**
  * Says why an answer was graded the way it was: the tags the page shows, a plain sentence, and the changes that would most likely help, each with
- * the place where it is made.
+ * the place where it is made. A question that names no period (`periodUnnamed`) is answered for the period the assistant chose, which may not be the one
+ * the expected answer covers.
  * @param {{
  *   question: { kind: string, category?: string },
  *   verdict: Verdict, status: AnswerStatus, comparison?: Comparison, error?: string,
- *   referenceDax?: string, evaluatorDax?: string, hidden?: HiddenObjects,
+ *   referenceDax?: string, evaluatorDax?: string, hidden?: HiddenObjects, periodUnnamed?: boolean, assumptions?: string,
  * }} input
  * @returns {{ tags: string[], hint: string, fix: { route: Route, text: string }[] }}
  */
-export function diagnose({ question, verdict, status, comparison, error, referenceDax = '', evaluatorDax = '', hidden }) {
+export function diagnose({ question, verdict, status, comparison, error, referenceDax = '', evaluatorDax = '', hidden, periodUnnamed = false, assumptions = '' }) {
   if (verdict === 'pass') return { tags: [], hint: 'The answer matches the expected result.', fix: [] };
   if (verdict === 'abstained') {
     return { tags: ['needs-clarification'], hint: 'The assistant asked which reading was meant. The question has more than one reasonable meaning, so asking is acceptable.', fix: [] };
@@ -582,6 +586,12 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   } else {
     for (const tag of comparisonTags(comparison)) tags.add(tag);
     hint = describeComparison(comparison);
+  }
+
+  // A question that names no period is answered for the period the assistant chose: when the numbers differ, that is the first thing to look at.
+  if (periodUnnamed && status === 'answered' && !error && comparison && (comparison.valueMismatches.length || comparison.recall < 1 || comparison.precision < 1) && CHOSE_PERIOD.test(assumptions)) {
+    hint = `${hint} The question names no period and the assistant says it chose one itself, so the expected answer may cover a different period.`;
+    advise('process', 'Name the period in the question, or write its reference query for the period the AI instructions set by default.');
   }
 
   const wanted = referencedObjects(referenceDax);

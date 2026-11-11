@@ -119,8 +119,9 @@ function statedCounts(markdown, noun) {
 }
 
 // The guides that state these counts in the present tense. docs/validation.md is left out on purpose: it records what past runs found, with the numbers of their day.
-// To check another guide, add its path to this list (README.md, once it is rewritten).
+// To check another guide, add its path to this list.
 const COUNTED_DOCS = [
+  'README.md',
   'docs/deployment.md',
   'docs/troubleshooting.md',
   'docs/usage.md',
@@ -145,7 +146,7 @@ test('the guides state the number of agents the manifest lists and the number of
   }
   assert.deepEqual(problems, []);
   // The guides that do state the count, so that the check above looks at something; the others may state none.
-  for (const [doc, least] of [['docs/deployment.md', 4], ['docs/usage.md', 1], ['docs/architecture.md', 1]]) {
+  for (const [doc, least] of [['README.md', 2], ['docs/deployment.md', 4], ['docs/usage.md', 1], ['docs/architecture.md', 1]]) {
     assert.ok(COUNTED_DOCS.includes(doc), `${doc} is checked`);
     assert.ok(statedCounts(read(doc), 'agents').length >= least, `${doc} states the number of agents`);
   }

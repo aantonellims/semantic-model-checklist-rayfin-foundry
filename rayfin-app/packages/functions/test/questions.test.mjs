@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BATCH_PLAN, CATEGORIES, DIFFICULTIES, KINDS, MAX_DAX, MAX_QUESTIONS, MAX_TEXT, TARGET_COUNT, UNANSWERABLE_EXPECTED,
-  cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, normalizeQuestionSet, parseQuestionCsv,
+  cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, namesPeriod, normalizeQuestionSet, parseQuestionCsv,
   questionKey, questionSignature, renderResultText, toCsv, toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput,
 } from '../src/core/questions.js';
 
@@ -49,6 +49,30 @@ test('a batch is described slot by slot for the question writer, and an unknown 
   for (let index = 0; index < 5; index += 1) assert.ok(describeBatch(index).lines.every((line) => !/undefined|\[object/.test(line)), `batch ${index}`);
   assert.throws(() => describeBatch(5), RangeError);
   assert.throws(() => describeBatch(-1), RangeError);
+});
+
+test('the questions that ask for a measure are told to name their period, so that the default of the AI instructions cannot decide the answer', () => {
+  assert.match(describeBatch(0).lines[0], /total, average or maximum of an important measure for a named period/);
+  assert.match(describeBatch(0).lines[2], /name a period when what is counted happens over time/);
+  assert.match(describeBatch(1).lines[0], /broken down by one attribute, for a named period/);
+  assert.match(describeBatch(1).lines[3], /by two attributes, for a named period/);
+  assert.match(describeBatch(2).lines[0], /top N or bottom N list for a named period/);
+  assert.match(describeBatch(2).lines[2], /within a named range/);
+  assert.match(describeBatch(3).lines[0], /for a named period/);
+  assert.match(describeBatch(3).lines[2], /for a named period/);
+  for (let index = 0; index < 5; index += 1) assert.ok(describeBatch(index).lines.every((line) => !/\boverall\b/i.test(line)), `batch ${index} asks for no overall figure`);
+});
+
+test('the period of a question is named by a year, a quarter, a month, a window or a range, and not by "overall" or a breakdown', () => {
+  for (const text of [
+    'Total sales in 2025?', 'Sales in Q3?', 'Sales in the first quarter?', 'What did we sell in March?', 'Sales in Jan', 'Sales today?', 'Units produced yesterday',
+    'Sales in the last 30 days?', 'Sales over the past 12 months', 'Sales this year', 'Production in the previous quarter?', 'Latest month sales?', 'Year-to-date sales', 'YTD sales',
+    'Sales since the launch?', 'Sales between Jan and Mar', 'Revenue for all time', 'Highest ever sales', 'Sales during the promotion?', 'Sales in the same period last year',
+  ]) assert.equal(namesPeriod(text), true, text);
+  for (const text of [
+    'How many units have we produced overall?', 'What are total sales?', 'Sales by plant?', 'Show production by month', 'Which products have the highest margin?',
+    'How many plants are there?', 'What is the scrap rate in total?', 'Sales by region and product', '', undefined, null, 42,
+  ]) assert.equal(namesPeriod(text), false, String(text));
 });
 
 test('two questions with the same words are the same question, whatever the case, punctuation or spacing', () => {
