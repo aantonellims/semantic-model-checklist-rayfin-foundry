@@ -26,6 +26,9 @@ export type GateState = (typeof GATE_STATES)[number];
 
 export const MAX_QUESTION_TEXT = 300;
 export const MAX_CONTEXT = 2000;
+/** The longest query the server keeps for a question; a longer one makes it refuse the whole list. */
+export const MAX_QUERY = 6000;
+const QUERY_TOO_LONG = `Keep the query to ${MAX_QUERY.toLocaleString('en-US')} characters or fewer.`;
 /** The most a person can ask for in one batch of questions when the server states no limit. */
 export const DEFAULT_LIMITS = { maxQuestions: 60, concurrency: 2, batches: 5 } as const;
 /** However many the server allows, the page never has more than this many questions answered at once. */
@@ -375,11 +378,16 @@ export function questionIssues(question: EditableQuestion): QuestionIssues {
   if (question.kind === 'answerable') {
     const reference = question.referenceDax.trim();
     if (!reference) issues.referenceDax = 'Add the reference query that gives the right answer.';
+    else if (reference.length > MAX_QUERY) issues.referenceDax = QUERY_TOO_LONG;
     else if (!isReadOnlyDax(reference)) issues.referenceDax = `The reference query is not allowed. ${READ_ONLY_HINT}`;
     (question.variantDax ?? []).slice(0, 2).forEach((variant, index) => {
-      if (variant.trim() && !isReadOnlyDax(variant)) issues[index === 0 ? 'variant0' : 'variant1'] = `This alternative query is not allowed. ${READ_ONLY_HINT}`;
+      const key = index === 0 ? 'variant0' : 'variant1';
+      if (variant.trim().length > MAX_QUERY) issues[key] = QUERY_TOO_LONG;
+      else if (variant.trim() && !isReadOnlyDax(variant)) issues[key] = `This alternative query is not allowed. ${READ_ONLY_HINT}`;
     });
-    if (question.crosscheckDax?.trim() && !isReadOnlyDax(question.crosscheckDax)) issues.crosscheckDax = `The cross-check query is not allowed. ${READ_ONLY_HINT}`;
+    const crosscheck = question.crosscheckDax?.trim() ?? '';
+    if (crosscheck.length > MAX_QUERY) issues.crosscheckDax = QUERY_TOO_LONG;
+    else if (crosscheck && !isReadOnlyDax(crosscheck)) issues.crosscheckDax = `The cross-check query is not allowed. ${READ_ONLY_HINT}`;
   }
   return issues;
 }
@@ -499,7 +507,7 @@ export function parseQuestionCsv(content: string, options: { room?: number } = {
     if (!text) { problems.push({ row: number, message: 'The question is empty.' }); return; }
     if (text.length > MAX_QUESTION_TEXT) { problems.push({ row: number, message: `The question is longer than ${MAX_QUESTION_TEXT} characters.` }); return; }
     const dax = cell(row, at.referenceDax);
-    if (dax.length > MAX_DAX) { problems.push({ row: number, message: 'The reference query is too long.' }); return; }
+    if (dax.length > MAX_QUERY) { problems.push({ row: number, message: `The reference query is longer than ${MAX_QUERY.toLocaleString('en-US')} characters.` }); return; }
     if (dax && !isReadOnlyDax(dax)) { problems.push({ row: number, message: 'The reference query must start with EVALUATE (or DEFINE).' }); return; }
     if (questions.length >= room) {
       problems.push({ row: number, message: room > 0 ? `Not added: there is room for only ${plural(room, 'more question')}.` : 'Not added: the question set is full.' });
@@ -549,12 +557,14 @@ export function previousRunOf(state: EvalState, latest: EvalRunSummary): EvalRun
 }
 
 export interface FixGroup { route: Route; text: string; questionIds: string[] }
-/** The same fix suggested for several questions is shown once, the most common first. */
+/** Whether a suggested fix is a change to the model or its AI settings, which the Improve page helps with, and not a step of the evaluation itself, such as running a question again. */
+export const isModelFix = (fix: { route: Route }) => fix.route !== 'process';
+/** The changes suggested for several questions are shown once, the most common first. */
 export function groupFixes(results: EvalResult[]): FixGroup[] {
   const groups = new Map<string, FixGroup>();
   for (const result of results) {
     if (result.verdict === 'pass') continue;
-    for (const fix of result.fix) {
+    for (const fix of result.fix.filter(isModelFix)) {
       const key = `${fix.route}\u0000${fix.text}`;
       const group = groups.get(key) ?? { route: fix.route, text: fix.text, questionIds: [] };
       if (!group.questionIds.includes(result.questionId)) group.questionIds.push(result.questionId);
@@ -562,4 +572,14 @@ export function groupFixes(results: EvalResult[]): FixGroup[] {
     }
   }
   return [...groups.values()].sort((a, b) => b.questionIds.length - a.questionIds.length);
+}
+
+export type ContinueBlock = 'model-changed' | 'questions-changed';
+/**
+ * Why a run that did not finish cannot be carried on, or undefined when it can. The server grades a run against the model and the questions it
+ * started with, so a change to either means the answers that are missing would not belong to the same test.
+ */
+export function whyNotContinue(state: EvalState, run: EvalRunSummary): ContinueBlock | undefined {
+  if (!run.current) return 'model-changed';
+  return Date.parse(state.set.updatedAt ?? '') > Date.parse(run.createdAt) ? 'questions-changed' : undefined;
 }

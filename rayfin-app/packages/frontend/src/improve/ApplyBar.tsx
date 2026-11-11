@@ -141,7 +141,7 @@ export function ApplyBar(props: Props) {
   const pending = !!operation && !operation.done;
   const idle = !pending && !finished;
   return (
-    <section aria-labelledby={headingId} className="sticky bottom-3 z-20 rounded-2xl border border-primary/30 bg-white shadow-[0_10px_40px_-12px_rgb(15_23_42/0.35)] ring-1 ring-primary/10">
+    <section aria-labelledby={headingId} className="sticky bottom-3 z-20 max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-2xl border border-primary/30 bg-white shadow-[0_10px_40px_-12px_rgb(15_23_42/0.35)] ring-1 ring-primary/10">
       <div className="space-y-3.5 px-5 py-4 sm:px-6">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
           <span className={iconTile}><Rocket className="size-[18px]" aria-hidden /></span>

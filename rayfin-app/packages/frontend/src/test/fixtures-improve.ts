@@ -97,10 +97,15 @@ export const SCRIPTS = {
     { state: 'recovering', message: 'The check found a difference. Putting the backup back...' },
     { state: 'failed', done: true, ok: false, rolledBack: true, message: 'The check found a difference, so the model was rolled back to the backup.', verification: { ok: false, problems: ['definition/tables/Sales.tmdl differs from what was expected'], changedPaths: [], unchangedChecked: 13 } },
   ],
-  /** The same ending as `rolledBack`, from a server that does not send the flag. */
+  /** The same ending as `rolledBack`, from a server that does not send the flag: only the change log (see `Backend.outcome`) says it. */
   rolledBackWithoutFlag: [
     { state: 'backup', message: 'Saving a backup of the live model...' },
     { state: 'failed', done: true, ok: false, message: 'The check found a difference, so the model was rolled back to the backup.' },
+  ],
+  /** The model could not be read, so nothing was written and nothing needed putting back. */
+  untouched: [
+    { state: 'backup', message: 'Saving a backup of the live model...' },
+    { state: 'failed', done: true, ok: false, message: 'The model could not be read. Nothing was changed.' },
   ],
   needsAttention: [
     { state: 'backup', message: 'Saving a backup of the live model...' },
@@ -127,6 +132,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     calls: [] as Call[],
     /** What improveAdvance returns, one entry per call; the last one is repeated. */
     script: [...SCRIPTS.success] as Step[],
+    /** How a failed operation is logged; when unset, the flags of its last step decide. */
+    outcome: undefined as ChangeLogEntry['outcome'] | undefined,
     /** Builds the proposal that improvePropose makes for an item. */
     propose: (item: PlanItem): ProposalPayload => item.route === 'agent-editable'
       ? (item.itemId === 'i17' ? reviewProposal() : proposal({ id: `p-${item.itemId}`, itemId: item.itemId, title: `Describe measures for ${item.itemId}` }))
@@ -207,7 +214,7 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     backend.state.operation = { ...current, ...next, ...(message ? { message } : {}), backupId: current.backupId ?? 'b-before' };
     const finished = backend.state.operation.done;
     if (finished) {
-      log(current.kind, backend.state.operation.message, { outcome: backend.state.operation.ok ? 'succeeded' : next.needsAttention ? 'failed' : 'rolled_back', backupId: 'b-before' });
+      log(current.kind, backend.state.operation.message, { outcome: backend.state.operation.ok ? 'succeeded' : backend.outcome ?? (next.rolledBack ? 'rolled_back' : 'failed'), backupId: 'b-before' });
     }
     return answer(finished && backend.state.operation.ok ? { review: backend.review ?? REVIEW_AFTER } : {});
   });

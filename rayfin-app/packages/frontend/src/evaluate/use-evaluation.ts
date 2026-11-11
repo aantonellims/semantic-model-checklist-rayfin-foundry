@@ -145,17 +145,23 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
     }
   }
 
-  /** Writes the batches that are not written yet (all of them again when they all are), one call each, until done or stopped. */
-  const generate = (context: string) => exclusive('write', 'Writing the questions...', async () => {
+  /**
+   * Writes the batches that are not written yet, one call each, until done or stopped. The server writes each batch only once, so a whole new set
+   * (`fresh`) starts by emptying the set, which is what lets every batch be written again.
+   */
+  const generate = (context: string, fresh = false) => exclusive('write', 'Writing the questions...', async () => {
     if (!state) return;
     wantStopWriting.current = false;
     setWriteReport(undefined);
     setImportReport(undefined);
     setReviewNotice('');
-    const every = Array.from({ length: state.limits.batches }, (_, batch) => batch);
-    const pending = every.filter((batch) => !state.set.batchesDone.includes(batch));
-    const plan = pending.length ? pending : every;
     let latest = state;
+    if (fresh) {
+      latest = (await saveList([])).state;
+      setReviewNotice('');
+    }
+    const plan = Array.from({ length: latest.limits.batches }, (_, batch) => batch).filter((batch) => !latest.set.batchesDone.includes(batch));
+    if (!plan.length) return;
     let added = 0;
     let completed = 0;
     const notices: string[] = [];
@@ -211,6 +217,12 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
   const deleteQuestion = (id: string): Promise<Outcome> => outcome('review', 'Deleting the question...', async () => {
     if (!state) throw new Error('The evaluation is not loaded yet.');
     await saveList(state.questions.filter((question) => question.id !== id).map(toEditable));
+  });
+
+  /** Saves the list as it is, which makes the server run again the reference query of every question it could not use: the model may have changed since. */
+  const recheck = () => exclusive('review', 'Checking the questions...', async () => {
+    if (!state) return;
+    await saveList(state.questions.map(toEditable));
   });
 
   /** Reads a golden set from a file in the page and sends the whole list through the same save, so the server checks every query. */
@@ -281,7 +293,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
       const statuses: Record<string, QuestionState> = {};
       if (mode === 'new') {
         await renewSessionBeforeLongCall(client.auth);
-        const started = startOutputFrom(await withToken({}, (userToken) => client.functions.evalStartRun.invoke({ runId, userToken }, { timeoutMs: LONG_TIMEOUT_MS })));
+        const started = startOutputFrom(await withToken({}, (userToken) => client.functions.evalStartRun.invoke({ runId, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
         current = started.state;
         apply(current);
         evalRunId = started.evalRunId;
@@ -384,7 +396,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
 
   return {
     state, loadError, retryLoad, working, problem, generation, writeReport, importReport, reviewNotice, runView, runNotice, finishedTick,
-    generate, stopWriting: requestStopWriting, saveQuestion, deleteQuestion, importFile, drive, stopRunning: requestStopRunning,
+    generate, stopWriting: requestStopWriting, saveQuestion, deleteQuestion, recheck, importFile, drive, stopRunning: requestStopRunning,
     exportFile, deleteAll, reconnect,
   };
 }

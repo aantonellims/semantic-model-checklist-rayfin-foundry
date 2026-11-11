@@ -1,4 +1,4 @@
-import { ArrowDown, FileDown, ListChecks } from 'lucide-react';
+import { ArrowDown, FileDown, ListChecks, RotateCw } from 'lucide-react';
 import { plural, validQuestions, type EvalQuestion, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { SOURCE_LABEL } from '@/evaluate/labels';
@@ -17,13 +17,15 @@ type Props = {
   onEdit: (question: EvalQuestion, opener: HTMLElement) => void;
   onDelete: (question: EvalQuestion, opener: HTMLElement) => void;
   onExport: (format: 'csv' | 'dataagent-csv') => void;
+  /** Asks the server to check the questions it could not use again. */
+  onRecheck: () => void;
   /** Takes the reader to the step that runs the questions. */
   onNext: () => void;
   onReconnect: () => void;
 };
 
 /** Step 2: the questions in a table, so that a person decides which are worth asking before anything is run. */
-export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDelete, onExport, onNext, onReconnect }: Props) {
+export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDelete, onExport, onRecheck, onNext, onReconnect }: Props) {
   const total = state.questions.length;
   const ready = validQuestions(state).length;
   const invalid = total - ready;
@@ -54,9 +56,12 @@ export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDe
             ]} />
           </div>
           {invalid > 0 && (
-            <p className={callout.warn}>
-              {`${plural(invalid, 'question needs', 'questions need')} a fix before ${invalid === 1 ? 'it' : 'they'} can run: its reference query did not give a usable answer. Edit it, or delete it. Questions like this are kept, but not run.`}
-            </p>
+            <div className={`${callout.warn} flex-wrap items-center`}>
+              <p className="min-w-0 flex-1">
+                {`${plural(invalid, 'question needs', 'questions need')} a fix before ${invalid === 1 ? 'it' : 'they'} can run. The table says why. Edit or delete ${invalid === 1 ? 'it' : 'them'}, or check again if the model has changed since. Questions like this are kept, but not run.`}
+              </p>
+              <button type="button" className={button} disabled={!canEdit} onClick={onRecheck}><RotateCw className="size-4" aria-hidden />Check again</button>
+            </div>
           )}
           <QuestionTable questions={state.questions} disabled={!canEdit} onEdit={onEdit} onDelete={onDelete} />
           <div className="flex flex-wrap items-center justify-between gap-3">

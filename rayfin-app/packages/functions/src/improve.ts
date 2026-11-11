@@ -218,11 +218,16 @@ async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, c
 
 /** The edits of the chosen proposals replayed in order on the reviewed definition, all or nothing, and judged as one change. */
 function combine(files: Map<string, string>, chosen: StoredProposal[], hint: string): Map<string, string> {
-  let replayed: Map<string, string>;
-  try {
-    replayed = replayOps(files, chosen.flatMap((proposal) => proposal.edits)).files;
-  } catch (error) {
-    throw new Error(`The selected proposals cannot be combined: ${publicError(error)} ${hint}`);
+  let replayed = files;
+  const done: StoredProposal[] = [];
+  for (const proposal of chosen) {
+    try {
+      replayed = replayOps(replayed, proposal.edits).files;
+    } catch (error) {
+      const before = done.length ? ` after "${done.map((entry) => entry.title).join('", "')}"` : '';
+      throw new Error(`"${proposal.title}" cannot be combined with the proposals chosen before it: it changes lines that they also change${before} (${publicError(error).replace(/^Edit \d+ of \d+ \([^)]*\) could not be applied: /, '')}) ${hint}`);
+    }
+    done.push(proposal);
   }
   if (maxRisk(classifyChange(files, replayed).map((change) => change.risk)) === 'blocked') throw new Error('The selected proposals include a change the app never makes automatically.');
   return replayed;

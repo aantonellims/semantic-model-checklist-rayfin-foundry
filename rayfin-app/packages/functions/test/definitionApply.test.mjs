@@ -9,7 +9,7 @@ import * as apply from '../src/core/definition-apply.js';
 import { backupToZip, readBackupZip, zipToParts } from '../src/core/backup-zip.js';
 import { checkFingerprintSource, rewriteCoreSource } from '../src/core/bundle.js';
 import { fingerprintParts } from '../src/core/fingerprint.js';
-import { MODEL_ID, WORKSPACE_ID, cloneParts, makePart, makeParts, partText } from './helpers/fakeFabric.mjs';
+import { API_HOST, MODEL_ID, OPERATION_HOST, TOKEN, WORKSPACE_ID, cloneParts, createClock, createFakeFabric, fabricStyle, json, makePart, makeParts, partText, startFakeFabricServer, storeAsFabricDoes } from './helpers/fakeFabric.mjs';
 
 const { ApplyError, makeBackup, verifyBackup, packBackup, unpackBackup, backupToParts, backupManifest, verifyPartsAgainstManifest, sanitizeFolderName } = apply;
 
@@ -399,6 +399,870 @@ test('a ZIP made by another tool in the same layout is read when its manifest is
   entries['manifest.json'] = strToU8(JSON.stringify(backupManifest(pkg)));
   entries['Sales model.SemanticModel/'] = new Uint8Array(0);
   assert.deepEqual(readBackupZip(zipSync(entries)).parts, backupToParts(pkg));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Parts and files
+
+test('text becomes a part and comes back unchanged: a BOM, line endings and non-ASCII text are kept', () => {
+  for (const text of ['', 'plain', '\uFEFFwith a byte order mark', 'a\r\nb\r\n', 'é€😀\ttab', 'trailing   \n\n']) {
+    const part = apply.partFromText('definition/x.tmdl', text);
+    assert.deepEqual(Object.keys(part).sort(), ['path', 'payload', 'payloadType']);
+    assert.equal(part.payloadType, 'InlineBase64');
+    assert.deepEqual(Buffer.from(part.payload, 'base64'), Buffer.from(text, 'utf8'));
+  }
+});
+
+test('a part is refused for an unsafe path', () => {
+  for (const path of ['../x', '/x', 'a\\b', 'a//b', '', 'C:/x', 'a/./b', 'a/../b', undefined, 5]) {
+    assert.throws(() => apply.partFromText(path, 'x'), (error) => error instanceof ApplyError && error.code === 'unsafe_path', String(path));
+  }
+});
+
+test('the paths of a model definition are safe and nothing that can leave a folder is', () => {
+  for (const path of ['.platform', 'definition.pbism', 'definition/tables/Sales.tmdl', 'definition/tables/Ventes été.tmdl', 'Copilot/Instructions/instructions.md', '.pbi/editorSettings.json', 'definition/tables/A B (1).tmdl', 'x'.repeat(400)]) {
+    assert.equal(apply.isSafePartPath(path), true, path);
+  }
+  for (const path of ['', '.', '..', '../a', 'a/..', 'a/../b', '/a', 'a//b', 'a/', 'a\\b', 'C:\\x', 'a:b', 'a\nb', 'a\u007fb', 'x'.repeat(401), null, undefined, 7, {}]) {
+    assert.equal(apply.isSafePartPath(path), false, String(path));
+  }
+});
+
+test('normalizing parts returns clean copies and leaves the input alone', () => {
+  const input = [{ ...makePart('a.tmdl', 'x'), sha256: 'extra', note: 'dropped' }];
+  const before = JSON.stringify(input);
+  const clean = apply.normalizeParts(input);
+  assert.deepEqual(clean, [makePart('a.tmdl', 'x')]);
+  assert.notEqual(clean[0], input[0]);
+  assert.equal(JSON.stringify(input), before);
+  assert.deepEqual(apply.normalizeParts([], { allowEmpty: true }), []);
+  assert.throws(() => apply.normalizeParts([]), (error) => error.code === 'invalid_input');
+});
+
+test('files and parts convert both ways and every file that did not change keeps its exact bytes, binary ones included', () => {
+  const files = apply.partsToFiles(PARTS);
+  assert.ok(files instanceof Map);
+  assert.equal(files.size, PARTS.length);
+  assert.equal(files.get('definition/tables/Sales.tmdl'), SALES);
+  assert.deepEqual(apply.filesToParts(files, PARTS), PARTS);
+  const edited = new Map(files).set('definition/tables/Sales.tmdl', `${SALES}\n// edit\n`);
+  const next = apply.filesToParts(edited, PARTS);
+  assert.deepEqual(next.map((part) => part.path), PARTS.map((part) => part.path));
+  assert.deepEqual(apply.changedPartPaths(PARTS, next), ['definition/tables/Sales.tmdl']);
+  assert.deepEqual(next.find((part) => part.path === BINARY.path), BINARY);
+  assert.equal(partText(next, 'definition/tables/Sales.tmdl'), `${SALES}\n// edit\n`);
+});
+
+test('files that are not in the map are left out and new files are added at the end in order', () => {
+  const files = new Map([['definition/tables/Zed.tmdl', 'table Zed\n'], ['definition/tables/Alpha.tmdl', 'table Alpha\n'], ['definition.pbism', FILES['definition.pbism']]]);
+  assert.deepEqual(apply.filesToParts(files, PARTS).map((part) => part.path), ['definition.pbism', 'definition/tables/Alpha.tmdl', 'definition/tables/Zed.tmdl']);
+});
+
+for (const [name, call, code] of [
+  ['files that are not a map', () => apply.filesToParts({}, PARTS), 'invalid_input'],
+  ['a file that is not text', () => apply.filesToParts(new Map([['.platform', 5]]), PARTS), 'invalid_input'],
+  ['a new file that is not text', () => apply.filesToParts(new Map([['new.tmdl', null]]), PARTS), 'invalid_input'],
+  ['a new file with an unsafe path', () => apply.filesToParts(new Map([['../x', 'x']]), PARTS), 'unsafe_path'],
+  ['an original that is not valid', () => apply.filesToParts(new Map(), [{ path: 'a', payload: '!!', payloadType: 'InlineBase64' }]), 'invalid_input'],
+]) {
+  test(`turning files into parts is refused for ${name}`, () => {
+    assert.throws(call, (error) => error instanceof ApplyError && error.code === code);
+  });
+}
+
+test('the changed paths are the files that differ, appeared or disappeared, sorted', () => {
+  const after = [...cloneParts(PARTS).filter((part) => part.path !== '.platform').map((part) => (part.path === 'definition.pbism' ? makePart(part.path, '{ "version": "4.2" }') : part)), makePart('definition/new.tmdl', 'x')];
+  assert.deepEqual(apply.changedPartPaths(PARTS, after), ['.platform', 'definition.pbism', 'definition/new.tmdl']);
+  assert.deepEqual(apply.changedPartPaths(PARTS, [...PARTS].reverse()), []);
+  assert.deepEqual(apply.changedPartPaths([], PARTS), PARTS.map((part) => part.path).sort());
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Talking to Fabric
+
+const harness = (options = {}) => {
+  const clock = createClock();
+  const events = [];
+  const fake = createFakeFabric({ parts: PARTS, events, ...options });
+  return { clock, events, fake, ctx: { token: TOKEN, fetch: fake.fetch, sleep: clock.sleep, now: clock.now } };
+};
+const TRUSTED_TEST_HOSTS = [API_HOST, OPERATION_HOST];
+const assertOnlyFabricHeardFromUs = (fake) => {
+  for (const call of fake.calls) {
+    assert.ok(TRUSTED_TEST_HOSTS.includes(call.host), `a request went to ${call.host}`);
+    assert.equal(call.authorization, `Bearer ${TOKEN}`);
+    assert.equal(call.redirect, 'manual');
+  }
+};
+const isPlain = (message) => !/https?:\/\/|\bat \S+:\d+|Bearer|eyJ|ApplyError|TypeError|undefined|\[object/.test(message) && !message.includes(TOKEN) && !/[\u0000-\u001f]/.test(message);
+const failsWith = (promise, code, pattern) => assert.rejects(promise, (error) => {
+  assert.ok(error instanceof ApplyError, `not an ApplyError: ${error}`);
+  assert.equal(error.code, code, error.message);
+  if (pattern) assert.match(error.message, pattern);
+  assert.ok(isPlain(error.message), `not plain: ${error.message}`);
+  return true;
+});
+const intercept = (inner, hook) => async (url, init = {}) => {
+  const outcome = await hook(String(url), init, inner);
+  return outcome === undefined ? inner(url, init) : outcome;
+};
+const isUpdate = (url, init) => (init.method ?? 'GET') === 'POST' && new URL(url).pathname.endsWith('/updateDefinition');
+const isRead = (url, init) => (init.method ?? 'GET') === 'POST' && new URL(url).pathname.endsWith('/getDefinition');
+const withHeader = (response, name, value) => {
+  const headers = new Headers(response.headers);
+  if (value === null) headers.delete(name);
+  else headers.set(name, value);
+  return new Response(null, { status: response.status, headers });
+};
+const readsWith = (fake, rewrite) => intercept(fake.fetch, async (url, init, inner) => (isRead(url, init) ? rewrite(await inner(url, init)) : undefined));
+const GOOD_OPERATION_ID = '00000000-0000-4000-8000-000000000001';
+
+test('the definition is read through the long-running operation and its result, polling every second, not every twenty', async () => {
+  const { fake, ctx, clock } = harness();
+  const started = clock.time;
+  assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  const [first, ...rest] = fake.calls;
+  assert.equal(first.method, 'POST');
+  assert.equal(first.url, `https://${API_HOST}/v1/workspaces/${WORKSPACE_ID}/semanticModels/${MODEL_ID}/getDefinition?format=TMDL`);
+  assert.equal(first.body, undefined);
+  assert.deepEqual(rest.map((call) => `${call.method} ${call.host}${call.pathname.replace(/[0-9a-f-]{36}/, '<id>')}`), [
+    `GET ${OPERATION_HOST}/v1/operations/<id>`, `GET ${OPERATION_HOST}/v1/operations/<id>`, `GET ${OPERATION_HOST}/v1/operations/<id>/result`,
+  ]);
+  assert.equal(clock.time - started, 2000);
+  assertOnlyFabricHeardFromUs(fake);
+});
+
+test('a definition that Fabric returns at once, or inside the finished operation, needs no further request', async () => {
+  const immediate = harness({ readMode: 'immediate' });
+  assert.deepEqual(await apply.getDefinition(immediate.ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(immediate.fake.calls.length, 1);
+  const inline = harness({ readMode: 'lro-inline' });
+  assert.deepEqual(await apply.getDefinition(inline.ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(inline.fake.counts.result, 0);
+  assertOnlyFabricHeardFromUs(inline.fake);
+});
+
+test('identifiers are cleaned before they go into an address', async () => {
+  const { fake, ctx } = harness({ readMode: 'immediate' });
+  await apply.getDefinition(ctx, ` ${WORKSPACE_ID.toUpperCase()} `, MODEL_ID.toUpperCase());
+  assert.equal(fake.calls[0].pathname, `/v1/workspaces/${WORKSPACE_ID}/semanticModels/${MODEL_ID}/getDefinition`);
+});
+
+for (const [name, workspaceId, modelId] of [
+  ['an empty workspace', '', MODEL_ID],
+  ['a workspace that is not a GUID', 'workspace', MODEL_ID],
+  ['a workspace with a path in it', `${WORKSPACE_ID}/../x`, MODEL_ID],
+  ['a workspace with a query in it', `${WORKSPACE_ID}?x=1`, MODEL_ID],
+  ['a workspace that is too short', WORKSPACE_ID.slice(1), MODEL_ID],
+  ['no workspace', undefined, MODEL_ID],
+  ['a number as workspace', 5, MODEL_ID],
+  ['a model that is not a GUID', WORKSPACE_ID, '../../admin'],
+  ['no model', WORKSPACE_ID, null],
+  ['an object as model', WORKSPACE_ID, {}],
+]) {
+  test(`reading, updating and following are refused before any request for ${name}`, async () => {
+    const { fake, ctx } = harness();
+    await failsWith(apply.getDefinition(ctx, workspaceId, modelId), 'invalid_input', /not a valid identifier/);
+    await failsWith(apply.updateDefinition(ctx, workspaceId, modelId, PARTS), 'invalid_input', /not a valid identifier/);
+    assert.equal(fake.calls.length, 0);
+  });
+}
+
+for (const [name, token] of [
+  ['no token', undefined], ['an empty token', ''], ['a token that is too short', 'short'], ['a token with a space', 'token with a space 1234'],
+  ['a token with a line break', 'token\nwith-a-break-123'], ['a token with a non-ASCII character', 'token-é-0123456789'], ['a token that is far too long', 'x'.repeat(9000)], ['a number as token', 123456789],
+]) {
+  test(`no request is made with ${name}`, async () => {
+    const { fake, ctx } = harness();
+    await failsWith(apply.getDefinition({ ...ctx, token }, WORKSPACE_ID, MODEL_ID), 'unauthorized', /Sign in again/);
+    await failsWith(apply.updateDefinition({ ...ctx, token }, WORKSPACE_ID, MODEL_ID, PARTS), 'unauthorized', /Sign in again/);
+    await failsWith(apply.pollOperation({ ...ctx, token }, `https://${OPERATION_HOST}/v1/operations/${GOOD_OPERATION_ID}`), 'unauthorized', /Sign in again/);
+    assert.equal(fake.calls.length, 0);
+  });
+}
+
+for (const [status, headers, body, code, message, transient] of [
+  [401, {}, { errorCode: 'Unauthorized', message: 'The token is not valid.' }, 'unauthorized', /Sign in again/, false],
+  [403, {}, { errorCode: 'Forbidden', message: 'No.' }, 'forbidden', /Read and Write permission are needed/, false],
+  [404, {}, { errorCode: 'ItemNotFound', message: 'Gone.' }, 'not_found', /not found, or it is not visible/, false],
+  [409, {}, { errorCode: 'Conflict', message: 'Busy.' }, 'conflict', /busy with another change/, true],
+  [429, { 'retry-after': '120' }, { errorCode: 'TooManyRequests', message: 'Slow down.' }, 'throttled', /Try again in 120 seconds/, true],
+  [500, {}, { errorCode: 'Internal', message: 'Oops.' }, 'server', /HTTP 500/, true],
+  [503, {}, undefined, 'server', /HTTP 503/, true],
+  [400, {}, { errorCode: 'InvalidRequest', message: 'The request is bad.' }, 'rejected', /request to read the definition \(HTTP 400\): InvalidRequest: The request is bad\.$/, false],
+  [418, {}, 'not json', 'rejected', /request to read the definition \(HTTP 418\)\.$/, false],
+  [302, { location: 'https://evil.example.com/' }, undefined, 'protocol', /somewhere unexpected/, false],
+]) {
+  test(`reading a definition: HTTP ${status} is explained in plain words`, async () => {
+    const { fake, ctx } = harness();
+    fake.inject('getDefinition', () => (typeof body === 'string' ? new Response(body, { status, headers }) : json(status, body, headers)));
+    await assert.rejects(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), (error) => {
+      assert.ok(error instanceof ApplyError);
+      assert.equal(error.code, code);
+      assert.equal(error.status, status);
+      assert.equal(error.transient, transient);
+      assert.match(error.message, message);
+      assert.ok(isPlain(error.message), error.message);
+      return true;
+    });
+    assert.equal(fake.counts.getDefinition, 1);
+    assertOnlyFabricHeardFromUs(fake);
+  });
+}
+
+test('a 429 with a short Retry-After is waited out and tried again, at most three times', async () => {
+  const { fake, ctx, clock } = harness({ readMode: 'immediate' });
+  fake.inject('getDefinition', () => json(429, { errorCode: 'TooManyRequests', message: 'Slow down' }, { 'retry-after': '7' }), { times: 2 });
+  const started = clock.time;
+  assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(fake.counts.getDefinition, 3);
+  assert.equal(clock.time - started, 14_000);
+  const stubborn = harness({ readMode: 'immediate' });
+  stubborn.fake.inject('getDefinition', () => json(429, { errorCode: 'TooManyRequests', message: 'Slow down' }, { 'retry-after': '1' }), { times: 50 });
+  await failsWith(apply.getDefinition(stubborn.ctx, WORKSPACE_ID, MODEL_ID), 'throttled', /Try again in 1 seconds/);
+  assert.equal(stubborn.fake.counts.getDefinition, 4);
+});
+
+test('a 429 that asks for more time than the call can give is not retried', async () => {
+  const long = harness({ readMode: 'immediate' });
+  long.fake.inject('getDefinition', () => json(429, {}, { 'retry-after': '31' }), { times: 5 });
+  await failsWith(apply.getDefinition(long.ctx, WORKSPACE_ID, MODEL_ID), 'throttled');
+  assert.equal(long.fake.counts.getDefinition, 1);
+  const tight = harness({ readMode: 'immediate' });
+  tight.fake.inject('getDefinition', () => json(429, {}, { 'retry-after': '10' }), { times: 5 });
+  await failsWith(apply.getDefinition({ ...tight.ctx, deadline: tight.clock.now() + 5000 }, WORKSPACE_ID, MODEL_ID), 'throttled');
+  assert.equal(tight.fake.counts.getDefinition, 1);
+  const date = harness({ readMode: 'immediate' });
+  date.fake.inject('getDefinition', () => json(429, {}, { 'retry-after': new Date(Date.now() + 10 * 3600 * 1000).toUTCString() }), { times: 5 });
+  await assert.rejects(apply.getDefinition(date.ctx, WORKSPACE_ID, MODEL_ID), (error) => error.code === 'throttled' && error.retryAfter === 3600);
+  assert.equal(date.fake.counts.getDefinition, 1);
+});
+
+test('a Retry-After that cannot be read means one second', async () => {
+  const { fake, ctx, clock } = harness({ readMode: 'immediate' });
+  fake.inject('getDefinition', () => json(429, {}, { 'retry-after': 'soon' }), { times: 1 });
+  const started = clock.time;
+  assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(clock.time - started, 1000);
+});
+
+for (const [name, response] of [
+  ['an empty answer', () => json(200, undefined)],
+  ['an answer that is not JSON', () => new Response('<html>oops</html>', { status: 200 })],
+  ['null', () => json(200, null)],
+  ['JSON without a definition', () => json(200, {})],
+  ['a definition without parts', () => json(200, { definition: { format: 'TMDL' } })],
+  ['parts that are not a list', () => json(200, { definition: { parts: {} } })],
+  ['an empty list of parts', () => json(200, { definition: { parts: [] } })],
+  ['a part with an unsafe path', () => json(200, { definition: { parts: [{ path: '../x', payload: '', payloadType: 'InlineBase64' }] } })],
+  ['the same file twice', () => json(200, { definition: { parts: [makePart('a.tmdl', 'x'), makePart('a.tmdl', 'y')] } })],
+  ['content that is not base64', () => json(200, { definition: { parts: [{ path: 'a', payload: '***', payloadType: 'InlineBase64' }] } })],
+  ['a part of an unknown kind', () => json(200, { definition: { parts: [{ path: 'a', payload: '', payloadType: 'Reference' }] } })],
+  ['an answer that claims to be far too large', () => new Response('{}', { status: 200, headers: { 'content-length': '300000000' } })],
+]) {
+  test(`reading a definition fails in plain words for ${name}`, async () => {
+    const { fake, ctx } = harness();
+    fake.inject('getDefinition', response);
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'protocol');
+  });
+}
+
+test('the answer of a long-running read that is not a definition is refused as well', async () => {
+  for (const result of [() => json(200, {}), () => json(200, { definition: { parts: [] } }), () => new Response('nope', { status: 200 })]) {
+    const { fake, ctx } = harness();
+    fake.inject('result', result);
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'protocol');
+  }
+});
+
+test('an operation that failed, or whose answer is an error, ends the read with a plain message', async () => {
+  const failed = harness();
+  failed.fake.inject('poll', () => json(200, { status: 'Failed', error: { errorCode: 'Workload_Broken', message: 'The model could not be read.' } }));
+  await failsWith(apply.getDefinition(failed.ctx, WORKSPACE_ID, MODEL_ID), 'rejected', /Fabric could not produce the definition: Workload_Broken: The model could not be read\./);
+  for (const [status, code] of [[401, 'unauthorized'], [403, 'forbidden'], [404, 'not_found'], [500, 'server'], [302, 'protocol']]) {
+    const polled = harness();
+    polled.fake.inject('poll', () => json(status, { errorCode: 'X', message: 'Y' }, status === 302 ? { location: 'https://evil.example.com/x' } : {}));
+    await failsWith(apply.getDefinition(polled.ctx, WORKSPACE_ID, MODEL_ID), code);
+    assertOnlyFabricHeardFromUs(polled.fake);
+    const resulted = harness();
+    resulted.fake.inject('result', () => json(status, { errorCode: 'X', message: 'Y' }, status === 302 ? { location: 'https://evil.example.com/x' } : {}));
+    await failsWith(apply.getDefinition(resulted.ctx, WORKSPACE_ID, MODEL_ID), code);
+    assertOnlyFabricHeardFromUs(resulted.fake);
+  }
+});
+
+test('text that comes from outside never reaches a message with a token, a JWT, a Bearer value, control characters or a great length', async () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl';
+  const hostile = `Boom ${TOKEN} ${jwt} Bearer abc.def-ghi\r\nSet-Cookie: x\u0000y ${'z'.repeat(2000)}`;
+  const failed = harness();
+  failed.fake.inject('poll', () => json(200, { status: 'Failed', error: { errorCode: `Code<script>${TOKEN}`, message: hostile } }));
+  const rejected = harness({ readMode: 'immediate' });
+  rejected.fake.inject('getDefinition', () => json(400, { errorCode: 'Bad<code>', message: hostile }));
+  for (const { ctx } of [failed, rejected]) {
+    await assert.rejects(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), (error) => {
+      assert.equal(error.code, 'rejected');
+      assert.ok(isPlain(error.message), error.message);
+      assert.doesNotMatch(error.message, /<|>|Set-Cookie: x\u0000/);
+      assert.ok(error.message.length < 450, `${error.message.length} characters`);
+      assert.match(error.message, /Boom/);
+      return true;
+    });
+  }
+});
+
+test('a read that stays unfinished is given up on after the time it was given', async () => {
+  const { fake, ctx, clock } = harness({ polls: 1_000_000 });
+  const started = clock.time;
+  await assert.rejects(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID, { timeoutMs: 8000 }), (error) => error instanceof ApplyError && error.code === 'timeout' && error.transient === true && /took too long/.test(error.message));
+  assert.ok(clock.time - started >= 8000 && clock.time - started <= 12_000);
+  assert.ok(fake.counts.poll <= 8);
+});
+
+test('polling slows down from one second to two after five polls', async () => {
+  const { fake, ctx, clock } = harness({ polls: 7 });
+  const started = clock.time;
+  assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(fake.counts.poll, 8);
+  assert.equal(clock.time - started, 5 * 1000 + 3 * 2000);
+});
+
+test('a relative Location is resolved against the address that was asked, and the operation id is used when there is no Location', async () => {
+  const relative = harness();
+  relative.ctx.fetch = readsWith(relative.fake, (response) => withHeader(response, 'location', new URL(response.headers.get('location')).pathname));
+  assert.deepEqual(await apply.getDefinition(relative.ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(relative.fake.calls[1].host, API_HOST);
+  const byId = harness();
+  byId.ctx.fetch = readsWith(byId.fake, (response) => withHeader(response, 'location', null));
+  assert.deepEqual(await apply.getDefinition(byId.ctx, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.match(byId.fake.calls[1].pathname, /^\/v1\/operations\/[0-9a-f-]{36}$/);
+  assert.equal(byId.fake.calls[1].host, API_HOST);
+  assertOnlyFabricHeardFromUs(byId.fake);
+});
+
+test('a 202 that does not say where to follow the operation is refused', async () => {
+  for (const headers of [{}, { 'x-ms-operation-id': '../../etc/passwd' }, { 'x-ms-operation-id': 'not-a-guid' }]) {
+    const { fake, ctx } = harness();
+    fake.inject('getDefinition', () => new Response(null, { status: 202, headers }));
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'protocol', /did not say where to follow it/);
+    assert.equal(fake.calls.length, 1);
+  }
+});
+
+const UNTRUSTED_LOCATIONS = [
+  ['another host', `https://evil.example.com/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a plain http address on a Fabric host', `http://${OPERATION_HOST}/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a host that only ends the same way', `https://evilanalysis.windows.net/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a look-alike that ends the same way after a dash', `https://my-fabric.microsoft.com.evil.example/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a Fabric name used as the sub-domain of another host', `https://analysis.windows.net.evil.example/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a Fabric name before the @ of the address', `https://api.fabric.microsoft.com@evil.example/v1/operations/${GOOD_OPERATION_ID}`],
+  ['an address with a user name and password', `https://user:secret@${OPERATION_HOST}/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a file address', 'file:///etc/passwd'],
+  ['a data address', 'data:text/plain,hello'],
+  ['another scheme', 'ftp://analysis.windows.net/x'],
+  ['a protocol-relative address to another host', `//evil.example.com/v1/operations/${GOOD_OPERATION_ID}`],
+  ['an address that cannot be read', 'http://'],
+  ['a loopback address', `http://127.0.0.1:8080/v1/operations/${GOOD_OPERATION_ID}`],
+  ['a host that only contains a Fabric name', `https://notanalysis.windows.net/v1/operations/${GOOD_OPERATION_ID}`],
+];
+for (const [name, location] of UNTRUSTED_LOCATIONS) {
+  test(`a Location with ${name} is never followed and the token never goes there`, async () => {
+    const { fake, ctx } = harness();
+    fake.inject('getDefinition', () => json(202, undefined, { location, 'retry-after': '20' }));
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'untrusted_host', /address it does not trust/);
+    assert.equal(fake.calls.length, 1);
+    assertOnlyFabricHeardFromUs(fake);
+    const update = harness();
+    update.fake.inject('updateDefinition', () => json(202, undefined, { location }));
+    await failsWith(apply.updateDefinition(update.ctx, WORKSPACE_ID, MODEL_ID, PARTS), 'untrusted_host', /address it does not trust/);
+    assert.equal(update.fake.calls.length, 1);
+    await failsWith(apply.pollOperation(update.ctx, location), 'untrusted_host');
+    assert.equal(update.fake.calls.length, 1);
+  });
+}
+
+test('every Fabric host family is accepted for the operation', async () => {
+  for (const host of ['wabi-west-us3-a-primary-redirect.analysis.windows.net', 'api.powerbi.com', 'x.pbidedicated.analysis.windows.net', 'api.fabric.microsoft.com', 'msit.fabric.microsoft.com']) {
+    const { fake, ctx } = harness();
+    fake.config.locationHost = host;
+    assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), PARTS, host);
+    assert.ok(fake.calls.slice(1).every((call) => call.host === host));
+  }
+});
+
+test('network trouble becomes a plain message, whatever the error said, and a stopped call is told apart', async () => {
+  const hostileError = new TypeError(`fetch failed: connect ECONNREFUSED 10.0.0.1:443 with ${TOKEN}`);
+  await failsWith(apply.getDefinition({ token: TOKEN, fetch: async () => { throw hostileError; } }, WORKSPACE_ID, MODEL_ID), 'network', /Could not reach Fabric/);
+  for (const name of ['AbortError', 'TimeoutError']) {
+    await assert.rejects(apply.getDefinition({ token: TOKEN, fetch: async () => { throw Object.assign(new Error('timed out'), { name }); } }, WORKSPACE_ID, MODEL_ID), (error) => error.code === 'timeout' && error.transient === true && /did not answer in time/.test(error.message));
+  }
+  const controller = new AbortController();
+  controller.abort();
+  const { fake, ctx } = harness();
+  await assert.rejects(apply.getDefinition({ ...ctx, signal: controller.signal }, WORKSPACE_ID, MODEL_ID), (error) => error.code === 'aborted' && error.transient === false && /stopped/.test(error.message));
+  assert.equal(fake.calls.length, 1);
+});
+
+test('every request carries a time limit and does not follow redirects', async () => {
+  const { fake, ctx } = harness();
+  await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID);
+  for (const call of fake.calls) {
+    assert.ok(call.signal instanceof AbortSignal);
+    assert.equal(call.signal.aborted, false);
+    assert.equal(call.redirect, 'manual');
+  }
+});
+
+for (const [name, baseUrl] of [
+  ['a plain http address on another host', 'http://example.com/v1'],
+  ['a look-alike of the loopback name', 'http://localhost.evil.example/v1'],
+  ['an https address on another host', 'https://evil.example.com/v1'],
+  ['an official host over plain http', `http://${API_HOST}/v1`],
+  ['an address with a password', 'https://user:pw@api.fabric.microsoft.com/v1'],
+  ['something that is not an address', 'not a url'],
+]) {
+  test(`a base address that is ${name} is refused before any request`, async () => {
+    const calls = [];
+    const ctx = { token: TOKEN, baseUrl, fetch: async (...args) => { calls.push(args); throw new Error('should not be called'); } };
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'untrusted_host');
+    await failsWith(apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, PARTS), 'untrusted_host');
+    await failsWith(apply.pollOperation(ctx, `${baseUrl}/operations/${GOOD_OPERATION_ID}`), 'untrusted_host');
+    assert.equal(calls.length, 0);
+  });
+}
+
+test('on the loopback address, requests go over real HTTP, and only to that address', async () => {
+  const fake = createFakeFabric({ parts: PARTS });
+  const server = await startFakeFabricServer(fake);
+  try {
+    const ctx = { token: TOKEN, baseUrl: server.baseUrl, sleep: async () => {} };
+    const parts = await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID);
+    assert.deepEqual(parts, PARTS);
+    const edited = parts.map((part) => (part.path === 'definition.pbism' ? makePart(part.path, '{ "version": "6.0", "x": 1 }') : part));
+    const update = await apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, edited);
+    assert.equal(update.done, false);
+    assert.ok(update.operationUrl.startsWith(`${server.origin}/v1/operations/`));
+    assert.deepEqual(await apply.pollOperation(ctx, update.operationUrl), { state: 'running' });
+    assert.deepEqual(await apply.pollOperation(ctx, update.operationUrl), { state: 'succeeded' });
+    assert.deepEqual(await apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), edited);
+    assert.ok(fake.calls.every((call) => call.host === `127.0.0.1:${new URL(server.origin).port}` && call.authorization === `Bearer ${TOKEN}`));
+    fake.config.locationOrigin = 'http://127.0.0.1:9';
+    await failsWith(apply.getDefinition(ctx, WORKSPACE_ID, MODEL_ID), 'untrusted_host');
+    await failsWith(apply.pollOperation(ctx, 'http://127.0.0.1:9/v1/operations/x'), 'untrusted_host');
+  } finally {
+    await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Sending a definition and following the operation
+
+test('an update sends every part and nothing else: no metadata flag, no purge option, no query, no format', async () => {
+  const { fake, ctx } = harness();
+  const result = await apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, PARTS);
+  assert.equal(result.done, false);
+  assert.match(result.operationUrl, new RegExp(`^https://${OPERATION_HOST.replaceAll('.', '\\.')}/v1/operations/[0-9a-f-]{36}$`));
+  const [call] = fake.calls;
+  assert.equal(call.method, 'POST');
+  assert.equal(call.url, `https://${API_HOST}/v1/workspaces/${WORKSPACE_ID}/semanticModels/${MODEL_ID}/updateDefinition`);
+  assert.equal(call.search, '');
+  assert.equal(call.contentType, 'application/json');
+  const sent = JSON.parse(call.body);
+  assert.deepEqual(Object.keys(sent), ['definition']);
+  assert.deepEqual(Object.keys(sent.definition), ['parts']);
+  assert.deepEqual(sent.definition.parts, PARTS);
+  assert.ok(sent.definition.parts.every((part) => Object.keys(part).sort().join() === 'path,payload,payloadType'));
+  for (const word of ['updateMetadata', 'allowPurgeData', 'options', TOKEN]) assert.ok(!call.body.includes(word), word);
+  assertOnlyFabricHeardFromUs(fake);
+});
+
+test('an update that Fabric answers at once is done, and 200, 201 and 204 all count', async () => {
+  for (const status of [200, 201, 204]) {
+    const { fake, ctx } = harness();
+    fake.inject('updateDefinition', () => json(status, undefined));
+    assert.deepEqual(await apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, PARTS), { done: true });
+  }
+  const immediate = harness({ writeMode: 'immediate' });
+  assert.deepEqual(await apply.updateDefinition(immediate.ctx, WORKSPACE_ID, MODEL_ID, PARTS), { done: true });
+  assert.deepEqual(immediate.fake.parts, PARTS);
+});
+
+for (const [status, headers, body, code, message, transient] of [
+  [400, {}, { errorCode: 'Workload_FailedToParseFile', message: "Parsing error. Line - 'x'" }, 'rejected', /request to update the definition \(HTTP 400\): Workload_FailedToParseFile: Parsing error\. Line - 'x'\.$/, false],
+  [401, {}, { errorCode: 'Unauthorized' }, 'unauthorized', /Sign in again/, false],
+  [403, {}, { errorCode: 'Forbidden' }, 'forbidden', /Read and Write permission/, false],
+  [404, {}, { errorCode: 'ItemNotFound' }, 'not_found', /not found/, false],
+  [409, {}, { errorCode: 'Conflict' }, 'conflict', /busy/, true],
+  [429, { 'retry-after': '90' }, {}, 'throttled', /90 seconds/, true],
+  [500, {}, {}, 'server', /HTTP 500/, true],
+  [307, { location: 'https://evil.example.com/updateDefinition' }, undefined, 'protocol', /somewhere unexpected/, false],
+]) {
+  test(`updating a definition: HTTP ${status} is explained in plain words and nothing is sent anywhere else`, async () => {
+    const { fake, ctx } = harness();
+    fake.inject('updateDefinition', () => json(status, body, headers));
+    await assert.rejects(apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, PARTS), (error) => {
+      assert.ok(error instanceof ApplyError);
+      assert.equal(error.code, code);
+      assert.equal(error.transient, transient);
+      assert.match(error.message, message);
+      assert.ok(isPlain(error.message), error.message);
+      return true;
+    });
+    assert.equal(fake.counts.updateDefinition, 1);
+    assertOnlyFabricHeardFromUs(fake);
+  });
+}
+
+test('an update is never sent for a definition that is not valid', async () => {
+  const tooMany = Array.from({ length: 5001 }, (_, index) => makePart(`definition/tables/T${index}.tmdl`, 'x'));
+  for (const [parts, code] of [
+    [[], 'invalid_input'], ['parts', 'invalid_input'], [null, 'invalid_input'], [[null], 'invalid_input'],
+    [[makePart('../x', 'x')], 'unsafe_path'], [[makePart('a.tmdl', 'x'), makePart('A.tmdl', 'y')], 'invalid_input'],
+    [[{ ...makePart('a', 'x'), payloadType: 'Reference' }], 'unsupported'], [[{ ...makePart('a', 'x'), payload: '***' }], 'invalid_input'], [tooMany, 'too_large'],
+  ]) {
+    const { fake, ctx } = harness();
+    await failsWith(apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, parts), code);
+    assert.equal(fake.calls.length, 0);
+  }
+});
+
+test('following an operation tells running, succeeded and failed apart, and the result of an update is never asked for', async () => {
+  const { fake, ctx } = harness({ polls: 2 });
+  const { operationUrl } = await apply.updateDefinition(ctx, WORKSPACE_ID, MODEL_ID, PARTS);
+  assert.deepEqual(await apply.pollOperation(ctx, operationUrl), { state: 'running' });
+  assert.deepEqual(await apply.pollOperation(ctx, operationUrl), { state: 'running' });
+  assert.deepEqual(await apply.pollOperation(ctx, operationUrl), { state: 'succeeded' });
+  assert.equal(fake.counts.result, 0);
+  const failing = harness({ polls: 0 });
+  failing.fake.config.updateOutcome = 'fail';
+  const second = await apply.updateDefinition(failing.ctx, WORKSPACE_ID, MODEL_ID, PARTS);
+  const outcome = await apply.pollOperation(failing.ctx, second.operationUrl);
+  assert.equal(outcome.state, 'failed');
+  assert.match(outcome.error, /^Workload_FailedToParseFile: Dataset Workload failed to import the dataset\. Line - ' bogusProperty: 42' \(token \[token removed\]\)$/);
+  assert.ok(!outcome.error.includes(TOKEN));
+});
+
+test('an operation that was cancelled, forgotten or is in an unknown state is reported plainly', async () => {
+  const url = `https://${OPERATION_HOST}/v1/operations/${GOOD_OPERATION_ID}`;
+  for (const [answer, expected] of [
+    [() => json(200, { status: 'Cancelled' }), { state: 'failed', error: 'The operation was cancelled.' }],
+    [() => json(200, { status: 'Canceled' }), { state: 'failed', error: 'The operation was cancelled.' }],
+    [() => json(200, { status: 'Failed' }), { state: 'failed', error: '' }],
+    [() => json(404, { errorCode: 'OperationNotFound' }), { state: 'failed', error: 'Fabric no longer has a record of this operation.' }],
+    [() => json(200, { status: 'NotStarted' }), { state: 'running' }],
+    [() => json(200, { status: 'Whatever' }), { state: 'running' }],
+    [() => json(200, {}), { state: 'running' }],
+    [() => json(200, undefined), { state: 'running' }],
+    [() => json(200, { status: 5 }), { state: 'running' }],
+  ]) {
+    const { fake, ctx } = harness();
+    fake.inject('poll', answer);
+    assert.deepEqual(await apply.pollOperation(ctx, url), expected);
+  }
+  for (const [answer, code] of [[() => json(401, {}), 'unauthorized'], [() => json(403, {}), 'forbidden'], [() => json(500, {}), 'server'], [() => json(429, {}, { 'retry-after': '100' }), 'throttled'], [() => new Response('{{{', { status: 200 }), 'protocol'], [() => json(302, undefined, { location: 'https://evil.example.com/' }), 'protocol']]) {
+    const { fake, ctx } = harness();
+    fake.inject('poll', answer);
+    await failsWith(apply.pollOperation(ctx, url), code);
+    assertOnlyFabricHeardFromUs(fake);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Verification: what Fabric does to the TMDL it stores (live experiments), and what is still a difference
+
+const SALES_PATH = 'definition/tables/Sales.tmdl';
+const rows = (...list) => `${list.join('\n')}\n\n`;
+const TAG = (n) => `\t\tlineageTag: ${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
+const HEAD = ['/// Order lines sold to customers.', 'table Sales', '\tlineageTag: 00000001-0000-4000-8000-000000000000', ''];
+const TOTAL = ['\t/// The total of all sales.', "\tmeasure 'Total Sales' = SUM(Sales[Amount])", '\t\tformatString: #,0', TAG(2), ''];
+const MARGIN = ['\tmeasure Margin = DIVIDE([Profit], [Revenue])', '\t\tformatString: 0.0%', '\t\tdisplayFolder: KPIs', TAG(9), ''];
+const REGION = ['\tcolumn Region', '\t\tdataType: string', TAG(3), '\t\tsummarizeBy: none', '\t\tsourceColumn: Region', ''];
+const AMOUNT = ['\tcolumn Amount', '\t\tdataType: double', '\t\tformatString: #,0.00', TAG(4), '\t\tsummarizeBy: sum', '\t\tsourceColumn: Amount', ''];
+const PARTITION = ['\tpartition Sales = m', '\t\tmode: import', '\t\tsource =', '\t\t\t\tlet', '\t\t\t\t    Source = #table({"Region", "Amount"}, {})', '\t\t\t\tin', '\t\t\t\t    Source', ''];
+const YEAR_OVER_YEAR = (indent) => ["\tmeasure 'Sales YoY' =", `${indent}VAR Previous = CALCULATE([Total Sales], SAMEPERIODLASTYEAR('Date'[Date]))`, `${indent}RETURN`, `${indent}    DIVIDE([Total Sales] - Previous, Previous)`, '\t\tformatString: 0.0%', TAG(10), ''];
+const BEFORE_TEXT = rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION);
+const STORED = rows(...HEAD, ...TOTAL, ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION);
+const spaced = (list) => list.map((row) => row.replace(/^\t+/, (tabs) => '    '.repeat(tabs.length)));
+const withSales = (text) => PARTS.map((part) => (part.path === SALES_PATH ? makePart(SALES_PATH, text) : part));
+const verifySales = (sent, stored, extra = {}) => apply.verifyApplied({ before: withSales(BEFORE_TEXT), target: withSales(sent), after: withSales(stored), changedPaths: [SALES_PATH], ...extra });
+const HIDDEN_REGION = (flag) => ['\tcolumn Region', '\t\tdataType: string', flag, TAG(3), '\t\tsummarizeBy: none', '\t\tsourceColumn: Region', ''];
+const LONG_DOC = `\t/// ${'A very long description of the total that goes on and on. '.repeat(5)}`;
+
+// Every case of the live experiment on two real models: the text that was sent and the text that Fabric stored.
+const FABRIC_CASES = [
+  ['Z: a measure in canonical form', STORED, STORED],
+  ['a: properties in another order', rows(...HEAD, ...TOTAL, '\tmeasure Margin = DIVIDE([Profit], [Revenue])', '\t\tdisplayFolder: KPIs', '\t\tformatString: 0.0%', TAG(9), '', ...REGION, ...AMOUNT, ...PARTITION), STORED],
+  ['b1: a measure indented with spaces in a file indented with tabs', rows(...HEAD, ...TOTAL, ...spaced(MARGIN), ...REGION, ...AMOUNT, ...PARTITION), STORED],
+  ['b2: a whole file indented with spaces', STORED.replace(/^\t+/gm, (tabs) => '    '.repeat(tabs.length)), STORED],
+  ['c: isHidden: true', rows(...HEAD, ...TOTAL, ...MARGIN, ...HIDDEN_REGION('\t\tisHidden: true'), ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...MARGIN, ...HIDDEN_REGION('\t\tisHidden'), ...AMOUNT, ...PARTITION)],
+  ['d: isHidden: false', rows(...HEAD, ...TOTAL, ...MARGIN, ...HIDDEN_REGION('\t\tisHidden: false'), ...AMOUNT, ...PARTITION), STORED],
+  ['e: a name in quotes that does not need them', rows(...HEAD, ...TOTAL, "\tmeasure 'Margin' = DIVIDE([Profit], [Revenue])", ...MARGIN.slice(1), ...REGION, ...AMOUNT, ...PARTITION), STORED],
+  ['f1: CRLF line endings', STORED.replace(/\n/g, '\r\n'), STORED],
+  ['f2: trailing spaces and tabs, also on blank lines and expression lines', STORED.replace(/^(\t\tformatString: .*)$/gm, '$1   ').replace(/^(\tmeasure .*)$/gm, '$1\t').replace(/\n\n(?=\t)/g, '\n  \n'), STORED],
+  ['f3: CRLF and trailing spaces together', STORED.replace(/\n/g, ' \r\n'), STORED],
+  ['g: isHidden after the lineage tag', rows(...HEAD, ...TOTAL, ...MARGIN, '\tcolumn Region', '\t\tdataType: string', TAG(3), '\t\tisHidden', '\t\tsummarizeBy: none', '\t\tsourceColumn: Region', '', ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...MARGIN, ...HIDDEN_REGION('\t\tisHidden'), ...AMOUNT, ...PARTITION)],
+  ['h1: summarizeBy: None', STORED.replace('summarizeBy: none', 'summarizeBy: None'), STORED],
+  ['h2: dataType: String', STORED.replace('dataType: string', 'dataType: String'), STORED],
+  ['i1: a description of 260 characters on one line', rows(...HEAD, LONG_DOC, ...TOTAL.slice(1), ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, LONG_DOC, ...TOTAL.slice(1), ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION)],
+  ['i2: a description of two lines', rows(...HEAD, '\t/// First line.', '\t/// Second line.', ...TOTAL.slice(1), ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, '\t/// First line.', '\t/// Second line.', ...TOTAL.slice(1), ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION)],
+  ['j: a new measure with no lineage tag and no properties', rows(...HEAD, ...TOTAL, '\tmeasure Plain = 1', '', ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, '\tmeasure Plain = 1', '', ...REGION, ...AMOUNT, ...PARTITION)],
+  ['k1: a new measure after the columns', rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...MARGIN, ...PARTITION), STORED],
+  ['k2: a new measure at the end of the file', rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION, ...MARGIN), STORED],
+  ['l1: no blank lines between the objects', `${STORED.split('\n').filter(Boolean).join('\n')}\n`, STORED],
+  ['l2: two blank lines between the objects and no final newline', STORED.replace(/\n\n/g, '\n\n\n').trimEnd(), STORED],
+  ['q0: a measure of several lines in canonical form', rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t\t'), ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t\t'), ...REGION, ...AMOUNT, ...PARTITION)],
+  ['q1: a measure of several lines indented with five tabs', rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t\t\t\t'), ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t\t'), ...REGION, ...AMOUNT, ...PARTITION)],
+  ['q2: a measure of several lines with tabs and spaces and trailing spaces', rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t    ').map((row, index) => (index >= 1 && index <= 3 ? `${row}  ` : row)), ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...YEAR_OVER_YEAR('\t\t\t'), ...REGION, ...AMOUNT, ...PARTITION)],
+];
+
+test('the live experiment is covered: 23 kinds of difference between what was sent and what Fabric stored', () => {
+  assert.equal(FABRIC_CASES.length, 23);
+  assert.equal(FABRIC_CASES.filter(([, sent, stored]) => sent === stored).length, 5);
+  assert.equal(FABRIC_CASES.filter(([, sent, stored]) => sent !== stored).length, 18);
+});
+
+for (const [name, sent, stored] of FABRIC_CASES) {
+  test(`Fabric stores the text differently and the check still passes: ${name}`, () => {
+    assert.equal(apply.tmdlEquivalent(sent, stored), true);
+    assert.equal(apply.tmdlEquivalent(stored, sent), true);
+    assert.equal(apply.canonicalizeTmdl(sent), apply.canonicalizeTmdl(stored));
+    const result = verifySales(sent, stored);
+    assert.deepEqual(result, { ok: true, problems: [], changedPaths: [SALES_PATH], unchangedChecked: PARTS.length - 1 });
+    assert.equal(verifySales(sent, stored, { strict: true }).ok, sent === stored);
+    const independent = fabricStyle(sent);
+    assert.equal(verifySales(sent, independent).ok, true);
+  });
+}
+
+const NOT_EQUIVALENT = [
+  ['a changed DAX expression', (text) => text.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit], [Cost])')],
+  ['a changed measure name', (text) => text.replace('measure Margin', 'measure Margins')],
+  ['a name that only differs in case', (text) => text.replace('measure Margin', 'measure margin')],
+  ['a property that went missing', (text) => text.replace('\t\tformatString: 0.0%\n', '')],
+  ['a property that appeared', (text) => text.replace('\t\tdisplayFolder: KPIs', '\t\tdisplayFolder: KPIs\n\t\tdescription: added')],
+  ['a flag that appeared', (text) => text.replace('\t\tdataType: string\n', '\t\tdataType: string\n\t\tisHidden\n')],
+  ['a hidden flag that was turned on', (text) => text.replace('\t\tdataType: string\n', '\t\tdataType: string\n\t\tisHidden: true\n')],
+  ['another format string', (text) => text.replace('formatString: 0.0%', 'formatString: 0.00%')],
+  ['another enumeration value', (text) => text.replace('summarizeBy: sum', 'summarizeBy: average')],
+  ['another data type', (text) => text.replace('dataType: double', 'dataType: int64')],
+  ['another lineage tag', (text) => text.replace('00000009-0000-4000-8000-000000000000', '0000000a-0000-4000-8000-000000000000')],
+  ['a description that changed', (text) => text.replace('The total of all sales.', 'The total of sales.')],
+  ['a description that was wrapped into two lines', (text) => text.replace('\t/// The total of all sales.', '\t/// The total of\n\t/// all sales.')],
+  ['a description that went missing', (text) => text.replace('\t/// The total of all sales.\n', '')],
+  ['a table description that went missing', (text) => text.replace('/// Order lines sold to customers.\n', '')],
+  ['a column that disappeared', (text) => text.replace(`${AMOUNT.join('\n')}\n`, '')],
+  ['a column that appeared', (text) => text.replace(PARTITION[0], ['\tcolumn Extra', '\t\tdataType: string', '', PARTITION[0]].join('\n'))],
+  ['columns in another order', () => rows(...HEAD, ...TOTAL, ...MARGIN, ...AMOUNT, ...REGION, ...PARTITION)],
+  ['measures in another order', () => rows(...HEAD, ...MARGIN, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION)],
+  ['a measure that moved into another kind of place', () => rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION)],
+  ['a space inside an expression', (text) => text.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit],[Revenue])')],
+  ['another Power Query step', (text) => text.replace('#table({"Region", "Amount"}, {})', '#table({"Region"}, {})')],
+  ['another indentation inside an expression', (text) => text.replace('\t\t\t\t    Source = #table', '\t\t\t\t        Source = #table')],
+  ['a source column that changed', (text) => text.replace('sourceColumn: Region', 'sourceColumn: Area')],
+  ['a table that was renamed', (text) => text.replace('table Sales', 'table Revenue')],
+  ['a partition that went missing', (text) => text.replace(`${PARTITION.join('\n')}\n`, '')],
+  ['quotes taken from a name that needs them', (text) => text.replace("measure 'Total Sales'", 'measure Total Sales')],
+  ['an extra object at the end', (text) => `${text}table Extra\n\n`],
+  ['a file that is not TMDL', () => 'nothing like it\n'],
+  ['an empty file', () => ''],
+];
+for (const [name, mutate] of NOT_EQUIVALENT) {
+  test(`a difference that matters is still found: ${name}`, () => {
+    const stored = mutate(STORED);
+    assert.notEqual(stored, STORED);
+    assert.equal(apply.tmdlEquivalent(STORED, stored), false);
+    assert.equal(apply.tmdlEquivalent(stored, STORED), false);
+    const result = verifySales(STORED, stored);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.problems, [`${SALES_PATH} is not what was sent.`]);
+  });
+}
+
+test('the TMDL comparison copes with any text and stays fast on a big file', () => {
+  for (const text of ['', '\n\n', 'garbage', '   indented first line', '\t\t\tdeep', 'table', 'table ', "measure 'unterminated", '///only docs', '```', 'a = ```\nunterminated', '\uFEFFtable A\n', 'table A\r\n\tcolumn B\rx\u2028y\u0085z', 'x'.repeat(100_000), `${'\t'.repeat(5000)}x`]) {
+    assert.equal(typeof apply.canonicalizeTmdl(text), 'string');
+    assert.equal(apply.tmdlEquivalent(text, text), true);
+  }
+  const measures = Array.from({ length: 4000 }, (_, index) => ['\tmeasure M' + index + ' = ' + index, '\t\tformatString: 0', TAG(index + 100), '']).flat();
+  const big = rows('table Big', ...measures);
+  const started = Date.now();
+  assert.equal(apply.tmdlEquivalent(big, big.replace(/\n/g, '\r\n')), true);
+  assert.equal(apply.tmdlEquivalent(big, big.replace('measure M2000 = 2000', 'measure M2000 = 2001')), false);
+  assert.ok(Date.now() - started < 5000);
+  const body = Array.from({ length: 300_000 }, (_, index) => `\t\t\tx${index}`);
+  assert.equal(typeof apply.canonicalizeTmdl(['table Huge', '\tmeasure Long =', ...body, ''].join('\n')), 'string');
+});
+
+test('a BOM at the start of a TMDL text does not matter and a fenced expression is read like any other', () => {
+  assert.equal(apply.tmdlEquivalent(`\uFEFF${STORED}`, STORED), true);
+  const fenced = (middle) => ['table T', '\tpartition P = m', '\t\tmode: import', '\t\tsource = ```', '\t\t\t\tlet', `\t\t\t\t    Source = ${middle}`, '\t\t\t\tin', '\t\t\t\t    Source', '\t\t\t\t```', ''].join('\n');
+  assert.equal(apply.tmdlEquivalent(fenced('1'), fenced('1').replace(/\n/g, '\r\n')), true);
+  assert.equal(apply.tmdlEquivalent(fenced('1'), fenced('2')), false);
+});
+
+test('the list of what Fabric rewrites is short, fixed and written for people', () => {
+  assert.ok(Object.isFrozen(apply.TOLERATED_NORMALISATIONS));
+  assert.equal(apply.TOLERATED_NORMALISATIONS.length, 9);
+  assert.ok(apply.TOLERATED_NORMALISATIONS.every((text) => typeof text === 'string' && text.length > 20));
+  assert.match(apply.TOLERATED_NORMALISATIONS.join(' '), /CRLF.*indentation.*order of the properties.*flag.*case of enumeration.*quotes.*DAX or Power Query expression.*Copilot JSON/s);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Verification: every file is accounted for
+
+const MODEL = withSales(BEFORE_TEXT);
+const swapIn = (parts, path, text) => (parts.some((part) => part.path === path) ? parts.map((part) => (part.path === path ? makePart(path, text) : part)) : [...parts, makePart(path, text)]);
+const without = (parts, path) => parts.filter((part) => part.path !== path);
+const check = ({ before = MODEL, after = MODEL, target = MODEL, changedPaths = [], ...rest } = {}) => apply.verifyApplied({ before, after, target, changedPaths, ...rest });
+
+test('a definition that is unchanged passes and every file is counted as checked', () => {
+  assert.deepEqual(check(), { ok: true, problems: [], changedPaths: [], unchangedChecked: MODEL.length });
+});
+
+test('a change that came back exactly as it was sent passes, and the files that did not change are checked', () => {
+  const target = swapIn(MODEL, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\n');
+  assert.deepEqual(check({ target, after: target, changedPaths: ['definition/model.tmdl'] }), { ok: true, problems: [], changedPaths: ['definition/model.tmdl'], unchangedChecked: MODEL.length - 1 });
+});
+
+for (const [name, build, expected] of [
+  ['a changed file that is not what was sent', (target) => ({ after: swapIn(target, 'definition/model.tmdl', 'model Model\n\tculture: fr-FR\n\n') }), /^definition\/model\.tmdl is not what was sent\.$/],
+  ['a file that changed although it was not meant to', (target) => ({ after: swapIn(target, '.platform', '{}') }), /^\.platform changed although it was not meant to change\.$/],
+  ['a file that disappeared although it was not meant to change', (target) => ({ after: without(target, 'Copilot/Instructions/instructions.md') }), /^Copilot\/Instructions\/instructions\.md disappeared/],
+  ['a file that appeared although nothing was sent for it', (target) => ({ after: [...target, makePart('definition/extra.tmdl', 'x')] }), /^definition\/extra\.tmdl appeared in the model although nothing was sent for it\.$/],
+  ['a changed file that is missing after the update', (target) => ({ after: without(target, 'definition/model.tmdl') }), /^definition\/model\.tmdl is missing from the model after the update\.$/],
+  ['a file that was meant to be removed and is still there', (target) => ({ target: without(target, 'definition/model.tmdl'), after: target }), /^definition\/model\.tmdl should have been removed but is still in the model\.$/],
+  ['the version of the definition that changed back', (target) => ({ after: swapIn(target, 'definition.pbism', '{ "version": "4.2" }') }), /^definition\.pbism changed although it was not meant to change\.$/],
+  ['a binary file that changed by a byte', (target) => ({ after: target.map((part) => (part.path === BINARY.path ? { ...part, payload: Buffer.from([0xff, 0xfe, 0x00, 0x41, 0x80, 0xc3, 0x29]).toString('base64') } : part)) }), /^\.pbi\/blob\.bin changed although/],
+  ['the same file listed twice after the update', (target) => ({ after: [...target, target[0]] }), /is listed twice in the updated definition\.$/],
+  ['a file that cannot be read after the update', (target) => ({ after: [...target, { path: 'a', payload: '***', payloadType: 'InlineBase64' }] }), /^\(updated definition\) contains a file the app cannot read\.$/],
+  ['a file with an unsafe path after the update', (target) => ({ after: [...target, makePart('x', 'x')].map((part) => (part.path === 'x' ? { ...part, path: '../x' } : part)) }), /contains a file the app cannot read\.$/],
+]) {
+  test(`verification finds ${name}`, () => {
+    const target = cloneParts(MODEL);
+    const input = { before: MODEL, target, after: target, changedPaths: ['definition/model.tmdl'], ...build(target) };
+    if (name.startsWith('a file that was meant to be removed')) input.changedPaths = ['definition/model.tmdl'];
+    if (name.startsWith('a changed file that is not') || name.startsWith('a changed file that is missing')) input.target = swapIn(MODEL, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\n');
+    const result = apply.verifyApplied(input);
+    assert.equal(result.ok, false, JSON.stringify(result.problems));
+    assert.match(result.problems[0], expected);
+    assert.ok(result.problems.every((problem) => isPlain(problem)), JSON.stringify(result.problems));
+  });
+}
+
+test('a file that differs between the original and the intended definition but is not listed as changed is refused', () => {
+  const target = swapIn(MODEL, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\n');
+  const result = check({ target, after: target, changedPaths: [] });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /definition\/model\.tmdl differs between the original and the intended definition but was not listed as changed/);
+});
+
+test('the problems are bounded and the rest is only counted', () => {
+  const many = Array.from({ length: 40 }, (_, index) => makePart(`definition/tables/T${index}.tmdl`, `table T${index}\n`));
+  const changed = many.map((part) => makePart(part.path, `${Buffer.from(part.payload, 'base64').toString('utf8')}\t// changed\n`));
+  const result = check({ before: many, target: many, after: changed });
+  assert.equal(result.ok, false);
+  assert.equal(result.problems.length, 21);
+  assert.equal(result.problems[20], 'More differences were found but are not listed.');
+  assert.equal(result.problems.slice(0, 20).every((problem) => /changed although it was not meant to change\.$/.test(problem)), true);
+});
+
+test('a change that is only in how a file that was not meant to change is written is still a change', () => {
+  const crlf = swapIn(MODEL, 'definition/model.tmdl', 'model Model\r\n\tculture: en-US\r\n\r\nref table Sales\r\n\r\n');
+  const before = MODEL.map((part) => (part.path === 'definition/model.tmdl' ? makePart(part.path, FILES['definition/model.tmdl']) : part));
+  const result = check({ before, target: before, after: crlf });
+  assert.equal(result.ok, false);
+  assert.match(result.problems[0], /^definition\/model\.tmdl changed although it was not meant to change\.$/);
+});
+
+test('the Copilot JSON files are the same file when they hold the same data, whatever the layout', () => {
+  const data = { prompts: ['What are total sales?', 'Show sales by region'], settings: { a: 1, b: [1, 2, { c: 3 }] } };
+  const path = 'Copilot/examplePrompts.json';
+  const accepted = [JSON.stringify(data, null, 2), JSON.stringify(data, null, 2).replace(/\n/g, '\r\n'), JSON.stringify(data), JSON.stringify(data, null, '\t'), JSON.stringify({ settings: data.settings, prompts: data.prompts }, null, 2)];
+  for (const stored of accepted) {
+    const target = swapIn(MODEL, path, JSON.stringify(data, null, 2));
+    assert.equal(check({ before: MODEL, target, after: swapIn(MODEL, path, stored), changedPaths: [path] }).ok, true, stored.slice(0, 40));
+  }
+  const rejected = [
+    JSON.stringify({ ...data, prompts: [...data.prompts].reverse() }, null, 2),
+    JSON.stringify({ ...data, extra: 1 }, null, 2),
+    JSON.stringify({ ...data, prompts: ['What are total sales?'] }, null, 2),
+    JSON.stringify({ ...data, settings: { a: 2, b: [1, 2, { c: 3 }] } }, null, 2),
+    JSON.stringify({ ...data, settings: { a: 1, b: [1, 2, { c: 4 }] } }, null, 2),
+    JSON.stringify([data], null, 2),
+    '{ "prompts": ',
+    '',
+  ];
+  for (const stored of rejected) {
+    const target = swapIn(MODEL, path, JSON.stringify(data, null, 2));
+    const result = check({ before: MODEL, target, after: swapIn(MODEL, path, stored), changedPaths: [path] });
+    assert.equal(result.ok, false, stored.slice(0, 40));
+    assert.deepEqual(result.problems, [`${path} is not what was sent.`]);
+  }
+  const unchanged = check({ before: swapIn(MODEL, path, JSON.stringify(data)), target: swapIn(MODEL, path, JSON.stringify(data)), after: swapIn(MODEL, path, JSON.stringify(data, null, 2)), changedPaths: [] });
+  assert.equal(unchanged.ok, false);
+});
+
+test('the instructions of Copilot are stored as written, so any difference counts, and so does every other kind of file', () => {
+  const path = 'Copilot/Instructions/instructions.md';
+  const target = swapIn(MODEL, path, 'Use [Total Sales].\r\nBe brief.');
+  assert.equal(check({ target, after: target, changedPaths: [path] }).ok, true);
+  for (const stored of ['Use [Total Sales].\nBe brief.', 'Use [Total Sales].\r\nBe brief.\r\n', 'Use [Total Sales].\r\nBe brief. ', '\uFEFFUse [Total Sales].\r\nBe brief.']) {
+    assert.equal(check({ target, after: swapIn(MODEL, path, stored), changedPaths: [path] }).ok, false, JSON.stringify(stored));
+  }
+  const platform = swapIn(MODEL, '.platform', '{ "metadata": {\n "type": "SemanticModel" } }');
+  assert.equal(check({ target: platform, after: swapIn(MODEL, '.platform', '{"metadata":{"type":"SemanticModel"}}'), changedPaths: ['.platform'] }).ok, false);
+  const pbism = swapIn(MODEL, 'definition.pbism', '{ "version": "6.0", "settings": {} }');
+  assert.equal(check({ target: pbism, after: swapIn(MODEL, 'definition.pbism', '{"version":"6.0","settings":{}}'), changedPaths: ['definition.pbism'] }).ok, false);
+});
+
+test('the tolerance for how Fabric writes TMDL applies to the TMDL files under definition/ only', () => {
+  for (const path of ['definition/model.tmdl', 'definition/tables/Sales.tmdl', 'definition/relationships.tmdl', 'definition/cultures/en-US.tmdl']) {
+    const target = swapIn(MODEL, path, 'model M\n\tculture: en-US\n');
+    const stored = swapIn(MODEL, path, 'model M\r\n\tculture: en-US\r\n\r\n');
+    assert.equal(check({ before: swapIn(MODEL, path, 'x'), target, after: stored, changedPaths: [path] }).ok, true, path);
+  }
+  for (const path of ['other/notes.tmdl', 'Copilot/notes.tmdl', 'definition.tmdl', 'definition/tables/notes.txt']) {
+    const target = [...MODEL, makePart(path, 'model M\n\tculture: en-US\n')];
+    const stored = [...MODEL, makePart(path, 'model M\r\n\tculture: en-US\r\n\r\n')];
+    assert.equal(check({ before: MODEL, target, after: stored, changedPaths: [path] }).ok, false, path);
+  }
+});
+
+test('a check that is strict accepts nothing but the very bytes', () => {
+  const target = swapIn(MODEL, SALES_PATH, STORED);
+  const stored = swapIn(MODEL, SALES_PATH, STORED.replace(/\n/g, '\r\n'));
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH] }).ok, true);
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH], strict: true }).ok, false);
+  assert.equal(check({ target, after: target, changedPaths: [SALES_PATH], strict: true }).ok, true);
+});
+
+test('a caller may accept more, but only for a changed file that the built-in comparison did not accept', () => {
+  const target = swapIn(MODEL, SALES_PATH, STORED);
+  const stored = swapIn(MODEL, SALES_PATH, STORED.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit], [Cost])'));
+  const seen = [];
+  const accept = (file) => { seen.push(file); return true; };
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH] }).ok, false);
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH], equivalent: accept }).ok, true);
+  assert.deepEqual(seen, [{ path: SALES_PATH, expected: STORED, actual: STORED.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit], [Cost])') }]);
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH], equivalent: () => false }).ok, false);
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH], equivalent: () => 'yes' }).ok, false);
+  assert.equal(check({ target, after: stored, changedPaths: [SALES_PATH], equivalent: accept, strict: true }).ok, false);
+  seen.length = 0;
+  const unchanged = swapIn(MODEL, '.platform', '{}');
+  assert.equal(check({ after: unchanged, equivalent: accept }).ok, false);
+  assert.equal(check({ target, after: swapIn(MODEL, SALES_PATH, STORED), changedPaths: [SALES_PATH], equivalent: accept }).ok, true);
+  assert.deepEqual(seen, []);
+});
+
+test('verification copes with what it is given', () => {
+  for (const input of [
+    { before: null, after: null, target: null, changedPaths: null },
+    { before: MODEL, after: 'x', target: MODEL, changedPaths: [] },
+    { before: MODEL, after: MODEL, target: MODEL, changedPaths: [5, null, '.platform'] },
+  ]) {
+    const result = apply.verifyApplied(input);
+    assert.equal(typeof result.ok, 'boolean');
+    assert.ok(Array.isArray(result.problems));
+  }
 });
 
 // END OF TESTS

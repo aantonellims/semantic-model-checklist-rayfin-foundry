@@ -205,22 +205,23 @@ function requireToken(ctx) {
   return token;
 }
 
+const untrustedHost = () => new ApplyError('Fabric sent the app to an address it does not trust, so the request was stopped.', { code: 'untrusted_host' });
+
 /** Only Fabric's own hosts (or, for local tests, the loopback address the caller configured) may receive the token. */
 function trustedUrl(ctx, url) {
-  const untrusted = () => new ApplyError('Fabric sent the app to an address it does not trust, so the request was stopped.', { code: 'untrusted_host' });
   let target;
   let base;
   try {
     target = new URL(url);
     base = new URL(ctx.baseUrl ?? DEFAULT_BASE_URL);
   } catch {
-    throw untrusted();
+    throw untrustedHost();
   }
-  if (target.username || target.password || base.username || base.password) throw untrusted();
+  if (target.username || target.password || base.username || base.password) throw untrustedHost();
   const official = (candidate) => candidate.protocol === 'https:' && TRUSTED_HOSTS.test(candidate.hostname);
   if (official(target)) return target;
   if (LOOPBACK_HOSTS.has(base.hostname) && target.origin === base.origin) return target;
-  throw untrusted();
+  throw untrustedHost();
 }
 
 const baseUrlOf = (ctx) => String(ctx.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
@@ -304,7 +305,7 @@ async function describeFailure(ctx, response, doing) {
     code = body?.errorCode ?? code;
     message = body?.message ?? '';
   } catch { /* the status is enough */ }
-  const detail = [scrub(code, ctx.token, 64).replace(/[^\w.-]/g, ''), scrub(message, ctx.token)].filter(Boolean).join(': ');
+  const detail = [scrub(code, ctx.token, 64).replace(/[^\w.-]/g, ''), scrub(message, ctx.token)].filter(Boolean).join(': ').replace(/[.\s]+$/, '');
   if (status === 401) return new ApplyError('Fabric did not accept the sign-in. Sign in again and retry.', { code: 'unauthorized', status });
   if (status === 403) return new ApplyError('Read and Write permission are needed on this semantic model to read or change its definition.', { code: 'forbidden', status });
   if (status === 404) return new ApplyError('The semantic model was not found, or it is not visible to you.', { code: 'not_found', status });
@@ -318,7 +319,15 @@ async function describeFailure(ctx, response, doing) {
 /** Where to follow a long-running operation: the Location header, else the operation id, always on a trusted host. */
 function operationLocation(ctx, response, requestUrl) {
   const location = response.headers.get('location');
-  if (location) return trustedUrl(ctx, new URL(location, requestUrl).href).href;
+  if (location) {
+    let absolute;
+    try {
+      absolute = new URL(location, requestUrl).href;
+    } catch {
+      throw untrustedHost();
+    }
+    return trustedUrl(ctx, absolute).href;
+  }
   const id = response.headers.get('x-ms-operation-id');
   if (id && GUID.test(id.trim())) return trustedUrl(ctx, `${baseUrlOf(ctx)}/operations/${id.trim()}`).href;
   throw new ApplyError('Fabric accepted the request but did not say where to follow it.', { code: 'protocol' });
@@ -332,7 +341,7 @@ const resultUrl = (operationUrl) => {
 
 function operationError(error, token) {
   if (!error || typeof error !== 'object') return '';
-  return [scrub(error.errorCode, token, 64).replace(/[^\w.-]/g, ''), scrub(error.message, token)].filter(Boolean).join(': ');
+  return [scrub(error.errorCode, token, 64).replace(/[^\w.-]/g, ''), scrub(error.message, token)].filter(Boolean).join(': ').replace(/[.\s]+$/, '');
 }
 
 function definitionBody(body) {
@@ -624,7 +633,8 @@ function readTmdlExpression(lines, from, indent, inline) {
   const body = [];
   let next = from;
   while (next < lines.length && (lines[next] === '' || widthOf(lines[next]) >= indent + 2 * TAB_WIDTH)) { body.push(spacedLine(lines[next])); next += 1; }
-  const common = Math.min(...body.filter((line) => line !== '').map((line) => widthOf(line)));
+  let common = Infinity;
+  for (const line of body) if (line !== '') common = Math.min(common, widthOf(line));
   return { text: joined(inline, body.map((line) => (line === '' || !Number.isFinite(common) ? line : line.slice(common)))), next };
 }
 

@@ -988,7 +988,7 @@ describe('applying the changes', () => {
   });
 
   it('still says the model was put back when the server only records that in the change log', async () => {
-    await applying(withProposals(proposal()), {}, (backend) => { backend.script = [...SCRIPTS.rolledBackWithoutFlag]; });
+    await applying(withProposals(proposal()), {}, (backend) => { backend.script = [...SCRIPTS.rolledBackWithoutFlag]; backend.outcome = 'rolled_back'; });
     await bar().findByText('The changes were not applied. The model was put back as it was.');
   });
 
@@ -1024,7 +1024,16 @@ describe('applying the changes', () => {
     expect(items[3]).toHaveTextContent('Current step: Restore the backup');
     expect(bar().getByText('The check found a difference. Putting the backup back...')).toBeVisible();
     await act(async () => recovering.release());
-    await bar().findByText('The changes were not applied.');
+    await bar().findByText('The changes were not applied. The model was put back as it was.');
+  });
+
+  it('does not claim a rollback when the apply stopped before anything was written', async () => {
+    await applying(withProposals(proposal()), {}, (backend) => { backend.script = [...SCRIPTS.untouched]; });
+    expect(await bar().findByText('The changes were not applied.')).toBeVisible();
+    expect(bar().getByText('The model could not be read. Nothing was changed.')).toBeVisible();
+    expect(bar().queryByText(/put back as it was/)).toBeNull();
+    expect(bar().getByText('Not completed.')).toBeVisible();
+    expect(bar().getByRole('button', { name: 'Dismiss' })).toBeVisible();
   });
 
   it('stops when the session ends during the apply, says nothing was lost, and carries on with Continue after the reconnect', async () => {
@@ -1317,7 +1326,7 @@ describe('restoring a backup', () => {
     backend.script = [...SCRIPTS.rolledBack];
     typeName('Sales model');
     click('Restore this backup', within(screen.getByRole('dialog')));
-    expect(await (await barOnceStarted()).findByText('The restore did not finish.')).toBeVisible();
+    expect(await (await barOnceStarted()).findByText('The restore did not finish. The model was put back as it was.')).toBeVisible();
     expect(bar().getByText('Your backup is listed under Backups. You can download it or restore it from there.')).toBeVisible();
   });
 });

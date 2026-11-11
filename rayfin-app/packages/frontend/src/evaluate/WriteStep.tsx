@@ -18,6 +18,8 @@ type Props = {
   /** Adding and importing need the sign-in and nothing else running. */
   canEdit: boolean;
   onGenerate: () => void;
+  /** Asks before the whole set is replaced, which is the only way to write the batches again once they are all written. */
+  onReplace: (opener: HTMLElement) => void;
   onStop: () => void;
   onAdd: (opener: HTMLElement) => void;
   onImport: (file: File) => void;
@@ -99,7 +101,7 @@ function ImportSummary({ report, onReview }: { report: ImportReport; onReview: (
 }
 
 /** Step 1: the business context, and the three ways to get questions: written by the assistant, typed by hand, or imported. */
-export function WriteStep({ state, context, onContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
+export function WriteStep({ state, context, onContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, onReplace, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
   const contextId = useId();
   const hintId = useId();
   const counterId = useId();
@@ -109,7 +111,8 @@ export function WriteStep({ state, context, onContext, generation, report, impor
   const written = state.set.batchesDone.length;
   const target = state.set.targetCount || 25;
   const full = state.questions.length >= state.limits.maxQuestions;
-  const label = written === 0 ? `Generate ${target} questions` : written < batches ? 'Generate the remaining questions' : 'Generate more questions';
+  const replacing = written >= batches && state.questions.length > 0;
+  const label = replacing ? 'Write a new set of questions' : written > 0 && written < batches ? 'Generate the remaining questions' : `Generate ${target} questions`;
 
   function onPick(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -131,14 +134,22 @@ export function WriteStep({ state, context, onContext, generation, report, impor
         <p id={counterId} className="text-right text-xs tabular-nums text-slate-500">{context.length} / {MAX_CONTEXT}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2.5">
-        <button type="button" className={primary} disabled={!canWrite} onClick={onGenerate}><Sparkles className="size-4" aria-hidden />{label}</button>
+        <button type="button" className={replacing ? button : primary} disabled={!canWrite} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
+          <Sparkles className="size-4" aria-hidden />{label}
+        </button>
         <button type="button" className={button} disabled={!canEdit || full} onClick={(event) => onAdd(event.currentTarget)}><Plus className="size-4" aria-hidden />Add my own question</button>
         <button type="button" className={button} disabled={!canEdit || full} onClick={() => fileInput.current?.click()}><Upload className="size-4" aria-hidden />Import CSV</button>
         <input ref={fileInput} type="file" hidden accept=".csv,text/csv" aria-label="CSV file with questions" onChange={onPick} />
       </div>
       {full
         ? <p className="text-xs text-slate-500">{`The set already holds the most questions it can (${state.limits.maxQuestions}). Delete some to add more.`}</p>
-        : !generation && <p className="text-xs text-slate-500">Writing takes a few minutes: the assistant writes {plural(batches, 'batch', 'batches')} of questions, and the app checks each one against your model.</p>}
+        : !generation && (
+          <p className="text-xs text-slate-500">
+            {replacing
+              ? `The assistant has written all ${batches} batches. Writing a new set replaces every question in step 2, including the ones you added or changed.`
+              : `Writing takes a few minutes: the assistant writes ${plural(batches, 'batch', 'batches')} of questions, and the app checks each one against your model.`}
+          </p>
+        )}
       {generation && (
         <div ref={panel} tabIndex={-1} className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/70 p-4 outline-none">
           <div role="status" aria-live="polite" className="space-y-1">
