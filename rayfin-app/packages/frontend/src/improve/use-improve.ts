@@ -1,0 +1,388 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  advanceFrom, backupMadeFrom, backupZipFrom, exportFrom, improveEnvelopeFrom, proposedFrom, reloadFrom,
+  type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Verification,
+} from '@/improve-data';
+import { downloadBase64 } from '@/improve/download';
+import { improveTiming } from '@/improve/timing';
+import type { PageProps } from '@/page-contracts';
+import { message } from '@/review-data';
+import { isSessionLost, isStepLost, rememberInterruptedReview, renewSessionBeforeLongCall } from '@/session-recovery';
+
+/** Where a failure or a confirmation is shown: next to the part of the page it belongs to. */
+export type Area = 'load' | 'context' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload';
+export type Finished = {
+  kind: OperationKind; ok: boolean; message: string; itemIds: string[]; verification?: Verification; backupId?: string; rolledBack: boolean;
+  /** The model could not be checked or put back by itself, so a person has to look at it. */
+  needsAttention: boolean;
+};
+export type Exported = Omit<ExportBundle, 'zip'>;
+export type Reloaded = { matched: Matched; message: string };
+export type Progress = { index: number; total: number; title: string };
+type ByArea = Partial<Record<Area, string>>;
+
+const LOST_PROPOSAL = 'The server did not answer in time. The agent may still have finished: the list below was refreshed, so look there before you ask again.';
+const LOST_OPERATION = 'The server stopped answering. The operation may still be running there: choose Continue to check on it. If it already finished, the result is in the change log.';
+const NOT_REPORTED = 'The server did not report how the operation is going. Look at the change log before you try again.';
+const LOST_START = 'The server did not answer in time, so it is not clear whether this started. Close this window and look at the Apply bar: if an operation is waiting there, choose Continue. Otherwise try again.';
+const STILL_RUNNING = 'Something else is still running. Try again when it finishes.';
+const REVIEW_NOT_READ = 'The model changed, but this page could not read the refreshed review. Reload the app to see it.';
+
+const describe = (failure: unknown) => {
+  const text = message(failure);
+  return text.length > 800 ? `${text.slice(0, 799)}…` : text;
+};
+function without(record: ByArea, area: Area): ByArea {
+  const copy = { ...record };
+  delete copy[area];
+  return copy;
+}
+
+/**
+ * Everything the Improve page does with the server: it loads the state, runs the agent steps, and drives an apply or a restore one call at a time.
+ * Every call that needs the user's identity goes through `withToken`, one action runs at a time, and nothing is set after the page is gone.
+ */
+export function useImprove(props: PageProps) {
+  const { client } = props;
+  const runId = props.run.id;
+  const latest = useRef(props);
+  useEffect(() => { latest.current = props; });
+  const alive = useRef(true);
+  const idle = useRef(true);
+  const stopRequested = useRef(false);
+  const operationItems = useRef<string[]>([]);
+
+  const [state, setState] = useState<ImproveState>();
+  const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState('');
+  const [driving, setDriving] = useState(false);
+  const [working, setWorking] = useState('');
+  const [progress, setProgress] = useState<Progress>();
+  const [stopping, setStopping] = useState(false);
+  const [errors, setErrors] = useState<ByArea>({});
+  const [notes, setNotes] = useState<ByArea>({});
+  const [exported, setExported] = useState<Exported>();
+  const [finished, setFinished] = useState<Finished>();
+  const [reloaded, setReloaded] = useState<Reloaded>();
+
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const report = useCallback((area: Area, failure: unknown) => { if (alive.current) setErrors((previous) => ({ ...previous, [area]: describe(failure) })); }, []);
+  /** A session that ended is remembered the way the Review page does it, so that once the session is back the review is restored where it was. */
+  const rememberIfLost = useCallback((failure: unknown) => { if (isSessionLost(failure)) rememberInterruptedReview(runId); }, [runId]);
+  const say = useCallback((area: Area, text: string) => { if (alive.current) setNotes((previous) => ({ ...previous, [area]: text })); }, []);
+  const clear = useCallback((area: Area) => {
+    setErrors((previous) => without(previous, area));
+    setNotes((previous) => without(previous, area));
+  }, []);
+  const adopt = useCallback((next: ImproveState) => { if (alive.current) setState(next); }, []);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const answer = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 }));
+        if (active) setState(answer.state);
+      } catch (failure) {
+        if (active) {
+          rememberIfLost(failure);
+          report('load', failure);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [client, runId, attempt, report, rememberIfLost]);
+
+  function retryLoad() {
+    setErrors((previous) => without(previous, 'load'));
+    setLoading(true);
+    setAttempt((count) => count + 1);
+  }
+
+  /** Runs one action: only one at a time, with its own area for the failure and the confirmation. Resolves to whether it worked. */
+  async function act(area: Area, label: string, work: () => Promise<void>): Promise<boolean> {
+    if (!idle.current) return false;
+    idle.current = false;
+    setBusy(label);
+    clear(area);
+    try {
+      await work();
+      return true;
+    } catch (failure) {
+      rememberIfLost(failure);
+      report(area, failure);
+      return false;
+    } finally {
+      idle.current = true;
+      if (alive.current) {
+        setBusy('');
+        setWorking('');
+      }
+    }
+  }
+
+  /** After a step that never answered the server may still have saved its result: the list is read again before anything is repeated. */
+  async function syncState() {
+    try {
+      adopt(improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state);
+    } catch {
+      // The list stays as it was; the message already tells the user to look again.
+    }
+  }
+
+  async function proposeItem(itemId: string): Promise<void> {
+    await renewSessionBeforeLongCall(latest.current.client.auth);
+    try {
+      adopt(proposedFrom(await latest.current.client.functions.improvePropose.invoke({ runId, itemId }, { timeoutMs: 245_000 })).state);
+    } catch (failure) {
+      if (!isStepLost(failure)) throw failure;
+      await syncState();
+      throw new Error(LOST_PROPOSAL);
+    }
+  }
+
+  function propose(itemId: string, title: string) {
+    return act('plan', `The agent is working on "${title}". This can take a few minutes...`, async () => {
+      setWorking(itemId);
+      await proposeItem(itemId);
+      say('plan', `A proposal for "${title}" is ready below.`);
+    });
+  }
+
+  function proposeAll(items: { itemId: string; title: string }[]) {
+    return act('plan', 'The agent is working through the quick wins. Each one takes a few minutes...', async () => {
+      stopRequested.current = false;
+      setStopping(false);
+      let made = 0;
+      let title = '';
+      try {
+        for (const [index, item] of items.entries()) {
+          if (stopRequested.current || !alive.current) break;
+          title = item.title;
+          setProgress({ index: index + 1, total: items.length, title });
+          setWorking(item.itemId);
+          await proposeItem(item.itemId);
+          made += 1;
+        }
+      } catch (failure) {
+        rememberIfLost(failure);
+        throw new Error(`${proposalsAre(made)} ready. Stopped at "${title}": ${describe(failure)}`);
+      } finally {
+        if (alive.current) {
+          setProgress(undefined);
+          setStopping(false);
+        }
+      }
+      say('plan', stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`);
+    });
+  }
+
+  function stopProposing() {
+    stopRequested.current = true;
+    setStopping(true);
+  }
+
+  function saveContext(context: ImproveContext) {
+    return act('context', 'Saving your answers...', async () => {
+      adopt(improveEnvelopeFrom(await client.functions.improveSaveContext.invoke({ runId, context: JSON.stringify(context) }, { timeoutMs: 60_000 })).state);
+      say('context', 'Your answers were saved. The agent uses them for the next proposals.');
+    });
+  }
+
+  function discard(proposalId: string) {
+    return act('proposals', 'Discarding the proposal...', async () => {
+      adopt(improveEnvelopeFrom(await client.functions.improveDiscard.invoke({ runId, proposalId }, { timeoutMs: 60_000 })).state);
+      say('proposals', 'The proposal was discarded.');
+    });
+  }
+
+  function exportChanges(proposalIds: string[]) {
+    return act('apply', 'Building the export...', async () => {
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      setExported(undefined);
+      setFinished(undefined);
+      const answer = exportFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveExport.invoke({ runId, proposalIds, userToken }, { timeoutMs: 245_000 })));
+      adopt(answer.state);
+      downloadBase64(answer.bundle.zip, answer.bundle.filename, 'application/zip', 'model-changes.zip');
+      if (alive.current) setExported({ filename: answer.bundle.filename, summary: answer.bundle.summary, baseFingerprint: answer.bundle.baseFingerprint, included: answer.bundle.included, skipped: answer.bundle.skipped, files: answer.bundle.files });
+    });
+  }
+
+  function createBackup() {
+    return act('backups', 'Saving a backup of the live model...', async () => {
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      adopt(backupMadeFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveBackup.invoke({ runId, userToken }, { timeoutMs: 245_000 }))).state);
+      say('backups', 'A backup of the live model was saved.');
+    });
+  }
+
+  function downloadBackup(backupId: string, label: string) {
+    return act('backups', 'Preparing the backup ZIP...', async () => {
+      const file = backupZipFrom(await client.functions.improveBackupZip.invoke({ runId, backupId }, { timeoutMs: 120_000 }));
+      downloadBase64(file.zip, file.filename, 'application/zip', 'model-backup.zip');
+      say('backups', `The backup "${label}" was downloaded.`);
+    });
+  }
+
+  function reloadModel() {
+    return act('reload', 'Reading the live model again...', async () => {
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      const answer = reloadFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveReload.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
+      adopt(answer.state);
+      if (!alive.current) return;
+      setReloaded({ matched: answer.matched, message: answer.message });
+      refreshReview(answer.review, 'reload');
+    });
+  }
+
+  /** Hands a refreshed review to the page that shows it, unless this page is already gone: it must never replace the review of a model the user has since changed. */
+  function refreshReview(review: unknown, area: Area) {
+    if (review === undefined || !alive.current) return;
+    try {
+      latest.current.applyReviewState(review);
+    } catch {
+      report(area, new Error(REVIEW_NOT_READ));
+    }
+  }
+
+  function conclude(operation: ImproveOperation, changes: ChangeLogEntry[]) {
+    if (!alive.current) return;
+    const needsAttention = !operation.ok && operation.needsAttention === true;
+    const rolledBack = !operation.ok && !needsAttention
+      && (operation.rolledBack === true || (!!operation.backupId && changes.some((entry) => entry.outcome === 'rolled_back' && entry.backupId === operation.backupId)));
+    setFinished({
+      kind: operation.kind, ok: operation.ok, message: operation.message, itemIds: operationItems.current, rolledBack, needsAttention,
+      ...(operation.verification ? { verification: operation.verification } : {}), ...(operation.backupId ? { backupId: operation.backupId } : {}),
+    });
+  }
+
+  /** Calls the server for the next step of an operation until it is done, or until something stops it; the operation itself lives on the server. */
+  async function drive(first: ImproveOperation, changes: ChangeLogEntry[]): Promise<void> {
+    let operation = first;
+    let latestChanges = changes;
+    let unanswered = 0;
+    if (alive.current) setDriving(true);
+    try {
+      while (alive.current && !operation.done) {
+        try {
+          await renewSessionBeforeLongCall(latest.current.client.auth);
+          const answer = advanceFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveAdvance.invoke({ runId, operationId: operation.id, userToken }, { timeoutMs: 245_000 })));
+          unanswered = 0;
+          adopt(answer.state);
+          const next = answer.state.operation;
+          if (!next || next.id !== operation.id) throw new Error(NOT_REPORTED);
+          operation = next;
+          latestChanges = answer.state.changes;
+          if (alive.current) setNotes((previous) => without(previous, 'apply'));
+          refreshReview(answer.review, 'apply');
+        } catch (failure) {
+          if (isStepLost(failure) && ++unanswered < improveTiming.maxLostCalls) {
+            say('apply', 'The server did not answer. Checking again...');
+            await improveTiming.pause(improveTiming.retryMs);
+            continue;
+          }
+          const lost = isSessionLost(failure) ? ' Nothing was lost: once you are reconnected, open this page and choose Continue.' : '';
+          rememberIfLost(failure);
+          report('apply', isStepLost(failure) ? new Error(LOST_OPERATION) : new Error(`${describe(failure)}${lost}`));
+          return;
+        }
+        if (!operation.done) await improveTiming.pause(improveTiming.pollMs);
+      }
+      if (operation.done) conclude(operation, latestChanges);
+    } finally {
+      if (alive.current) setDriving(false);
+    }
+  }
+
+  /** Starts an apply or a restore (the call that creates the operation is the one the confirmation dialog waits for) and then drives it in the background. */
+  async function beginOperation(label: string, itemIds: string[], start: (userToken: string) => Promise<unknown>): Promise<void> {
+    if (!idle.current) throw new Error(STILL_RUNNING);
+    idle.current = false;
+    setBusy(label);
+    clear('apply');
+    setFinished(undefined);
+    setExported(undefined);
+    let operation: ImproveOperation | undefined;
+    let changes: ChangeLogEntry[] = [];
+    try {
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      const answer = improveEnvelopeFrom(await latest.current.withToken({}, start));
+      adopt(answer.state);
+      operation = answer.state.operation;
+      changes = answer.state.changes;
+    } catch (failure) {
+      rememberIfLost(failure);
+      // A start that nobody answered may have started anyway: the state is read again, so that an operation that is waiting shows up and is not started twice.
+      if (isStepLost(failure)) await syncState();
+      idle.current = true;
+      if (alive.current) setBusy('');
+      throw isStepLost(failure) ? new Error(LOST_START) : failure;
+    }
+    if (!operation) {
+      idle.current = true;
+      if (alive.current) setBusy('');
+      throw new Error(NOT_REPORTED);
+    }
+    operationItems.current = itemIds;
+    void run(drive(operation, changes));
+  }
+
+  /** Lets the operation that is being driven end in a calm way, whatever happens in it: the page is free again when it does. */
+  function run(driven: Promise<void>): Promise<void> {
+    return driven.catch((failure: unknown) => report('apply', failure)).finally(() => {
+      idle.current = true;
+      if (alive.current) setBusy('');
+    });
+  }
+
+  function beginApply(proposalIds: string[], itemIds: string[], confirm: string) {
+    return beginOperation('Applying the changes to the model...', itemIds, (userToken) => latest.current.client.functions.improveApply.invoke({ runId, proposalIds, confirm, userToken }, { timeoutMs: 120_000 }));
+  }
+
+  function beginRestore(backupId: string, confirm: string) {
+    return beginOperation('Restoring the backup...', [], (userToken) => latest.current.client.functions.improveRestore.invoke({ runId, backupId, confirm, userToken }, { timeoutMs: 120_000 }));
+  }
+
+  /** Carries on an operation that was started earlier and left unfinished, for instance by a page that was reloaded. */
+  function continueOperation() {
+    const operation = state?.operation;
+    if (!state || !operation || operation.done || !idle.current) return;
+    const { changes } = state;
+    idle.current = false;
+    setBusy(operation.kind === 'apply' ? 'Carrying on with the apply...' : 'Carrying on with the restore...');
+    clear('apply');
+    setFinished(undefined);
+    void run(drive(operation, changes));
+  }
+
+  function dismissResult() {
+    setFinished(undefined);
+    setExported(undefined);
+    setErrors((previous) => without(previous, 'apply'));
+    setNotes((previous) => without(previous, 'apply'));
+  }
+
+  useEffect(() => {
+    if (!driving) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [driving]);
+
+  return {
+    state, loading, busy, driving, working, progress, stopping, errors, notes, exported, finished, reloaded,
+    retryLoad, propose, proposeAll, stopProposing, saveContext, discard, exportChanges, createBackup, downloadBackup, reloadModel,
+    beginApply, beginRestore, continueOperation, dismissResult,
+  };
+}
+
+const proposalsAre = (count: number) => `${count} ${count === 1 ? 'proposal is' : 'proposals are'}`;

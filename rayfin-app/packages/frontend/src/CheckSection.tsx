@@ -1,6 +1,7 @@
 import { Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
-import { checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { RouteBadge } from '@/RouteBadge';
 import { StatusBadge } from '@/status';
 import { assessedIn, sectionAnchor } from '@/sections';
 import { button, card, compact } from '@/ui';
@@ -60,7 +61,15 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                   </td>
                   <td className="px-3 py-3.5">
                     {finding
-                      ? <div className="space-y-1"><StatusBadge status={finding.status} /><p className="leading-snug text-slate-600">{finding.headline}</p></div>
+                      ? (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <StatusBadge status={finding.status} />
+                            {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
+                          </div>
+                          <p className="leading-snug text-slate-600">{finding.headline}</p>
+                        </div>
+                      )
                       : <span className="text-slate-400">Not run</span>}
                   </td>
                   <td className="px-3 py-3.5">

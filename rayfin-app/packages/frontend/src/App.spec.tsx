@@ -1,17 +1,25 @@
 import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import type { PageProps } from '@/page-contracts';
+import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import { ROUTE_TONES } from '@/status-tones';
 import {
-  api, authSettings, chooseModel, finding, getClient, guid, health, listDisabled, loadChosenModel, pick, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, userAuth,
+  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
+vi.mock('@/ImprovePage', async () => ({ default: (await import('@/test/harness')).ImprovePageDouble }));
+vi.mock('@/EvaluatePage', async () => ({ default: (await import('@/test/harness')).EvaluatePageDouble }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn() }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 
 beforeEach(resetHarness);
+// A review remembered after a lost session would otherwise be restored by the next spec.
+afterEach(() => sessionStorage.clear());
 
 async function openSavedReview() {
   render(<App />);
@@ -350,5 +358,711 @@ describe('Foundry-backed Fabric checklist', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Preview fix' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Fix timed out');
     expect(screen.queryByRole('button', { name: 'Download .patch' })).toBeNull();
+  });
+});
+
+const improvePage = () => pages.improve as PageProps;
+const evaluatePage = () => pages.evaluate as PageProps;
+type TabName = 'Review' | 'Improve' | 'Evaluate';
+const tab = (name: TabName) => screen.getByRole('tab', { name });
+const FIVE = ['i01', 'i02', 'i03', 'i04', 'i05'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
+const ALL_ROUTES = [
+  routed('i01', 'agent-editable', 'fail'), routed('i02', 'user-config', 'warn'), routed('i03', 'data-agent', 'manual'),
+  routed('i04', 'service-only', 'warn'), routed('i05', 'process', 'fail'),
+];
+const rowOf = (itemId: string) => screen.getByRole('checkbox', { name: `Select ${itemId}` }).closest('tr') as HTMLElement;
+async function showPage(name: Exclude<TabName, 'Review'>) {
+  fireEvent.click(tab(name));
+  await screen.findByRole('region', { name: `${name} page` });
+}
+
+describe('the pages of a loaded review', () => {
+  it('shows the page tabs only once a model is loaded, and starts on Review', async () => {
+    api.getHostedState.invoke.mockResolvedValue({ sections, run: null, auth: authSettings });
+    render(<App />);
+    await screen.findByRole('listbox', { name: 'Workspace' });
+    expect(screen.queryByRole('tablist')).toBeNull();
+    expect(screen.queryByRole('tabpanel')).toBeNull();
+    await loadChosenModel(guid(1), guid(11));
+    expect(screen.getByRole('tablist', { name: 'Pages' })).toBeVisible();
+    expect(screen.getAllByRole('tab').map((entry) => entry.textContent?.replace(/\d.*$/, ''))).toEqual(['Review', 'Improve', 'Evaluate']);
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('shows the tabs for a resumed review too, with the Review page in the Review tab panel', async () => {
+    await openSavedReview();
+    const panel = screen.getByRole('tabpanel', { name: 'Review' });
+    expect(tab('Review')).toHaveAttribute('aria-controls', panel.id);
+    expect(within(panel).getByRole('heading', { name: 'Choose a semantic model' })).toBeVisible();
+    expect(within(panel).getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
+    expect(within(panel).getByRole('heading', { name: sections[0].title })).toBeVisible();
+    expect(within(panel).getByRole('progressbar', { name: 'Checklist progress' })).toBeInTheDocument();
+  });
+
+  it('says how many checks have a result on the Review tab, and which model it is about', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE }];
+    store.saved.results = [finding('i01'), finding('i02'), { ...finding('i03'), status: 'error' }];
+    await openSavedReview();
+    expect(tab('Review')).toHaveAccessibleDescription('2 of 5 checks assessed.');
+    expect(screen.getByText('Model: Sample model')).toBeVisible();
+    expect(screen.getByText('Sample model')).toBeVisible();
+  });
+
+  it.each([
+    ['has been run and is fine', evaluation('ok'), 'Latest evaluation: 86 %, high confidence.'],
+    ['has not been run', evaluation('none'), 'No evaluation has been run on this model yet.'],
+    ['is out of date', evaluation('stale'), 'The latest evaluation scored 86 %, but the model changed since.'],
+    ['is below the threshold', evaluation('low'), 'Latest evaluation: 62 %, medium confidence, below the 80 % threshold.'],
+  ])('shows on the Evaluate tab that the evaluation %s', async (_name, gateState, description) => {
+    store.saved.evaluation = gateState;
+    await openSavedReview();
+    expect(tab('Evaluate')).toHaveAccessibleDescription(description);
+  });
+
+  it('shows nothing on the Evaluate tab when the server reports no evaluation', async () => {
+    await openSavedReview();
+    expect(tab('Evaluate')).not.toHaveAccessibleDescription();
+  });
+
+  it('opens the Improve page with what it needs from the review', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('region', { name: 'Improve page' })).toHaveTextContent('Improve page of Sample model');
+    const props = improvePage();
+    expect(props.run).toMatchObject({ id: run.id, displayName: 'Sample model' });
+    expect(props.sections).toEqual(store.saved.sections);
+    expect(props.results.map((result) => result.itemId)).toEqual(['i01']);
+    expect(props).toMatchObject({ signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false });
+    expect(props.client.functions).toBe(api);
+    for (const callback of [props.withToken, props.applyReviewState, props.openFinding, props.rerunItems, props.goTo]) expect(callback).toBeTypeOf('function');
+  });
+
+  it('opens the Evaluate page the same way', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Evaluate');
+    expect(tab('Evaluate')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('region', { name: 'Evaluate page' })).toHaveTextContent('Evaluate page of Sample model');
+    expect(evaluatePage()).toMatchObject({ signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false });
+    expect(evaluatePage().run.id).toBe(run.id);
+  });
+
+  it('hides the Review page while another page is shown, and shows it again as it was', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE }];
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select i02' }));
+    await showPage('Improve');
+    expect(screen.queryByRole('button', { name: 'Run full checklist' })).toBeNull();
+    expect(screen.queryByRole('tabpanel', { name: 'Review' })).toBeNull();
+    expect(screen.getByText('Finding for i01')).not.toBeVisible();
+    fireEvent.click(tab('Review'));
+    expect(screen.getByRole('tabpanel', { name: 'Review' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
+    expect(screen.getByText('Finding for i01')).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: 'Select i02' })).toBeChecked();
+    expect(screen.getByText('1 / 5 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+  });
+
+  it('shows one page at a time, and removes a page when it is left so that it asks the server again when it is opened', async () => {
+    await openSavedReview();
+    await showPage('Evaluate');
+    await showPage('Improve');
+    expect(screen.queryByRole('region', { name: 'Evaluate page' })).toBeNull();
+    expect(screen.getAllByRole('tabpanel')).toHaveLength(1);
+    fireEvent.click(tab('Evaluate'));
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+  });
+
+  it('keeps the checks running while another page is shown, and says on that page what they are doing', async () => {
+    let finish!: () => void;
+    api.runReviewItems.invoke.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      store.saved = { ...store.saved, run: { ...run, status: 'partial' }, results: [finding('i01')] };
+      return reviewJson(store.saved);
+    });
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(1));
+    await showPage('Improve');
+    const status = await screen.findByRole('status');
+    expect(status).toHaveTextContent('On the Review page: Foundry agent checking Semantic Model Optimization: i01');
+    expect(improvePage().shellBusy).toBe(true);
+    await act(async () => { finish(); });
+    await waitFor(() => expect(improvePage().shellBusy).toBe(false));
+    expect(screen.queryByText(/On the Review page:/)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(await screen.findByText('Done. Open a finding or the full report.')).toBeVisible();
+    expect(screen.getByText('1 / 1 checks assessed')).toBeVisible();
+  });
+
+  it('lets a page send the person back to Review, and puts the keyboard focus on the Review tab', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    const back = screen.getByRole('button', { name: 'Improve: back to Review' });
+    back.focus();
+    fireEvent.click(back);
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('Review')).toHaveFocus();
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+    act(() => improvePage().goTo('evaluate'));
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(tab('Evaluate')).toHaveFocus();
+  });
+
+  it('does not take the focus when the review is loaded, only when the page changes', async () => {
+    await openSavedReview();
+    expect(tab('Review')).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+  });
+
+  it('brings the tabs back into view when the person had scrolled past them, and only then', async () => {
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    const scrolled = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    Object.defineProperty(window, 'scrollY', { value: 900, configurable: true });
+    try {
+      await openSavedReview();
+      await showPage('Improve');
+      vi.spyOn(tab('Review'), 'getBoundingClientRect').mockReturnValue({ top: -300 } as DOMRect);
+      act(() => improvePage().goTo('review'));
+      expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 900 - 300 - 16, behavior: 'auto' });
+      scrollTo.mockClear();
+      await showPage('Evaluate');
+      vi.spyOn(tab('Review'), 'getBoundingClientRect').mockReturnValue({ top: 40 } as DOMRect);
+      act(() => evaluatePage().goTo('review'));
+      expect(scrollTo).not.toHaveBeenCalled();
+    } finally {
+      if (scrolled) Object.defineProperty(window, 'scrollY', scrolled); else Reflect.deleteProperty(window, 'scrollY');
+      scrollTo.mockRestore();
+    }
+  });
+
+  it('never scrolls above the top of the page', async () => {
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    try {
+      await openSavedReview();
+      await showPage('Improve');
+      vi.spyOn(tab('Review'), 'getBoundingClientRect').mockReturnValue({ top: -4 } as DOMRect);
+      act(() => improvePage().goTo('review'));
+      expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: 'auto' });
+    } finally {
+      scrollTo.mockRestore();
+    }
+  });
+
+  it('opens the details of a finding on the Review page when a page asks for it', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    act(() => improvePage().openFinding('i01'));
+    expect(await screen.findByRole('dialog', { name: 'Finding details' })).toBeVisible();
+    expect(api.itemDetails.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id, itemId: 'i01' });
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+  });
+
+  it('only goes to Review when the finding it is asked for has no result yet', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    act(() => improvePage().openFinding('i01'));
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('dialog', { name: 'Finding details' })).toBeNull();
+    expect(api.itemDetails.invoke).not.toHaveBeenCalled();
+  });
+
+  it('stays where it is when it is asked for a finding the checklist does not have', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    act(() => improvePage().openFinding('i99'));
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(api.itemDetails.invoke).not.toHaveBeenCalled();
+  });
+
+  it('runs checks again on the Review page when a page asks for it', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    act(() => improvePage().rerunItems(['i01']));
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern }, { timeoutMs: 245_000 }));
+    expect(await screen.findByText('Done. Open a finding or the full report.')).toBeVisible();
+  });
+
+  it('only goes to Review when the checks cannot run, as the Run buttons there cannot either', async () => {
+    api.foundryStatus.invoke.mockRejectedValue(new Error('Foundry permission denied'));
+    store.saved.results = [finding('i01')];
+    render(<App />);
+    await resumeLastReview();
+    await screen.findByRole('tablist', { name: 'Pages' });
+    await showPage('Improve');
+    expect(improvePage().foundryReady).toBe(false);
+    act(() => improvePage().rerunItems(['i01']));
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(api.runReviewItems.invoke).not.toHaveBeenCalled();
+  });
+
+  it('takes the review a page hands it and shows it on both sides', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    store.saved = { ...store.saved, results: [finding('i01', 'pass')] };
+    act(() => improvePage().applyReviewState(reviewJson(store.saved)));
+    await waitFor(() => expect(improvePage().results).toHaveLength(1));
+    fireEvent.click(tab('Review'));
+    expect(screen.getByText('1 / 1 checks assessed')).toBeVisible();
+    expect(tab('Review')).toHaveAccessibleDescription('1 of 1 checks assessed.');
+  });
+
+  it('takes a review sent as JSON text as well', async () => {
+    await openSavedReview();
+    await showPage('Evaluate');
+    store.saved = { ...store.saved, results: [finding('i01', 'fail')] };
+    act(() => evaluatePage().applyReviewState(JSON.stringify(reviewJson(store.saved))));
+    await waitFor(() => expect(evaluatePage().results).toHaveLength(1));
+    expect(evaluatePage().results[0]).toMatchObject({ itemId: 'i01', status: 'fail' });
+  });
+
+  it('refuses a review it cannot read, and keeps the one it has', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    expect(() => improvePage().applyReviewState({ run: 5 })).toThrow('The server returned an invalid response.');
+    expect(() => improvePage().applyReviewState({ ...reviewJson(store.saved), results: [finding('unknown')] })).toThrow('saved findings do not match');
+    expect(improvePage().results.map((result) => result.itemId)).toEqual(['i01']);
+    expect(improvePage().run.displayName).toBe('Sample model');
+  });
+
+  it('opens on Review when the review under a page is another one, and the page then starts again on that review', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    store.saved = { ...store.saved, run: { ...run, id: 'another-run', displayName: 'Another model' } };
+    act(() => improvePage().applyReviewState(reviewJson(store.saved)));
+    await waitFor(() => expect(tab('Review')).toHaveAttribute('aria-selected', 'true'));
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+    expect(screen.getByText('Model: Another model')).toBeVisible();
+    fireEvent.click(tab('Improve'));
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toHaveTextContent('Improve page of Another model');
+  });
+
+  it('keeps the evaluation it knows when a reply does not mention it, for the same review only', async () => {
+    store.saved.evaluation = evaluation('ok');
+    await openSavedReview();
+    await showPage('Improve');
+    const withoutIt = Object.fromEntries(Object.entries(gate(store.saved)).filter(([key]) => key !== 'evaluation'));
+    act(() => improvePage().applyReviewState({ ...reviewJson(store.saved), approval: withoutIt }));
+    expect(tab('Evaluate')).toHaveAccessibleDescription('Latest evaluation: 86 %, high confidence.');
+    const other = { ...store.saved, run: { ...run, id: 'another-run' } };
+    act(() => improvePage().applyReviewState({ ...reviewJson(other), approval: withoutIt }));
+    await waitFor(() => expect(tab('Evaluate')).not.toHaveAccessibleDescription());
+  });
+
+  it('gives a page the token of the signed-in person, with the extra permissions it asks for', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    await expect(improvePage().withToken({}, async (userToken) => userToken)).resolves.toMatch(/^test-token-\d+$/);
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, undefined);
+    await improvePage().withToken({ dataAgent: true }, async () => undefined);
+    expect(userAuth.getToken).toHaveBeenLastCalledWith([...authSettings.scopes, ...authSettings.dataAgentScopes], undefined);
+  });
+
+  it('tells a page that nobody is signed in, and shows the sign-in on that page', async () => {
+    store.user = undefined;
+    render(<App />);
+    await resumeLastReview();
+    await screen.findByRole('tablist', { name: 'Pages' });
+    await showPage('Improve');
+    expect(improvePage()).toMatchObject({ signedIn: false, accountName: '' });
+    expect(screen.getByRole('button', { name: 'Sign in with Microsoft' })).toBeVisible();
+    fireEvent.click(tab('Review'));
+    expect(screen.getAllByRole('button', { name: 'Sign in with Microsoft' })).toHaveLength(1);
+  });
+
+  it('shows no sign-in on another page while the person is signed in', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    expect(screen.queryByRole('button', { name: /Sign in/ })).toBeNull();
+    expect(screen.getByText(/Signed in as/)).not.toBeVisible();
+  });
+
+  it('points out an error of the Review page on the other pages without repeating it, and goes back to it on request', async () => {
+    api.runReviewItems.invoke.mockRejectedValue(new Error('Foundry is busy.'));
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy.');
+    await showPage('Improve');
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('The last operation on the Review page did not complete.');
+    expect(alert).not.toHaveTextContent('Foundry is busy.');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Open the Review page' }));
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy.');
+  });
+
+  it('offers to reconnect on the other pages when the session ended during the checks', async () => {
+    api.runReviewItems.invoke.mockRejectedValue(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await screen.findByRole('alert');
+    await showPage('Evaluate');
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reconnect and resume' }));
+    expect(reloadApp).toHaveBeenCalledTimes(1);
+    expect(peekInterruptedReview()).toBe(run.id);
+  });
+
+  it('keeps the hero counting the agents the server found, now that there are more of them', async () => {
+    await openSavedReview();
+    expect(screen.getByText(/Microsoft Foundry agents ready · model test-deployment · 8 agents\./)).toBeVisible();
+  });
+});
+
+describe('the next steps once every check has a result', () => {
+  const NEXT = 'Improve the model, then test it with questions';
+
+  it('is not offered before every check has a result, nor while one ended in an error', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE }];
+    store.saved.results = [finding('i01'), finding('i02'), finding('i03'), finding('i04'), { ...finding('i05'), status: 'error' }];
+    await openSavedReview();
+    expect(screen.queryByRole('region', { name: NEXT })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open Improve' })).toBeNull();
+  });
+
+  it('is offered for a saved review that is complete, with a button for each page', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const next = screen.getByRole('region', { name: NEXT });
+    expect(within(next).getByText('Next steps')).toBeVisible();
+    fireEvent.click(within(next).getByRole('button', { name: 'Open Improve' }));
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('Improve')).toHaveFocus();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(within(screen.getByRole('region', { name: NEXT })).getByRole('button', { name: 'Open Evaluate' }));
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(tab('Evaluate')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('appears when a run of the checklist finishes', async () => {
+    await openSavedReview();
+    expect(screen.queryByRole('region', { name: NEXT })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    expect(await screen.findByRole('region', { name: NEXT })).toBeVisible();
+  });
+});
+
+describe('routes on the findings', () => {
+  it('shows who can make the change beside the verdict of every finding that asks for action', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE }];
+    store.saved.results = ALL_ROUTES;
+    await openSavedReview();
+    const labels = { i01: 'App can fix', i02: 'You configure in Prep data for AI', i03: 'Data Agent setting', i04: 'Power BI service only', i05: 'Process' };
+    const routes = { i01: 'agent-editable', i02: 'user-config', i03: 'data-agent', i04: 'service-only', i05: 'process' } as const;
+    for (const [itemId, label] of Object.entries(labels) as [keyof typeof labels, string][]) {
+      const badge = within(rowOf(itemId)).getByText(label);
+      expect(badge).toBeVisible();
+      expect(badge).toHaveAttribute('title', ROUTE_TONES[routes[itemId]].hint);
+    }
+  });
+
+  it('shows no route for a finding that passes, or one the server gave no route', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE.slice(0, 2) }];
+    store.saved.results = [{ ...routed('i01', 'agent-editable'), status: 'pass' }, finding('i02', 'fail')];
+    await openSavedReview();
+    for (const itemId of ['i01', 'i02']) expect(within(rowOf(itemId)).queryByText(/App can fix|Prep data for AI|Data Agent setting|Power BI service only|^Process$/)).toBeNull();
+  });
+
+  it('counts the findings that ask for action by who can make the change', async () => {
+    store.saved.sections = [{ ...sections[0], items: [...FIVE, { id: 'i06', text: 'Check i06', critical: false }] }];
+    store.saved.results = [...ALL_ROUTES, routed('i06', 'agent-editable', 'warn')];
+    await openSavedReview();
+    const summary = within(screen.getByRole('region', { name: 'Remediation' }));
+    expect(summary.getByText('Who can make the change:')).toBeVisible();
+    const entries = summary.getAllByRole('listitem').map((entry) => entry.textContent);
+    expect(entries).toEqual(['App can fix: 2', 'You configure in Prep data for AI: 1', 'Data Agent setting: 1', 'Power BI service only: 1', 'Process: 1']);
+    expect(summary.getByText('Remediation: 0 of 6 actionable items marked done')).toBeVisible();
+  });
+
+  it('does not count a finding that passes, and shows no counts when no finding has a route', async () => {
+    store.saved.results = [{ ...routed('i01', 'agent-editable'), status: 'pass' }];
+    await openSavedReview();
+    expect(within(screen.getByRole('region', { name: 'Remediation' })).queryByRole('list')).toBeNull();
+  });
+
+  it('refuses a route it does not know rather than showing the checklist with a wrong one', async () => {
+    store.saved.results = [{ ...finding('i01'), route: 'elsewhere' } as never];
+    render(<App />);
+    await resumeLastReview();
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server returned an invalid finding route.');
+    expect(screen.queryByRole('tablist')).toBeNull();
+  });
+
+  it('shows the route in the finding details, with what it means in words', async () => {
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: /Use a star schema$/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(dialog).getByText('You configure in Prep data for AI')).toBeVisible();
+    expect(within(dialog).getByText(ROUTE_TONES['user-config'].hint)).toBeVisible();
+  });
+
+  it('shows no route in the details of a finding that has none', async () => {
+    store.saved.results = [finding('i01', 'pass')];
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: /Use a star schema$/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(dialog).queryByText(/App can fix|Prep data for AI|Process/)).toBeNull();
+  });
+});
+
+describe('previews and drafts in the finding details', () => {
+  const draft = {
+    target: 'AI instructions', title: 'Time periods',
+    text: 'The fiscal year starts in July.\nWhen no period is named, use the last 12 months.',
+    steps: ['Open Prep data for AI.', 'Choose Add AI instructions.', 'Paste the text and select Apply.'], warnings: ['Check the dates against your calendar first.'],
+  };
+  const draftOutput = (overrides: Record<string, unknown> = {}) => ({ summary: draft.title, warnings: draft.warnings, noFix: '', html: '', patch: '', zip: '', draft, ...overrides });
+  const openDetails = async () => {
+    fireEvent.click(screen.getByRole('button', { name: /Use a star schema$/ }));
+    return screen.findByRole('dialog', { name: 'Finding details' });
+  };
+
+  it('offers to preview a fix for a change the app can make', async () => {
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    expect(within(dialog).getByRole('button', { name: 'Preview fix' })).toBeEnabled();
+    expect(within(dialog).queryByRole('button', { name: 'Draft it' })).toBeNull();
+  });
+
+  it('offers to draft a setting the person configures themselves', async () => {
+    store.saved.results = [routed('i01', 'data-agent', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    expect(within(dialog).getByRole('button', { name: 'Draft it' })).toBeEnabled();
+    expect(within(dialog).queryByRole('button', { name: 'Preview fix' })).toBeNull();
+  });
+
+  it('offers neither for a finding the app cannot help with', async () => {
+    store.saved.results = [routed('i01', 'process', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    expect(within(dialog).queryByRole('button', { name: /Preview fix|Draft it/ })).toBeNull();
+  });
+
+  it('disables the button while the agents are not ready', async () => {
+    api.foundryStatus.invoke.mockResolvedValue({ ...health, ready: false, missing: ['improve'], message: 'Missing Foundry agents: improve. Run the deployment script.' });
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    render(<App />);
+    await resumeLastReview();
+    fireEvent.click(await screen.findByRole('button', { name: /Use a star schema$/ }));
+    expect(within(await screen.findByRole('dialog', { name: 'Finding details' })).getByRole('button', { name: 'Draft it' })).toBeDisabled();
+  });
+
+  it('shows a draft as text to paste, with its steps and where to go, and no diff or download', async () => {
+    let release!: () => void;
+    api.previewReviewFix.invoke.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return draftOutput();
+    });
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    expect(await within(dialog).findByText('Foundry agent is drafting the text for you to paste. Nothing in the semantic model or its settings is changed...')).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Draft it' })).toBeDisabled();
+    expect(api.previewReviewFix.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id, itemId: 'i01' }, { timeoutMs: 245_000 });
+    await act(async () => { release(); });
+    const card = await within(dialog).findByRole('region', { name: 'Time periods' });
+    expect(within(card).getByRole('textbox', { name: 'Text to paste' })).toHaveValue(draft.text);
+    expect(within(card).getByText('AI instructions')).toBeVisible();
+    expect(within(card).getAllByRole('listitem').map((item) => item.textContent)).toEqual([...draft.steps, ...draft.warnings]);
+    const link = within(card).getByRole('link', { name: 'Open Prep data for AI' });
+    expect(link).toHaveAttribute('href', gate(store.saved).settingsUrl);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(within(dialog).queryByRole('region', { name: 'Proposed fix' })).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: /Download/ })).toBeNull();
+    expect(within(dialog).queryByText(/proposal on a copy/)).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Draft it' })).toBeEnabled();
+  });
+
+  it('sends the instructions of the Data Agent to the Data Agent', async () => {
+    store.saved.run = { ...store.saved.run, dataAgentUrl: portal(guid(1), 'dataagents', guid(21)) };
+    api.previewReviewFix.invoke.mockResolvedValueOnce(draftOutput({ draft: { ...draft, target: 'Data Agent instructions', title: 'Data sources' } }));
+    store.saved.results = [routed('i01', 'data-agent', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    const card = await within(dialog).findByRole('region', { name: 'Data sources' });
+    expect(within(card).getByRole('link', { name: 'Open the Data Agent' })).toHaveAttribute('href', portal(guid(1), 'dataagents', guid(21)));
+    expect(within(card).queryByRole('link', { name: 'Open Prep data for AI' })).toBeNull();
+  });
+
+  it('copies the draft, and says so', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    try {
+      api.previewReviewFix.invoke.mockResolvedValueOnce(draftOutput());
+      store.saved.results = [routed('i01', 'user-config', 'warn')];
+      await openSavedReview();
+      const dialog = await openDetails();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+      const card = await within(dialog).findByRole('region', { name: 'Time periods' });
+      await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Copy' })); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(draft.text);
+      expect(within(card).getByText('Copied')).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('says so when the draft cannot be copied here, and leaves the text selected', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn(async () => { throw new DOMException('Blocked.', 'NotAllowedError'); }) }, configurable: true });
+    try {
+      api.previewReviewFix.invoke.mockResolvedValueOnce(draftOutput());
+      store.saved.results = [routed('i01', 'user-config', 'warn')];
+      await openSavedReview();
+      const dialog = await openDetails();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+      const card = await within(dialog).findByRole('region', { name: 'Time periods' });
+      await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Copy' })); });
+      expect(within(card).getByText(/Copying is not allowed here/)).toBeVisible();
+      expect(within(card).queryByText('Copied')).toBeNull();
+      expect(within(card).getByRole('textbox', { name: 'Text to paste' })).toHaveFocus();
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('shows why a draft could not be prepared, inside the details', async () => {
+    api.previewReviewFix.invoke.mockRejectedValueOnce(new Error('Draft timed out'));
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Draft timed out');
+    expect(within(dialog).queryByRole('region', { name: /Time periods/ })).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Draft it' })).toBeEnabled();
+  });
+
+  it('refuses a draft that cannot be read', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce(draftOutput({ draft: { ...draft, text: '' } }));
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The server returned an empty draft.');
+  });
+
+  it('starts again when another preview is asked for: the draft of the last one goes away while the new one is made', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce(draftOutput()).mockImplementationOnce(() => new Promise(() => undefined));
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    await within(dialog).findByRole('region', { name: 'Time periods' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    await waitFor(() => expect(within(dialog).queryByRole('region', { name: 'Time periods' })).toBeNull());
+  });
+
+  it('keeps a fix preview as it was, with its diff and downloads', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce({ summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=' });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    expect(await within(dialog).findByRole('region', { name: 'Proposed fix' })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Download .patch' })).toBeEnabled();
+    expect(within(dialog).queryByRole('region', { name: 'Time periods' })).toBeNull();
+  });
+});
+
+describe('the finding details as a dialog', () => {
+  async function openDetailsFrom(opener: HTMLElement) {
+    opener.focus();
+    fireEvent.click(opener);
+    return screen.findByRole('dialog', { name: 'Finding details' });
+  }
+  const titleButton = () => screen.getByRole('button', { name: /Use a star schema$/ });
+
+  it('takes the keyboard focus when it opens, and gives it back to what opened it when it closes', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const opener = titleButton();
+    const dialog = await openDetailsFrom(opener);
+    await waitFor(() => expect(dialog).toHaveFocus());
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close details' }));
+    expect(screen.queryByRole('dialog', { name: 'Finding details' })).toBeNull();
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it('closes with Escape, and gives the focus back', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const opener = titleButton();
+    const dialog = await openDetailsFrom(opener);
+    await waitFor(() => expect(dialog).toHaveFocus());
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Finding details' })).toBeNull();
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it('closes when the person clicks outside it, as before', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const dialog = await openDetailsFrom(titleButton());
+    fireEvent.click(dialog.previousElementSibling as HTMLElement);
+    expect(screen.queryByRole('dialog', { name: 'Finding details' })).toBeNull();
+  });
+
+  it('gives the focus to the Review tab when what opened it is gone, as when another page asked for the details', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage('Improve');
+    screen.getByRole('button', { name: 'Improve: back to Review' }).focus();
+    act(() => improvePage().openFinding('i01'));
+    const dialog = await screen.findByRole('dialog', { name: 'Finding details' });
+    await waitFor(() => expect(dialog).toHaveFocus());
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(tab('Review')).toHaveFocus());
+  });
+
+  it('does not close with Escape while a preview is being made, because closing is not possible then either', async () => {
+    api.previewReviewFix.invoke.mockImplementationOnce(() => new Promise(() => undefined));
+    store.saved.results = [routed('i01', 'user-config', 'warn')];
+    await openSavedReview();
+    const dialog = await openDetailsFrom(titleButton());
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Draft it' }));
+    await within(dialog).findByText(/Foundry agent is drafting the text/);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.getByRole('dialog', { name: 'Finding details' })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Close details' })).toBeDisabled();
+  });
+
+  it('ignores the other keys', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    const dialog = await openDetailsFrom(titleButton());
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+    fireEvent.keyDown(dialog, { key: 'a' });
+    expect(screen.getByRole('dialog', { name: 'Finding details' })).toBeVisible();
+  });
+
+  it('keeps the page behind it out of reach while it is open, and in reach again after', async () => {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    expect(document.querySelector('[inert]')).toBeNull();
+    const dialog = await openDetailsFrom(titleButton());
+    const behind = document.querySelector('[inert]');
+    expect(behind).not.toBeNull();
+    expect(behind?.contains(dialog)).toBe(false);
+    expect(behind?.querySelector('[role="tablist"]')).not.toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close details' }));
+    expect(document.querySelector('[inert]')).toBeNull();
   });
 });

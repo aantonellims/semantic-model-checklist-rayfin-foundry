@@ -1,24 +1,48 @@
 import type { AuthSettings } from '@/auth';
 import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
 
+/** Where the change a finding asks for has to be made, which decides who can make it. */
+export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
+export type Route = (typeof ROUTES)[number];
+export const isRoute = (value: unknown): value is Route => typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
+
 export type Item = { id: string; text: string; critical: boolean; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
 export type Finding = {
   itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean;
   /** When the server last saved this verdict: a changed stamp is how the page tells that a step wrote it, whatever the verdict was before. */
   updatedAt?: string;
+  /** Who can make the change this finding asks for. Only findings that ask for action have one. */
+  route?: Route;
+  /** A paste-ready draft can be prepared for it: a setting the user configures, not an edit of the model definition. */
+  draftable?: boolean;
 };
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
 export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
-export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
+/** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
+export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
+/** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
+export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft };
 
 export type Signoff = { done: boolean; updatedAt: string };
 export type Signoffs = Record<string, Signoff>;
 export type SettingKey = 'approvedForCopilot' | 'copilotMcpAccess';
 export type SettingState = { state: 'not_requested' | 'requested' | 'attested' | 'failed'; method?: 'api' | 'manual'; at?: string; message?: string };
+export const EVALUATION_STATES = ['none', 'stale', 'low', 'ok'] as const;
+/** none: never evaluated; stale: the model changed since the latest evaluation; low: below the threshold; ok. */
+export type EvaluationState = (typeof EVALUATION_STATES)[number];
+export type EvaluationGate = {
+  state: EvaluationState; score?: number; threshold: number; runId?: string; finishedAt?: string;
+  /** True unless the state is ok. */
+  ackRequired: boolean;
+  /** The user accepted this exact situation (this evaluation and this state). */
+  acknowledged: boolean;
+};
 export type Approval = {
   ready: boolean; reasons: string[]; actionable: number; done: number; pendingItems: string[];
   unverified: { itemId: string; status: string }[]; settingsUrl: string; settings: Record<SettingKey, SettingState>;
+  /** Absent when the server does not report an evaluation: nothing then asks for an acknowledgment. */
+  evaluation?: EvaluationGate;
 };
 export type Choice = { id: string; name: string };
 export type Listing = { items: Choice[]; truncated: boolean };
@@ -84,10 +108,15 @@ export function findingsFrom(value: unknown): Finding[] {
     if (!STATUSES.includes(string(item.status))) {
       throw new Error('The server returned an invalid finding status.');
     }
+    if (item.route !== undefined && item.route !== null && !isRoute(item.route)) {
+      throw new Error('The server returned an invalid finding route.');
+    }
     return {
       itemId: string(item.itemId), status: string(item.status), headline: string(item.headline),
       evidence: string(item.evidence), recommendation: string(item.recommendation), fixable: item.fixable === true,
       ...(typeof item.updatedAt === 'string' && item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+      ...(isRoute(item.route) ? { route: item.route } : {}),
+      ...(item.draftable === true ? { draftable: true } : {}),
     };
   });
 }
@@ -117,6 +146,34 @@ export function healthFrom(value: unknown): FoundryHealth {
   };
 }
 
+/** The text of a draft is what the user pastes, so it is never cut short: one that is too long to be real is refused instead. */
+const MAX_DRAFT_TEXT = 20_000;
+const shortText = (value: unknown, limit: number) => string(value).slice(0, limit);
+
+export function draftFrom(value: unknown): Draft {
+  const draft = object(value);
+  const text = string(draft.text);
+  if (!text.trim()) throw new Error('The server returned an empty draft.');
+  if (text.length > MAX_DRAFT_TEXT) throw new Error('The server returned a draft that is too long to show.');
+  return {
+    target: shortText(draft.target, 80), title: shortText(draft.title, 200), text,
+    steps: array(draft.steps).slice(0, 10).map((step) => shortText(step, 500)),
+    warnings: draft.warnings === undefined || draft.warnings === null ? [] : array(draft.warnings).slice(0, 10).map((warning) => shortText(warning, 500)),
+  };
+}
+
+/** The output of `previewReviewFix`. A draft has no diff, patch or ZIP, whatever else the server sent with it. */
+export function fixFrom(value: unknown): Fix {
+  const fix = object(value);
+  const draft = fix.draft === undefined || fix.draft === null ? undefined : draftFrom(fix.draft);
+  const diffPart = (part: unknown) => (draft ? '' : string(part));
+  return {
+    summary: string(fix.summary), warnings: array(fix.warnings).map(string), noFix: string(fix.noFix),
+    html: diffPart(fix.html), patch: diffPart(fix.patch), zip: diffPart(fix.zip),
+    ...(draft ? { draft } : {}),
+  };
+}
+
 export function signoffsFrom(value: unknown): Signoffs {
   if (value === undefined || value === null) return {};
   return Object.fromEntries(Object.entries(object(value)).map(([itemId, entry]) => {
@@ -140,13 +197,73 @@ function settingFrom(value: unknown): SettingState {
 }
 
 /** Only https links are rendered, so a server value can never become a script URL. */
-function httpsLink(value: unknown): string {
+export function httpsLink(value: unknown): string {
   if (typeof value !== 'string') return '';
   try {
     return new URL(value).protocol === 'https:' ? value : '';
   } catch {
     return '';
   }
+}
+
+function fraction(value: unknown, what: 'score' | 'threshold'): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new Error(`The server returned an invalid evaluation ${what}.`);
+  return value;
+}
+function flag(value: unknown): boolean {
+  if (typeof value !== 'boolean') throw new Error('The server returned an invalid evaluation flag.');
+  return value;
+}
+
+/** A gate that cannot be read is refused rather than ignored: ignoring it would quietly drop the acknowledgment it asks for. */
+export function evaluationFrom(value: unknown): EvaluationGate {
+  const gate = object(value);
+  const state = EVALUATION_STATES.find((known) => known === gate.state);
+  if (!state) throw new Error('The server returned an invalid evaluation state.');
+  if (gate.runId !== undefined && gate.runId !== null && typeof gate.runId !== 'string') throw new Error('The server returned an invalid evaluation run.');
+  return {
+    state,
+    ...(gate.score === undefined || gate.score === null ? {} : { score: fraction(gate.score, 'score') }),
+    threshold: fraction(gate.threshold, 'threshold'),
+    ...(typeof gate.runId === 'string' && gate.runId ? { runId: gate.runId } : {}),
+    ...(typeof gate.finishedAt === 'string' && gate.finishedAt ? { finishedAt: gate.finishedAt } : {}),
+    ackRequired: flag(gate.ackRequired),
+    acknowledged: flag(gate.acknowledged),
+  };
+}
+
+export type EvaluationLabel = 'high' | 'medium' | 'low';
+/** The same bands the evaluation itself reports: 80 % and above is high, 60 % and above is medium. */
+export const evaluationLabel = (score: number): EvaluationLabel => (score >= 0.8 ? 'high' : score >= 0.6 ? 'medium' : 'low');
+
+/** "86 %". A score under the threshold never rounds up to it: "80 %, below the 80 % threshold" would read as a mistake. */
+export function percentText(score: number, threshold?: number): string {
+  const whole = Math.round(score * 100);
+  if (threshold !== undefined && score < threshold && whole >= Math.round(threshold * 100)) return `${(Math.floor(score * 1000) / 10).toFixed(1)} %`;
+  return `${whole} %`;
+}
+
+/** The status line of the evaluation gate. */
+export function evaluationStatus(gate: EvaluationGate): string {
+  const { score, threshold } = gate;
+  switch (gate.state) {
+    case 'none': return 'Not evaluated';
+    case 'stale': return 'The model changed since the last evaluation';
+    case 'low': return score === undefined ? `Below the ${percentText(threshold)} threshold` : `${percentText(score, threshold)}, below the ${percentText(threshold)} threshold`;
+    case 'ok': return score === undefined ? 'Passed on the current model' : `${percentText(score)} (${evaluationLabel(score)}) on the current model`;
+  }
+}
+
+export type EvaluationChip = { text: string; tone: 'good' | 'fair' | 'poor' | 'old' | 'none'; description: string };
+/** What the Evaluate tab shows: the latest confidence, how good it is, and whether it still describes the model. Nothing when the server reports none. */
+export function evaluationChip(gate: EvaluationGate | undefined): EvaluationChip | undefined {
+  if (!gate) return undefined;
+  if (gate.state === 'none' || gate.score === undefined) return { text: 'Not run', tone: 'none', description: 'No evaluation has been run on this model yet.' };
+  const text = percentText(gate.score, gate.threshold);
+  if (gate.state === 'stale') return { text: `${text} · out of date`, tone: 'old', description: `The latest evaluation scored ${text}, but the model changed since.` };
+  const label = evaluationLabel(gate.score);
+  const below = gate.state === 'low' ? `, below the ${percentText(gate.threshold)} threshold` : '';
+  return { text, tone: label === 'high' ? 'good' : label === 'medium' ? 'fair' : 'poor', description: `Latest evaluation: ${text}, ${label} confidence${below}.` };
 }
 
 export function approvalFrom(value: unknown): Approval {
@@ -164,7 +281,13 @@ export function approvalFrom(value: unknown): Approval {
     }),
     settingsUrl: httpsLink(approval.settingsUrl),
     settings: { approvedForCopilot: settingFrom(settings.approvedForCopilot), copilotMcpAccess: settingFrom(settings.copilotMcpAccess) },
+    ...(approval.evaluation === undefined || approval.evaluation === null ? {} : { evaluation: evaluationFrom(approval.evaluation) }),
   };
+}
+
+/** A reply that does not mention the evaluation (a sign-off, say) must not make the gate disappear: the one the page already knows stays. */
+export function carryEvaluation(next: Approval, previous: Approval | undefined): Approval {
+  return next.evaluation || !previous?.evaluation ? next : { ...next, evaluation: previous.evaluation };
 }
 
 export function listingFrom(value: unknown): Listing {

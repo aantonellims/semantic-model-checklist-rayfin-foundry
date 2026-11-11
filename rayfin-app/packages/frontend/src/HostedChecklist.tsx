@@ -1,21 +1,28 @@
-import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
+import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, PenLine, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { CheckSection } from '@/CheckSection';
+import { DraftCard } from '@/DraftCard';
+import EvaluatePage from '@/EvaluatePage';
 import { Hero } from '@/Hero';
+import ImprovePage from '@/ImprovePage';
 import { getRayfinClient } from '@/lib/rayfin-client';
+import { NextSteps } from '@/NextSteps';
+import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
+import type { Page, PageProps } from '@/page-contracts';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
+import { RouteBadge } from '@/RouteBadge';
 import { SectionNav } from '@/SectionNav';
 import {
-  approvalFrom, array, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
   sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { StatusBadge } from '@/status';
-import { toneOf } from '@/status-tones';
+import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
 import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
@@ -27,6 +34,9 @@ const NOTHING_CHOSEN: Selection = {};
 
 /** The check that reads the definitions of the workspace's reports to find report-level measures. */
 const REPORT_SCAN_ITEM = 'i14';
+
+/** Room kept above the tabs when the page scrolls back to them. */
+const TABS_MARGIN_ABOVE = 16;
 
 /** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
 function startedOn(createdAt?: string): string {
@@ -67,6 +77,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
+  // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page.
+  const [view, setView] = useState<{ runId: string; page: Page }>();
+  const tabsBase = useId();
+  const selectedTab = useRef<HTMLButtonElement>(null);
+  const shownPage = useRef<Page>('review');
+  const drawer = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   // The review that was running when the session ended: once the session is back it is restored and its unfinished checks carry on.
   const interrupted = useRef<string | undefined | null>(null);
   if (interrupted.current === null) interrupted.current = peekInterruptedReview();
@@ -94,6 +111,29 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const showPickers = !run || changing;
   const staleInputs = !!run && showPickers && (!loaded || loaded.modelUrl !== modelUrl || loaded.dataAgentUrl !== dataAgentUrl);
   const canRun = !!run && foundryReady && !busy && !staleInputs && !!account;
+  const runId = run?.id;
+  const page: Page = runId && view?.runId === runId ? view.page : 'review';
+  const showPage = useCallback((next: Page) => { if (runId) setView({ runId, page: next }); }, [runId]);
+  // After the page changed, the keyboard focus goes to its tab (the control that was used may be on the page that was just hidden), and the
+  // tabs are brought into view when the person had scrolled past them.
+  useEffect(() => {
+    if (shownPage.current === page) return;
+    shownPage.current = page;
+    const tab = selectedTab.current;
+    if (!tab) return;
+    tab.focus({ preventScroll: true });
+    const top = tab.getBoundingClientRect().top;
+    if (top < 0) window.scrollTo({ top: Math.max(0, top + window.scrollY - TABS_MARGIN_ABOVE), behavior: 'auto' });
+  }, [page]);
+  // The finding details are a dialog: the keyboard focus goes into them when they open, and back to what opened them when they close
+  // (to the Review tab when that control is gone, as when another page asked for the details).
+  const detailOpen = !!detail;
+  useEffect(() => {
+    if (!detailOpen) return;
+    drawer.current?.focus();
+    const reviewTab = selectedTab.current;
+    return () => (opener.current?.isConnected ? opener.current : reviewTab)?.focus();
+  }, [detailOpen]);
 
   const applyReview = useCallback((value: unknown) => {
     const state = object(functionOutput(value));
@@ -106,7 +146,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setSections(nextSections);
     setResults(nextResults);
     setSignoffs(nextSignoffs);
-    setApproval(nextApproval);
+    // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
+    setApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(state.questionsReady === true);
   }, []);
 
@@ -457,6 +498,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     if (!client || !run || busy) return;
     setError('');
     setBusy('Loading finding details...');
+    // The page behind becomes inert as the details open, and the focus has to be read before that.
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       setDetail({ item, html: await client.functions.itemDetails.invoke({ runId: run.id, itemId: item.id }) });
       setFix(undefined);
@@ -469,17 +512,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
 
   async function previewFix() {
     if (!client || !run || !foundryReady || !detail || busy) return;
+    const finding = results.find((result) => result.itemId === detail.item.id);
     setError('');
     setFix(undefined);
-    setBusy('Foundry agent is preparing proposed TMDL edits on a copy. The semantic model will not be modified...');
+    setBusy(finding?.fixable
+      ? 'Foundry agent is preparing proposed TMDL edits on a copy. The semantic model will not be modified...'
+      : 'Foundry agent is drafting the text for you to paste. Nothing in the semantic model or its settings is changed...');
     try {
-      const value = object(functionOutput(await client.functions.previewReviewFix.invoke({
+      setFix(fixFrom(functionOutput(await client.functions.previewReviewFix.invoke({
         runId: run.id, itemId: detail.item.id,
-      }, { timeoutMs: 245_000 })));
-      setFix({
-        summary: string(value.summary), warnings: array(value.warnings).map(string),
-        noFix: string(value.noFix), html: string(value.html), patch: string(value.patch), zip: string(value.zip),
-      });
+      }, { timeoutMs: 245_000 }))));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -523,7 +565,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         settle();
         if (currentRun.current !== runId) return;
         setSignoffs({ ...confirmed, ...Object.fromEntries(unsaved.current) });
-        setApproval(gate);
+        setApproval((previous) => carryEvaluation(gate, previous));
       } catch (failure) {
         settle();
         if (currentRun.current !== runId) return;
@@ -546,11 +588,48 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       const response = object(functionOutput(await withToken({ approval: method === 'api' }, (userToken) => client.functions.applyCopilotApproval.invoke({
         runId: run.id, setting, method, userToken,
       }, { timeoutMs: 120_000 }))));
-      setApproval(approvalFrom(response.approval));
+      const next = approvalFrom(response.approval);
+      setApproval((previous) => carryEvaluation(next, previous));
     } finally {
       operation.current = false;
       setBusy('');
     }
+  }
+
+  // The acceptance is recorded for the evaluation the person is looking at; the approval is then read again, because the server decides
+  // whether it still matches. Errors are left to the approval panel, which shows them next to the button.
+  async function acknowledgeEvaluation() {
+    if (!client || !run || busy || operation.current) throw new Error('Another operation is still running. Try again when it finishes.');
+    const evalRunId = approval?.evaluation?.runId ?? '';
+    operation.current = true;
+    setBusy('Recording your confirmation...');
+    try {
+      await withToken({}, (userToken) => client.functions.evalAcknowledge.invoke({ runId: run.id, evalRunId, userToken }, { timeoutMs: 60_000 }));
+      let refreshed: Record<string, unknown>;
+      try {
+        refreshed = object(functionOutput(await client.functions.approvalState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+      } catch (failure) {
+        if (isSessionLost(failure)) throw failure;
+        throw new Error(`Your choice was saved, but the approval could not be read again. ${message(failure).replace(/[.\s]*$/, '.')} Try again, or reload the app.`);
+      }
+      const next = approvalFrom(refreshed.approval === undefined ? refreshed : refreshed.approval);
+      setApproval((previous) => carryEvaluation(next, previous));
+    } finally {
+      operation.current = false;
+      setBusy('');
+    }
+  }
+
+  // The pages other than Review reach back into it through these: they open a finding's details, or run checks again after a change.
+  function openFinding(itemId: string) {
+    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+    if (!item) return;
+    showPage('review');
+    if (results.some((result) => result.itemId === itemId)) void openDetails(item);
+  }
+  function rerunItems(itemIds: string[]) {
+    showPage('review');
+    void runItems(itemIds);
   }
 
   const total = sections.reduce((count, section) => count + section.items.length, 0);
@@ -579,11 +658,26 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     { title: 'Approve for Copilot', caption: settingsRecorded ? 'Recorded' : 'The final step', state: !everythingAssessed || !remediated ? 'todo' : settingsRecorded ? 'done' : 'current' },
   ];
   const detailFinding = detail && results.find((result) => result.itemId === detail.item.id);
+  // What the Preview button does depends on who can make the change: a definition edit is previewed as a diff, a setting the user configures is drafted.
+  const previewLabel = detailFinding?.fixable ? 'Preview fix' : detailFinding?.draftable ? 'Draft it' : undefined;
+  const pageProps: PageProps | undefined = client && run ? {
+    client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
+    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: showPage,
+  } : undefined;
+  const signInBar = (
+    <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+      hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
+  );
+  // The sign-in bar sits on the Review page; the other pages show it too when the person has to act on it.
+  const signInNeeded = authSettings !== undefined && !session.restoring && (!account || session.expired || !!session.problem);
   return (
     <main className="min-h-screen bg-[#f3f5f9] text-slate-900">
       <Hero health={health} ready={foundryReady} total={total} />
-      <div className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
+      <div inert={detail ? true : undefined} className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
         <Stepper steps={steps} />
+        {pageProps && <PageTabs base={tabsBase} page={page} onSelect={showPage} assessed={assessed.length} total={total} evaluation={approval?.evaluation} modelName={pageProps.run.displayName} selectedRef={selectedTab} />}
+        <PageTabPanel base={tabsBase} page="review" active={page === 'review'} tabbed={!!pageProps} className="space-y-5">
+        {/* Down to the closing PageTabPanel is the Review page, as it was; its lines keep their old indentation so that the change stays readable. */}
         <section aria-labelledby={modelHeadingId} className={`${card} rise`}>
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4 border-b border-slate-100 px-6 py-5">
             <div className="flex items-start gap-3">
@@ -593,8 +687,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <p className="mt-0.5 text-sm text-slate-500">Only the workspaces and models your own account can open are listed.</p>
               </div>
             </div>
-            <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
-              hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
+            {signInBar}
           </div>
           <div className="space-y-5 px-6 py-5">
             {showPickers ? (
@@ -674,8 +767,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             </div>
           </div>
         </section>
+        {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
-        {approval && !!results.length && <RemediationSummary approval={approval} />}
+        {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
         {sections.map((section) => (
           <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}
             busy={!!busy} staleInputs={staleInputs} canRun={canRun}
@@ -690,29 +784,47 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
             extraPermissions={authSettings?.approvalScopes.map((scope) => scope.split('/').pop() ?? scope) ?? []}
             itemText={(itemId) => sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId}
-            onApply={applyApproval} />
+            onApply={applyApproval} onAcknowledgeEvaluation={acknowledgeEvaluation} onOpenEvaluate={() => showPage('evaluate')} onReconnect={reconnectAndResume} />
+        )}
+        </PageTabPanel>
+        {pageProps && page !== 'review' && (
+          <PageNotices busy={busy} error={error} signIn={signInNeeded ? signInBar : undefined} onShowReview={() => showPage('review')} onReconnect={reconnectAndResume} />
+        )}
+        {pageProps && (
+          <>
+            <PageTabPanel base={tabsBase} page="improve" active={page === 'improve'}>
+              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} />}
+            </PageTabPanel>
+            <PageTabPanel base={tabsBase} page="evaluate" active={page === 'evaluate'}>
+              {page === 'evaluate' && <EvaluatePage key={pageProps.run.id} {...pageProps} />}
+            </PageTabPanel>
+          </>
         )}
       </div>
       {detail && (
         <>
           <div aria-hidden className="fixed inset-0 z-20 bg-slate-950/35 backdrop-blur-[2px]" onClick={() => { if (!busy) { setDetail(undefined); setFix(undefined); } }} />
-          <aside role="dialog" aria-modal="true" aria-label="Finding details" className="rise fixed inset-y-0 right-0 z-30 flex w-full max-w-3xl flex-col bg-white shadow-2xl ring-1 ring-slate-900/10">
+          <aside ref={drawer} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Finding details" className="rise fixed inset-y-0 right-0 z-30 flex w-full max-w-3xl flex-col bg-white shadow-2xl ring-1 ring-slate-900/10 outline-none"
+            onKeyDown={(event) => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); setDetail(undefined); setFix(undefined); } }}>
             <div className="flex items-start gap-4 border-b border-slate-100 bg-slate-50/70 px-6 py-4">
               <div className="min-w-0 flex-1 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
                   {detailFinding && <StatusBadge status={detailFinding.status} />}
+                  {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <RouteBadge route={detailFinding.route} />}
                   {detail.item.critical && <span className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical check</span>}
                 </div>
                 <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
+                {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <p className="text-sm text-slate-600">{ROUTE_TONES[detailFinding.route].hint}</p>}
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
             </div>
             <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
               <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
-              {detailFinding?.fixable && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}><Sparkles className="size-4" aria-hidden />Preview fix</button>}
+              {previewLabel && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}>{detailFinding?.fixable ? <Sparkles className="size-4" aria-hidden /> : <PenLine className="size-4" aria-hidden />}{previewLabel}</button>}
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
               {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
-              {fix && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
+              {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
+              {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
                 <h3 className="font-semibold text-slate-900">{fix.summary || fix.noFix}</h3>
                 <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
                 <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>

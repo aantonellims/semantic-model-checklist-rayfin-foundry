@@ -1,10 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import { account, api, authSettings, finding, gate, resetHarness, resumeLastReview, reviewJson, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
+import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import type { EvaluationGate } from '@/review-data';
+import { account, api, authSettings, evaluation, finding, gate, resetHarness, resumeLastReview, reviewJson, run, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
+vi.mock('@/ImprovePage', async () => ({ default: (await import('@/test/harness')).ImprovePageDouble }));
+vi.mock('@/EvaluatePage', async () => ({ default: (await import('@/test/harness')).EvaluatePageDouble }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn() }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 const items = ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
@@ -27,6 +32,8 @@ const finalApproval = () => screen.getByRole('region', { name: 'Final approval �
 const card = (name: string) => within(screen.getByRole('region', { name }));
 
 beforeEach(resetHarness);
+// A review remembered after a lost session would otherwise be restored by the next spec.
+afterEach(() => sessionStorage.clear());
 
 describe('remediation sign-off', () => {
   it('lets the user mark only warnings, failures and manual checks as done', async () => {
@@ -421,5 +428,259 @@ describe('final approval panel', () => {
     expect(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Keep current model' }));
     expect(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' })).toBeEnabled();
+  });
+});
+
+describe('the evaluation in the final approval', () => {
+  const accept = () => within(finalApproval()).getByRole('button', { name: 'I accept this evaluation result' });
+  const actions = () => {
+    const panel = within(finalApproval());
+    return [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })];
+  };
+  const expectHeld = (held: boolean) => {
+    for (const action of actions()) {
+      if (held) expect(action).toBeDisabled(); else expect(action).toBeEnabled();
+    }
+  };
+  async function openApproval(gateState?: EvaluationGate) {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    if (gateState) store.saved.evaluation = gateState;
+    await openReview();
+  }
+  const accepted = () => within(finalApproval()).findByText('You accepted this evaluation result.');
+
+  it('asks for nothing when the server reports no evaluation', async () => {
+    await openApproval();
+    expect(within(finalApproval()).queryByText('Evaluation:')).toBeNull();
+    expectHeld(false);
+  });
+
+  it('holds the approval for a model that was never evaluated, and says what that means', async () => {
+    await openApproval(evaluation('none'));
+    const panel = within(finalApproval());
+    expect(panel.getByText('Not evaluated')).toBeVisible();
+    expect(panel.getByText(/has not been tested with questions yet/)).toBeVisible();
+    expectHeld(true);
+  });
+
+  it.each([
+    ['below the threshold', evaluation('low'), '62 %, below the 80 % threshold'],
+    ['made before the model changed', evaluation('stale'), 'The model changed since the last evaluation'],
+  ])('holds the approval for an evaluation that is %s', async (_name, gateState, text) => {
+    await openApproval(gateState);
+    expect(within(finalApproval()).getByText(text)).toBeVisible();
+    expectHeld(true);
+  });
+
+  it('lets a model that was evaluated and is fine go ahead without asking', async () => {
+    await openApproval(evaluation('ok'));
+    expect(within(finalApproval()).getByText('86 % (high) on the current model')).toBeVisible();
+    expect(within(finalApproval()).queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectHeld(false);
+  });
+
+  it('shows the evaluation, and asks for the acceptance, while the other checks are still open', async () => {
+    seedReview({ i01: 'warn', i03: 'manual' });
+    store.saved.evaluation = evaluation('none');
+    await openReview();
+    const panel = within(finalApproval());
+    expect(panel.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(panel.getByText('Not evaluated')).toBeVisible();
+    expect(accept()).toBeEnabled();
+  });
+
+  it('records the acceptance with the token of the person, for the evaluation shown, then reads the approval again and lets it go ahead', async () => {
+    await openApproval(evaluation('low'));
+    fireEvent.click(accept());
+    await waitFor(() => expect(api.evalAcknowledge.invoke).toHaveBeenCalledWith({ runId: 'run-id', evalRunId: 'eval-run-1', userToken: tokenPattern }, { timeoutMs: 60_000 }));
+    expect(await accepted()).toBeVisible();
+    expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: 'run-id' }, { timeoutMs: 60_000 });
+    expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, undefined);
+    expect(within(finalApproval()).queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectHeld(false);
+  });
+
+  it('names no evaluation run when the model was never evaluated', async () => {
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    await waitFor(() => expect(api.evalAcknowledge.invoke).toHaveBeenCalledWith({ runId: 'run-id', evalRunId: '', userToken: tokenPattern }, { timeoutMs: 60_000 }));
+    expect(await accepted()).toBeVisible();
+  });
+
+  it('says that it is recording while it does, and holds everything else meanwhile', async () => {
+    let finish!: () => void;
+    api.evalAcknowledge.invoke.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      store.saved = { ...store.saved, evaluation: { ...evaluation('none'), acknowledged: true } };
+      return {};
+    });
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    expect(await screen.findByText('Recording your confirmation...')).toBeVisible();
+    expect(accept()).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeDisabled();
+    await act(async () => { finish(); });
+    expect(await accepted()).toBeVisible();
+    expect(screen.queryByText('Recording your confirmation...')).toBeNull();
+    expectHeld(false);
+  });
+
+  it('goes on to record the approval itself as before once the evaluation was accepted, and keeps what was accepted', async () => {
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    await accepted();
+    fireEvent.click(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' }));
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' })).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledWith({
+      runId: 'run-id', setting: 'approvedForCopilot', method: 'attest', userToken: tokenPattern,
+    }, expect.anything()));
+    expect(await card('Approved for Copilot').findByText('Confirmed manually by Test User')).toBeVisible();
+    expect(within(finalApproval()).getByText('You accepted this evaluation result.')).toBeVisible();
+  });
+
+  it('asks again when the model changes after the acceptance', async () => {
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    await accepted();
+    api.runReviewItems.invoke.mockImplementationOnce(async () => {
+      store.saved = { ...store.saved, results: [finding('i01', 'pass'), finding('i03', 'manual')], evaluation: evaluation('stale') };
+      return reviewJson(store.saved);
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-run' })[0]);
+    expect(await within(finalApproval()).findByText('The model changed since the last evaluation')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectHeld(true);
+  });
+
+  it('shows why recording failed next to the button, not at the top of the page, and lets the person try again', async () => {
+    api.evalAcknowledge.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
+    await openApproval(evaluation('low'));
+    fireEvent.click(accept());
+    expect(await within(finalApproval()).findByRole('alert')).toHaveTextContent('The data service is unavailable.');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(accept()).toBeEnabled();
+    expectHeld(true);
+    fireEvent.click(accept());
+    expect(await accepted()).toBeVisible();
+    expect(api.evalAcknowledge.invoke).toHaveBeenCalledTimes(2);
+    expect(within(finalApproval()).queryByRole('alert')).toBeNull();
+  });
+
+  it('offers to reconnect when the session ended while recording, and remembers the review', async () => {
+    api.evalAcknowledge.invoke.mockRejectedValueOnce(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    const alert = await within(finalApproval()).findByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(alert).not.toHaveTextContent('HTTP Error 401');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reconnect and resume' }));
+    expect(reloadApp).toHaveBeenCalledTimes(1);
+    expect(peekInterruptedReview()).toBe(run.id);
+  });
+
+  it('says that the choice was saved when the approval cannot be read again, and a later try works', async () => {
+    api.approvalState.invoke.mockRejectedValueOnce(new Error('Data service unavailable'));
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    const alert = await within(finalApproval()).findByRole('alert');
+    expect(alert).toHaveTextContent('Your choice was saved, but the approval could not be read again. Data service unavailable. Try again, or reload the app.');
+    expect(accept()).toBeEnabled();
+    fireEvent.click(accept());
+    expect(await accepted()).toBeVisible();
+  });
+
+  it('reports a session that ended while the approval was read again as such', async () => {
+    api.approvalState.invoke.mockRejectedValueOnce(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    const alert = await within(finalApproval()).findByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(alert).not.toHaveTextContent('Your choice was saved');
+    expect(within(alert).getByRole('button', { name: 'Reconnect and resume' })).toBeVisible();
+  });
+
+  it('reads an approval that comes wrapped as { approval }', async () => {
+    api.approvalState.invoke.mockImplementation(async () => ({ approval: gate(store.saved) }));
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    expect(await accepted()).toBeVisible();
+    expectHeld(false);
+  });
+
+  it('refuses an approval it cannot read after the acceptance, rather than showing a guess', async () => {
+    api.approvalState.invoke.mockResolvedValueOnce({ ready: true });
+    await openApproval(evaluation('none'));
+    fireEvent.click(accept());
+    expect(await within(finalApproval()).findByRole('alert')).toHaveTextContent('The server returned an invalid response.');
+    expect(accept()).toBeEnabled();
+    expectHeld(true);
+  });
+
+  it('holds the acceptance while another operation is running', async () => {
+    let finish!: () => void;
+    api.runReviewItems.invoke.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return reviewJson(store.saved);
+    });
+    await openApproval(evaluation('none'));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Re-run' })[0]);
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(1));
+    expect(accept()).toBeDisabled();
+    await act(async () => { finish(); });
+    await waitFor(() => expect(accept()).toBeEnabled());
+  });
+
+  it('disables the acceptance until the person is signed in', async () => {
+    store.user = undefined;
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    store.saved.evaluation = evaluation('none');
+    render(<App />);
+    await resumeLastReview();
+    const panel = within(await screen.findByRole('region', { name: 'Final approval – Copilot readiness' }));
+    expect(panel.getByRole('button', { name: 'I accept this evaluation result' })).toBeDisabled();
+    expect(panel.getByText('Finish the Microsoft sign-in above to record an approval.')).toBeVisible();
+  });
+
+  it('keeps the gate when a reply to a tick or to an approval does not mention the evaluation', async () => {
+    const withoutEvaluation = () => Object.fromEntries(Object.entries(gate(store.saved)).filter(([key]) => key !== 'evaluation'));
+    api.setItemSignoff.invoke.mockImplementationOnce(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+      return { signoffs: store.saved.signoffs, approval: withoutEvaluation() };
+    });
+    seedReview({ i01: 'manual', i03: 'manual' }, ['i03']);
+    store.saved.evaluation = evaluation('none');
+    await openReview();
+    expect(accept()).toBeEnabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    expect(await within(finalApproval()).findByText('Every check has a result and every item that needs action is marked done.')).toBeVisible();
+    expect(within(finalApproval()).getByText('Not evaluated')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectHeld(true);
+
+    fireEvent.click(accept());
+    await accepted();
+    api.applyCopilotApproval.invoke.mockImplementationOnce(async () => ({ approval: withoutEvaluation() }));
+    fireEvent.click(card('Approved for Copilot').getByRole('button', { name: 'I enabled this setting' }));
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Confirm: Approved for Copilot' })).getByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(api.applyCopilotApproval.invoke).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(within(finalApproval()).getByText('You accepted this evaluation result.')).toBeVisible();
+  });
+
+  it('opens the Evaluate page from the approval', async () => {
+    await openApproval(evaluation('stale'));
+    fireEvent.click(within(finalApproval()).getByRole('button', { name: 'Open the Evaluate tab' }));
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: 'Evaluate' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('region', { name: 'Final approval – Copilot readiness' })).toBeNull();
+  });
+
+  it('refuses an evaluation it cannot read, rather than going on without the question', async () => {
+    seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
+    store.saved.evaluation = { state: 'fine' } as never;
+    render(<App />);
+    await resumeLastReview();
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server returned an invalid evaluation state.');
+    expect(screen.queryByRole('region', { name: 'Final approval – Copilot readiness' })).toBeNull();
   });
 });

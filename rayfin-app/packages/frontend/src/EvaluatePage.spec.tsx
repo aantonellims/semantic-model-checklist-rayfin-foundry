@@ -1,0 +1,1564 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import EvaluatePage from '@/EvaluatePage';
+import type { EvalState } from '@/eval-data';
+import type { PageProps } from '@/page-contracts';
+import { peekInterruptedReview, recoveryTiming, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import { evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
+
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, reloadApp: vi.fn() }));
+
+const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
+type Gate = ReturnType<typeof latch<void>>;
+const unauthorized = () => Object.assign(new Error('HTTP Error 401'), { status: 401 });
+const timedOut = () => new Error('Request timed out after 245000ms');
+const ALL_BATCHES = [0, 1, 2, 3, 4];
+
+beforeEach(() => {
+  sessionStorage.clear();
+  vi.mocked(reloadApp).mockReset();
+  recoveryTiming.pollMs = 0;
+  recoveryTiming.stepCeilingMs = 0;
+  recoveryTiming.now = () => Date.now();
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  Reflect.deleteProperty(URL, 'createObjectURL');
+  Reflect.deleteProperty(URL, 'revokeObjectURL');
+  Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+});
+
+/** A state with `count` questions that are ready to run and all five batches written. */
+const ready = (count = 5, over: Partial<EvalState> = {}) => evalState({
+  questions: questions(count), set: { approved: true, source: 'generated', context: '', targetCount: 25, batchesDone: ALL_BATCHES }, ...over,
+});
+
+/** Mounts the page on a fake server and waits for it to load. */
+async function open(state: EvalState = evalState(), over: Partial<PageProps> = {}) {
+  const fake = new FakeEval(state);
+  const props = pageProps(fake, over);
+  const view = render(<EvaluatePage {...props} />);
+  await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+  return { fake, props, ...view };
+}
+const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const step = (title: string) => screen.getByRole('heading', { name: title }).closest('section') as HTMLElement;
+const rows = () => within(screen.getByRole('table', { name: 'Test questions' })).getAllByRole('row').slice(1);
+const batchesAsked = (fake: FakeEval) => fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.batch);
+const savedList = (fake: FakeEval, call = -1) => JSON.parse(fake.functions.evalSaveQuestions.invoke.mock.calls.at(call)![0].questions) as Record<string, unknown>[];
+
+/** Holds each call of `evalGenerate` until the spec opens its latch, so that the page can be looked at between batches. */
+function holdBatches(fake: FakeEval) {
+  const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+  const gates = new Map<number, Gate>();
+  const gateOf = (batch: number) => gates.get(batch) ?? gates.set(batch, latch()).get(batch)!;
+  fake.functions.evalGenerate.invoke.mockImplementation(async (input) => {
+    await gateOf(input.batch).opened;
+    return original(input);
+  });
+  return { release: (batch: number) => act(async () => gateOf(batch).open()) };
+}
+
+/** Holds each question's answer until the spec opens its latch; the fake counts how many answers are in flight. */
+function holdAnswers(fake: FakeEval) {
+  const gates = new Map<string, Gate>();
+  const gateOf = (id: string) => gates.get(id) ?? gates.set(id, latch()).get(id)!;
+  fake.beforeAnswer = (id) => gateOf(id).opened;
+  return { release: (...ids: string[]) => act(async () => ids.forEach((id) => gateOf(id).open())) };
+}
+
+/** Records what the page saves as a file instead of saving it. */
+function spyOnDownloads() {
+  const blobs: Blob[] = [];
+  const names: string[] = [];
+  Object.assign(URL, { createObjectURL: vi.fn((blob: Blob) => { blobs.push(blob); return 'blob:test'; }), revokeObjectURL: vi.fn() });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function click(this: HTMLAnchorElement) { names.push(this.download); });
+  return { blobs, names };
+}
+
+describe('opening the page', () => {
+  it('shows that it is loading, then the empty evaluation with the first step ready', async () => {
+    const fake = new FakeEval();
+    render(<EvaluatePage {...pageProps(fake)} />);
+    expect(screen.getByRole('status', { name: 'Loading the evaluation' })).toBeVisible();
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledWith({ runId: run.id }, expect.anything());
+    expect(screen.getByRole('heading', { name: 'Test the model with real questions' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+    expect(screen.getByText('No questions yet')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeDisabled();
+    expect(screen.getByText('Write or add at least one valid question first.')).toBeVisible();
+    expect(screen.getByText('No results yet')).toBeVisible();
+  });
+
+  it('says plainly that the assistant is a simulation of Copilot, and what it can see', async () => {
+    await open();
+    const note = screen.getByRole('note');
+    expect(note).toHaveTextContent('A simulated assistant, not Copilot.');
+    expect(note).toHaveTextContent('It sees only what your model exposes to AI answers');
+    expect(note).toHaveTextContent('approximates how Copilot behaves');
+    expect(note).toHaveTextContent('Use the score to find gaps in the model, not as a certificate.');
+    expect(screen.getByText(/Nothing in your model is changed/)).toBeVisible();
+    expect(screen.getByText('How the test works')).toBeVisible();
+    expect(screen.getByText(/Assistant: Simulated Copilot\./)).toBeInTheDocument();
+  });
+
+  it('reports a failed load in an alert and loads again on request', async () => {
+    const fake = new FakeEval();
+    fake.functions.evalState.invoke.mockRejectedValueOnce(new Error('UserThrown: Could not reach the server.'));
+    render(<EvaluatePage {...pageProps(fake)} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the evaluation: Could not reach the server.');
+    press('Try again');
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('refuses an answer that does not have the expected shape, with the project\'s plain error', async () => {
+    const fake = new FakeEval();
+    fake.functions.evalState.invoke.mockResolvedValueOnce({ state: { questions: 'q01' } } as never);
+    render(<EvaluatePage {...pageProps(fake)} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the evaluation: The server returned an invalid collection.');
+  });
+
+  it('reads the state when the server hands it over as JSON text', async () => {
+    const fake = new FakeEval(ready(3));
+    fake.functions.evalState.invoke.mockResolvedValueOnce(JSON.stringify({ state: ready(3) }) as never);
+    render(<EvaluatePage {...pageProps(fake)} />);
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    expect(rows()).toHaveLength(3);
+  });
+
+  it('starts again from nothing when another model is loaded', async () => {
+    const { fake, props, rerender } = await open(ready(3));
+    expect(rows()).toHaveLength(3);
+    fake.state = evalState();
+    rerender(<EvaluatePage {...props} run={{ ...run, id: 'run-2', displayName: 'Another model' }} />);
+    await screen.findByText('No questions yet');
+    expect(fake.functions.evalState.invoke).toHaveBeenLastCalledWith({ runId: 'run-2' }, expect.anything());
+  });
+
+  it('shows where the evaluation stands in a flow of four steps, and jumps to a step when asked', async () => {
+    const scrollIntoView = vi.fn();
+    Object.assign(Element.prototype, { scrollIntoView });
+    await open(ready(4));
+    const flow = screen.getByRole('navigation', { name: 'Evaluation steps' });
+    const items = within(flow).getAllByRole('listitem');
+    expect(items.map((item) => item.getAttribute('aria-current'))).toEqual([null, 'step', null, null]);
+    expect(items[1]).toHaveTextContent('4 ready');
+    expect(within(items[0]).getByRole('button', { name: /^Completed: Write questions/ })).toBeVisible();
+    expect(within(items[2]).getByRole('button', { name: /^Not started: Run/ })).toBeVisible();
+    fireEvent.click(within(flow).getByRole('button', { name: /Run/ }));
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
+  });
+});
+
+describe('writing the questions', () => {
+  it('writes the five batches one after the other, shows which one is being written, and ends with a report', async () => {
+    const { fake } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    expect(await screen.findByText('Batch 1 of 5')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Question writing progress' })).toHaveAttribute('value', '0');
+    expect(screen.getByRole('progressbar', { name: 'Question writing progress' })).toHaveAttribute('max', '5');
+    for (const name of ['Generate 25 questions', 'Add my own question', 'Import CSV']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    await held.release(0);
+    expect(await screen.findByText('Batch 2 of 5')).toBeVisible();
+    expect(screen.getByText('5 new questions so far.', { exact: false })).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Question writing progress' })).toHaveAttribute('value', '1');
+    for (const batch of [1, 2, 3]) await held.release(batch);
+    expect(await screen.findByText('Batch 5 of 5')).toBeVisible();
+    await held.release(4);
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith({ runId: run.id, batch: 0, context: '', userToken: tokenPattern }, { timeoutMs: 245_000 });
+    expect(new Set(fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.userToken)).size).toBe(5);
+    expect(rows()).toHaveLength(25);
+    expect(screen.queryByText('Batch 5 of 5')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Generate more questions' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+  });
+
+  it('moves the reader to the report when the questions are written, and offers the next step', async () => {
+    const { fake } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    const panel = (await screen.findByText('Batch 1 of 5')).closest('[tabindex="-1"]');
+    expect(panel).toHaveFocus();
+    for (const batch of ALL_BATCHES) await held.release(batch);
+    const report = (await screen.findByText('Done: the assistant added 25 questions.')).closest('[tabindex="-1"]');
+    await waitFor(() => expect(report).toHaveFocus());
+    press('Review the questions');
+    expect(screen.getByRole('heading', { name: 'Step 2: Review the questions' })).toHaveFocus();
+  });
+
+  it('sends the business context, counts its characters, and keeps what was typed', async () => {
+    const { fake } = await open();
+    const context = screen.getByRole('textbox', { name: /Business context/ });
+    expect(screen.getByText('0 / 2000')).toBeVisible();
+    fireEvent.change(context, { target: { value: 'A retailer. Fiscal year starts in July.' } });
+    expect(screen.getByText('39 / 2000')).toBeVisible();
+    press('Generate 25 questions');
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.context === 'A retailer. Fiscal year starts in July.')).toBe(true);
+    expect(context).toHaveValue('A retailer. Fiscal year starts in July.');
+  });
+
+  it('starts from the context the server holds', async () => {
+    await open(ready(2, { set: { approved: true, source: 'generated', context: 'Saved context', targetCount: 25, batchesDone: ALL_BATCHES } }));
+    expect(screen.getByRole('textbox', { name: /Business context/ })).toHaveValue('Saved context');
+  });
+
+  it('stops after the batch it is writing, and writes only the rest when asked again', async () => {
+    const { fake } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    await held.release(0);
+    await screen.findByText('Batch 2 of 5');
+    press('Stop after this batch');
+    expect(screen.getByRole('button', { name: 'Stopping after this batch...' })).toBeDisabled();
+    await held.release(1);
+    expect(await screen.findByText('Stopped after 2 of 5 batches. 10 questions added so far. Use the Generate button to write the rest.')).toBeVisible();
+    expect(batchesAsked(fake)).toEqual([0, 1]);
+    expect(rows()).toHaveLength(10);
+    expect(screen.queryByRole('button', { name: /Stop after this batch/ })).toBeNull();
+    press('Generate the remaining questions');
+    await held.release(2);
+    await held.release(3);
+    await held.release(4);
+    await screen.findByText('Done: the assistant added 15 questions.');
+    expect(batchesAsked(fake)).toEqual([0, 1, 2, 3, 4]);
+    expect(rows()).toHaveLength(25);
+  });
+
+  it('tells how many questions were dropped, why, and shows the server\'s notice', async () => {
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementation(async (input) => {
+      const output = await original(input);
+      return input.batch === 0
+        ? { ...output, dropped: [{ text: 'Which region is best?', reason: 'The reference query returned no rows.' }, { text: 'Q2', reason: 'The cross-check did not match.' }, { text: 'Q3', reason: 'The query failed.' }], notice: 'Three questions were not usable.' }
+        : output;
+    });
+    press('Generate 25 questions');
+    expect(await screen.findByText('3 questions were dropped because their reference query failed or did not return an answer.')).toBeVisible();
+    expect(screen.getByText('Three questions were not usable.')).toBeVisible();
+    expect(screen.getByText('Which region is best?')).toBeInTheDocument();
+    expect(screen.getByText(': The reference query returned no rows.', { exact: false })).toBeInTheDocument();
+    expect(screen.getByText(': The cross-check did not match.', { exact: false })).toBeInTheDocument();
+  });
+
+  it('says so when the assistant writes nothing, without treating it as a failure', async () => {
+    const { fake } = await open();
+    fake.functions.evalGenerate.invoke.mockImplementation(async (input) => ({
+      state: JSON.parse(JSON.stringify(fake.state)), added: 0, dropped: [], notice: input.batch === 0 ? 'The writer found nothing it could verify.' : '',
+    }));
+    press('Generate 25 questions');
+    expect(await screen.findByText('The assistant did not add any questions this time. Try again, or add your own.')).toBeVisible();
+    expect(screen.getByText('The writer found nothing it could verify.')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+  });
+
+  it('renews the session before every batch, because a step cannot renew it', async () => {
+    const fake = new FakeEval();
+    const refresh = vi.fn(async () => undefined);
+    Object.assign(fake.client, { auth: { getSession: () => ({ expiresAt: new Date(Date.now() + 60_000) }), hasRefreshToken: () => true, refreshSession: refresh } });
+    render(<EvaluatePage {...pageProps(fake)} />);
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    press('Generate 25 questions');
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(refresh).toHaveBeenCalledTimes(5);
+  });
+
+  it('does not repeat a batch whose answer was lost when the server saved it, and goes on', async () => {
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementationOnce(async (input) => {
+      await original(input);
+      throw timedOut();
+    });
+    press('Generate 25 questions');
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+    expect(screen.getByText('Batch 1 finished on the server although its answer did not arrive.')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('waits for a step that is still running on the server, and repeats nothing once it has saved', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    let now = 0;
+    recoveryTiming.now = () => now;
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementationOnce(async () => { throw timedOut(); });
+    const read = fake.functions.evalState.invoke.getMockImplementation()!;
+    let looks = 0;
+    fake.functions.evalState.invoke.mockImplementation(async (...args) => {
+      now += 20_000;
+      // The step finishes on the server while the page is looking: the third look finds it.
+      if (++looks === 3) await original({ runId: run.id, batch: 0, context: '', userToken: 'server' });
+      return read(...args);
+    });
+    press('Generate 25 questions');
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+    expect(looks).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says that it is looking for what the server saved while it waits, and asks again if nothing was', async () => {
+    const { fake } = await open();
+    fake.functions.evalGenerate.invoke.mockImplementationOnce(async () => { throw timedOut(); });
+    const read = fake.functions.evalState.invoke.getMockImplementation()!;
+    const looking = latch();
+    fake.functions.evalState.invoke.mockImplementation(async (...args) => {
+      await looking.opened;
+      return read(...args);
+    });
+    press('Generate 25 questions');
+    expect(await screen.findByText('The server did not answer for batch 1. Checking what it saved...')).toBeVisible();
+    await act(async () => looking.open());
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(batchesAsked(fake)).toEqual([0, 0, 1, 2, 3, 4]);
+  });
+
+  it('asks again once for a batch the server never answered or saved, and then gives up with a way forward', async () => {
+    const { fake } = await open();
+    fake.functions.evalGenerate.invoke.mockImplementation(async () => { throw timedOut(); });
+    press('Generate 25 questions');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server did not answer for batch 1, even when it was asked again. Everything saved so far is kept. Choose the Generate button again to carry on.');
+    expect(batchesAsked(fake)).toEqual([0, 0]);
+    expect(screen.getByRole('button', { name: 'Generate 25 questions' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('reports a lost session with a way back, and remembers the review so that it is restored after the reconnect', async () => {
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementation(async (input) => {
+      if (input.batch === 2) throw unauthorized();
+      return original(input);
+    });
+    press('Generate 25 questions');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(alert).toHaveTextContent('Everything saved so far is kept. Choose Reconnect, then open the Evaluate tab to carry on.');
+    expect(rows()).toHaveLength(10);
+    expect(peekInterruptedReview()).toBe(run.id);
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reconnect' }));
+    expect(reloadApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows any other failure plainly, keeps the questions already written, and can be tried again', async () => {
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementationOnce(original);
+    fake.functions.evalGenerate.invoke.mockRejectedValueOnce(new Error('UserThrown: The Foundry agent is busy.'));
+    press('Generate 25 questions');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Foundry agent is busy.');
+    expect(rows()).toHaveLength(5);
+    expect(screen.getByText('Stopped after 1 of 5 batches. 5 questions added so far. Use the Generate button to write the rest.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Generate the remaining questions' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('does not let the questions be written while another operation is running', async () => {
+    const { fake } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    press('Generate 25 questions');
+    expect(batchesAsked(fake)).toEqual([0]);
+    await held.release(0);
+    await held.release(1);
+    await held.release(2);
+    await held.release(3);
+    await held.release(4);
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+  });
+});
+
+describe('reviewing the questions', () => {
+  const mixed = () => ready(0, {
+    questions: [
+      question(1, { difficulty: 'simple', category: 'total' }),
+      question(2, { difficulty: 'medium', category: 'ranking', ordered: true, ground: undefined, text: 'Which three regions sold the most?' }),
+      question(3, { difficulty: 'complex', category: 'ratio', text: 'What share of sales came from online orders?' }),
+      question(4, { kind: 'unanswerable', category: 'unanswerable', referenceDax: '', ground: undefined, text: 'What will sales be next year?' }),
+      question(5, { status: 'invalid', invalidReason: 'The reference query returned no rows.', ground: undefined, text: 'How many returns were there?' }),
+    ],
+    set: { approved: true, source: 'edited', context: '', targetCount: 25, batchesDone: ALL_BATCHES },
+  });
+
+  it('lists every question with what it is for, whether it can run, and what its expected result is', async () => {
+    await open(mixed());
+    const table = screen.getByRole('table', { name: 'Test questions' });
+    expect(within(table).getAllByRole('columnheader').map((header) => header.textContent)).toEqual(['ID', 'Question', 'Difficulty', 'Category', 'Type', 'Status', 'Expected result', 'Actions']);
+    const [first, second, third, fourth, fifth] = rows();
+    expect(first).toHaveTextContent('q01');
+    expect(first).toHaveTextContent('Simple');
+    expect(first).toHaveTextContent('Total');
+    expect(first).toHaveTextContent('Answerable');
+    expect(first).toHaveTextContent('Ready');
+    expect(first).toHaveTextContent('12 rows');
+    expect(second).toHaveTextContent('Medium');
+    expect(third).toHaveTextContent('Complex');
+    expect(fourth).toHaveTextContent('Unanswerable by design');
+    expect(fourth).toHaveTextContent('No answer expected');
+    expect(fifth).toHaveTextContent('Invalid');
+    expect(fifth).toHaveTextContent('The reference query returned no rows.');
+    expect(fifth).toHaveTextContent('Not available');
+    expect(screen.getByText(/5 ready to run|4 ready to run/)).toBeVisible();
+  });
+
+  it('counts the questions that cannot run and explains that they are kept but not run', async () => {
+    await open(mixed());
+    const review = step('Step 2: Review the questions');
+    expect(within(review).getByText(/4 ready to run · 1 needs attention · Written by the assistant and edited by you/)).toBeVisible();
+    expect(within(review).getByText(/1 question needs a fix before it can run/)).toBeVisible();
+    expect(within(review).getByText(/Questions marked "Unanswerable by design" check that the assistant says so instead of guessing\./)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+    expect(screen.getByText(/It takes about 1 minute per question, two at a time: about 2 minutes for 4 questions\./)).toBeVisible();
+  });
+
+  it('opens a question to show its reference query and the expected result that was worked out for it', async () => {
+    await open(mixed());
+    const toggle = screen.getByRole('button', { name: 'Show details of q01' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(screen.getByRole('button', { name: 'Hide details of q01' })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('EVALUATE ROW("Total", [Total Sales 1])')).toBeVisible();
+    const sample = screen.getByRole('region', { name: 'Expected result of q01' });
+    expect(within(sample).getAllByRole('columnheader').map((header) => header.textContent)).toEqual(['Region', 'Total Sales']);
+    expect(within(sample).getByText('1,200.5')).toBeVisible();
+    expect(within(sample).getByText('(blank)')).toBeVisible();
+    expect(screen.getByText('Showing the first 3 of 12 rows.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide details of q01' }));
+    expect(screen.queryByRole('region', { name: 'Expected result of q01' })).toBeNull();
+  });
+
+  it('explains an unanswerable question, and why an invalid one is not run', async () => {
+    await open(mixed());
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of q04' }));
+    expect(screen.getByText(/The model has no data for this question\. The assistant passes only by saying that it cannot answer/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of q05' }));
+    expect(screen.getByText(/The reference query returned no rows\. Edit it to fix this, or delete it\. It is not run until it is valid\./)).toBeVisible();
+  });
+
+  it('offers to carry on to the step that runs the questions', async () => {
+    await open(ready(3));
+    press('Continue to step 3');
+    expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
+  });
+
+  it('offers no way on when no question can run', async () => {
+    await open(ready(0, { questions: [question(1, { status: 'invalid', invalidReason: 'Broken.', ground: undefined })] }));
+    expect(screen.queryByRole('button', { name: 'Continue to step 3' })).toBeNull();
+  });
+
+  it('shows the empty state of the question table before there are questions', async () => {
+    await open();
+    const review = step('Step 2: Review the questions');
+    expect(within(review).getByText('No questions yet')).toBeVisible();
+    expect(within(review).queryByRole('table')).toBeNull();
+    expect(within(review).queryByRole('button', { name: 'Export questions' })).toBeNull();
+  });
+});
+
+describe('adding and changing a question', () => {
+  const fill = (dialog: HTMLElement, text: string, dax = 'EVALUATE ROW("Orders", [Order Count])') => {
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Question' }), { target: { value: text } });
+    if (dax) fireEvent.change(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' }), { target: { value: dax } });
+  };
+
+  it('adds a question through a dialog that checks it first, and sends the whole list for the server to check', async () => {
+    const { fake } = await open(ready(2));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog', { name: 'Add your own question' });
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Check the highlighted fields, then save again.');
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveAccessibleDescription(expect.stringContaining('Write the question.'));
+    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveAccessibleDescription(expect.stringContaining('Add the reference query that gives the right answer.'));
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    fill(dialog, '  How many orders were placed last year?  ');
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(fake.functions.evalSaveQuestions.invoke).toHaveBeenCalledWith({ runId: run.id, questions: expect.any(String), userToken: tokenPattern }, { timeoutMs: 245_000 });
+    const list = savedList(fake);
+    expect(list).toHaveLength(3);
+    expect(list.slice(0, 2).map((item) => item.id)).toEqual(['q01', 'q02']);
+    expect(list[2]).toEqual({
+      text: 'How many orders were placed last year?', difficulty: 'medium', category: 'other', kind: 'answerable', ordered: false,
+      referenceDax: 'EVALUATE ROW("Orders", [Order Count])', variantDax: [], crosscheckDax: '', origin: 'user',
+    });
+    expect(rows()).toHaveLength(3);
+    expect(screen.getByText('3 questions saved.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add my own question' })).toHaveFocus();
+  });
+
+  it('asks for the user\'s own token for every call that needs one, with the sign-in scopes only, and never keeps it', async () => {
+    const { fake, props } = await open(ready(2));
+    press('Add my own question');
+    fill(screen.getByRole('dialog'), 'How many orders?');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    press('Run evaluation');
+    await screen.findByRole('button', { name: 'Run the evaluation again' });
+    // One token each for the save, the start of the run, and the answer of every question; the calls that read or finish a run need none.
+    expect(props.withToken).toHaveBeenCalledTimes(1 + 1 + 3);
+    for (const call of vi.mocked(props.withToken).mock.calls) expect(call).toEqual([{}, expect.any(Function)]);
+    for (const name of ['evalState', 'evalFinishRun', 'evalExport', 'evalDelete'] as const) {
+      for (const [input] of fake.functions[name].invoke.mock.calls as unknown[][]) expect(input).not.toHaveProperty('userToken');
+    }
+    expect(document.body.textContent).not.toMatch(/test-token-\d+/);
+  });
+
+  it('refuses a reference query that is not read-only before anything is sent', async () => {
+    const { fake } = await open(ready(1));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'Delete everything?', 'DELETE FROM Sales');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveAccessibleDescription(expect.stringMatching(/not allowed.*read-only query that starts with EVALUATE/));
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    fill(dialog, 'Delete everything?', '// totals\nEVALUATE ROW("x", 1)');
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('counts the characters of the question and refuses one that is too long', async () => {
+    await open(ready(1));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'x'.repeat(301));
+    expect(within(dialog).getByText(/301 \/ 300/)).toBeVisible();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveAccessibleDescription(expect.stringContaining('Keep the question to 300 characters or fewer.'));
+  });
+
+  it('keeps the dialog open when the server cannot use the reference query, and then saves the same question rather than adding it again', async () => {
+    const { fake } = await open(ready(2));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'How many returns were there?', 'EVALUATE ROW("FAIL", 1)');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The question was saved, but the server could not use its reference query: The reference query returned no rows.');
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(rows()).toHaveLength(3);
+    expect(rows()[2]).toHaveTextContent('Invalid');
+    fill(dialog, 'How many returns were there?', 'EVALUATE ROW("Returns", [Return Count])');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const list = savedList(fake);
+    expect(list).toHaveLength(3);
+    expect(list[2]).toMatchObject({ id: 'q03', referenceDax: 'EVALUATE ROW("Returns", [Return Count])' });
+    expect(rows()[2]).toHaveTextContent('Ready');
+  });
+
+  it('shows a failure inside the dialog, keeps what was typed, and leaves the page as it was', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalSaveQuestions.invoke.mockRejectedValueOnce(new Error('UserThrown: The model is not available.'));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'Will this work?');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The model is not available.');
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveValue('Will this work?');
+    expect(within(dialog).getByRole('button', { name: 'Add question' })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(rows()).toHaveLength(2);
+  });
+
+  it('closes the dialog and shows the way back when the session ended while saving', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalSaveQuestions.invoke.mockRejectedValueOnce(unauthorized());
+    press('Add my own question');
+    fill(screen.getByRole('dialog'), 'Anything');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(await screen.findByRole('alert')).toHaveTextContent(SESSION_ENDED);
+    expect(within(step('Step 2: Review the questions')).getByRole('button', { name: 'Reconnect' })).toBeVisible();
+    expect(peekInterruptedReview()).toBe(run.id);
+  });
+
+  it('adds a question the model should refuse to answer, which needs no reference query', async () => {
+    const { fake } = await open(ready(1));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'What will sales be next year?', '');
+    fireEvent.click(within(dialog).getByRole('radio', { name: /Unanswerable by design/ }));
+    expect(within(dialog).queryByRole('textbox', { name: 'Reference query (DAX)' })).toBeNull();
+    expect(within(dialog).getByText(/No reference query is needed/)).toBeVisible();
+    expect(within(dialog).getByRole('combobox', { name: 'Category' })).toHaveValue('unanswerable');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(savedList(fake).at(-1)).toMatchObject({ text: 'What will sales be next year?', kind: 'unanswerable', category: 'unanswerable', referenceDax: '', variantDax: [], crosscheckDax: '' });
+    expect(rows().at(-1)).toHaveTextContent('Unanswerable by design');
+  });
+
+  it('opens a question with every field it has, and saves the change next to the questions that did not change', async () => {
+    const rich = question(2, {
+      text: 'Top 3 regions by sales?', difficulty: 'complex', category: 'ranking', ordered: true, referenceDax: 'EVALUATE TOPN(3, Region)',
+      variantDax: ['EVALUATE TOPN(3, Region2)'], crosscheckDax: 'EVALUATE TOPN(3, Region3)', origin: 'imported',
+    });
+    const { fake } = await open(ready(0, { questions: [question(1), rich, question(3)] }));
+    press('Edit q02');
+    const dialog = screen.getByRole('dialog', { name: 'Edit question q02' });
+    expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveValue('Top 3 regions by sales?');
+    expect(within(dialog).getByRole('combobox', { name: 'Difficulty' })).toHaveValue('complex');
+    expect(within(dialog).getByRole('combobox', { name: 'Category' })).toHaveValue('ranking');
+    expect(within(dialog).getByRole('radio', { name: /^Answerable/ })).toBeChecked();
+    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveValue('EVALUATE TOPN(3, Region)');
+    expect(within(dialog).getByRole('checkbox', { name: /The order of the rows matters/ })).toBeChecked();
+    expect(within(dialog).getByRole('textbox', { name: 'Accepted alternative query 1 (optional)' })).toHaveValue('EVALUATE TOPN(3, Region2)');
+    expect(within(dialog).getByRole('textbox', { name: 'Accepted alternative query 2 (optional)' })).toHaveValue('');
+    expect(within(dialog).getByRole('textbox', { name: 'Cross-check query (optional)' })).toHaveValue('EVALUATE TOPN(3, Region3)');
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Question' }), { target: { value: 'Top 5 regions by sales?' } });
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Difficulty' }), { target: { value: 'medium' } });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Accepted alternative query 2 (optional)' }), { target: { value: 'EVALUATE TOPN(5, Region)' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const list = savedList(fake);
+    expect(list.map((item) => item.id)).toEqual(['q01', 'q02', 'q03']);
+    expect(list[1]).toEqual({
+      id: 'q02', text: 'Top 5 regions by sales?', difficulty: 'medium', category: 'ranking', kind: 'answerable', ordered: true, referenceDax: 'EVALUATE TOPN(3, Region)',
+      variantDax: ['EVALUATE TOPN(3, Region2)', 'EVALUATE TOPN(5, Region)'], crosscheckDax: 'EVALUATE TOPN(3, Region3)', origin: 'imported',
+    });
+    expect(list[0]).toMatchObject({ id: 'q01', text: question(1).text });
+    expect(rows()[1]).toHaveTextContent('Top 5 regions by sales?');
+    expect(screen.getByRole('button', { name: 'Edit q02' })).toHaveFocus();
+  });
+
+  it('shows a problem in a field of the extra options by opening them', async () => {
+    await open(ready(1));
+    press('Edit q01');
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).queryByRole('textbox', { name: 'Cross-check query (optional)' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'More options' }));
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Cross-check query (optional)' }), { target: { value: 'not a query' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Fewer options' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    expect(within(dialog).getByRole('textbox', { name: 'Cross-check query (optional)' })).toHaveAccessibleDescription(expect.stringContaining('The cross-check query is not allowed.'));
+  });
+
+  it('asks before it deletes a question, and leaves it alone when told to cancel', async () => {
+    const { fake } = await open(ready(3));
+    const opener = screen.getByRole('button', { name: 'Delete q02' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: 'Delete question q02?' });
+    expect(within(dialog).getByText(question(2).text)).toBeVisible();
+    expect(within(dialog).getByText(/The results of earlier runs are not changed\./)).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(3);
+  });
+
+  it('deletes the question when confirmed, and puts the focus on the step because its row is gone', async () => {
+    const { fake } = await open(ready(3));
+    press('Delete q02');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(savedList(fake).map((item) => item.id)).toEqual(['q01', 'q03']);
+    expect(rows()).toHaveLength(2);
+    expect(screen.getByRole('heading', { name: 'Step 2: Review the questions' })).toHaveFocus();
+  });
+
+  it('shows why a question could not be deleted, inside the dialog', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalSaveQuestions.invoke.mockRejectedValueOnce(new Error('The set must keep at least one question.'));
+    press('Delete q01');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete question' }));
+    expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('The set must keep at least one question.');
+    expect(rows()).toHaveLength(2);
+  });
+
+  it('keeps the keyboard inside a dialog, closes it with Escape, and gives the focus back', async () => {
+    await open(ready(2));
+    const opener = screen.getByRole('button', { name: 'Edit q01' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: 'Edit question q01' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const close = within(dialog).getByRole('button', { name: 'Close' });
+    const save = within(dialog).getByRole('button', { name: 'Save changes' });
+    save.focus();
+    fireEvent.keyDown(save, { key: 'Tab' });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    expect(save).toHaveFocus();
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(opener).toHaveFocus();
+  });
+
+  it('does not let the questions be changed while something else is running, or when nobody is signed in', async () => {
+    const { rerender, props } = await open(ready(2));
+    rerender(<EvaluatePage {...props} shellBusy />);
+    for (const name of ['Edit q01', 'Delete q02', 'Add my own question', 'Import CSV']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    expect(screen.getByText(/The app is busy with another operation/)).toBeVisible();
+    rerender(<EvaluatePage {...props} signedIn={false} />);
+    for (const name of ['Edit q01', 'Add my own question', 'Generate more questions']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    expect(screen.getByText(/Sign in with Microsoft on the Review page to write, change or run questions/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open the Review page' }));
+    expect(props.goTo).toHaveBeenCalledWith('review');
+  });
+});
+
+describe('importing and exporting questions', () => {
+  const upload = (csv: string, name = 'golden.csv') => fireEvent.change(screen.getByLabelText('CSV file with questions'), { target: { files: [new File([csv], name, { type: 'text/csv' })] } });
+
+  it('imports a golden set from a CSV file, and says which rows it could not use', async () => {
+    const { fake } = await open(ready(2));
+    upload([
+      'question,difficulty,category,reference_dax,expected_answer',
+      'How many customers?,simple,count,"EVALUATE ROW(""n"", [Customers])",1200',
+      ',medium,total,"EVALUATE ROW(""x"", 1)",',
+      'Which month is best?,hard,ranking,DROP TABLE x,',
+    ].join('\n'));
+    expect(await screen.findByText(/Added 1 question from golden\.csv\./)).toBeVisible();
+    const list = savedList(fake);
+    expect(list).toHaveLength(3);
+    expect(list[2]).toEqual({
+      text: 'How many customers?', difficulty: 'simple', category: 'count', kind: 'answerable', ordered: false, referenceDax: 'EVALUATE ROW("n", [Customers])',
+      variantDax: [], crosscheckDax: '', origin: 'imported',
+    });
+    expect(screen.getByText('Some rows were skipped:')).toBeVisible();
+    expect(screen.getByText('Row 3: The question is empty.')).toBeVisible();
+    expect(screen.getByText('Row 4: The reference query must start with EVALUATE (or DEFINE).')).toBeVisible();
+    expect(rows()).toHaveLength(3);
+    expect(within(step('Step 2: Review the questions')).getByText(/From several sources/)).toBeVisible();
+  });
+
+  it('can import the same file twice in a row', async () => {
+    const { fake } = await open(ready(1));
+    const input = screen.getByLabelText('CSV file with questions') as HTMLInputElement;
+    upload('question\nHow many customers?');
+    await screen.findByText(/Added 1 question from golden\.csv\./);
+    expect(input.value).toBe('');
+    upload('question\nHow many suppliers?');
+    await waitFor(() => expect(fake.functions.evalSaveQuestions.invoke).toHaveBeenCalledTimes(2));
+  });
+
+  it('does not send a file that has nothing usable, and says what is wrong with it', async () => {
+    const { fake } = await open(ready(2));
+    upload('difficulty,category\nsimple,total', 'notes.csv');
+    expect(await screen.findByText('No questions were added from notes.csv.')).toBeVisible();
+    expect(screen.getByText('What was wrong with the file:')).toBeVisible();
+    expect(screen.getByText('Row 1: The first row must name the columns, and one of them must be "question".')).toBeVisible();
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    upload('', 'empty.csv');
+    expect(await screen.findByText('No questions were added from empty.csv.')).toBeVisible();
+    expect(screen.getByText('The file is empty.')).toBeVisible();
+  });
+
+  it('says when a file cannot be read, or is far too large, without sending anything', async () => {
+    const { fake } = await open(ready(2));
+    const unreadable = new File(['x'], 'broken.csv', { type: 'text/csv' });
+    Object.defineProperty(unreadable, 'text', { value: () => Promise.reject(new Error('The disk went away.')) });
+    fireEvent.change(screen.getByLabelText('CSV file with questions'), { target: { files: [unreadable] } });
+    expect(await screen.findByText('No questions were added from broken.csv.')).toBeVisible();
+    expect(screen.getByText('The file could not be read.')).toBeVisible();
+    const huge = new File(['x'], 'huge.csv', { type: 'text/csv' });
+    Object.defineProperty(huge, 'size', { value: 5_000_000 });
+    fireEvent.change(screen.getByLabelText('CSV file with questions'), { target: { files: [huge] } });
+    expect(await screen.findByText('No questions were added from huge.csv.')).toBeVisible();
+    expect(screen.getByText('The file is too large. Use a file under 1 MB.')).toBeVisible();
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+  });
+
+  it('offers the way on after an import, and not after one that added nothing', async () => {
+    await open(ready(2));
+    upload('question\nHow many customers?');
+    await screen.findByText(/Added 1 question from golden\.csv\./);
+    press('Review the questions');
+    expect(screen.getByRole('heading', { name: 'Step 2: Review the questions' })).toHaveFocus();
+    upload('nothing\nuseful', 'bad.csv');
+    await screen.findByText('No questions were added from bad.csv.');
+    expect(screen.queryByRole('button', { name: 'Review the questions' })).toBeNull();
+  });
+
+  it('adds only as many questions as the set has room for', async () => {
+    const { fake } = await open(ready(3, { limits: { maxQuestions: 4, concurrency: 2, batches: 5 } }));
+    upload('question\nOne?\nTwo?\nThree?');
+    expect(await screen.findByText(/Added 1 question from golden\.csv\./)).toBeVisible();
+    expect(savedList(fake)).toHaveLength(4);
+    expect(screen.getByText('Row 3: Not added: there is room for only 1 more question.')).toBeVisible();
+    expect(screen.getByText('Row 4: Not added: there is room for only 1 more question.')).toBeVisible();
+    expect(screen.getByText('The set already holds the most questions it can (4). Delete some to add more.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add my own question' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Import CSV' })).toBeDisabled();
+  });
+
+  it('shows why an import failed, on the step where it was started', async () => {
+    const { fake } = await open(ready(1));
+    fake.functions.evalSaveQuestions.invoke.mockRejectedValueOnce(new Error('The questions could not be checked.'));
+    upload('question\nHow many customers?');
+    expect(await within(step('Step 1: Write the test questions')).findByRole('alert')).toHaveTextContent('The questions could not be checked.');
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('exports the questions as CSV or in the Data Agent evaluation format, with an empty run id', async () => {
+    const downloads = spyOnDownloads();
+    const { fake } = await open(ready(3));
+    press('Export questions');
+    const menu = screen.getByRole('menu', { name: 'Export questions' });
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Questions as CSV/ }));
+    await waitFor(() => expect(downloads.names).toEqual(['questions-csv.csv']));
+    expect(fake.functions.evalExport.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: '', format: 'csv' }, expect.anything());
+    expect(downloads.blobs[0].type).toBe('text/csv');
+    expect(await downloads.blobs[0].text()).toBe('exported csv');
+    expect(screen.queryByRole('menu')).toBeNull();
+    press('Export questions');
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /Data Agent evaluation format/ }));
+    await waitFor(() => expect(downloads.names).toEqual(['questions-csv.csv', 'questions-dataagent-csv.csv']));
+    expect(fake.functions.evalExport.invoke).toHaveBeenLastCalledWith({ runId: run.id, evalRunId: '', format: 'dataagent-csv' }, expect.anything());
+  });
+
+  it('reports a failed export where the person asked for it', async () => {
+    spyOnDownloads();
+    const { fake } = await open(ready(1));
+    fake.functions.evalExport.invoke.mockRejectedValueOnce(new Error('The export is not available.'));
+    press('Export questions');
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /Questions as CSV/ }));
+    expect(await within(step('Step 2: Review the questions')).findByRole('alert')).toHaveTextContent('The export is not available.');
+  });
+
+  it('works as a menu from the keyboard: arrows move, Escape closes and gives the focus back', async () => {
+    await open(ready(1));
+    const trigger = screen.getByRole('button', { name: 'Export questions' });
+    expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+    const items = screen.getAllByRole('menuitem');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'ArrowDown' });
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'Home' });
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger).toHaveFocus();
+    fireEvent.keyDown(trigger, { key: 'ArrowUp' });
+    expect(screen.getAllByRole('menuitem')[1]).toHaveFocus();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+});
+
+describe('running the evaluation', () => {
+  const ids = (count: number) => questions(count).map((item) => item.id);
+  const unfinished = (over: Partial<EvalState['runs'][number]> = {}, count = 5) => ready(count, {
+    runs: [runSummary('ev-1', { status: 'running', finishedAt: undefined, questionCount: count, answered: 2, ...over })], latestRunId: 'ev-1',
+    results: [result('q01', 'ev-1', 'pass'), result('q02', 'ev-1', 'fail')],
+  });
+  const finished = () => screen.findByRole('button', { name: 'Run the evaluation again' });
+
+  it('answers every ready question, never more than two at a time, and then finishes the run', async () => {
+    const { fake } = await open(ready(0, { questions: [...questions(6), question(7, { status: 'invalid', invalidReason: 'Broken.', ground: undefined })] }));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledWith({ runId: run.id, userToken: tokenPattern }, expect.anything());
+    expect(fake.functions.evalRunQuestion.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: 'ev-1', questionId: 'q01', userToken: tokenPattern }, { timeoutMs: 245_000 });
+    for (const [index, id] of ids(6).entries()) {
+      await held.release(id);
+      if (index < 4) await waitFor(() => expect(fake.asked()).toContain(ids(6)[index + 2]));
+    }
+    await finished();
+    expect(fake.asked()).toEqual(ids(6));
+    expect(fake.maxInFlight).toBe(2);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: 'ev-1' }, expect.anything());
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('progressbar', { name: 'Evaluation progress' })).toBeNull();
+    expect(screen.getByText('100 %')).toBeVisible();
+  });
+
+  it.each([[1, 1], [3, 3], [9, 4]])('with %i at a time allowed by the server it answers %i at a time', async (limit, expected) => {
+    const { fake } = await open(ready(8, { limits: { maxQuestions: 60, concurrency: limit, batches: 5 } }));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(expected));
+    await held.release(...ids(8));
+    await finished();
+    expect(fake.maxInFlight).toBe(expected);
+    expect(fake.asked()).toHaveLength(8);
+  });
+
+  it('shows how far it is, and what became of every question', async () => {
+    const { fake } = await open(ready(4));
+    const held = holdAnswers(fake);
+    fake.verdicts.set('q01', 'fail');
+    press('Run evaluation');
+    expect(await screen.findByText('0 of 4 questions answered')).toBeVisible();
+    const bar = screen.getByRole('progressbar', { name: 'Evaluation progress' });
+    expect(bar).toHaveAttribute('value', '0');
+    expect(bar).toHaveAttribute('max', '4');
+    const list = screen.getByRole('list', { name: 'Progress of each question' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(4);
+    await waitFor(() => expect(within(list).getAllByText('Answering')).toHaveLength(2));
+    expect(within(within(list).getAllByRole('listitem')[2]).getByText('Waiting')).toBeVisible();
+    expect(screen.getByText(/Keep this page open while the questions run/)).toBeVisible();
+    await held.release('q01');
+    expect(await screen.findByText('1 of 4 questions answered')).toBeVisible();
+    expect(screen.getByRole('progressbar', { name: 'Evaluation progress' })).toHaveAttribute('value', '1');
+    expect(within(within(list).getAllByRole('listitem')[0]).getByText('Failed')).toBeVisible();
+    await held.release('q02', 'q03', 'q04');
+    await finished();
+  });
+
+  it('stops after the questions being answered, keeps their answers, and offers to continue', async () => {
+    const { fake } = await open(ready(6));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    press('Stop after the current questions');
+    expect(screen.getByRole('button', { name: 'Stopping after the current questions...' })).toBeDisabled();
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Continue the evaluation' });
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    const run3 = step('Step 3: Run the evaluation');
+    expect(within(run3).getByText(/did not finish: 2 of 6 questions have an answer\./)).toBeVisible();
+    expect(within(run3).getByRole('button', { name: 'Start a new run instead' })).toBeEnabled();
+    expect(within(step('Step 4: Results')).getByText(/This run did not finish: 2 of 6 questions have an answer\./)).toBeVisible();
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('Stopped');
+  });
+
+  it('carries on where a run stopped, after the page was closed, without starting another one', async () => {
+    const { fake } = await open(unfinished());
+    const run3 = step('Step 3: Run the evaluation');
+    expect(within(run3).getByText(/did not finish: 2 of 5 questions have an answer\./)).toBeVisible();
+    expect(screen.getByText('You can carry on where it stopped. The answers already saved are kept.')).toBeVisible();
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q03', 'q04', 'q05']);
+    expect(fake.functions.evalStartRun.invoke).not.toHaveBeenCalled();
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: 'ev-1' }, expect.anything());
+    expect(screen.queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(5);
+  });
+
+  it('shows the answers that already exist while it carries on', async () => {
+    const { fake } = await open(unfinished());
+    const held = holdAnswers(fake);
+    press('Continue the evaluation');
+    expect(await screen.findByText('2 of 5 questions answered')).toBeVisible();
+    const list = screen.getByRole('list', { name: 'Progress of each question' });
+    expect(within(within(list).getAllByRole('listitem')[0]).getByText('Passed')).toBeVisible();
+    expect(within(within(list).getAllByRole('listitem')[1]).getByText('Failed')).toBeVisible();
+    await held.release('q03', 'q04', 'q05');
+    await finished();
+  });
+
+  it('does not offer to carry on with a run of a model that has changed since', async () => {
+    await open(unfinished({ current: false }));
+    expect(screen.getByText(/The model has changed since then, so it cannot be continued\. Start a new run to test the model as it is now\./)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Run the evaluation again' })).toBeEnabled();
+  });
+
+  it('starts a new run instead of continuing when asked', async () => {
+    const { fake } = await open(unfinished());
+    press('Start a new run instead');
+    await finished();
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+    expect(fake.asked()).toEqual(ids(5));
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: 'ev-1' }, expect.anything());
+  });
+
+  it('takes the reader to the results when the run has finished', async () => {
+    const scrollIntoView = vi.fn();
+    Object.assign(Element.prototype, { scrollIntoView });
+    await open(ready(2));
+    press('Run evaluation');
+    await finished();
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Step 4: Results' })).toHaveFocus());
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not repeat a question whose answer was lost when the server had saved it', async () => {
+    const { fake } = await open(ready(3, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementationOnce(async (input) => {
+      await original(input);
+      throw timedOut();
+    });
+    press('Run evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q03']);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(3);
+  });
+
+  it('asks again once for an answer the server neither gave nor saved, and leaves the question for a Continue when it never comes', async () => {
+    const { fake } = await open(ready(5, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementation(async (input) => {
+      if (input.questionId === 'q02' || input.questionId === 'q03') throw timedOut();
+      return original(input);
+    });
+    press('Run evaluation');
+    expect(await screen.findByText('The server did not answer for q02, q03, even when it was asked twice. Choose Continue to try again.')).toBeVisible();
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q02', 'q03', 'q03']);
+    expect(screen.getByRole('button', { name: 'Continue the evaluation' })).toBeEnabled();
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(within(step('Step 3: Run the evaluation')).getByText(/did not finish: 1 of 5 questions have an answer\./)).toBeVisible();
+  });
+
+  it('reports a lost session without finishing the run, so that it can be continued after the reconnect', async () => {
+    const { fake } = await open(ready(4, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementation(async (input) => {
+      if (input.questionId === 'q02') throw unauthorized();
+      return original(input);
+    });
+    press('Run evaluation');
+    const alert = await within(step('Step 3: Run the evaluation')).findByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).not.toHaveBeenCalled();
+    expect(peekInterruptedReview()).toBe(run.id);
+    expect(within(step('Step 3: Run the evaluation')).getByText(/did not finish: 1 of 4 questions have an answer\./)).toBeVisible();
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reconnect' }));
+    expect(reloadApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops at once when the person has no access to the model, closes the run and shows why', async () => {
+    const { fake } = await open(ready(4, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementation(async (input) => {
+      if (input.questionId === 'q02') throw new Error('UserThrown: Your Microsoft account does not have access to this semantic model (any more). Ask for access, then load the model again.');
+      return original(input);
+    });
+    press('Run evaluation');
+    expect(await within(step('Step 3: Run the evaluation')).findByRole('alert')).toHaveTextContent('Your Microsoft account does not have access to this semantic model (any more).');
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    expect(screen.queryByRole('progressbar', { name: 'Evaluation progress' })).toBeNull();
+  });
+
+  it('refuses an answer that does not have the expected shape, with the project\'s plain error', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalRunQuestion.invoke.mockResolvedValue({ result: 'nothing', progress: { done: 1, total: 2 } } as never);
+    press('Run evaluation');
+    expect(await within(step('Step 3: Run the evaluation')).findByRole('alert')).toHaveTextContent('The server returned an invalid response.');
+  });
+
+  it('reports a run that could not be started', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalStartRun.invoke.mockRejectedValueOnce(new Error('The model definition could not be read.'));
+    press('Run evaluation');
+    expect(await within(step('Step 3: Run the evaluation')).findByRole('alert')).toHaveTextContent('The model definition could not be read.');
+    expect(fake.asked()).toEqual([]);
+    expect(screen.queryByText('Starting the evaluation')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+  });
+
+  it('renews the session before it starts the run and before every question', async () => {
+    const fake = new FakeEval(ready(3));
+    const refresh = vi.fn(async () => undefined);
+    Object.assign(fake.client, { auth: { getSession: () => ({ expiresAt: new Date(Date.now() + 60_000) }), hasRefreshToken: () => true, refreshSession: refresh } });
+    render(<EvaluatePage {...pageProps(fake)} />);
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    press('Run evaluation');
+    await finished();
+    expect(refresh).toHaveBeenCalledTimes(4);
+  });
+
+  it('moves the reader to the progress when a run starts, because the button that started it is disabled', async () => {
+    const { fake } = await open(ready(3));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    const panel = (await screen.findByText('0 of 3 questions answered')).closest('[tabindex="-1"]');
+    expect(panel).toHaveFocus();
+    expect(panel).toContainElement(screen.getByRole('button', { name: 'Stop after the current questions' }));
+    await held.release('q01', 'q02', 'q03');
+    await finished();
+  });
+
+  it('says that it is starting while the model is read, and that nothing can be stopped yet', async () => {
+    const { fake } = await open(ready(3));
+    const start = latch();
+    const original = fake.functions.evalStartRun.invoke.getMockImplementation()!;
+    fake.functions.evalStartRun.invoke.mockImplementation(async () => {
+      await start.opened;
+      return original();
+    });
+    press('Run evaluation');
+    expect(await screen.findByText('Starting the evaluation')).toBeVisible();
+    expect(screen.getByText('Reading the model as it is now...')).toBeVisible();
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('Starting');
+    expect(screen.queryByRole('progressbar', { name: 'Evaluation progress' })).toBeNull();
+    press('Stop after the current questions');
+    await act(async () => start.open());
+    await screen.findByRole('button', { name: 'Continue the evaluation' });
+    expect(fake.asked()).toEqual([]);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Start a new run instead' })).toBeEnabled();
+  });
+
+  it('waits for an answer that is still being worked out on the server, and asks nothing twice once it is saved', async () => {
+    recoveryTiming.stepCeilingMs = 60_000;
+    let now = 0;
+    recoveryTiming.now = () => now;
+    const { fake } = await open(ready(2, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementationOnce(async () => { throw timedOut(); });
+    const read = fake.functions.evalState.invoke.getMockImplementation()!;
+    let looks = 0;
+    fake.functions.evalState.invoke.mockImplementation(async (...args) => {
+      now += 20_000;
+      // The question is answered on the server while the page is looking, as the first call only reports that the request failed.
+      if (++looks === 3) await original({ runId: run.id, evalRunId: 'ev-1', questionId: 'q01', userToken: 'server' });
+      return read(...args);
+    });
+    press('Run evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says which answer it is looking for while the server does not answer', async () => {
+    const { fake } = await open(ready(2, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    fake.functions.evalRunQuestion.invoke.mockImplementationOnce(async () => { throw timedOut(); });
+    const read = fake.functions.evalState.invoke.getMockImplementation()!;
+    const looking = latch();
+    fake.functions.evalState.invoke.mockImplementation(async (...args) => {
+      await looking.opened;
+      return read(...args);
+    });
+    press('Run evaluation');
+    expect(await screen.findByText('The server did not answer for q01. Checking what it saved...')).toBeVisible();
+    await act(async () => looking.open());
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q01', 'q02']);
+  });
+
+  it('reports a session that ended while the answers were being scored, and carries on after a failure to score them', async () => {
+    const { fake } = await open(ready(2));
+    fake.functions.evalFinishRun.invoke.mockRejectedValueOnce(unauthorized());
+    press('Run evaluation');
+    expect(await within(step('Step 3: Run the evaluation')).findByRole('alert')).toHaveTextContent(SESSION_ENDED);
+    expect(peekInterruptedReview()).toBe(run.id);
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    fake.functions.evalFinishRun.invoke.mockRejectedValueOnce(new Error('The scoring failed.'));
+    press('Continue the evaluation');
+    expect(await within(step('Step 3: Run the evaluation')).findByRole('alert')).toHaveTextContent('The scoring failed.');
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks again the questions that ended in an error, and only those', async () => {
+    const { fake } = await open(finishedState(['pass', 'error', 'fail', 'error']));
+    expect(screen.getByText('2 questions ended in an error. That usually means the assistant could not finish, not that the model is wrong.')).toBeVisible();
+    press('Run them again');
+    await waitFor(() => expect(screen.queryByText(/ended in an error/)).toBeNull());
+    expect(fake.asked()).toEqual(['q02', 'q04']);
+    expect(fake.functions.evalStartRun.invoke).not.toHaveBeenCalled();
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledWith({ runId: run.id, evalRunId: 'ev-1' }, expect.anything());
+    expect(screen.getByRole('button', { name: /^Passed \(3\)$/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: /^Errors \(0\)$/ })).toBeDisabled();
+  });
+
+  it('does not offer to ask the failed questions again for a model that has changed, or when nobody is signed in', async () => {
+    const stale = finishedState(['pass', 'error']);
+    stale.runs[0].current = false;
+    const { rerender, props } = await open(stale);
+    expect(screen.queryByRole('button', { name: 'Run it again' })).toBeNull();
+    rerender(<EvaluatePage {...props} signedIn={false} />);
+    expect(screen.queryByRole('button', { name: 'Run it again' })).toBeNull();
+  });
+
+  it('explains why the run cannot start: no sign-in, agents not ready, another operation, or no valid question', async () => {
+    const { rerender, props } = await open(ready(2));
+    rerender(<EvaluatePage {...props} signedIn={false} />);
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeDisabled();
+    expect(screen.getByText('Sign in with Microsoft on the Review page first.')).toBeVisible();
+    rerender(<EvaluatePage {...props} foundryReady={false} />);
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Generate more questions' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Add my own question' })).toBeEnabled();
+    expect(screen.getByText('The Foundry agents are not ready yet. The Review page shows what is missing.')).toBeVisible();
+    expect(screen.getByText(/The Foundry agents are not ready, so questions cannot be written or answered yet\./)).toBeVisible();
+    rerender(<EvaluatePage {...props} shellBusy />);
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeDisabled();
+    expect(screen.getByText('Wait until the Review page finishes what it is doing.')).toBeVisible();
+    rerender(<EvaluatePage {...props} />);
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+    expect(screen.queryByText('Sign in with Microsoft on the Review page first.')).toBeNull();
+  });
+
+  it('starts nothing more and changes nothing on the page once the page has been left', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { fake, unmount } = await open(ready(6));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    unmount();
+    await held.release(...ids(6));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+    expect(fake.functions.evalFinishRun.invoke).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the page when a batch comes back after the page was left', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { fake, unmount } = await open();
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    unmount();
+    await held.release(0);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(batchesAsked(fake)).toEqual([0]);
+    expect(error).not.toHaveBeenCalled();
+  });
+});
+
+describe('reading the results', () => {
+  const resultsStep = () => step('Step 4: Results');
+  const resultButtons = () => within(resultsStep()).getAllByRole('button', { name: /Score \d+ %/ });
+  const rowOf = (id: string) => resultButtons().find((button) => button.textContent?.includes(id))!.closest('li') as HTMLElement;
+  /** The same finished run, as the latest one, after an earlier run with its own confidence. */
+  const after = (state: EvalState, earlier: number) => {
+    const latest = { ...state.runs[0], id: 'ev-2' };
+    return {
+      ...state, runs: [latest, runSummary('ev-1', { confidence: earlier, label: 'medium' })], latestRunId: 'ev-2',
+      results: state.results.map((item) => ({ ...item, evalRunId: 'ev-2' })),
+    };
+  };
+
+  it('shows the confidence as a number, a label and a scale, and says that it describes the model as it is now', async () => {
+    await open(finishedState(['pass', 'pass', 'pass', 'partial', 'fail']));
+    const card = resultsStep();
+    expect(within(card).getByText('70 %')).toBeVisible();
+    expect(within(card).getByText('Medium')).toBeVisible();
+    const scale = within(card).getAllByRole('listitem').filter((item) => /^(Low|Medium|High):/.test(item.textContent ?? ''));
+    expect(scale.map((item) => item.textContent)).toEqual(['Low: below 60 %', 'Medium: 60 to 79 %', 'High: 80 % or more']);
+    expect(within(card).getByText('3 of 5 questions passed completely. Harder questions count more.')).toBeVisible();
+    expect(within(card).getByText('This run evaluated the model as it is now.')).toBeVisible();
+    expect(within(card).getByText('How is the confidence worked out?')).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('70 % · Medium');
+  });
+
+  it.each([
+    [['pass', 'pass', 'pass', 'pass', 'fail'], '80 %', 'High'],
+    [['pass', 'pass', 'pass', 'pass', 'partial'], '90 %', 'High'],
+    [['pass', 'fail', 'fail', 'fail'], '25 %', 'Low'],
+    [['pass', 'pass', 'abstained', 'fail'], '69 %', 'Medium'],
+  ] as const)('labels %j as %s, %s', async (verdicts, score, label) => {
+    await open(finishedState([...verdicts]));
+    expect(within(resultsStep()).getByText(score)).toBeVisible();
+    expect(within(resultsStep()).getByText(label)).toBeVisible();
+  });
+
+  it.each([
+    [0.64, 'Up 6 points since the run on '],
+    [0.74, 'Down 4 points since the run on '],
+    [0.7, 'No change since the run on '],
+  ])('compares the confidence with the run before it (%s)', async (earlier, text) => {
+    await open(after(finishedState(['pass', 'pass', 'pass', 'partial', 'fail']), earlier));
+    expect(within(resultsStep()).getByText(new RegExp(`^${text}`))).toBeVisible();
+  });
+
+  it('warns that the score may not fit a model that has changed since the run', async () => {
+    const state = finishedState(['pass', 'fail']);
+    state.runs[0].current = false;
+    await open(state);
+    expect(within(resultsStep()).getByText(/The model changed since this run, so the score may no longer describe it\./)).toBeVisible();
+    expect(within(resultsStep()).queryByText('This run evaluated the model as it is now.')).toBeNull();
+    expect(within(resultsStep()).getByText('Model changed since')).toBeVisible();
+  });
+
+  it('shows a result for every verdict, the worst first, with the reason a question lost points in plain words', async () => {
+    await open(finishedState(['pass', 'partial', 'fail', 'error', 'abstained']));
+    const buttons = resultButtons();
+    expect(buttons.map((button) => button.textContent?.match(/q\d\d/)?.[0])).toEqual(['q04', 'q03', 'q02', 'q05', 'q01']);
+    expect(buttons.map((button) => /^(Passed|Partial|Failed|Error|Abstained)/.exec(button.textContent ?? '')?.[1])).toEqual(['Error', 'Failed', 'Partial', 'Abstained', 'Passed']);
+    expect(buttons.map((button) => /Score (\d+ %)/.exec(button.textContent ?? '')?.[1])).toEqual(['0 %', '0 %', '50 %', '75 %', '100 %']);
+    const [error, failed, partial, , passed] = buttons.map((button) => button.closest('li') as HTMLElement);
+    expect(within(error).getByText('Why q04 did not pass.')).toBeVisible();
+    expect(within(error).getByText('Query error')).toBeVisible();
+    expect(within(failed).getByText('Used a different measure')).toBeVisible();
+    expect(within(partial).getByText('Extra rows')).toBeVisible();
+    expect(within(passed).queryByText(/Why q01/)).toBeNull();
+    expect(within(failed).getByText('What is the total sales for region 3?')).toBeVisible();
+  });
+
+  it('filters the results by verdict, counts each kind, and disables a filter that has nothing to show', async () => {
+    await open(finishedState(['pass', 'pass', 'fail', 'partial', 'fail']));
+    const group = within(resultsStep()).getByRole('group', { name: 'Show results' });
+    const names = within(group).getAllByRole('button').map((button) => button.textContent);
+    expect(names).toEqual(['All (5)', 'Passed (2)', 'Partial (1)', 'Failed (2)', 'Errors (0)', 'Abstained (0)']);
+    expect(within(group).getByRole('button', { name: 'Errors (0)' })).toBeDisabled();
+    expect(within(group).getByRole('button', { name: 'All (5)' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(within(group).getByRole('button', { name: 'Failed (2)' }));
+    expect(within(group).getByRole('button', { name: 'Failed (2)' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(group).getByRole('button', { name: 'All (5)' })).toHaveAttribute('aria-pressed', 'false');
+    expect(resultButtons()).toHaveLength(2);
+    expect(within(resultsStep()).getByText('Showing 2 of 5 results, the ones that need attention first.')).toBeVisible();
+    fireEvent.click(within(group).getByRole('button', { name: 'Passed (2)' }));
+    expect(resultButtons().map((button) => button.textContent?.match(/q\d\d/)?.[0])).toEqual(['q01', 'q02']);
+    fireEvent.click(within(group).getByRole('button', { name: 'All (5)' }));
+    expect(resultButtons()).toHaveLength(5);
+  });
+
+  it('opens a result to what was expected, what the assistant returned and said, both queries, and what would help', async () => {
+    const state = finishedState(['pass', 'fail', 'pass']);
+    state.results[1] = result('q02', 'ev-1', 'fail', {
+      expected: { columns: ['Region', 'Total'], rows: [['East', 1200.5], ['West', 980]], rowCount: 2, truncated: false },
+      actual: { columns: ['Region', 'Total'], rows: [['East', 999], ['West', 980], ['North', null]], rowCount: 40, truncated: true },
+      answer: 'East sold 999 and West sold 980.', assumptions: 'Used the Sales Amount measure.', evaluatorDax: 'EVALUATE SUMMARIZECOLUMNS(Region[Name], "Total", [Sales Amount])',
+      tags: ['different-measure', 'extra-rows'], hint: 'The assistant used [Sales Amount] instead of [Total Sales].',
+      fix: [
+        { route: 'user-config', text: 'Add an AI instruction that routes "total sales" to [Total Sales].' },
+        { route: 'agent-editable', text: 'Describe [Total Sales] so that it is found for "sales".' },
+      ],
+      durationMs: 61_000,
+    });
+    const { props } = await open(state);
+    const row = rowOf('q02');
+    const toggle = within(row).getByRole('button', { name: /Score 0 %/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(row).getByText('The assistant used [Sales Amount] instead of [Total Sales].')).toBeVisible();
+    expect(within(row).queryByRole('region')).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const expected = within(row).getByRole('region', { name: 'Expected result of q02' });
+    expect(within(expected).getByText('1,200.5')).toBeVisible();
+    expect(within(expected).getByText('980')).toBeVisible();
+    const actual = within(row).getByRole('region', { name: 'Result the assistant returned for q02' });
+    expect(within(actual).getByText('999')).toBeVisible();
+    expect(within(actual).getByText('(blank)')).toBeVisible();
+    expect(within(row).getByText('Showing the first 3 of 40 rows.')).toBeVisible();
+    expect(within(row).getByText('Gave an answer.')).toBeVisible();
+    expect(within(row).getByText('East sold 999 and West sold 980.')).toBeVisible();
+    expect(within(row).getByText('Used the Sales Amount measure.')).toBeVisible();
+    expect(within(row).getByText('Query the assistant ran')).toBeVisible();
+    expect(within(row).getByText('EVALUATE SUMMARIZECOLUMNS(Region[Name], "Total", [Sales Amount])')).toBeInTheDocument();
+    expect(within(row).getByText('Reference query')).toBeVisible();
+    expect(within(row).getByText('EVALUATE ROW("Total", [Total Sales 2])')).toBeInTheDocument();
+    expect(within(row).getByText('You configure in Prep data for AI')).toBeVisible();
+    expect(within(row).getByText('App can fix')).toBeVisible();
+    expect(within(row).getByText('Answered in 61 s.')).toBeVisible();
+    fireEvent.click(within(row).getByRole('button', { name: 'Open Improve' }));
+    expect(props.goTo).toHaveBeenCalledWith('improve');
+    fireEvent.click(toggle);
+    expect(within(row).queryByRole('region')).toBeNull();
+  });
+
+  it('says what is missing when there is nothing to compare: an answer that was refused, an error, a question with no expected result', async () => {
+    const state = finishedState(['pass', 'error']);
+    state.questions[0] = question(1, { kind: 'unanswerable', category: 'unanswerable', referenceDax: '', ground: undefined, text: 'What will sales be next year?' });
+    state.results[0] = result('q01', 'ev-1', 'pass', { evaluatorStatus: 'cannot_answer', answer: 'The model has no forecast data.', expected: undefined, actual: undefined });
+    await open(state);
+    fireEvent.click(within(rowOf('q01')).getByRole('button', { name: /Score 100 %/ }));
+    expect(within(rowOf('q01')).getByText('No answer is expected: the model cannot answer this question.')).toBeVisible();
+    expect(within(rowOf('q01')).getByText('Said it cannot answer.')).toBeVisible();
+    expect(within(rowOf('q01')).queryByText('Reference query')).toBeNull();
+    fireEvent.click(within(rowOf('q02')).getByRole('button', { name: /Score 0 %/ }));
+    expect(within(rowOf('q02')).getByText('The assistant returned no data.')).toBeVisible();
+    expect(within(rowOf('q02')).getByText('Gave no answer.')).toBeVisible();
+  });
+
+  it('copes with a result whose question was deleted since the run', async () => {
+    const state = finishedState(['fail', 'pass']);
+    state.questions = state.questions.slice(1);
+    await open(state);
+    expect(within(rowOf('q01')).getByText('This question was deleted after the run.')).toBeVisible();
+    fireEvent.click(within(rowOf('q01')).getByRole('button', { name: /Score 0 %/ }));
+    expect(within(rowOf('q01')).queryByText('Reference query')).toBeNull();
+  });
+
+  it('puts the fixes that would help the most questions first, and says who can make each one', async () => {
+    const shared = { route: 'user-config' as const, text: 'Add an AI instruction that routes "total sales" to [Total Sales].' };
+    const state = finishedState(['fail', 'fail', 'fail', 'pass']);
+    state.results[0].fix = [{ route: 'agent-editable', text: 'Describe [Total Sales].' }, shared];
+    state.results[1].fix = [shared];
+    state.results[2].fix = [shared];
+    state.results[3].fix = [{ route: 'process', text: 'Never shown, the question passed.' }];
+    const { props } = await open(state);
+    const panel = within(resultsStep()).getByRole('region', { name: 'What to fix first' });
+    const items = within(panel).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent('You configure in Prep data for AI');
+    expect(items[0]).toHaveTextContent('Add an AI instruction that routes "total sales" to [Total Sales].');
+    expect(items[0]).toHaveTextContent('Helps q01, q02, q03');
+    expect(items[1]).toHaveTextContent('App can fix');
+    expect(items[1]).toHaveTextContent('Helps q01');
+    expect(within(panel).queryByText(/Never shown/)).toBeNull();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Open Improve' }));
+    expect(props.goTo).toHaveBeenCalledWith('improve');
+  });
+
+  it('has nothing to fix first when every question passed', async () => {
+    await open(finishedState(['pass', 'pass']));
+    expect(within(resultsStep()).queryByRole('region', { name: 'What to fix first' })).toBeNull();
+  });
+
+  it('shows where the model is strong and where it is weak, by difficulty and by category', async () => {
+    const state = finishedState(['pass', 'fail']);
+    state.runs[0].byDifficulty = { complex: { total: 5, passed: 1 }, simple: { total: 9, passed: 9 }, medium: { total: 6, passed: 4 } };
+    state.runs[0].byCategory = { total: { total: 4, passed: 4 }, 'multi-step': { total: 8, passed: 3 } };
+    await open(state);
+    const difficulty = within(resultsStep()).getByRole('heading', { name: 'By difficulty' }).parentElement as HTMLElement;
+    expect(within(difficulty).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Simple9 of 9 passed', 'Medium4 of 6 passed', 'Complex1 of 5 passed']);
+    const category = within(resultsStep()).getByRole('heading', { name: 'By category' }).parentElement as HTMLElement;
+    expect(within(category).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Multi step3 of 8 passed', 'Total4 of 4 passed']);
+  });
+
+  it('lists the earlier runs with their date, assistant, answers, confidence, status and whether the model has changed', async () => {
+    const state = after(finishedState(['pass', 'fail']), 0.9);
+    state.runs[1] = runSummary('ev-1', { confidence: 0.9, label: 'high', status: 'stopped', answered: 3, questionCount: 5, current: false });
+    await open(state);
+    const table = within(resultsStep()).getByRole('table', { name: 'Evaluation history, newest first' });
+    const body = within(table).getAllByRole('row').slice(1);
+    expect(body).toHaveLength(2);
+    expect(body[0]).toHaveTextContent('Latest');
+    expect(body[0]).toHaveTextContent('Simulated assistant');
+    expect(body[0]).toHaveTextContent('2 of 2');
+    expect(body[0]).toHaveTextContent('50 % (low)');
+    expect(body[0]).toHaveTextContent('Finished');
+    expect(body[0]).toHaveTextContent('Current model');
+    expect(body[1]).toHaveTextContent('3 of 5');
+    expect(body[1]).toHaveTextContent('90 % (high)');
+    expect(body[1]).toHaveTextContent('Stopped');
+    expect(body[1]).toHaveTextContent('Model changed since');
+  });
+
+  it('shows what a run that did not finish has, and takes the reader to the step that carries it on', async () => {
+    const state = finishedState(['pass', 'fail', 'pass']);
+    Object.assign(state.runs[0], { status: 'stopped', answered: 2, questionCount: 3, finishedAt: undefined });
+    delete state.runs[0].confidence;
+    await open(state);
+    const card = resultsStep();
+    expect(within(card).getByText('Not scored yet')).toBeVisible();
+    expect(within(card).getByText(/This run did not finish: 2 of 3 questions have an answer\. The score covers only those, and the approval does not use it until a run has finished\./)).toBeVisible();
+    fireEvent.click(within(card).getByRole('button', { name: 'Go to step 3' }));
+    expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
+  });
+
+  it('says that the results appear when the run has finished, while it goes', async () => {
+    const { fake } = await open(ready(2));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    expect(await within(resultsStep()).findByText('The results appear here when the run finishes.')).toBeVisible();
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Run the evaluation again' });
+    expect(within(resultsStep()).queryByText('The results appear here when the run finishes.')).toBeNull();
+  });
+
+  it.each([
+    ['ok', finishedState(['pass', 'pass', 'pass', 'pass', 'fail']), /80 % meets the 80 % bar that the approval looks for\./],
+    ['low', finishedState(['pass', 'fail']), /50 % is below the 80 % bar\. The approval asks you to accept that before you continue\./],
+    ['stale', finishedState(['pass', 'fail'], { gate: { state: 'stale', threshold: 0.8, ackRequired: true, acknowledged: false } }), /The model changed since the last finished run\. The approval asks you to run the evaluation again, or to accept the old result\./],
+    ['none', finishedState(['pass', 'fail'], { gate: { state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false } }), /There is no finished evaluation yet\./],
+  ])('links to the approval and says what it will make of a result that is %s', async (_state, state, text) => {
+    const { props } = await open(state);
+    expect(within(resultsStep()).getByText('The approval at the bottom of the Review page uses this result.')).toBeVisible();
+    expect(within(resultsStep()).getByText(text)).toBeVisible();
+    fireEvent.click(within(resultsStep()).getByRole('button', { name: 'Go to the approval' }));
+    expect(props.goTo).toHaveBeenCalledWith('review');
+  });
+
+  it('exports the results as CSV, JSON or a Markdown report for the run that is shown', async () => {
+    const downloads = spyOnDownloads();
+    const { fake } = await open(finishedState(['pass', 'fail']));
+    for (const [name, format, file] of [[/^CSV/, 'csv', 'evaluation-csv.csv'], [/^JSON/, 'json', 'evaluation-json.json'], [/^Markdown report/, 'md', 'evaluation-md.md']] as const) {
+      press('Export results');
+      fireEvent.click(within(screen.getByRole('menu', { name: 'Export results' })).getByRole('menuitem', { name }));
+      await waitFor(() => expect(downloads.names).toContain(file));
+      expect(fake.functions.evalExport.invoke).toHaveBeenLastCalledWith({ runId: run.id, evalRunId: 'ev-1', format }, expect.anything());
+    }
+    expect(downloads.blobs.map((blob) => blob.type)).toEqual(['text/csv', 'application/json', 'text/markdown']);
+  });
+
+  it('reports a failed export of the results where the person asked for it', async () => {
+    spyOnDownloads();
+    const { fake } = await open(finishedState(['pass', 'fail']));
+    fake.functions.evalExport.invoke.mockRejectedValueOnce(new Error('The report is not available.'));
+    press('Export results');
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /^JSON/ }));
+    expect(await within(resultsStep()).findByRole('alert')).toHaveTextContent('The report is not available.');
+  });
+
+  it('asks before it deletes all the evaluation data, and clears the page when confirmed', async () => {
+    const { fake } = await open(finishedState(['pass', 'fail']));
+    const opener = screen.getByRole('button', { name: 'Delete my evaluation data' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: 'Delete all your evaluation data?' });
+    expect(dialog).toHaveTextContent('the run history for Sample model. It cannot be undone.');
+    expect(dialog).toHaveTextContent('The Review page and its findings are not affected.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(fake.functions.evalDelete.invoke).not.toHaveBeenCalled();
+    fireEvent.click(opener);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete my evaluation data' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(fake.functions.evalDelete.invoke).toHaveBeenCalledWith({ runId: run.id }, expect.anything());
+    expect(await screen.findByText('No questions yet')).toBeVisible();
+    expect(screen.getByText('No results yet')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Delete my evaluation data' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Step 1: Write the test questions' })).toHaveFocus();
+  });
+
+  it('shows why the data could not be deleted, inside the dialog, and keeps it', async () => {
+    const { fake } = await open(finishedState(['pass']));
+    fake.functions.evalDelete.invoke.mockRejectedValueOnce(new Error('The data could not be deleted.'));
+    press('Delete my evaluation data');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete my evaluation data' }));
+    expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('The data could not be deleted.');
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('can be deleted when there are questions but no run yet, and says that only the owner sees the data', async () => {
+    await open(ready(2));
+    expect(screen.getByText('The questions, answers and results are stored with this review, and only you can see them.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Delete my evaluation data' })).toBeEnabled();
+  });
+
+  it('names every part of the page for a screen reader and leaves no control without a name', async () => {
+    await open(finishedState(['pass', 'fail', 'error']));
+    expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual([
+      'Test the model with real questions', 'Step 1: Write the test questions', 'Step 2: Review the questions', 'Step 3: Run the evaluation', 'Step 4: Results',
+    ]);
+    expect(screen.getAllByRole('region').map((region) => region.getAttribute('aria-labelledby') ? region.querySelector('h2')?.textContent : region.getAttribute('aria-label'))).toEqual(
+      expect.arrayContaining(['Step 1: Write the test questions', 'Step 4: Results']),
+    );
+    expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toBeVisible();
+    expect(screen.getByRole('table', { name: 'Test questions' })).toBeVisible();
+    expect(screen.getByRole('table', { name: 'Evaluation history, newest first' })).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Show results' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: /Business context/ })).toBeVisible();
+    for (const control of [...screen.getAllByRole('button'), ...screen.getAllByRole('textbox')]) expect(control).toHaveAccessibleName();
+    expect(document.querySelectorAll('button:not([type])')).toHaveLength(0);
+    expect([...document.querySelectorAll('svg')].every((icon) => icon.getAttribute('aria-hidden') === 'true')).toBe(true);
+    expect(screen.getAllByRole('status')).not.toHaveLength(0);
+  });
+});

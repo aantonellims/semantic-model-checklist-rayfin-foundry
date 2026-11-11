@@ -1,5 +1,7 @@
 import { ClipboardCheck, TriangleAlert } from 'lucide-react';
-import { ACTIONABLE, type Approval } from '@/review-data';
+import { useId } from 'react';
+import { ACTIONABLE, ROUTES, type Approval, type Finding } from '@/review-data';
+import { RouteBadge } from '@/RouteBadge';
 import { card, iconTile } from '@/ui';
 
 type CellProps = {
@@ -26,13 +28,35 @@ export function SignoffCell({ itemId, status, done, unverified, pending, disable
   );
 }
 
-export function RemediationSummary({ approval }: { approval: Approval }) {
+type SummaryProps = {
+  approval: Approval;
+  /** The findings, to show how many of the actionable ones each kind of person can act on. */
+  results?: Finding[];
+};
+
+export function RemediationSummary({ approval, results = [] }: SummaryProps) {
+  const routesId = useId();
+  const byRoute = ROUTES.map((route) => ({ route, count: results.filter((result) => result.route === route && ACTIONABLE.includes(result.status)).length }))
+    .filter((entry) => entry.count > 0);
   return (
     <section aria-label="Remediation" className={`${card} rise flex items-center gap-4 px-5 py-4`}>
       <span className={`${iconTile} bg-emerald-50 text-emerald-700`}><ClipboardCheck className="size-[18px]" aria-hidden /></span>
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-slate-900">Remediation: {approval.done} of {approval.actionable} actionable items marked done</p>
         <progress aria-label="Remediation progress" className="meter meter-success mt-2" value={approval.done} max={approval.actionable || 1} />
+        {!!byRoute.length && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+            <p id={routesId} className="text-xs font-medium text-slate-600">Who can make the change:</p>
+            <ul aria-labelledby={routesId} className="flex flex-wrap gap-x-3 gap-y-2">
+              {byRoute.map(({ route, count }) => (
+                <li key={route} className="inline-flex items-center gap-1.5">
+                  <RouteBadge route={route} />
+                  <span className="text-xs font-semibold tabular-nums text-slate-700"><span className="sr-only">: </span>{count}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </section>
   );

@@ -1,0 +1,232 @@
+import { vi } from 'vitest';
+import type {
+  BackupInfo, ChangeLogEntry, ImproveContext, ImproveOperation, ImproveState, OperationState, PlanItem, Proposal,
+} from '@/improve-data';
+import type { Client, PageProps } from '@/page-contracts';
+import type { Run } from '@/review-data';
+
+/** Valid payloads of the improve functions, and a stateful fake of them, for the Improve page specs. */
+
+export const MODEL_ID = '22222222-2222-4222-8222-222222222222';
+export const WORKSPACE_ID = '11111111-1111-4111-8111-111111111111';
+export const RUN: Run = {
+  id: 'run-1', displayName: 'Sales model', agentModel: 'test-deployment', status: 'complete', dataAgentUrl: '',
+  modelUrl: `https://app.fabric.microsoft.com/groups/${WORKSPACE_ID}/semanticmodels/${MODEL_ID}`,
+};
+
+export type ProposalPayload = Omit<Proposal, 'diffTooLarge'>;
+export type StatePayload = Omit<ImproveState, 'proposals'> & { proposals: ProposalPayload[] };
+
+/** The markup the server sends for the exact changes of a proposal: its own style block, and a table per file. */
+export const DIFF_HTML = '<style>.file{border:1px solid #d0d7de}</style><details class="file" open><summary><b>definition/tables/Sales.tmdl</b> <span class="stat"><span class="plus">+2</span> <span class="minus">-0</span></span></summary>'
+  + '<table class="diff"><tr class="hunk"><td colspan="4">@@ -3,0 +4,2 @@</td></tr>'
+  + '<tr class="add"><td class="ln"></td><td class="ln">4</td><td class="sg">+</td><td class="tx">/// Total net sales, without VAT.</td></tr>'
+  + '<tr class="ctx"><td class="ln">3</td><td class="ln">5</td><td class="sg"></td><td class="tx">measure &#39;Total Sales&#39; = SUM(Sales[Amount])</td></tr></table></details>';
+
+export const planItem = (overrides: Partial<PlanItem> = {}): PlanItem => ({
+  itemId: 'i16', title: 'Measures have descriptions', status: 'warn', headline: '4 measures have no description', route: 'agent-editable', critical: false, proposable: true, ...overrides,
+});
+
+export const proposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayload => ({
+  id: 'p-i16', itemId: 'i16', title: 'Describe 4 measures', summary: 'Adds a short description to the measures that have none.', route: 'agent-editable', risk: 'safe',
+  warnings: [],
+  ops: [
+    { path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: '[Total Sales]', note: 'Adds a description' },
+    { path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: '[Margin %]', note: 'Adds a description' },
+  ],
+  files: [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 0 }], diffHtml: DIFF_HTML, createdAt: '2026-11-11T09:30:00.000Z', stale: false, ...overrides,
+});
+
+export const reviewProposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayload => proposal({
+  id: 'p-i17', itemId: 'i17', title: 'Rename 2 columns', summary: 'Gives two columns a business name.', risk: 'review',
+  warnings: ['Reports that use the old names will show an error until they are updated.'],
+  ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'rename', risk: 'review', object: 'Sales[amt] -> Sales[Amount]', note: 'Renames a column: reports that use it can break' }],
+  files: [{ path: 'definition/tables/Sales.tmdl', added: 1, removed: 1 }], ...overrides,
+});
+
+export const draftProposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayload => proposal({
+  id: 'p-i30', itemId: 'i30', title: 'Draft the AI instructions', summary: 'A first set of AI instructions for the model.', route: 'user-config', risk: 'none', ops: [], files: [], diffHtml: '',
+  draft: {
+    target: 'Prep data for AI > Add AI instructions', title: 'AI instructions', text: 'Revenue means net sales without VAT.\nFiscal year starts in July.',
+    steps: ['Open Prep data for AI', 'Choose Add AI instructions', 'Paste the text and select Apply'], warnings: ['Check every sentence before you paste it.'],
+  }, ...overrides,
+});
+
+export const backup = (overrides: Partial<BackupInfo> = {}): BackupInfo => ({
+  id: 'b0', label: 'Original model', reason: 'manual', fingerprint: 'abcdef0123456789abcdef0123456789', partCount: 14, bytes: 20480, createdAt: '2026-11-10T08:00:00.000Z', pristine: true, ...overrides,
+});
+
+export const change = (overrides: Partial<ChangeLogEntry> = {}): ChangeLogEntry => ({
+  id: 'c1', at: '2026-11-10T08:00:00.000Z', actor: 'Test User', kind: 'backup', outcome: 'succeeded', summary: 'Saved the first backup', detail: '14 files', ...overrides,
+});
+
+export const operation = (overrides: Partial<ImproveOperation> = {}): ImproveOperation => ({
+  id: 'op-1', kind: 'apply', state: 'new', message: 'Starting...', done: false, ok: false, ...overrides,
+});
+
+export const CONTEXT: ImproveContext = { consumption: 'both', stability: 'unknown', business: '' };
+
+export const PLAN: PlanItem[] = [
+  planItem({ critical: true }),
+  planItem({ itemId: 'i17', title: 'Columns have clear names', status: 'fail', headline: 'Two columns use abbreviations' }),
+  planItem({ itemId: 'i30', title: 'AI instructions are set', headline: 'The model has no AI instructions', route: 'user-config' }),
+  planItem({ itemId: 'i40', title: 'The Data Agent has instructions', status: 'manual', headline: 'The Data Agent has no instructions', route: 'data-agent' }),
+  planItem({ itemId: 'i50', title: 'Sensitivity labels are set', status: 'manual', headline: 'No label found', route: 'service-only', proposable: false }),
+  planItem({ itemId: 'i60', title: 'An owner is documented', status: 'manual', headline: 'Nobody is named as owner', route: 'process', proposable: false }),
+];
+
+export const statePayload = (overrides: Partial<StatePayload> = {}): StatePayload => ({
+  writes: { enabled: true, reason: '' }, context: { ...CONTEXT }, plan: PLAN.map((item) => ({ ...item })), proposals: [], backups: [backup()], changes: [change()], ...overrides,
+});
+
+const zip = (text = 'PK-test-zip') => btoa(text);
+
+type Step = Partial<ImproveOperation> & { state: OperationState };
+
+/** What an apply or restore goes through, one entry per call of improveAdvance. */
+export const SCRIPTS = {
+  success: [
+    { state: 'backup', message: 'Saving a backup of the live model...' },
+    { state: 'updating', message: 'Writing the changes to the model...' },
+    { state: 'verifying', message: 'Reading the model back...' },
+    { state: 'done', done: true, ok: true, message: 'The changes were applied and checked.', verification: { ok: true, problems: [], changedPaths: ['definition/tables/Sales.tmdl'], unchangedChecked: 13 } },
+  ],
+  rolledBack: [
+    { state: 'backup', message: 'Saving a backup of the live model...' },
+    { state: 'updating', message: 'Writing the changes to the model...' },
+    { state: 'recovering', message: 'The check found a difference. Putting the backup back...' },
+    { state: 'failed', done: true, ok: false, rolledBack: true, message: 'The check found a difference, so the model was rolled back to the backup.', verification: { ok: false, problems: ['definition/tables/Sales.tmdl differs from what was expected'], changedPaths: [], unchangedChecked: 13 } },
+  ],
+  /** The same ending as `rolledBack`, from a server that does not send the flag. */
+  rolledBackWithoutFlag: [
+    { state: 'backup', message: 'Saving a backup of the live model...' },
+    { state: 'failed', done: true, ok: false, message: 'The check found a difference, so the model was rolled back to the backup.' },
+  ],
+  needsAttention: [
+    { state: 'backup', message: 'Saving a backup of the live model...' },
+    { state: 'updating', message: 'Writing the changes to the model...' },
+    { state: 'recovering', message: 'The check found a difference. Putting the backup back...' },
+    { state: 'failed', done: true, ok: false, needsAttention: true, message: 'The model could not be checked or restored automatically: the read-back failed. The backup "Before applying 1 proposal" holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.' },
+  ],
+} satisfies Record<string, Step[]>;
+
+/** The review the server hands back after a change; the page passes it on without reading it. */
+export const REVIEW_AFTER = { run: RUN, sections: [], results: [], signoffs: {}, questionsReady: false };
+
+type Call = { name: string; input: Record<string, unknown> };
+type Hook = (name: string, input: Record<string, unknown>) => void | Promise<void>;
+export type Answer = { state: StatePayload } & Record<string, unknown>;
+
+export type Backend = ReturnType<typeof createBackend>;
+
+/** A stateful stand-in for the improve functions: it keeps the state, creates proposals, and walks an operation through the steps of a script. */
+export function createBackend(initial: Partial<StatePayload> = {}) {
+  let sequence = 0;
+  const backend = {
+    state: statePayload(initial),
+    calls: [] as Call[],
+    /** What improveAdvance returns, one entry per call; the last one is repeated. */
+    script: [...SCRIPTS.success] as Step[],
+    /** Builds the proposal that improvePropose makes for an item. */
+    propose: (item: PlanItem): ProposalPayload => item.route === 'agent-editable'
+      ? (item.itemId === 'i17' ? reviewProposal() : proposal({ id: `p-${item.itemId}`, itemId: item.itemId, title: `Describe measures for ${item.itemId}` }))
+      : draftProposal({ id: `p-${item.itemId}`, itemId: item.itemId, route: item.route }),
+    /** Called with each function name and input before it answers; throw to make it fail, or wait to hold the call. */
+    before: undefined as Hook | undefined,
+    /** Changes what a function answers, by its name: to send a JSON string, drop a field or break the shape. */
+    after: {} as Record<string, ((answer: Answer, input: Record<string, unknown>) => unknown) | undefined>,
+    review: undefined as unknown,
+    reloadAnswer: { matched: 'expected', message: 'The live model has the 2 changes you exported.' } as { matched: string; message: string },
+    functions: {} as Record<string, { invoke: ReturnType<typeof vi.fn> }>,
+    named(name: string) { return backend.calls.filter((call) => call.name === name); },
+  };
+
+  const log = (kind: ChangeLogEntry['kind'], summary: string, extra: Partial<ChangeLogEntry> = {}) => {
+    backend.state.changes = [change({ id: `c${++sequence + 1}`, at: new Date(Date.UTC(2026, 10, 11, 10, sequence)).toISOString(), kind, summary, detail: '', ...extra }), ...backend.state.changes];
+  };
+  const answer = (extra: Record<string, unknown> = {}) => ({ state: structuredClone(backend.state), ...extra });
+
+  const define = (name: string, handler: (input: Record<string, unknown>) => unknown) => {
+    backend.functions[name] = {
+      invoke: vi.fn(async (input: Record<string, unknown> = {}) => {
+        backend.calls.push({ name, input });
+        await backend.before?.(name, input);
+        const answered = await handler(input);
+        const change = backend.after[name];
+        return change ? change(answered as Answer, input) : answered;
+      }),
+    };
+  };
+
+  define('improveState', () => answer());
+  define('improveSaveContext', (input) => {
+    backend.state.context = JSON.parse(String(input.context)) as ImproveContext;
+    return answer();
+  });
+  define('improvePropose', (input) => {
+    const item = backend.state.plan.find((candidate) => candidate.itemId === input.itemId);
+    if (!item) throw new Error('That item is not in the plan.');
+    const made = backend.propose(item);
+    backend.state.proposals = [...backend.state.proposals.filter((candidate) => candidate.itemId !== item.itemId), made];
+    item.proposalId = made.id;
+    return answer({ proposalId: made.id });
+  });
+  define('improveDiscard', (input) => {
+    backend.state.proposals = backend.state.proposals.filter((candidate) => candidate.id !== input.proposalId);
+    for (const item of backend.state.plan) if (item.proposalId === input.proposalId) delete item.proposalId;
+    return answer();
+  });
+  define('improveExport', (input) => {
+    const ids = input.proposalIds as string[];
+    log('export', `Exported ${ids.length} change${ids.length === 1 ? '' : 's'}`);
+    return answer({ export: { filename: 'sales-model-changes.zip', zip: zip(), summary: 'Descriptions for the measures of Sales.', baseFingerprint: 'abcdef0123456789abcdef0123456789', included: ids, skipped: [], files: 1 } });
+  });
+  define('improveBackup', () => {
+    const made = backup({ id: `b${++sequence}`, label: `Backup ${sequence}`, reason: 'manual', pristine: false, createdAt: new Date(Date.UTC(2026, 10, 11, 10, sequence)).toISOString() });
+    backend.state.backups = [made, ...backend.state.backups];
+    log('backup', `Saved ${made.label}`, { backupId: made.id });
+    return answer({ backupId: made.id });
+  });
+  define('improveBackupZip', (input) => {
+    if (!backend.state.backups.some((candidate) => candidate.id === input.backupId)) throw new Error('That backup does not exist.');
+    return { filename: 'sales-model-backup.zip', zip: zip('PK-backup') };
+  });
+  const start = (kind: 'apply' | 'restore') => (input: Record<string, unknown>) => {
+    if (input.confirm !== RUN.displayName) throw new Error('The name you typed does not match the model.');
+    backend.state.operation = operation({ kind });
+    return answer();
+  };
+  define('improveApply', start('apply'));
+  define('improveRestore', start('restore'));
+  define('improveAdvance', (input) => {
+    const current = backend.state.operation;
+    if (!current || current.id !== input.operationId) throw new Error('That operation does not exist.');
+    const next = backend.script.length > 1 ? backend.script.shift() : backend.script[0];
+    if (!next) throw new Error('The script of the fake is empty.');
+    const message = current.kind === 'restore' && next.message ? next.message.replace('The changes were applied', 'The backup was restored') : next.message;
+    backend.state.operation = { ...current, ...next, ...(message ? { message } : {}), backupId: current.backupId ?? 'b-before' };
+    const finished = backend.state.operation.done;
+    if (finished) {
+      log(current.kind, backend.state.operation.message, { outcome: backend.state.operation.ok ? 'succeeded' : next.needsAttention ? 'failed' : 'rolled_back', backupId: 'b-before' });
+    }
+    return answer(finished && backend.state.operation.ok ? { review: backend.review ?? REVIEW_AFTER } : {});
+  });
+  define('improveReload', () => {
+    log('reload', 'Reloaded the live model');
+    return answer({ review: backend.review ?? REVIEW_AFTER, ...backend.reloadAnswer });
+  });
+  return backend;
+}
+
+/** The props of the page, wired to a fake backend; `overrides` replaces any of them. */
+export function pageProps(backend: Backend, overrides: Partial<PageProps> = {}) {
+  let tokens = 0;
+  const props = {
+    client: { functions: backend.functions, auth: undefined } as unknown as Client,
+    run: RUN, sections: [], results: [], signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false,
+    withToken: vi.fn(async <T>(_needs: unknown, work: (userToken: string) => Promise<T>) => work(`test-token-${++tokens}`)),
+    applyReviewState: vi.fn(), openFinding: vi.fn(), rerunItems: vi.fn(), goTo: vi.fn(),
+    ...overrides,
+  } as PageProps & { withToken: ReturnType<typeof vi.fn>; applyReviewState: ReturnType<typeof vi.fn>; openFinding: ReturnType<typeof vi.fn>; rerunItems: ReturnType<typeof vi.fn>; goTo: ReturnType<typeof vi.fn> };
+  return props;
+}
