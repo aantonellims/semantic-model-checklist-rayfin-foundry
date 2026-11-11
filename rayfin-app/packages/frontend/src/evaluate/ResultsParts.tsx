@@ -29,7 +29,9 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
         <div className={`${callout.warn} flex-wrap items-center`}>
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
           <p className="min-w-0 flex-1">
-            {`This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
+            {run.status === 'error'
+              ? 'Every question ended in an error, so there is no score. That usually means the assistant could not run, not that the model is wrong. Run the evaluation again.'
+              : `This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
           </p>
           <button type="button" className={button} onClick={onJumpToRun}>Go to step 3<ArrowRight className="size-4" aria-hidden /></button>
         </div>
@@ -150,7 +152,7 @@ export function RunHistory({ runs, latestId }: { runs: EvalRunSummary[]; latestI
   return (
     <div className="space-y-2.5">
       <h3 className="text-sm font-semibold text-slate-900">Earlier runs</h3>
-      <div className="overflow-x-auto rounded-xl border border-slate-200">
+      <div role="region" aria-label="Evaluation history" tabIndex={0} className="overflow-x-auto rounded-xl border border-slate-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
         <table className="w-full min-w-[40rem] text-sm">
           <caption className="sr-only">Evaluation history, newest first</caption>
           <thead>

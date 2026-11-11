@@ -59,6 +59,18 @@ const applyContext = (token: string) => ({
   token, ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.sleep ? { sleep: hooks.sleep } : {}), ...(hooks.now ? { now: hooks.now } : {}),
 });
 
+/** What an update of this definition could harm (an incremental refresh policy): read once per version of the model, because every answer of this page carries it. */
+const risksByVersion = new Map<string, { blocked: string[]; warnings: string[] }>();
+function modelRisksOf(version: string, files: Map<string, string>): { blocked: string[]; warnings: string[] } {
+  let risks = risksByVersion.get(version);
+  if (!risks) {
+    risks = definition.modelRisks([...files].map(([path, text]) => definition.partFromText(path, text))) as { blocked: string[]; warnings: string[] };
+    if (risksByVersion.size >= 8) risksByVersion.delete(risksByVersion.keys().next().value as string);
+    risksByVersion.set(version, risks);
+  }
+  return risks;
+}
+
 async function caller(ctx: StoreContext, runId: string, userToken: string): Promise<UserIdentity> {
   const identity = validateUserToken(userToken, requiredUserAuth(ctx));
   await requireRunIdentity(ctx, runId, identity);
@@ -102,6 +114,9 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
   ]);
   const proposalOf = new Map(proposals.map((proposal) => [proposal.itemId, proposal]));
   const byItem = new Map(rows.map((row) => [row.itemId, withRoute(row)]));
+  // A model that an update could harm is never changed from here: the page says why instead of offering it.
+  const blocked = modelWrites(ctx).enabled ? modelRisksOf(current, files).blocked : [];
+  const writes = blocked.length ? { enabled: false, reason: `${blocked[0]} Export the change for your pipeline instead.` } : modelWrites(ctx);
   const plan: PlanItem[] = [];
   for (const section of scoped(run.dataAgentUrl)) {
     for (const item of section.items) {
@@ -115,7 +130,7 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
     }
   }
   return {
-    writes: modelWrites(ctx), context, plan, proposals: proposals.map((proposal) => publicProposal(proposal, current)), backups, changes,
+    writes, context, plan, proposals: proposals.map((proposal) => publicProposal(proposal, current)), backups, changes,
     ...(record && (!record.finalized || options.finishedOperation) ? { operation: operationView(record) } : {}),
   };
 }
@@ -138,6 +153,16 @@ export async function improveSaveContext(ctx: StoreContext, runId: string, conte
 
 // ---- Proposals ----
 
+/** The agent's own wording talks about checks and previews; on this page it is a proposal, and nothing is kept when it does not finish. */
+function proposalError(error: unknown): string {
+  const message = publicError(error);
+  if (/did not finish within the time available|did not answer the request|response stalled|timed out/i.test(message)) {
+    return 'The agent did not finish this proposal in time, and nothing was kept. Try again: a proposal that touches many objects can take a second attempt.';
+  }
+  if (/did not finish its proposal/i.test(message)) return 'The agent ended without finishing this proposal, and nothing was kept. Try again.';
+  return message;
+}
+
 export async function improvePropose(ctx: StoreContext, runId: string, itemId: string): Promise<string> {
   const startedAt = Date.now();
   const { run, files, info } = await loadSnapshot(ctx, runId);
@@ -148,10 +173,15 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   if (!isProposable(finding.route, finding.fixable)) throw new Error(`The app cannot propose a change for this finding (${ROUTE_LABELS[finding.route]}).`);
   const context = await readContext(ctx, runId);
   const baseFingerprint = fingerprintFiles(files);
-  const result = await proposeFix(foundryClient(ctx), {
-    model: { loadDefinition: async () => files }, item, finding, info, route: finding.route, variant: 'improve', context: contextText(context),
-    skillsDir: join(resourceDir(), 'skills'), timeoutMs: agentBudget(startedAt),
-  });
+  let result: Awaited<ReturnType<typeof proposeFix>>;
+  try {
+    result = await proposeFix(foundryClient(ctx), {
+      model: { loadDefinition: async () => files }, item, finding, info, route: finding.route, variant: 'improve', context: contextText(context),
+      skillsDir: join(resourceDir(), 'skills'), timeoutMs: agentBudget(startedAt),
+    });
+  } catch (error) {
+    throw new Error(proposalError(error));
+  }
   const id = proposalId(runId, itemId);
   const common = { id, itemId, title: titleOf(item.text), route: finding.route, createdAt: new Date(clock()).toISOString(), baseFingerprint };
   let proposal: StoredProposal;
@@ -331,6 +361,8 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   confirmName(confirm, info.displayName);
   await assertNoOperationInProgress(ctx, runId);
   const current = fingerprintFiles(files);
+  const harm = modelRisksOf(current, files).blocked[0];
+  if (harm) throw new Error(`${harm} Export the change for your pipeline instead.`);
   const { chosen, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
   if (skipped.length) throw new Error(`${skipped[0].reason} Reload the page and choose again.`);
   if (!chosen.length) throw new Error('Choose at least one proposal to apply.');
@@ -355,6 +387,8 @@ export async function improveRestore(ctx: StoreContext, runId: string, backupId:
   const { identity, workspaceId, modelId, info, files } = await reviewed(ctx, runId, userToken);
   confirmName(confirm, info.displayName);
   await assertNoOperationInProgress(ctx, runId);
+  const harm = modelRisksOf(fingerprintFiles(files), files).blocked[0];
+  if (harm) throw new Error(`${harm} Export the change for your pipeline instead.`);
   const backup = await findBackup(ctx, runId, backupId);
   const pkg = definition.unpackBackup(await loadPackedBackup(ctx, runId, backupId));
   if (pkg.model.workspaceId.toLowerCase() !== workspaceId.toLowerCase() || pkg.model.modelId.toLowerCase() !== modelId.toLowerCase()) throw new Error('This backup belongs to a different model.');

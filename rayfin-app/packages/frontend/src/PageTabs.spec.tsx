@@ -188,6 +188,74 @@ describe('the page tabs', () => {
   });
 });
 
+describe('a tab whose page is working', () => {
+  const REASON = 'A change is being applied to the model.';
+  const working = { page: 'improve' as const, reason: REASON };
+  const live = () => screen.getByRole('tablist').parentElement?.querySelector('[aria-live]') as HTMLElement;
+
+  it('says Working… on the tab of that page only, and not as part of its name', () => {
+    render(<Tabs initial="improve" working={working} />);
+    const indicator = within(tab('Improve')).getByText('Working…');
+    expect(indicator).toHaveAttribute('aria-hidden', 'true');
+    expect(screen.getAllByText('Working…')).toHaveLength(1);
+    expect(within(tab('Review')).queryByText('Working…')).toBeNull();
+    expect(within(tab('Evaluate')).queryByText('Working…')).toBeNull();
+  });
+
+  it('shows it on a tab that is not the one selected as well', () => {
+    render(<Tabs working={{ page: 'evaluate', reason: 'Questions are being written.' }} />);
+    expect(within(tab('Evaluate')).getByText('Working…')).toBeVisible();
+    expect(live()).toHaveTextContent('Evaluate is working. Questions are being written.');
+  });
+
+  it('puts what the page is doing in the description of its tab', () => {
+    render(<Tabs initial="improve" working={working} />);
+    expect(tab('Improve')).toHaveAccessibleDescription(`Working. ${REASON}`);
+    expect(tab('Review')).toHaveAccessibleDescription('12 of 79 checks assessed.');
+  });
+
+  it('adds it after what the chip of the tab says', () => {
+    render(<Tabs initial="improve" improveCount={2} working={working} />);
+    expect(tab('Improve')).toHaveAccessibleDescription(`2 proposals are waiting for your review. Working. ${REASON}`);
+  });
+
+  it('tells a screen reader politely, as one message, which page is working and with what', () => {
+    const { rerender } = render(<Tabs initial="improve" />);
+    expect(live()).toHaveAttribute('aria-live', 'polite');
+    expect(live()).toHaveAttribute('aria-atomic', 'true');
+    expect(live()).toBeEmptyDOMElement();
+    rerender(<Tabs initial="improve" working={working} />);
+    expect(live()).toHaveTextContent(`Improve is working. ${REASON}`);
+    rerender(<Tabs initial="improve" />);
+    expect(live()).toBeEmptyDOMElement();
+  });
+
+  it('is not a status of its own, so that it does not compete with the notices of the shell', () => {
+    render(<Tabs initial="improve" working={working} />);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(live()).not.toHaveAttribute('role');
+  });
+
+  it('is hidden from the eye, since the tab already says so, and takes no room in the page', () => {
+    render(<Tabs initial="improve" working={working} />);
+    expect(live()).toHaveClass('sr-only');
+  });
+
+  it('says nothing while the page is idle', () => {
+    render(<Tabs initial="improve" />);
+    expect(screen.queryByText('Working…')).toBeNull();
+    expect(tab('Improve')).not.toHaveAttribute('aria-describedby');
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+  });
+
+  it('opens another tab when it is clicked, as it does not decide whether the page may be left', () => {
+    const onSelect = vi.fn();
+    render(<Tabs initial="improve" working={working} onSelect={onSelect} />);
+    fireEvent.click(tab('Review'));
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('review');
+  });
+});
+
 describe('a page panel', () => {
   it('is plain page content while there are no tabs', () => {
     render(<PageTabPanel base="t" page="review" active tabbed={false} className="stack">Choose a model</PageTabPanel>);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  exportOutputFrom, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom, serializeQuestions,
+  beyondRoutine, exportOutputFrom, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom, serializeQuestions,
   startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
   type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalState, type GenerateOutput, type Verdict,
 } from '@/eval-data';
@@ -177,7 +177,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
         apply(latest);
         added += output.added;
         dropped.push(...output.dropped);
-        if (output.notice) notices.push(output.notice);
+        if (beyondRoutine(output.notice)) notices.push(beyondRoutine(output.notice));
         completed++;
       }
     } catch (error) {

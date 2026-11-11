@@ -149,7 +149,7 @@ export function QuestionDialog({ question, onSave, onClose, returnTo, fallbackFo
           ] as const).map(([kind, name, help]) => (
             <label key={kind} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 px-3 py-2 text-sm has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
               <input type="radio" name={`${base}-kind`} className="mt-1 accent-primary" checked={draft.kind === kind} onChange={() => chooseKind(kind)} />
-              <span><span className="block font-medium text-slate-900">{name}</span><span className="block text-xs text-slate-500">{help}</span></span>
+              <span><span className="block font-medium text-slate-900">{name}</span><span className="block text-xs text-slate-600">{help}</span></span>
             </label>
           ))}
         </fieldset>
@@ -168,7 +168,7 @@ export function QuestionDialog({ question, onSave, onClose, returnTo, fallbackFo
                 <div id={`${base}-more`} className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/60 p-4">
                   <label className="flex items-start gap-2.5 text-sm">
                     <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={draft.ordered} onChange={(event) => change({ ordered: event.target.checked })} />
-                    <span><span className="block font-medium text-slate-900">The order of the rows matters</span><span className="block text-xs text-slate-500">For example a top 5 list. Otherwise the rows are compared in any order.</span></span>
+                    <span><span className="block font-medium text-slate-900">The order of the rows matters</span><span className="block text-xs text-slate-600">For example a top 5 list. Otherwise the rows are compared in any order.</span></span>
                   </label>
                   {variants.map((variant, index) => (
                     <Fieldset key={index} id={`${base}-variant-${index}`} label={`Accepted alternative query ${index + 1} (optional)`} error={index === 0 ? issues.variant0 : issues.variant1}

@@ -536,6 +536,73 @@ test('an improver proposal that was never finished exposes no replacement', asyn
   await assert.rejects(proposeFix(client, proposal({ variant: 'improve' })), /did not finish/);
 });
 
+// A proposal is made inside one step of the platform, like a check: the agent is told how long is left, and near the end it must finish with what it has.
+const native = { ...client, runtime: 'copilot' };
+function nativeProposal(rounds) {
+  const outputs = [];
+  let round = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    return respond(rounds[Math.min(round++, rounds.length - 1)]);
+  };
+  return outputs;
+}
+const read = tool('read_model_file', { path: 'definition/tables/A.tmdl' }, 'read');
+const finishProposal = tool('finish_proposal', { summary: 'Stops summing IDs', warnings: [] });
+
+test('the improver is told how long is left and how many edits it has made, and nothing is held back while there is plenty of time', async () => {
+  const outputs = nativeProposal([[read], [tool('replace_in_model_file', edit, 'edit')], [finishProposal]]);
+  const result = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 190_000 }));
+  assert.match(outputs[0], /summarizeBy: sum/, 'reading works');
+  assert.match(outputs[0], /\n\n\[Application status: about 1[67]\d seconds of this proposal remain\. No edit made yet\.\]$/);
+  assert.match(outputs[1], /^replaced 1 occurrence\(s\)\n\n\[Application status: about 1[67]\d seconds of this proposal remain\. 1 edit made so far\.\]$/);
+  assert.doesNotMatch(outputs.join('\n'), /Wrap up|Final call|Time is up/);
+  assert.equal(result.changes.length, 1);
+});
+
+test('late in the step the improver is asked to wrap up with the edits it has made, and may still read', async () => {
+  const outputs = nativeProposal([[tool('replace_in_model_file', edit, 'edit'), read], [finishProposal]]);
+  const result = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 100_000 }));
+  assert.match(outputs[1], /summarizeBy: none/, 'a read is still allowed while only a wrap-up is requested');
+  for (const output of outputs) {
+    assert.match(output, /\[Application status: about \d+ seconds of this proposal remain\. 1 edit made so far\. Wrap up now: stop investigating, make the edits you are sure of, then call finish_proposal now for the edits you already made and say in warnings what is left for another proposal\.\]$/);
+  }
+  assert.equal(result.changes.length, 1);
+});
+
+test('in the final window reading refuses and says how to end: finish what was edited, or say the change is too large when nothing was', async () => {
+  const outputs = nativeProposal([
+    [tool('list_model_files', {}, 'list'), read, tool('search_model', { pattern: 'column' }, 'search')],
+    [tool('no_change', { reason: 'Too large for one proposal: start with the measures.' })],
+  ]);
+  const none = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 60_000 }));
+  assert.equal(outputs.length, 3);
+  for (const output of outputs) {
+    assert.match(output, /^Time is up for reading: call no_change now with one sentence that says the change is too large for one proposal and names the part to ask for first\. No more files can be read in this step\./);
+    assert.match(output, /Final call: in your next response call no_change now .* Read nothing more\.\]$/);
+  }
+  assert.equal(none.noFix, 'Too large for one proposal: start with the measures.');
+
+  const afterEdit = nativeProposal([[tool('replace_in_model_file', edit, 'edit'), read], [finishProposal]]);
+  const finished = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 60_000 }));
+  assert.match(afterEdit[1], /^Time is up for reading: call finish_proposal now for the edits you already made and say in warnings what is left for another proposal\./);
+  assert.equal(finished.changes.length, 1, 'what was edited before the last minute is kept');
+});
+
+test('a draft is asked for in the final window with the ending tool of the draft, and the fix agent keeps its own vocabulary', async () => {
+  const outputs = nativeProposal([[read], [tool('propose_draft', draft)]]);
+  const drafted = await proposeFix(native, proposal({ item: settingItem, variant: 'improve', timeoutMs: 60_000 }));
+  assert.match(outputs[0], /^Time is up for reading: call propose_draft now with the text you have prepared, or no_change if you cannot\./);
+  assert.doesNotMatch(outputs[0], /edits? (made|you already)/);
+  assert.deepEqual(drafted.draft, draft);
+
+  const fixOutputs = nativeProposal([[tool('replace_in_model_file', edit, 'edit'), read], [tool('finish_fix', { summary: 'Stops summing IDs', warnings: [] })]]);
+  await proposeFix(native, proposal({ timeoutMs: 60_000 }));
+  assert.match(fixOutputs[1], /call finish_fix now for the edits you already made/);
+});
+
 test('the summary prompt gives the route of every finding that asks for action and requests the sections that follow from the routes', async () => {
   let prompt = '';
   globalThis.fetch = async (_url, init) => {

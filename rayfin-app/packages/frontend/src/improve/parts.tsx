@@ -1,6 +1,6 @@
 import { Ban, CircleAlert, CircleCheck, FileText, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { ROUTE_TEXT, RISK_TEXT, type ProposalRisk, type Route } from '@/improve-data';
+import { ROUTE_TEXT, RISK_TEXT, OVERLAP_HELP, isOverlapError, type ProposalRisk, type Route } from '@/improve-data';
 import { SESSION_ENDED, reloadApp, rememberInterruptedReview } from '@/session-recovery';
 import { button, callout, card, iconTile } from '@/ui';
 
@@ -61,7 +61,16 @@ export function ErrorCallout({ error, runId }: { error?: string; runId: string }
   return (
     <div role="alert" className={`${callout.error} whitespace-pre-wrap`}>
       <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-      <span className="min-w-0 flex-1">{error}</span>
+      <div className="min-w-0 flex-1 space-y-2">
+        <p>{error}</p>
+        {isOverlapError(error) && (
+          <div className="space-y-1 whitespace-normal rounded-lg bg-white/80 px-3 py-2 text-slate-800 ring-1 ring-inset ring-rose-200">
+            <p className="font-semibold text-slate-900">What to do</p>
+            <p>{OVERLAP_HELP.why}</p>
+            <p>{OVERLAP_HELP.what}</p>
+          </div>
+        )}
+      </div>
       {error.includes(SESSION_ENDED) && (
         <button type="button" className={button} onClick={() => { rememberInterruptedReview(runId); reloadApp(); }}><RotateCw className="size-4" aria-hidden />Reconnect</button>
       )}

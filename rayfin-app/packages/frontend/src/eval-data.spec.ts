@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  cleanQuestion, evalStateFrom, exportOutputFrom, gateFrom, generateOutputFrom, groupFixes, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
+  beyondRoutine, cleanQuestion, evalStateFrom, exportOutputFrom, gateFrom, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
   parseQuestionCsv, percent, plural, previousRunOf, questionFrom, questionIssues, resultFrom, runQuestionOutputFrom, runSummaryFrom, safeFileName,
-  saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, type EditableQuestion,
+  saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, whyNotContinue, type EditableQuestion,
 } from '@/eval-data';
 import { tabbables } from '@/evaluate/dom';
 import { domId, formatCell, formatDay, formatWhen, minutesFor } from '@/evaluate/format';
@@ -121,6 +121,35 @@ describe('runs', () => {
     const state = evalState({ runs: [runSummary('ev-2', { confidence: 0.7 }), runSummary('ev-1', { status: 'stopped', confidence: 0.4 })] });
     expect(previousRunOf(state, state.runs[0])).toBeUndefined();
   });
+
+  it('reads a run that stopped because every question ended in an error', () => {
+    expect(runSummaryFrom(wire(runSummary('ev-1', { status: 'error', counts: { pass: 0, partial: 0, fail: 0, error: 3, abstained: 0 } })))).toMatchObject({ status: 'error', answered: 25 });
+  });
+
+  describe('whether a run that did not finish can be carried on', () => {
+    const stopped = runSummary('ev-1', { status: 'stopped', createdAt: '2026-11-10T09:00:00.000Z' });
+    const stateWith = (updatedAt?: string) => evalState({ set: { approved: true, source: 'edited', context: '', targetCount: 25, batchesDone: [], ...(updatedAt ? { updatedAt } : {}) } });
+
+    it('can when the model is the same and the questions were last saved before the run started, or never', () => {
+      expect(whyNotContinue(stateWith('2026-11-10T08:59:59.000Z'), stopped)).toBeUndefined();
+      expect(whyNotContinue(stateWith('2026-11-10T09:00:00.000Z'), stopped)).toBeUndefined();
+      expect(whyNotContinue(stateWith(), stopped)).toBeUndefined();
+    });
+
+    it('cannot once the questions were saved after the run started, because the server grades a run against the questions it began with', () => {
+      expect(whyNotContinue(stateWith('2026-11-10T09:00:01.000Z'), stopped)).toBe('questions-changed');
+    });
+
+    it('cannot for a model that has changed, whatever happened to the questions', () => {
+      expect(whyNotContinue(stateWith('2026-11-10T08:00:00.000Z'), { ...stopped, current: false })).toBe('model-changed');
+      expect(whyNotContinue(stateWith('2026-11-10T10:00:00.000Z'), { ...stopped, current: false })).toBe('model-changed');
+    });
+
+    it('does not guess when a date is missing or unreadable', () => {
+      expect(whyNotContinue(stateWith('not a date'), stopped)).toBeUndefined();
+      expect(whyNotContinue(stateWith('2026-11-10T10:00:00.000Z'), { ...stopped, createdAt: '' })).toBeUndefined();
+    });
+  });
 });
 
 describe('results', () => {
@@ -186,6 +215,15 @@ describe('results', () => {
       { ...shared, questionIds: ['q01', 'q02', 'q04'] },
       { route: 'agent-editable', text: 'Describe [Sales].', questionIds: ['q01'] },
     ]);
+  });
+
+  it('leaves a step of the evaluation itself out of the changes to make, and says which fixes belong to the model', () => {
+    const again = { route: 'process' as const, text: 'Run this question again.' };
+    const synonym = { route: 'user-config' as const, text: 'Add synonyms.' };
+    expect(groupFixes([result('q01', 'ev-1', 'error', { fix: [again] }), result('q02', 'ev-1', 'fail', { fix: [again, synonym] })])).toEqual([{ ...synonym, questionIds: ['q02'] }]);
+    expect(groupFixes([result('q01', 'ev-1', 'error', { fix: [again] })])).toEqual([]);
+    expect([again, synonym].map(isModelFix)).toEqual([false, true]);
+    expect((['agent-editable', 'user-config', 'data-agent', 'service-only'] as const).every((route) => isModelFix({ route }))).toBe(true);
   });
 });
 
@@ -340,6 +378,16 @@ describe('checking a question before it is sent', () => {
     expect(issues.crosscheckDax).toMatch(/cross-check query is not allowed/);
   });
 
+  it('asks for a query that is no longer than the server keeps, in the reference, the alternatives and the cross-check', () => {
+    const long = `EVALUATE ROW("x", ${'1+'.repeat(3000)}1)`;
+    const fits = `EVALUATE ROW("x", ${'1+'.repeat(2900)}1)`;
+    expect(questionIssues(editable({ referenceDax: long })).referenceDax).toBe('Keep the query to 6,000 characters or fewer.');
+    expect(questionIssues(editable({ referenceDax: fits, variantDax: [fits, long], crosscheckDax: long }))).toEqual({
+      variant1: 'Keep the query to 6,000 characters or fewer.', crosscheckDax: 'Keep the query to 6,000 characters or fewer.',
+    });
+    expect(questionIssues(editable({ variantDax: [long] })).variant0).toBe('Keep the query to 6,000 characters or fewer.');
+  });
+
   it('asks for no query on a question the model must refuse to answer', () => {
     expect(questionIssues(editable({ kind: 'unanswerable', referenceDax: '', category: 'unanswerable' }))).toEqual({});
     expect(questionIssues(editable({ kind: 'unanswerable', referenceDax: 'nonsense' }))).toEqual({});
@@ -432,6 +480,13 @@ describe('reading CSV', () => {
     ]);
   });
 
+  it('skips a row whose reference query is longer than the server keeps, because the server would refuse the whole file for it', () => {
+    const long = `EVALUATE {${'1+'.repeat(3000)}1}`;
+    const parsed = parseQuestionCsv(['question,reference_dax', `Too long,"${long}"`, 'Fine,EVALUATE ROW("x",1)'].join('\n'));
+    expect(parsed.questions.map((item) => item.text)).toEqual(['Fine']);
+    expect(parsed.problems).toEqual([{ row: 2, message: 'The reference query is longer than 6,000 characters.' }]);
+  });
+
   it('adds only as many questions as there is room for, and says which rows were left out', () => {
     const csv = ['question', 'One', 'Two', 'Three'].join('\n');
     const parsed = parseQuestionCsv(csv, { room: 2 });
@@ -496,6 +551,17 @@ describe('showing values', () => {
 });
 
 describe('wording', () => {
+  it('keeps from a notice about a batch only what the headline and the list of dropped questions do not already say', () => {
+    expect(beyondRoutine('Added 5 questions (batch 1 of 5).')).toBe('');
+    expect(beyondRoutine('Added 1 question (batch 5 of 5).')).toBe('');
+    expect(beyondRoutine('Added 4 questions (batch 2 of 5). 1 question was dropped: see the list.')).toBe('');
+    expect(beyondRoutine('Added 3 questions (batch 3 of 5). 2 questions were dropped: see the list. 1 cross-check query could not run and was ignored.')).toBe('1 cross-check query could not run and was ignored.');
+    expect(beyondRoutine('The agent wrote questions, but none of them could be used. 2 questions were dropped: see the list.')).toBe('The agent wrote questions, but none of them could be used.');
+    expect(beyondRoutine('Added 1 question (batch 5 of 5). The agent stopped before it finished, but its questions were kept.')).toBe('The agent stopped before it finished, but its questions were kept.');
+    expect(beyondRoutine('Three questions were not usable.')).toBe('Three questions were not usable.');
+    expect(beyondRoutine('')).toBe('');
+  });
+
   it('labels a confidence the way the page explains it', () => {
     expect([1, 0.8, 0.79, 0.6, 0.59, 0].map(labelFor)).toEqual(['high', 'high', 'medium', 'medium', 'low', 'low']);
   });

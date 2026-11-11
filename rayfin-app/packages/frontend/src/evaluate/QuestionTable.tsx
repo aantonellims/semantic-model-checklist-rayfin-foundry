@@ -18,7 +18,7 @@ function Code({ label, text }: { label: string; text: string }) {
   return (
     <div className="space-y-1">
       <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</p>
-      <pre className="max-h-48 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800">{text}</pre>
+      <pre role="region" aria-label={label} tabIndex={0} className="max-h-48 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
     </div>
   );
 }
@@ -94,7 +94,7 @@ export function QuestionTable({ questions, disabled, onEdit, onDelete }: Props) 
                       : <div className="space-y-1"><Chip tone="rose" icon={CircleAlert}>Invalid</Chip><p className="max-w-48 text-xs leading-snug text-rose-800">{question.invalidReason}</p></div>}
                   </td>
                   <td className="px-3 py-3">
-                    <button type="button" aria-expanded={expanded} aria-controls={expanded ? panelId : undefined} aria-label={`${expanded ? 'Hide' : 'Show'} details of ${question.id}`}
+                    <button type="button" aria-expanded={expanded} aria-controls={expanded ? panelId : undefined} aria-label={`${preview(question)}, ${expanded ? 'hide' : 'show'} details of ${question.id}`}
                       className="inline-flex items-center gap-1 rounded text-left text-slate-700 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" onClick={() => toggle(question.id)}>
                       {expanded ? <ChevronDown className="size-4 shrink-0" aria-hidden /> : <ChevronRight className="size-4 shrink-0" aria-hidden />}
                       <span className="underline decoration-dotted underline-offset-2">{preview(question)}</span>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
-  isSelected, kindLabel, operationFrom, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, reloadFrom, safeFilename, selectedProposals,
+  isSelected, isOverlapError, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
 import { MODEL_ID, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
@@ -235,6 +235,31 @@ describe('the rules the page applies', () => {
       expect(isSelectable(entry), entry.id).toBe(false);
       expect(isSelected(entry, { [entry.id]: true }), entry.id).toBe(false);
     }
+  });
+
+  it('counts the proposals that wait for the user: every one made on the model as it is now, whatever its kind', () => {
+    const ready = [parsed(), parsed(reviewProposal()), parsed(draftProposal()), parsed({ id: 'p-blocked', risk: 'blocked' }), parsed({ id: 'p-none', risk: 'none', ops: [], noChange: 'Nothing to change.' })];
+    const stale = [parsed({ id: 'p-old-1', stale: true }), parsed({ id: 'p-old-2', stale: true })];
+    expect(readyProposals([])).toBe(0);
+    expect(readyProposals(ready)).toBe(5);
+    expect(readyProposals([...ready, ...stale])).toBe(5);
+    expect(readyProposals(stale)).toBe(0);
+  });
+
+  it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {
+    const apply = '"Rename 2 columns" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Describe 4 measures" (the line is no longer there) Apply them one at a time.';
+    expect(isOverlapError(apply)).toBe(true);
+    expect(isOverlapError(apply.replace('Apply them one at a time.', 'Export them separately.'))).toBe(true);
+    expect(isOverlapError('Proposals CANNOT BE COMBINED here.')).toBe(true);
+    for (const other of ['', 'The model changed since the proposal was made.', 'You need Read and Write permission on the model.', 'Choose the proposals to use.']) expect(isOverlapError(other), other).toBe(false);
+  });
+
+  it('explains in plain words why such proposals cannot go in together and what to do, without a term of the model format', () => {
+    expect(OVERLAP_HELP.why).toContain('same version of the model');
+    expect(OVERLAP_HELP.what).toContain('Apply or export one of them first');
+    expect(OVERLAP_HELP.what).toContain('out of date');
+    expect(OVERLAP_HELP.what).toContain('propose them again');
+    for (const text of Object.values(OVERLAP_HELP)) expect(text).not.toMatch(/tmdl|fingerprint|baseline/i);
   });
 
   it('describes the steps of an apply from where it stands, and shows a problem and the way back while it recovers', () => {

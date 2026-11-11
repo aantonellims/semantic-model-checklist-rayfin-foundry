@@ -70,7 +70,7 @@ function Plan([string]$Text) { if ($DryRun) { Write-Host "  would: $Text" } else
 
 function Test-Tool([string]$Name) { return [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
 
-# Plain .NET, so that nothing depends on a module being found (Windows PowerShell started from PowerShell 7 can lose the module Get-FileHash lives in).
+# Plain .NET, so that nothing depends on a module being found (Windows PowerShell started from PowerShell 7 can lose the module that holds its hashing cmdlet).
 function Get-Sha256([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -85,13 +85,16 @@ function Invoke-Native {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $lines = & $File @Arguments 2>&1 | ForEach-Object { "$_" }
+        $all = @(& $File @Arguments 2>&1)
         $code = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $previous }
-    $text = (@($lines) -join "`n").Trim()
-    if ($code -ne 0 -and -not $AllowFailure) { throw "$File $($Arguments -join ' ') failed (exit code $code).`n$text" }
-    return [pscustomobject]@{ Code = $code; Text = $text }
+    # What a program prints on its standard output is its answer; what it prints on the error stream (warnings, hints) is only for a message.
+    $answer = (@($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n").Trim()
+    $said = (@($all | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n").Trim()
+    $both = (@($said, $answer) | Where-Object { $_ }) -join "`n"
+    if ($code -ne 0 -and -not $AllowFailure) { throw "$File $($Arguments -join ' ') failed (exit code $code).`n$both" }
+    return [pscustomobject]@{ Code = $code; Text = $answer; Output = $both }
 }
 
 function Invoke-Git {
@@ -287,7 +290,11 @@ function Invoke-Main {
     if (-not (Test-Path -LiteralPath $Repo -PathType Container)) { throw "The folder given with -Repo does not exist: $Repo" }
     $script:RepoRoot = (Resolve-Path -LiteralPath $Repo).ProviderPath
     $inside = Invoke-Git @('rev-parse', '--is-inside-work-tree') -AllowFailure
-    if ($inside.Code -ne 0 -or $inside.Text -ne 'true') { throw "$Repo is not a Git repository. Clone your repository first and give that folder." }
+    if ($inside.Code -ne 0 -or $inside.Text -ne 'true') {
+        $said = ''
+        if ($inside.Output) { $said = "`ngit said: $($inside.Output)" }
+        throw "$Repo is not a Git repository. Clone your repository first and give that folder.$said"
+    }
     if ((Invoke-Git @('rev-parse', '--show-prefix')).Text) { throw "-Repo must be the top folder of the clone (the one that holds .git), and $Repo is inside it." }
     if ((Invoke-Git @('var', 'GIT_AUTHOR_IDENT') -AllowFailure).Code -ne 0) { throw 'Git does not know who you are. Run: git config --global user.name "Your Name"   and   git config --global user.email "you@example.com"' }
     $dirty = Invoke-Git @('status', '--porcelain')
@@ -411,7 +418,7 @@ function Invoke-Main {
         $arguments = @('pr', 'create', '--base', $Base, '--head', $Branch, '--title', $title, '--body-file', (Join-Path $BundleRoot 'PR-BODY.md'))
         Push-Location -LiteralPath $script:RepoRoot
         try { $created = Invoke-Native -File 'gh' -Arguments $arguments -AllowFailure } finally { Pop-Location }
-        if ($created.Code -ne 0) { throw "The branch was pushed, but the pull request could not be opened: $($created.Text)`nOpen it yourself from $Branch into $Base, with PR-BODY.md as the description." }
+        if ($created.Code -ne 0) { throw "The branch was pushed, but the pull request could not be opened: $($created.Output)`nOpen it yourself from $Branch into $Base, with PR-BODY.md as the description." }
         Plan "opened: $($created.Text)"
     }
 

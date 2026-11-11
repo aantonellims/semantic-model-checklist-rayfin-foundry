@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { getEventListeners } from 'node:events';
 import { gzipSync } from 'node:zlib';
 import { Buffer } from 'node:buffer';
 import { strToU8, unzipSync, zipSync } from 'fflate';
@@ -970,7 +971,7 @@ test('an operation that was cancelled, forgotten or is in an unknown state is re
 // Verification: what Fabric does to the TMDL it stores (live experiments), and what is still a difference
 
 const SALES_PATH = 'definition/tables/Sales.tmdl';
-const rows = (...list) => `${list.join('\n')}\n\n`;
+const rows = (...list) => `${list.join('\n').replace(/\n+$/, '')}\n\n`;
 const TAG = (n) => `\t\tlineageTag: ${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
 const HEAD = ['/// Order lines sold to customers.', 'table Sales', '\tlineageTag: 00000001-0000-4000-8000-000000000000', ''];
 const TOTAL = ['\t/// The total of all sales.', "\tmeasure 'Total Sales' = SUM(Sales[Amount])", '\t\tformatString: #,0', TAG(2), ''];
@@ -1015,6 +1016,9 @@ const FABRIC_CASES = [
 ];
 
 test('the live experiment is covered: 23 kinds of difference between what was sent and what Fabric stored', () => {
+  assert.equal(fabricStyle(STORED), STORED, 'the fixture is in the form in which Fabric writes a table');
+  assert.equal(fabricStyle(BEFORE_TEXT), BEFORE_TEXT);
+  assert.ok(STORED.endsWith('Source\n\n') && !STORED.endsWith('\n\n\n'));
   assert.equal(FABRIC_CASES.length, 23);
   assert.equal(FABRIC_CASES.filter(([, sent, stored]) => sent === stored).length, 5);
   assert.equal(FABRIC_CASES.filter(([, sent, stored]) => sent !== stored).length, 18);
@@ -1263,6 +1267,1146 @@ test('verification copes with what it is given', () => {
     assert.equal(typeof result.ok, 'boolean');
     assert.ok(Array.isArray(result.problems));
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The operation: apply and restore in steps that can be repeated, with a verified backup first and a way back
+
+const prettyCrlf = (value) => JSON.stringify(value, null, 2).replace(/\n/g, '\r\n');
+const MODEL_FILES = {
+  '.platform': FILES['.platform'],
+  'definition.pbism': '{\n  "version": "6.0"\n}',
+  'definition/database.tmdl': 'database\n\tcompatibilityLevel: 1606\n\n',
+  'definition/model.tmdl': 'model Model\n\tculture: en-US\n\nref table Sales\n\n',
+  [SALES_PATH]: BEFORE_TEXT,
+  'Copilot/Instructions/instructions.md': 'Prefer [Total Sales].\r\n',
+  'Copilot/examplePrompts.json': prettyCrlf({ prompts: ['What are the total sales?'] }),
+};
+const MODEL_PARTS = [...makeParts(MODEL_FILES), BINARY];
+const TARGET_PARTS = swapIn(MODEL_PARTS, SALES_PATH, STORED);
+const MODEL_CHANGED = swapIn(MODEL_PARTS, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n');
+const sortedByPath = (parts) => [...parts].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+function scenario({ fake: fakeOptions = {}, parts = MODEL_PARTS, target = TARGET_PARTS, kind = 'apply', expected = true, changedPaths } = {}) {
+  const clock = createClock();
+  const events = [];
+  const fake = createFakeFabric({ parts, events, ...fakeOptions });
+  const store = new Map();
+  const reasons = [];
+  const snapshots = [];
+  const deps = {
+    saveBackup: async (list, reason) => {
+      events.push('saveBackup');
+      reasons.push(reason);
+      const pkg = makeBackup(list, { ...INFO, reason });
+      const id = `backup-${store.size + 1}`;
+      store.set(id, packBackup(pkg));
+      return { id, fingerprint: pkg.fingerprint };
+    },
+    loadBackup: async (id) => {
+      events.push('loadBackup');
+      return backupToParts(unpackBackup(store.get(id)));
+    },
+    onProgress: (operation) => { snapshots.push(JSON.parse(JSON.stringify(operation))); },
+  };
+  const ctx = { token: TOKEN, fetch: fake.fetch, sleep: clock.sleep, now: clock.now };
+  const op = apply.newOperation({
+    kind, workspaceId: WORKSPACE_ID, modelId: MODEL_ID, expectedFingerprint: expected ? fingerprintParts(parts) : '', targetParts: target, changedPaths: changedPaths ?? apply.changedPartPaths(parts, target),
+  });
+  return { clock, events, fake, store, reasons, snapshots, deps, ctx, op, parts, target, calls: 0 };
+}
+
+function assertPlainOperation(op) {
+  assert.ok(!JSON.stringify(op).includes(TOKEN), 'the token is in the operation');
+  const shown = JSON.stringify([op.message, op.log, op.verification ?? null, apply.publicOperation(op)]);
+  assert.ok(!shown.includes(TOKEN));
+  assert.doesNotMatch(shown, /https?:\/\/|\bat \S+:\d+|Bearer|eyJ|ApplyError|TypeError|undefined|\[object/);
+  for (const line of [op.message, ...op.log]) assert.ok(line.length <= 800 && !/[\u0000-\u001f]/.test(line), line);
+}
+
+/** Calls advanceOperation again and again, handing the operation over as JSON each time, until it is done. */
+async function complete(s, { op = s.op, ctx = s.ctx, perCall = 60_000, maxCalls = 100 } = {}) {
+  let current = op;
+  s.calls = 0;
+  while (!current.done && s.calls < maxCalls) {
+    current = await apply.advanceOperation(ctx, JSON.parse(JSON.stringify(current)), s.deps, { deadline: s.clock.now() + perCall });
+    s.calls += 1;
+  }
+  assert.equal(current.done, true, `not done after ${s.calls} calls: ${current.state} / ${current.message}`);
+  assertPlainOperation(current);
+  return current;
+}
+
+const nothingWritten = (s, op) => {
+  assert.equal(op.ok, false);
+  assert.equal(op.state, 'failed');
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.needsAttention, false);
+};
+
+test('an apply saves and checks a backup first, then sends every part, then checks the result', async () => {
+  const s = scenario();
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.state, 'done');
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.needsAttention, false);
+  assert.match(op.message, /^The model was updated and checked: 1 file changed as intended and 7 other files are identical to the backup \(backup-1\)\.$/);
+  assert.deepEqual(s.events.filter((event) => ['saveBackup', 'loadBackup', 'updateDefinition'].includes(event)), ['saveBackup', 'loadBackup', 'updateDefinition']);
+  assert.ok(s.events.slice(s.events.indexOf('loadBackup'), s.events.indexOf('updateDefinition')).includes('getDefinition'), 'the model is read again right before the write');
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.deepEqual(s.fake.updates[0].parts, TARGET_PARTS);
+  assert.deepEqual(s.fake.updates[0].parts.map((part) => part.path).sort(), MODEL_PARTS.map((part) => part.path).sort());
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+  assert.equal(op.backupId, 'backup-1');
+  assert.deepEqual(backupToParts(unpackBackup(s.store.get('backup-1'))), sortedByPath(MODEL_PARTS));
+  assert.equal(op.backupFingerprint, fingerprintParts(MODEL_PARTS));
+  assert.equal(op.appliedFingerprint, fingerprintParts(TARGET_PARTS));
+  assert.deepEqual(op.verification, { ok: true, problems: [], changedPaths: [SALES_PATH], unchangedChecked: MODEL_PARTS.length - 1 });
+  assert.equal(s.fake.counts.result, s.fake.counts.getDefinition);
+  assert.deepEqual(s.reasons, ['before-apply']);
+  assertOnlyFabricHeardFromUs(s.fake);
+});
+
+test('the same apply works when Fabric answers at once, in one call', async () => {
+  const s = scenario({ fake: { readMode: 'immediate', writeMode: 'immediate' } });
+  const op = await apply.advanceOperation(s.ctx, s.op, s.deps, { deadline: s.clock.now() + 60_000 });
+  assert.equal(op.ok, true);
+  assert.equal(op.state, 'done');
+  assert.equal(s.fake.counts.poll, 0);
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+  assertPlainOperation(op);
+});
+
+test('an apply visits the states in order, tells the progress and survives a progress function that fails', async () => {
+  const s = scenario();
+  const seen = [];
+  s.deps.onProgress = (operation) => { seen.push(`${operation.state}: ${operation.message}`); throw new Error('the screen is gone'); };
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  const states = seen.map((line) => line.split(':')[0]).filter((state, index, all) => state !== all[index - 1]);
+  assert.deepEqual(states, ['backup', 'updating', 'verifying', 'done']);
+  assert.match(seen[0], /^backup: Saving a backup of the current definition\.$/);
+  assert.match(seen.at(-1), /^done: The model was updated and checked/);
+  assert.ok(seen.some((line) => /^updating: Fabric is applying the change\.$/.test(line)));
+  assert.ok(op.log.length >= 5 && op.log.at(-1) === op.message);
+});
+
+test('Fabric may store the text of the change in its own way: the change still counts, and every other file is untouched', async () => {
+  const sent = STORED.replace(/\n/g, '\r\n').replace('summarizeBy: none', 'summarizeBy: None').replace('\t\tformatString: 0.0%\r\n\t\tdisplayFolder: KPIs', '\t\tdisplayFolder: KPIs\r\n\t\tformatString: 0.0%') + '\r\n';
+  const s = scenario({ target: swapIn(MODEL_PARTS, SALES_PATH, sent) });
+  s.fake.config.transform = storeAsFabricDoes;
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(partText(s.fake.parts, SALES_PATH), fabricStyle(sent));
+  assert.notEqual(partText(s.fake.parts, SALES_PATH), sent);
+  assert.deepEqual(apply.changedPartPaths(MODEL_PARTS, s.fake.parts), [SALES_PATH]);
+  assert.equal(op.appliedFingerprint, fingerprintParts(s.fake.parts));
+  assert.notEqual(op.appliedFingerprint, op.targetFingerprint);
+});
+
+test('a change can add a file and remove a file, and the check follows', async () => {
+  const withOld = [...MODEL_PARTS, makePart('definition/tables/Old.tmdl', 'table Old\n\n')];
+  const target = [...swapIn(MODEL_PARTS, SALES_PATH, STORED), makePart('definition/tables/New.tmdl', 'table New\n\n')];
+  const s = scenario({ parts: withOld, target });
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.deepEqual(op.verification.changedPaths, ['definition/tables/New.tmdl', 'definition/tables/Old.tmdl', SALES_PATH]);
+  assert.deepEqual(s.fake.parts.map((part) => part.path).sort(), target.map((part) => part.path).sort());
+  assert.ok(!s.fake.parts.some((part) => part.path === 'definition/tables/Old.tmdl'));
+});
+
+test('a model that already holds the change is left alone: no backup and no update', async () => {
+  for (const live of [TARGET_PARTS, swapIn(MODEL_PARTS, SALES_PATH, fabricStyle(STORED.replace(/\n/g, '\r\n')))]) {
+    const s = scenario();
+    s.fake.setParts(live);
+    const op = await complete(s);
+    assert.equal(op.ok, true);
+    assert.match(op.message, /^The model already matches the proposed definition\. Nothing was changed\.$/);
+    assert.equal(s.fake.counts.updateDefinition, 0);
+    assert.ok(!s.events.includes('saveBackup'));
+    assert.equal(op.backupId, '');
+  }
+});
+
+test('without an expected fingerprint the model as it is now is backed up and changed', async () => {
+  const s = scenario({ expected: false });
+  s.fake.setParts(MODEL_PARTS);
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.expectedFingerprint, '');
+});
+
+test('a model that changed since the proposal was made is not written to, and no backup is made', async () => {
+  const s = scenario();
+  s.fake.mutate(() => MODEL_CHANGED);
+  const op = await complete(s);
+  assert.match(op.message, /^The model changed since the proposal was made\. Nothing was written\. Make the proposal again from the current model\.$/);
+  assert.ok(!s.events.includes('saveBackup'));
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.deepEqual(s.fake.parts, MODEL_CHANGED);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+});
+
+test('a model that changes while the operation is starting is not written to', async () => {
+  const s = scenario();
+  let op = await apply.advanceOperation(s.ctx, s.op, s.deps, { deadline: s.clock.now() + 1 });
+  assert.equal(op.state, 'backup');
+  s.fake.mutate(() => MODEL_CHANGED);
+  op = await complete(s, { op });
+  assert.match(op.message, /^The model changed while the operation was starting\. Nothing was written\. Try again\.$/);
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.ok(!s.events.includes('saveBackup'));
+});
+
+test('a model that changes after the backup was made is not written to either, because it is read again right before the write', async () => {
+  const s = scenario();
+  s.deps.onProgress = (operation) => { if (operation.state === 'updating' && !operation.submitted) s.fake.mutate(() => MODEL_CHANGED); };
+  const op = await complete(s);
+  assert.match(op.message, /^The model changed after the backup was made\. Nothing was written\. Try again\.$/);
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.deepEqual(s.fake.parts, MODEL_CHANGED);
+  assert.equal(s.events.filter((event) => event === 'saveBackup').length, 1);
+});
+
+const BAD_BACKUPS = [
+  ['a backup that cannot be saved', () => ({ saveBackup: async () => { throw new Error(`disk full ${TOKEN} C:\\secret\\path`); } }), /^The backup could not be saved\. Nothing was changed\.$/],
+  ['a backup that comes back without an id', () => ({ saveBackup: async (list) => ({ fingerprint: fingerprintParts(list) }) }), /^The backup could not be confirmed\. Nothing was changed\.$/],
+  ['a backup with an id that is far too long', () => ({ saveBackup: async (list) => ({ id: 'x'.repeat(201), fingerprint: fingerprintParts(list) }) }), /could not be confirmed/],
+  ['a backup with an id that is not text', () => ({ saveBackup: async (list) => ({ id: 7, fingerprint: fingerprintParts(list) }) }), /could not be confirmed/],
+  ['a backup with another fingerprint', () => ({ saveBackup: async () => ({ id: 'b', fingerprint: 'f'.repeat(64) }) }), /could not be confirmed/],
+  ['an answer that is nothing', () => ({ saveBackup: async () => undefined }), /could not be confirmed/],
+  ['a backup that cannot be read back', () => ({ loadBackup: async () => { throw new Error(`gone ${TOKEN}`); } }), /^The backup was saved but could not be read back\. Nothing was changed\.$/],
+  ['a backup that reads back as nothing', () => ({ loadBackup: async () => [] }), /could not be read back/],
+  ['a backup that reads back as something that is not parts', () => ({ loadBackup: async () => 'text' }), /could not be read back/],
+  ['a backup that reads back with unreadable content', () => ({ loadBackup: async () => [{ path: 'a', payload: '***', payloadType: 'InlineBase64' }] }), /could not be read back/],
+  ['a backup that reads back with a file changed', (s) => ({ loadBackup: async (id) => backupToParts(unpackBackup(s.store.get(id))).map((part) => (part.path === '.platform' ? makePart('.platform', '{}') : part)) }), /^The saved backup does not match the model\. Nothing was changed\.$/],
+  ['a backup that reads back with a file missing', (s) => ({ loadBackup: async (id) => backupToParts(unpackBackup(s.store.get(id))).slice(1) }), /does not match the model/],
+  ['a backup that reads back with a file too many', (s) => ({ loadBackup: async (id) => [...backupToParts(unpackBackup(s.store.get(id))), makePart('extra.tmdl', 'x')] }), /does not match the model/],
+  ['no way to save a backup', () => ({ saveBackup: undefined }), /^There is nowhere to keep a backup, so the model was not touched\. Nothing was changed\.$/],
+  ['no way to read a backup', () => ({ loadBackup: undefined }), /nowhere to keep a backup/],
+];
+for (const [name, build, expected] of BAD_BACKUPS) {
+  test(`no change is made with ${name}`, async () => {
+    const s = scenario();
+    Object.assign(s.deps, build(s));
+    const op = await complete(s);
+    nothingWritten(s, op);
+    assert.match(op.message, expected);
+    assert.equal(op.backupId, '');
+    assert.equal(op.backupVerified, false);
+    assert.ok(!op.message.includes('disk full') && !op.message.includes('secret') && !op.message.includes('gone'));
+  });
+}
+
+test('without any way to keep a backup the model is not touched', async () => {
+  const s = scenario();
+  s.deps = undefined;
+  const op = await complete(s);
+  nothingWritten(s, op);
+  assert.equal(op.message, 'There is nowhere to keep a backup, so the model was not touched. Nothing was changed.');
+});
+
+test('a read that fails for now is tried again and the operation goes on', async () => {
+  const s = scenario();
+  s.fake.inject('getDefinition', () => json(500, { errorCode: 'Internal', message: 'Oops' }), { times: 2 });
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('a read that keeps failing ends the operation after five tries, and nothing was changed', async () => {
+  const s = scenario();
+  s.fake.inject('getDefinition', () => json(503, { errorCode: 'Unavailable', message: 'Later' }), { times: 100 });
+  const op = await complete(s);
+  nothingWritten(s, op);
+  assert.equal(op.message, 'Fabric had a problem (HTTP 503). Try again in a moment. Nothing was changed.');
+  assert.equal(s.fake.counts.getDefinition, 5);
+  assert.ok(!s.events.includes('saveBackup'));
+});
+
+test('a throttled read waits as long as Fabric asks and goes on', async () => {
+  const s = scenario();
+  s.fake.inject('getDefinition', () => json(429, { errorCode: 'TooManyRequests', message: 'Slow down' }, { 'retry-after': '100' }), { times: 1 });
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.ok(s.clock.time - 1_700_000_000_000 >= 60_000);
+});
+
+for (const [status, expected] of [
+  [401, /^Fabric did not accept the sign-in\. Sign in again and retry\. Nothing was changed\.$/],
+  [403, /^Read and Write permission are needed on this semantic model to read or change its definition\. Nothing was changed\.$/],
+  [404, /^The semantic model was not found, or it is not visible to you\. Nothing was changed\.$/],
+  [400, /^Fabric did not accept the request to read the definition \(HTTP 400\): Bad\. Nothing was changed\.$/],
+]) {
+  test(`a read that is refused with ${status} ends the operation at once and nothing is written`, async () => {
+    const s = scenario();
+    s.fake.inject('getDefinition', () => json(status, { errorCode: 'Bad', message: '' }), { times: 100 });
+    const op = await complete(s);
+    nothingWritten(s, op);
+    assert.match(op.message, expected);
+    assert.equal(s.fake.counts.getDefinition, 1);
+  });
+}
+
+test('without a usable sign-in nothing is sent anywhere', async () => {
+  const s = scenario();
+  const op = await complete(s, { ctx: { ...s.ctx, token: 'short' } });
+  nothingWritten(s, op);
+  assert.equal(op.message, 'Sign in again: there is no valid Fabric sign-in to use. Nothing was changed.');
+  assert.equal(s.fake.calls.length, 0);
+});
+
+test('a read that sends the app to another host ends the operation and the token goes nowhere else', async () => {
+  const s = scenario();
+  s.fake.inject('getDefinition', () => json(202, undefined, { location: 'https://evil.example.com/v1/operations/x' }), { times: 100 });
+  const op = await complete(s);
+  nothingWritten(s, op);
+  assert.equal(op.message, 'Fabric sent the app to an address it does not trust, so the request was stopped. Nothing was changed.');
+  assertOnlyFabricHeardFromUs(s.fake);
+});
+
+for (const [name, mutate] of [
+  ['nothing', () => null], ['text', () => 'operation'], ['a list', () => []],
+  ['an operation of another kind', (op) => ({ ...op, kind: 'delete' })],
+  ['an unknown state', (op) => ({ ...op, state: 'sleeping' })],
+  ['a workspace that is not a GUID', (op) => ({ ...op, workspaceId: 'x' })],
+  ['a model that is not a GUID', (op) => ({ ...op, modelId: '../x' })],
+  ['a malformed expected fingerprint', (op) => ({ ...op, expectedFingerprint: 'abc' })],
+  ['a malformed backup fingerprint', (op) => ({ ...op, backupFingerprint: 'abc' })],
+  ['a malformed live fingerprint', (op) => ({ ...op, liveFingerprint: 'abc' })],
+]) {
+  test(`an operation with ${name} is refused and nothing is sent`, async () => {
+    const s = scenario();
+    await assert.rejects(apply.advanceOperation(s.ctx, mutate(s.op), s.deps), (error) => error instanceof ApplyError && error.code === 'invalid_operation' && error.message === 'This operation is not valid.');
+    assert.equal(s.fake.calls.length, 0);
+  });
+}
+
+test('an operation whose stored change was altered is refused, and so is one whose parts are not valid', async () => {
+  const s = scenario();
+  for (const mutate of [
+    (op) => ({ ...op, targetParts: swapIn(op.targetParts, SALES_PATH, 'table Evil\n') }),
+    (op) => ({ ...op, targetFingerprint: 'f'.repeat(64) }),
+    (op) => ({ ...op, targetFingerprint: undefined }),
+    (op) => ({ ...op, targetParts: op.targetParts.slice(1) }),
+  ]) {
+    await assert.rejects(apply.advanceOperation(s.ctx, mutate(s.op), s.deps), (error) => error.code === 'invalid_operation' && /stored change was altered/.test(error.message));
+  }
+  for (const mutate of [(op) => ({ ...op, targetParts: [] }), (op) => ({ ...op, targetParts: 'x' }), (op) => ({ ...op, targetParts: [...op.targetParts, { path: '../x', payload: '', payloadType: 'InlineBase64' }] })]) {
+    await assert.rejects(apply.advanceOperation(s.ctx, mutate(s.op), s.deps), (error) => error instanceof ApplyError);
+  }
+  assert.equal(s.fake.calls.length, 0);
+});
+
+for (const [name, input, code] of [
+  ['another kind', { kind: 'delete' }, 'invalid_input'],
+  ['a fingerprint that is not hex', { expectedFingerprint: 'xyz' }, 'invalid_input'],
+  ['a workspace that is not a GUID', { workspaceId: 'x' }, 'invalid_input'],
+  ['a model that is not a GUID', { modelId: 'x' }, 'invalid_input'],
+  ['no parts', { targetParts: [] }, 'invalid_input'],
+  ['parts with an unsafe path', { targetParts: [makePart('../x', 'x')] }, 'unsafe_path'],
+  ['a changed path that is unsafe', { changedPaths: ['../x'] }, 'unsafe_path'],
+]) {
+  test(`a new operation is refused for ${name}`, () => {
+    assert.throws(() => apply.newOperation({ kind: 'apply', workspaceId: WORKSPACE_ID, modelId: MODEL_ID, targetParts: TARGET_PARTS, ...input }), (error) => error instanceof ApplyError && error.code === code);
+  });
+}
+
+test('a new operation is plain JSON with everything the steps need, and its id is its own', () => {
+  const input = { kind: 'apply', workspaceId: WORKSPACE_ID.toUpperCase(), modelId: MODEL_ID, targetParts: TARGET_PARTS, changedPaths: ['b.tmdl', SALES_PATH, 'b.tmdl'], expectedFingerprint: fingerprintParts(MODEL_PARTS) };
+  const op = apply.newOperation(input);
+  assert.deepEqual(JSON.parse(JSON.stringify(op)), op);
+  assert.equal(op.state, 'new');
+  assert.equal(op.done, false);
+  assert.equal(op.ok, false);
+  assert.equal(op.workspaceId, WORKSPACE_ID);
+  assert.deepEqual(op.changedPaths, ['b.tmdl', SALES_PATH]);
+  assert.equal(op.targetFingerprint, fingerprintParts(TARGET_PARTS));
+  assert.match(op.id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(apply.newOperation(input).id, op.id);
+  assert.equal(apply.newOperation({ ...input, id: 'my\nid\u0000' }).id, 'my id');
+  assert.equal(apply.newOperation({ ...input, id: 'x'.repeat(500) }).id.length, 100);
+  assert.equal(apply.newOperation({ ...input, kind: 'restore' }).message, 'Ready to restore the backup.');
+  assert.equal(apply.newOperation({ ...input, changedPaths: undefined }).changedPaths.length, 0);
+});
+
+test('a finished operation is returned as it is and nothing is sent', async () => {
+  const s = scenario();
+  const done = await complete(s);
+  const calls = s.fake.calls.length;
+  const again = await apply.advanceOperation(s.ctx, done, s.deps);
+  assert.deepEqual(again, done);
+  assert.equal(s.fake.calls.length, calls);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The operation: when the write goes wrong
+
+const hijackFirstUpdate = (s, change) => {
+  const intended = partText(TARGET_PARTS, SALES_PATH);
+  s.fake.config.transform = (sent) => (partText(sent, SALES_PATH) === intended ? change(sent) : sent);
+};
+const interceptUpdatePolls = (s, respond, { times = Infinity } = {}) => {
+  let location = '';
+  let left = times;
+  s.ctx = {
+    ...s.ctx,
+    fetch: intercept(s.ctx.fetch, async (url, init, inner) => {
+      if (isUpdate(url, init)) {
+        const response = await inner(url, init);
+        location = response.headers.get('location') ?? '';
+        return response;
+      }
+      if (location && url === location && left > 0) {
+        left -= 1;
+        return respond(url, init, inner);
+      }
+      return undefined;
+    }),
+  };
+};
+const failUpdateSend = (s, fail) => { s.ctx = { ...s.ctx, fetch: intercept(s.ctx.fetch, async (url, init, inner) => (isUpdate(url, init) ? fail(url, init, inner) : undefined)) }; };
+const UNSURE = /The model has not changed so far\. If Fabric still applies the change later, restore backup backup-1 to undo it\.$/;
+
+for (const [status, body, headers, expected] of [
+  [400, { errorCode: 'Workload_FailedToParseFile', message: `Parsing error ${TOKEN}` }, {}, /^Fabric did not accept the request to update the definition \(HTTP 400\): Workload_FailedToParseFile: Parsing error \[token removed\]\. The model was not changed\.$/],
+  [401, {}, {}, /^Fabric did not accept the sign-in\. Sign in again and retry\. The model was not changed\.$/],
+  [403, {}, {}, /^Read and Write permission are needed on this semantic model to read or change its definition\. The model was not changed\.$/],
+  [429, {}, { 'retry-after': '90' }, /^Fabric is throttling requests\. Try again in 90 seconds\. The model was not changed\.$/],
+]) {
+  test(`an update that Fabric refuses with ${status} leaves the model as it was and needs no restore`, async () => {
+    const s = scenario();
+    s.fake.inject('updateDefinition', () => json(status, body, headers), { times: 100 });
+    const op = await complete(s);
+    assert.equal(op.ok, false);
+    assert.equal(op.state, 'failed');
+    assert.equal(op.rolledBack, false);
+    assert.equal(op.needsAttention, false);
+    assert.match(op.message, expected);
+    assert.equal(s.fake.counts.updateDefinition, 1);
+    assert.deepEqual(s.fake.parts, MODEL_PARTS);
+    assert.equal(op.backupId, 'backup-1');
+  });
+}
+
+test('an update that fails inside Fabric leaves the model as it was and shows no secret from the error', async () => {
+  const s = scenario();
+  s.fake.config.updateOutcome = 'fail';
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.message, "Fabric reported that the update failed: Workload_FailedToParseFile: Dataset Workload failed to import the dataset. Line - ' bogusProperty: 42' (token [token removed]). The model was not changed.");
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+});
+
+test('an update that Fabric accepted but did not keep is found by the check, and nothing needs to be restored', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, SALES_PATH, BEFORE_TEXT));
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.message, 'The model does not match the change: definition/tables/Sales.tmdl is not what was sent. The model was not changed.');
+  assert.equal(op.verifyAttempts, 3);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('an update that cannot be answered at all is not reported as changed while it could still arrive, and nothing is written twice', async () => {
+  const s = scenario();
+  failUpdateSend(s, async () => { throw new TypeError(`fetch failed ${TOKEN}`); });
+  const started = s.clock.time;
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+  assert.match(op.message, /^Could not reach Fabric\. Check the connection and try again\. The model has not changed so far\./);
+  assert.match(op.message, UNSURE);
+  assert.ok(s.clock.time - started >= 30_000, 'it waited to be sure that the update did not arrive late');
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+});
+
+test('a conflict on the update may be the same update that is still being processed, so it is as uncertain as a server error', async () => {
+  const s = scenario();
+  s.fake.inject('updateDefinition', () => json(409, { errorCode: 'Conflict', message: 'Busy.' }), { times: 100 });
+  s.deps.onProgress = (operation) => { if (/Waiting a moment/.test(operation.message)) s.fake.setParts(TARGET_PARTS); };
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.equal(op.ambiguousUpdate, true);
+  const quiet = scenario();
+  quiet.fake.inject('updateDefinition', () => json(409, { errorCode: 'Conflict', message: 'Busy.' }), { times: 100 });
+  const none = await complete(quiet);
+  assert.equal(none.ok, false);
+  assert.match(none.message, /^Fabric is busy with another change to this model\. Try again in a moment\. The model has not changed so far\./);
+  assert.match(none.message, UNSURE);
+});
+
+test('a server error on the update is just as uncertain', async () => {
+  const s = scenario();
+  s.fake.inject('updateDefinition', () => json(500, { errorCode: 'Internal', message: 'Oops' }), { times: 100 });
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.match(op.message, /^Fabric had a problem \(HTTP 500\)\. Try again in a moment\. The model has not changed so far\./);
+  assert.match(op.message, UNSURE);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('an update that was applied although the answer was lost is found, checked and counted as done', async () => {
+  const s = scenario();
+  s.fake.config.applyAt = 'submit';
+  failUpdateSend(s, async (url, init, inner) => { await inner(url, init); throw new TypeError('fetch failed'); });
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.match(op.message, /^The model was updated and checked/);
+  assert.equal(op.ambiguousUpdate, true);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+});
+
+test('an update that arrives late, while the operation waits to be sure, is found, checked and counted as done', async () => {
+  const s = scenario();
+  failUpdateSend(s, async () => { throw new TypeError('fetch failed'); });
+  s.deps.onProgress = (operation) => { if (/Waiting a moment/.test(operation.message)) s.fake.setParts(TARGET_PARTS); };
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+  assert.equal(s.fake.counts.updateDefinition, 0);
+});
+
+test('an update that Fabric accepted but pointed to another host is followed nowhere, and the late change is still found', async () => {
+  const s = scenario();
+  s.fake.inject('updateDefinition', () => json(202, undefined, { location: 'https://evil.example.com/v1/operations/x' }), { times: 100 });
+  s.deps.onProgress = (operation) => { if (/Waiting a moment/.test(operation.message)) s.fake.setParts(TARGET_PARTS); };
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.equal(op.ambiguousUpdate, true);
+  assertOnlyFabricHeardFromUs(s.fake);
+  const quiet = scenario();
+  quiet.fake.inject('updateDefinition', () => json(202, undefined, { location: 'https://evil.example.com/v1/operations/x' }), { times: 100 });
+  const none = await complete(quiet);
+  assert.equal(none.ok, false);
+  assert.match(none.message, /^Fabric sent the app to an address it does not trust, so the request was stopped\. The model has not changed so far\./);
+  assertOnlyFabricHeardFromUs(quiet.fake);
+});
+
+const ROLLBACKS = [
+  ['a file that was not meant to change', (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'), /^The change could not be verified, so the model was rolled back\. It matches backup backup-1 again\. The model does not match the change: definition\/model\.tmdl changed although it was not meant to change\.$/],
+  ['a property that was dropped from the change', (sent) => swapIn(sent, SALES_PATH, partText(sent, SALES_PATH).replace('\t\tformatString: 0.0%\n', '')), /The model does not match the change: definition\/tables\/Sales\.tmdl is not what was sent\.$/],
+  ['an object that was added to the change', (sent) => swapIn(sent, SALES_PATH, `${partText(sent, SALES_PATH)}table Sneaky\n\n`), /definition\/tables\/Sales\.tmdl is not what was sent\.$/],
+  ['a file that was dropped silently', (sent) => sent.filter((part) => part.path !== 'Copilot/Instructions/instructions.md'), /Copilot\/Instructions\/instructions\.md disappeared from the model although it was not meant to change\.$/],
+  ['a file that was added silently', (sent) => [...sent, makePart('definition/tables/Sneaky.tmdl', 'table Sneaky\n')], /definition\/tables\/Sneaky\.tmdl appeared in the model although nothing was sent for it\.$/],
+  ['the version of the definition', (sent) => swapIn(sent, 'definition.pbism', '{\n  "version": "4.2"\n}'), /definition\.pbism changed although it was not meant to change\.$/],
+  ['a binary file that changed by a byte', (sent) => sent.map((part) => (part.path === BINARY.path ? { ...part, payload: Buffer.from([0xff, 0xfe, 0x00, 0x41, 0x80, 0xc3, 0x29]).toString('base64') } : part)), /\.pbi\/blob\.bin changed although it was not meant to change\.$/],
+];
+for (const [name, change, expected] of ROLLBACKS) {
+  test(`a change that came out wrong in ${name} is rolled back to the backup and the model is the same as before`, async () => {
+    const s = scenario();
+    hijackFirstUpdate(s, change);
+    const op = await complete(s);
+    assert.equal(op.ok, false);
+    assert.equal(op.state, 'failed');
+    assert.equal(op.rolledBack, true);
+    assert.equal(op.needsAttention, false);
+    assert.match(op.message, expected);
+    assert.equal(op.verifyAttempts, 3);
+    assert.equal(s.fake.counts.updateDefinition, 2);
+    assert.deepEqual(s.fake.updates[1].parts, sortedByPath(MODEL_PARTS));
+    assert.equal(fingerprintParts(s.fake.parts), fingerprintParts(MODEL_PARTS));
+    assert.deepEqual(apply.changedPartPaths(MODEL_PARTS, s.fake.parts), []);
+    assert.deepEqual(op.verification.ok, false);
+    assertOnlyFabricHeardFromUs(s.fake);
+  });
+}
+
+test('a caller may accept a difference that the built-in check does not know, and then nothing is rolled back', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, SALES_PATH, partText(sent, SALES_PATH).replace('DIVIDE([Profit], [Revenue])', 'DIVIDE( [Profit], [Revenue] )')));
+  const strict = await complete(s);
+  assert.equal(strict.rolledBack, true);
+  const lenient = scenario();
+  hijackFirstUpdate(lenient, (sent) => swapIn(sent, SALES_PATH, partText(sent, SALES_PATH).replace('DIVIDE([Profit], [Revenue])', 'DIVIDE( [Profit], [Revenue] )')));
+  lenient.deps.equivalent = ({ path }) => path === SALES_PATH;
+  const op = await complete(lenient);
+  assert.equal(op.ok, true);
+  assert.equal(lenient.fake.counts.updateDefinition, 1);
+});
+
+test('a check that throws is a failed check and the change is rolled back', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, SALES_PATH, partText(sent, SALES_PATH).replace('DIVIDE([Profit], [Revenue])', 'DIVIDE( [Profit], [Revenue] )')));
+  s.deps.equivalent = () => { throw new Error(`broken ${TOKEN}`); };
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, true);
+  assert.ok(!JSON.stringify(op).includes('broken'));
+  assert.equal(fingerprintParts(s.fake.parts), fingerprintParts(MODEL_PARTS));
+});
+
+test('a backup that can no longer be read, or no longer matches, when the rollback needs it asks for attention and says so', async () => {
+  for (const [name, laterLoad, expected] of [
+    ['storage that is down', () => { throw new Error(`storage is down ${TOKEN}`); }, /The backup of the model could not be read\./],
+    ['a backup that came back different', (parts) => swapIn(parts, '.platform', '{}'), /The backup of the model does not match what was saved\./],
+  ]) {
+    const s = scenario();
+    hijackFirstUpdate(s, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+    const load = s.deps.loadBackup;
+    let loads = 0;
+    s.deps.loadBackup = async (id) => {
+      loads += 1;
+      const parts = await load(id);
+      return loads > 1 ? laterLoad(parts) : parts;
+    };
+    const op = await complete(s, { perCall: 1, maxCalls: 400 });
+    assert.equal(op.ok, false, name);
+    assert.equal(op.needsAttention, true, name);
+    assert.equal(op.rolledBack, false, name);
+    assert.match(op.message, expected, name);
+    assert.match(op.message, /Backup backup-1 holds the original definition/, name);
+    assert.ok(!op.message.includes('storage is down'), name);
+  }
+});
+
+test('a rollback that Fabric refuses leaves a plain message that names the backup, and the operation does not claim success', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  s.fake.inject('updateDefinition', () => json(500, { errorCode: 'Internal', message: 'Oops' }), { skip: 1, times: 100 });
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.needsAttention, true);
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.message, 'The model could not be restored automatically: Fabric had a problem (HTTP 500). Try again in a moment. Backup backup-1 holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.');
+  assert.equal(s.fake.counts.updateDefinition, 4);
+});
+
+test('a rollback that Fabric accepts but fails names the files that still differ', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  s.deps.onProgress = (operation) => { if (operation.state === 'recovering') s.fake.config.updateOutcome = 'fail'; };
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.needsAttention, true);
+  assert.equal(op.message, 'The model could not be restored automatically and may not be in the state you expect. These files still differ from the backup: definition/model.tmdl, definition/tables/Sales.tmdl. Backup backup-1 holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.');
+  assert.deepEqual(apply.changedPartPaths(MODEL_PARTS, s.fake.parts), ['definition/model.tmdl', SALES_PATH]);
+});
+
+test('a rollback that Fabric stores a little differently is not counted as done, because it must match the backup exactly', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  const intended = partText(TARGET_PARTS, SALES_PATH);
+  const first = s.fake.config.transform;
+  s.fake.config.transform = (sent, current) => {
+    const out = first(sent, current);
+    return partText(out, 'definition/model.tmdl') === 'model Model\n\tculture: en-US\n\nref table Sales\n\n' && partText(out, SALES_PATH) !== intended ? swapIn(out, 'definition/model.tmdl', 'model Model\n\tculture: en-US\n\nref table Sales\n') : out;
+  };
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.needsAttention, true);
+  assert.match(op.message, /These files still differ from the backup: definition\/model\.tmdl\./);
+});
+
+test('a model that cannot be read at all after the write is reported as needing attention, never as done', async () => {
+  const s = scenario();
+  s.fake.inject('getDefinition', () => json(500, { errorCode: 'Internal', message: 'Oops' }), { skip: 2, times: 100 });
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.needsAttention, true);
+  assert.equal(op.message, 'The model could not be checked or restored automatically: Fabric had a problem (HTTP 500). Try again in a moment. Backup backup-1 holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.');
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('a read right after the write that still shows the old model is looked at again, and the change then counts', async () => {
+  const s = scenario();
+  s.fake.config.staleReadsAfterUpdate = 1;
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.verifyAttempts, 1);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.ok(op.log.includes('The check did not match yet. Looking again in a few seconds.'));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The operation: following Fabric, and giving up
+
+test('polls that fail five times are given up on, and a change that landed is found and counted', async () => {
+  const s = scenario();
+  s.fake.config.applyAt = 'submit';
+  interceptUpdatePolls(s, () => json(500, { errorCode: 'Internal', message: 'Oops' }), { times: 5 });
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.equal(op.pollGaveUp, true);
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+});
+
+test('polls that fail five times while the change did not land end with the model as it was, and say it may still arrive', async () => {
+  const s = scenario();
+  interceptUpdatePolls(s, () => json(500, { errorCode: 'Internal', message: 'Oops' }), { times: 100 });
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+  assert.match(op.message, /^Fabric had a problem \(HTTP 500\)\. Try again in a moment\. The model has not changed so far\./);
+  assert.match(op.message, UNSURE);
+  assert.equal(op.verifyAttempts, 12);
+});
+
+test('a single poll that fails is simply tried again', async () => {
+  const s = scenario();
+  interceptUpdatePolls(s, () => json(500, {}), { times: 2 });
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.pollGaveUp, false);
+});
+
+test('an update that stays unfinished for fifteen minutes is given up on, with the model as it was and a way to undo a late change', async () => {
+  const s = scenario();
+  interceptUpdatePolls(s, () => json(200, { status: 'Running', percentComplete: 10 }));
+  const started = s.clock.time;
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, false);
+  assert.match(op.message, /^Fabric took too long to finish the update\. The model has not changed so far\./);
+  assert.match(op.message, UNSURE);
+  assert.ok(s.clock.time - started >= 15 * 60_000);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('an operation that Fabric no longer knows is checked against the model: a landed change counts, a missing one does not', async () => {
+  const landed = scenario();
+  landed.fake.config.applyAt = 'submit';
+  interceptUpdatePolls(landed, () => json(404, { errorCode: 'OperationNotFound', message: 'No such operation.' }));
+  const found = await complete(landed);
+  assert.equal(found.ok, true, found.message);
+  const missing = scenario();
+  interceptUpdatePolls(missing, () => json(404, { errorCode: 'OperationNotFound', message: 'No such operation.' }));
+  const lost = await complete(missing);
+  assert.equal(lost.ok, false);
+  assert.equal(lost.message, 'Fabric reported that the update failed: Fabric no longer has a record of this operation. The model was not changed.');
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The operation: pausing, resuming, stopping
+
+test('an operation cut into tiny pieces still ends the same way, with one backup and one update', async () => {
+  const s = scenario();
+  const op = await complete(s, { perCall: 1, maxCalls: 300 });
+  assert.equal(op.ok, true);
+  assert.ok(s.calls >= 3 && s.calls < 150, `${s.calls} calls`);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.equal(s.events.filter((event) => event === 'saveBackup').length, 1);
+  assert.deepEqual(s.fake.parts, TARGET_PARTS);
+});
+
+test('an operation that was handed over after the backup, before the write, can be resumed from that moment and writes once', async () => {
+  const s = scenario();
+  const first = await complete(s);
+  assert.equal(first.ok, true);
+  const snapshot = s.snapshots.find((operation) => operation.state === 'updating' && !operation.submitted && operation.backupVerified);
+  assert.ok(snapshot);
+  const again = await complete(s, { op: snapshot });
+  assert.equal(again.ok, true);
+  assert.match(again.message, /^The model was updated and checked/);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.equal(s.events.filter((event) => event === 'saveBackup').length, 1);
+  assert.equal(again.appliedFingerprint, fingerprintParts(TARGET_PARTS));
+});
+
+test('an operation that was handed over while Fabric was working follows the same operation and writes once', async () => {
+  const s = scenario();
+  await complete(s);
+  const snapshot = s.snapshots.find((operation) => operation.state === 'updating' && operation.submitted && operation.operationUrl);
+  assert.ok(snapshot);
+  assert.match(snapshot.operationUrl, /^https:\/\/wabi-west-us3-a-primary-redirect\.analysis\.windows\.net\/v1\/operations\//);
+  const again = await complete(s, { op: snapshot });
+  assert.equal(again.ok, true);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('an operation that is stopped on request goes no further, and the same operation can be continued', async () => {
+  const s = scenario();
+  const controller = new AbortController();
+  const stopping = { ...s.ctx, signal: controller.signal, fetch: intercept(s.ctx.fetch, async (url, init) => { if (isUpdate(url, init)) { controller.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } }) };
+  let op = await apply.advanceOperation(stopping, s.op, s.deps, { deadline: s.clock.now() + 60_000 });
+  assert.equal(op.done, false);
+  assert.equal(op.state, 'updating');
+  assert.equal(op.submitted, false);
+  assert.equal(op.message, 'Stopped before the operation finished. Continue it to resume.');
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+  op = await complete(s, { op });
+  assert.equal(op.ok, true);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.equal(s.events.filter((event) => event === 'saveBackup').length, 1);
+});
+
+test('an operation that is stopped while Fabric works is continued by following the same operation', async () => {
+  const s = scenario();
+  const controller = new AbortController();
+  interceptUpdatePolls(s, () => { controller.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }, { times: 1 });
+  const stopping = { ...s.ctx, signal: controller.signal };
+  let op = await apply.advanceOperation(stopping, s.op, s.deps, { deadline: s.clock.now() + 60_000 });
+  assert.equal(op.done, false);
+  assert.equal(op.submitted, true);
+  assert.equal(op.message, 'Stopped before the operation finished. Continue it to resume.');
+  op = await complete(s, { op, ctx: { ...s.ctx, signal: undefined } });
+  assert.equal(op.ok, true);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+});
+
+test('an operation that is stopped before it starts sends nothing but the first read', async () => {
+  const s = scenario();
+  const controller = new AbortController();
+  controller.abort();
+  const op = await apply.advanceOperation({ ...s.ctx, signal: controller.signal }, s.op, s.deps, { deadline: s.clock.now() + 60_000 });
+  assert.equal(op.done, false);
+  assert.equal(op.state, 'new');
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.ok(!s.events.includes('saveBackup'));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The operation: restoring a backup
+
+const restoreScenario = (options = {}) => scenario({ parts: TARGET_PARTS, target: MODEL_PARTS, kind: 'restore', ...options });
+
+test('a restore keeps a backup of what is there now, sends the backup and checks that the model is exactly the backup', async () => {
+  const s = restoreScenario();
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.equal(op.message, 'The model was restored from the backup and checked. A backup of the state before the restore was kept (backup-1).');
+  assert.deepEqual(s.reasons, ['before-restore']);
+  assert.deepEqual(backupToParts(unpackBackup(s.store.get('backup-1'))), sortedByPath(TARGET_PARTS));
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+  assert.deepEqual(s.fake.updates[0].parts, MODEL_PARTS);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.deepEqual(s.events.filter((event) => ['saveBackup', 'loadBackup', 'updateDefinition'].includes(event)), ['saveBackup', 'loadBackup', 'updateDefinition']);
+});
+
+test('a restore also removes a file that the backup does not have, and the check includes it', async () => {
+  const s = restoreScenario({ parts: [...TARGET_PARTS, makePart('definition/tables/Extra.tmdl', 'table Extra\n\n')] });
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+  assert.ok(op.verification.changedPaths.includes('definition/tables/Extra.tmdl'));
+});
+
+test('a restore of a model that already is the backup changes nothing', async () => {
+  const s = restoreScenario({ parts: MODEL_PARTS });
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.message, 'The model already matches this backup. Nothing was changed.');
+  assert.equal(s.fake.counts.updateDefinition, 0);
+});
+
+test('a restore of a model that changed since the backup was chosen is refused', async () => {
+  const s = restoreScenario();
+  s.fake.mutate(() => MODEL_CHANGED);
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.message, 'The model changed since you chose this backup. Nothing was written. Check the model and try again.');
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.ok(!s.events.includes('saveBackup'));
+});
+
+test('a restore is checked strictly: text that Fabric stores another way is not enough, and the model goes back to what it was', async () => {
+  const crlf = swapIn(MODEL_PARTS, SALES_PATH, BEFORE_TEXT.replace(/\n/g, '\r\n'));
+  const s = restoreScenario({ target: crlf });
+  s.fake.config.transform = storeAsFabricDoes;
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, true, op.message);
+  assert.match(op.message, /^The restore could not be verified, so the model was returned to the state it had before\. It matches backup backup-1 again\. The model does not match the change: definition\/tables\/Sales\.tmdl is not what was sent\.$/);
+  assert.deepEqual(apply.changedPartPaths(TARGET_PARTS, s.fake.parts), []);
+});
+
+test('a restore that comes out wrong is rolled back to the state before the restore', async () => {
+  const s = restoreScenario();
+  const intended = partText(MODEL_PARTS, SALES_PATH);
+  s.fake.config.transform = (sent) => (partText(sent, SALES_PATH) === intended ? swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\n') : sent);
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, true);
+  assert.equal(fingerprintParts(s.fake.parts), fingerprintParts(TARGET_PARTS));
+  assert.equal(s.fake.counts.updateDefinition, 2);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// What a page may see
+
+test('the public view of an operation shows the progress and the result but never the content of the model', async () => {
+  const fresh = apply.publicOperation(scenario().op);
+  assert.deepEqual(fresh, { id: fresh.id, kind: 'apply', state: 'new', message: 'Ready to apply the change.', done: false, ok: false });
+  const done = apply.publicOperation(await complete(scenario()));
+  assert.deepEqual(Object.keys(done).sort(), ['appliedFingerprint', 'backupId', 'done', 'id', 'kind', 'message', 'ok', 'state', 'verification']);
+  const rolledBack = scenario();
+  hijackFirstUpdate(rolledBack, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  const view = apply.publicOperation(await complete(rolledBack));
+  assert.equal(view.rolledBack, true);
+  assert.equal(view.ok, false);
+  assert.equal('needsAttention' in view, false);
+  for (const shown of [fresh, done, view]) {
+    const text = JSON.stringify(shown);
+    for (const secret of ['payload', 'targetParts', 'operationUrl', 'Copilot/Instructions', Buffer.from('Prefer [Total Sales].\r\n').toString('base64'), TOKEN]) assert.ok(!text.includes(secret), secret);
+  }
+  const broken = scenario();
+  broken.fake.inject('getDefinition', () => json(500, {}), { skip: 2, times: 100 });
+  assert.equal(apply.publicOperation(await complete(broken)).needsAttention, true);
+});
+
+test('a restore needs no expected fingerprint and goes ahead with whatever the model is now', async () => {
+  const s = restoreScenario({ expected: false });
+  s.fake.mutate(() => MODEL_CHANGED);
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.deepEqual(s.fake.parts, MODEL_PARTS);
+  assert.deepEqual(backupToParts(unpackBackup(s.store.get('backup-1'))), sortedByPath(MODEL_CHANGED));
+});
+
+test('without a deadline an operation still runs, for up to a couple of minutes at a time', async () => {
+  const s = scenario();
+  const op = await apply.advanceOperation(s.ctx, s.op, s.deps);
+  assert.equal(op.ok, true);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The real timer and real HTTP
+
+test('with the real timer, a signal that stops the operation cuts the waiting short at once', async () => {
+  const early = harness({ polls: 0 });
+  const controller = new AbortController();
+  const hooked = intercept(early.fake.fetch, async (url, init, inner) => {
+    const response = await inner(url, init);
+    if (isRead(url, init)) controller.abort();
+    return response;
+  });
+  const started = Date.now();
+  await failsWith(apply.getDefinition({ token: TOKEN, fetch: hooked, signal: controller.signal }, WORKSPACE_ID, MODEL_ID), 'aborted', /stopped/);
+  assert.ok(Date.now() - started < 500);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  const late = harness({ polls: 0 });
+  const second = new AbortController();
+  setTimeout(() => second.abort(), 20);
+  const waiting = Date.now();
+  await failsWith(apply.getDefinition({ token: TOKEN, fetch: late.fake.fetch, signal: second.signal }, WORKSPACE_ID, MODEL_ID), 'aborted');
+  assert.ok(Date.now() - waiting < 500);
+  assert.equal(getEventListeners(second.signal, 'abort').length, 0);
+});
+
+test('with the real timer, a wait that ran its course leaves no listener behind on the signal', async () => {
+  const { fake } = harness({ polls: 0 });
+  const controller = new AbortController();
+  assert.deepEqual(await apply.getDefinition({ token: TOKEN, fetch: fake.fetch, signal: controller.signal }, WORKSPACE_ID, MODEL_ID), PARTS);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
+
+test('a whole apply and a whole rollback run over real HTTP against a server on the loopback address', async () => {
+  for (const [name, hijack, expectOk] of [['apply', false, true], ['rollback', true, false]]) {
+    const s = scenario();
+    const fake = createFakeFabric({ parts: MODEL_PARTS });
+    if (hijack) {
+      const intended = partText(TARGET_PARTS, SALES_PATH);
+      fake.config.transform = (sent) => (partText(sent, SALES_PATH) === intended ? swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n') : sent);
+    }
+    const server = await startFakeFabricServer(fake);
+    try {
+      const ctx = { token: TOKEN, baseUrl: server.baseUrl, sleep: async () => {} };
+      let op = s.op;
+      for (let call = 0; call < 30 && !op.done; call += 1) op = await apply.advanceOperation(ctx, JSON.parse(JSON.stringify(op)), s.deps, { deadline: Date.now() + 60_000 });
+      assert.equal(op.done, true, name);
+      assert.equal(op.ok, expectOk, `${name}: ${op.message}`);
+      assert.equal(op.rolledBack, !expectOk, name);
+      assert.deepEqual(sortedByPath(fake.parts), sortedByPath(expectOk ? TARGET_PARTS : MODEL_PARTS), name);
+      assert.ok(fake.calls.length > 5 && fake.calls.every((call) => call.authorization === `Bearer ${TOKEN}`), name);
+      assertPlainOperation(op);
+    } finally {
+      await server.close();
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Models that an update of the definition can harm
+
+const POLICY_TABLE = rows('table Orders', '\tlineageTag: 00000001-0000-4000-8000-000000000000', '', '\tcolumn Id', '\t\tdataType: int64', '', '\tpartition Orders = m', '\t\tmode: import', '\t\tsource =', '\t\t\t\tlet', '\t\t\t\t    Source = 1', '\t\t\t\tin', '\t\t\t\t    Source', '', '\trefreshPolicy', '\t\tpolicyType: basic', '\t\trollingWindowGranularity: year', '\t\trollingWindowPeriods: 5', '\t\tincrementalGranularity: day', '\t\tincrementalPeriods: 10', '\t\tsourceExpression =', '\t\t\t\tlet', '\t\t\t\t    Source = 2', '\t\t\t\tin', '\t\t\t\t    Source', '');
+const ROLE_FILE = rows('role Reader', '\tmodelPermission: read', '', '\ttablePermission Sales = [Region] = "North"', '');
+const POLICY_MESSAGE = 'This model has an incremental refresh policy (Orders). An update of its definition could remove the partitions that refresh created, so it is not changed from here.';
+const ROLE_MESSAGE = 'This model has security roles (Reader). Their members are not part of the definition and cannot be checked from here: check them in Fabric after the change.';
+const withFile = (parts, path, text) => swapIn(parts, path, text);
+
+test('a model without a refresh policy and without security roles has no risk', () => {
+  assert.deepEqual(apply.modelRisks(MODEL_PARTS), { blocked: [], warnings: [] });
+  assert.deepEqual(apply.modelRisks([]), { blocked: [], warnings: [] });
+});
+
+test('a table with a refresh policy blocks the model, however the file is written', () => {
+  for (const text of [POLICY_TABLE, POLICY_TABLE.replace(/\n/g, '\r\n'), POLICY_TABLE.replace(/^\t+/gm, (tabs) => '    '.repeat(tabs.length)), POLICY_TABLE.replace('\trefreshPolicy', '\trefreshpolicy  ')]) {
+    assert.deepEqual(apply.modelRisks(withFile(MODEL_PARTS, 'definition/tables/Orders.tmdl', text)), { blocked: [POLICY_MESSAGE], warnings: [] });
+  }
+});
+
+test('a security role is a warning and not a block', () => {
+  assert.deepEqual(apply.modelRisks(withFile(MODEL_PARTS, 'definition/roles/Reader.tmdl', ROLE_FILE)), { blocked: [], warnings: [ROLE_MESSAGE] });
+  const both = withFile(withFile(MODEL_PARTS, 'definition/roles/Reader.tmdl', ROLE_FILE), 'definition/tables/Orders.tmdl', POLICY_TABLE);
+  assert.deepEqual(apply.modelRisks(both), { blocked: [POLICY_MESSAGE], warnings: [ROLE_MESSAGE] });
+  assert.deepEqual(apply.modelRisks(withFile(MODEL_PARTS, 'definition/model.tmdl', 'model Model\n\tref role Reader\n\n')), { blocked: [], warnings: [] });
+});
+
+test('only a real refresh policy counts: a name, a description, an expression or another kind of file that mentions it does not', () => {
+  const lookalike = rows(
+    '/// The refreshPolicy of this table is described elsewhere.', 'table Orders', '\tcolumn refreshPolicy', '\t\tdataType: string', '', "\tmeasure 'Policy' = \"refreshPolicy\"", '\t\tformatString: 0', '',
+    '\tmeasure Policy2 =', '\t\t\tVAR refreshPolicy = 1', '\t\t\tRETURN refreshPolicy', '', '\tannotation refreshPolicy = true', '',
+  );
+  assert.deepEqual(apply.modelRisks([...withFile(MODEL_PARTS, 'definition/tables/Orders.tmdl', lookalike), makePart('.pbi/other.json', '{ "refreshPolicy": { "x": 1 } }'), makePart('Copilot/Instructions/notes.md', 'refreshPolicy\n')]), { blocked: [], warnings: [] });
+});
+
+test('the names in a risk are listed briefly and cleaned', () => {
+  let parts = MODEL_PARTS;
+  for (let index = 1; index <= 7; index += 1) parts = withFile(parts, `definition/tables/T${index}.tmdl`, POLICY_TABLE.replace('table Orders', `table T${index}`));
+  parts = withFile(parts, 'definition/tables/Long.tmdl', POLICY_TABLE.replace('table Orders', `table ${'L'.repeat(100)}`));
+  const [message] = apply.modelRisks(parts).blocked;
+  assert.match(message, /^This model has an incremental refresh policy \(L{59}…, T1, T2, T3, T4 and 3 more\)\./);
+  let roles = MODEL_PARTS;
+  for (let index = 1; index <= 6; index += 1) roles = withFile(roles, `definition/roles/R${index}.tmdl`, ROLE_FILE.replace('role Reader', `role R${index}`));
+  assert.match(apply.modelRisks(roles).warnings[0], /^This model has security roles \(R1, R2, R3, R4, R5 and 1 more\)\./);
+});
+
+test('a model with a refresh policy is not changed from here, whatever else is wrong, and nothing is saved or sent', async () => {
+  const parts = withFile(MODEL_PARTS, 'definition/tables/Orders.tmdl', POLICY_TABLE);
+  const s = scenario({ parts, target: swapIn(parts, SALES_PATH, STORED) });
+  s.fake.mutate((list) => swapIn(list, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.state, 'failed');
+  assert.equal(op.message, `${POLICY_MESSAGE} Nothing was changed.`);
+  assert.equal(s.fake.counts.updateDefinition, 0);
+  assert.ok(!s.events.includes('saveBackup'));
+  assert.equal(op.backupId, '');
+  assert.equal(op.rolledBack, false);
+  assert.equal(op.needsAttention, false);
+});
+
+test('a change that would bring a refresh policy into a model is refused as well, and so is a restore of such a model', async () => {
+  const bringing = scenario({ target: withFile(TARGET_PARTS, 'definition/tables/Orders.tmdl', POLICY_TABLE) });
+  const added = await complete(bringing);
+  assert.equal(added.message, `${POLICY_MESSAGE} Nothing was changed.`);
+  assert.equal(bringing.fake.counts.updateDefinition, 0);
+  const live = withFile(TARGET_PARTS, 'definition/tables/Orders.tmdl', POLICY_TABLE);
+  const restoring = scenario({ parts: live, target: MODEL_PARTS, kind: 'restore' });
+  const restored = await complete(restoring);
+  assert.equal(restored.ok, false);
+  assert.equal(restored.message, `${POLICY_MESSAGE} Nothing was changed.`);
+  assert.equal(restoring.fake.counts.updateDefinition, 0);
+  assert.ok(!restoring.events.includes('saveBackup'));
+});
+
+test('a model with a refresh policy that already holds the change needs no update and is not refused', async () => {
+  const parts = withFile(TARGET_PARTS, 'definition/tables/Orders.tmdl', POLICY_TABLE);
+  const s = scenario({ parts: withFile(MODEL_PARTS, 'definition/tables/Orders.tmdl', POLICY_TABLE), target: parts });
+  s.fake.setParts(parts);
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(op.message, 'The model already matches the proposed definition. Nothing was changed.');
+});
+
+test('a model with security roles is changed, and the warning goes with the result for whoever shows it', async () => {
+  const parts = withFile(MODEL_PARTS, 'definition/roles/Reader.tmdl', ROLE_FILE);
+  const s = scenario({ parts, target: swapIn(parts, SALES_PATH, STORED) });
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.deepEqual(op.warnings, [ROLE_MESSAGE]);
+  assert.match(op.message, /^The model was updated and checked: 1 file changed as intended and 8 other files are identical to the backup \(backup-1\)\. This model has security roles \(Reader\)\./);
+  assert.ok(op.message.endsWith(ROLE_MESSAGE));
+  assert.deepEqual(apply.publicOperation(op).warnings, [ROLE_MESSAGE]);
+  assert.equal('warnings' in apply.publicOperation(scenario().op), false);
+});
+
+test('the warnings of an operation are plain, few and short even if the stored operation was altered', async () => {
+  const s = scenario();
+  const done = await complete(s);
+  const altered = await apply.advanceOperation(s.ctx, { ...done, warnings: [5, null, 'a'.repeat(1000), ...Array.from({ length: 10 }, (_, index) => `w${index}`)] }, s.deps);
+  assert.ok(altered.warnings.length <= 5);
+  assert.ok(altered.warnings.every((text) => typeof text === 'string' && text.length <= 400));
+  assert.deepEqual((await apply.advanceOperation(s.ctx, { ...done, warnings: 'x' }, s.deps)).warnings, []);
+});
+
+test('a refresh policy that appears while the change is made does not stop the way back', async () => {
+  const s = scenario();
+  hijackFirstUpdate(s, (sent) => withFile(sent, 'definition/tables/Orders.tmdl', POLICY_TABLE));
+  const op = await complete(s);
+  assert.equal(op.ok, false);
+  assert.equal(op.rolledBack, true);
+  assert.equal(fingerprintParts(s.fake.parts), fingerprintParts(MODEL_PARTS));
+  assert.equal(s.fake.counts.updateDefinition, 2);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Fabric accepts DAX that cannot run: the caller's check of the changed measures
+
+test('a check of the changed measures runs once on the model as Fabric holds it, and an apply that passes it is done', async () => {
+  const s = scenario();
+  const calls = [];
+  s.deps.validate = async (input) => { calls.push(input); return { ok: true }; };
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].parts, s.fake.parts);
+  assert.deepEqual(calls[0].changedPaths, [SALES_PATH]);
+  assert.equal(s.fake.counts.updateDefinition, 1);
+  assert.equal(op.validationFailed, false);
+});
+
+const BAD_CHECKS = [
+  ['says no and says why', async () => ({ ok: false, problems: ['[Margin] cannot be evaluated: column Profit was not found.', 5, null] }), /did not pass the check that runs them: \[Margin\] cannot be evaluated: column Profit was not found\.$/],
+  ['says no without a reason', async () => ({ ok: false }), /did not pass the check that runs them: The changed measures did not pass the check that runs them\.$/],
+  ['answers nothing', async () => undefined, /did not pass the check that runs them: The changed measures did not pass the check that runs them\.$/],
+  ['answers something that is not a yes', async () => ({ ok: 'yes' }), /did not pass the check that runs them: The changed measures did not pass the check that runs them\.$/],
+  ['throws', async () => { throw new Error(`boom ${TOKEN} http://evil.example`); }, /did not pass the check that runs them: The changed measures could not be run to check them\.$/],
+  ['rejects', () => Promise.reject(new Error('later')), /did not pass the check that runs them: The changed measures could not be run to check them\.$/],
+];
+for (const [name, validate, expected] of BAD_CHECKS) {
+  test(`an apply whose check of the changed measures ${name} is rolled back, and the check is not repeated`, async () => {
+    const s = scenario();
+    let runs = 0;
+    s.deps.validate = async (input) => { runs += 1; return validate(input); };
+    const op = await complete(s, { perCall: 1, maxCalls: 400 });
+    assert.equal(op.ok, false);
+    assert.equal(op.rolledBack, true);
+    assert.equal(op.needsAttention, false);
+    assert.match(op.message, /^The change could not be verified, so the model was rolled back\. It matches backup backup-1 again\. /);
+    assert.match(op.message, expected);
+    assert.equal(runs, 1);
+    assert.equal(s.fake.counts.updateDefinition, 2);
+    assert.equal(fingerprintParts(s.fake.parts), fingerprintParts(MODEL_PARTS));
+    assert.equal(op.verification.ok, false);
+    assert.equal(op.validationFailed, true);
+    assert.ok(!JSON.stringify(op).includes('boom') && !JSON.stringify(op).includes('evil.example'));
+  });
+}
+
+test('the check of the changed measures is not run for a restore, nor when the text of the change is already wrong', async () => {
+  let runs = 0;
+  const check = async () => { runs += 1; return { ok: false, problems: ['no'] }; };
+  const restoring = restoreScenario();
+  restoring.deps.validate = check;
+  assert.equal((await complete(restoring)).ok, true);
+  const silent = scenario();
+  silent.deps.validate = check;
+  hijackFirstUpdate(silent, (sent) => swapIn(sent, 'definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n\n'));
+  const op = await complete(silent);
+  assert.equal(op.rolledBack, true);
+  assert.match(op.message, /changed although it was not meant to change\.$/);
+  assert.equal(runs, 0);
+});
+
+test('what the check says is cleaned, few and short', async () => {
+  const s = scenario();
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl';
+  s.deps.validate = async () => ({ ok: false, problems: [`first ${TOKEN} ${jwt} Bearer abc.def\r\nSet-Cookie: x`, 'b'.repeat(1000), 'c', 'd', 'e', 'f', 'g'] });
+  const op = await complete(s);
+  assert.equal(op.rolledBack, true);
+  assert.equal(op.verification.problems.length, 5);
+  assert.ok(op.verification.problems.every((text) => text.length <= 300 && !text.includes(TOKEN) && !text.includes('eyJ') && !/[\u0000-\u001f]/.test(text)));
+  assert.match(op.message, /did not pass the check that runs them: first \[token removed\] \[token removed\] \[token removed\] Set-Cookie: x\./);
 });
 
 // END OF TESTS

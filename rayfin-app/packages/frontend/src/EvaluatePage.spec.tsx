@@ -175,7 +175,7 @@ describe('writing the questions', () => {
     expect(new Set(fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.userToken)).size).toBe(5);
     expect(rows()).toHaveLength(25);
     expect(screen.queryByText('Batch 5 of 5')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Generate more questions' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
   });
 
@@ -184,7 +184,7 @@ describe('writing the questions', () => {
     const held = holdBatches(fake);
     press('Generate 25 questions');
     const panel = (await screen.findByText('Batch 1 of 5')).closest('[tabindex="-1"]');
-    expect(panel).toHaveFocus();
+    await waitFor(() => expect(panel).toHaveFocus());
     for (const batch of ALL_BATCHES) await held.release(batch);
     const report = (await screen.findByText('Done: the assistant added 25 questions.')).closest('[tabindex="-1"]');
     await waitFor(() => expect(report).toHaveFocus());
@@ -246,6 +246,20 @@ describe('writing the questions', () => {
     expect(screen.getByText('Which region is best?')).toBeInTheDocument();
     expect(screen.getByText(': The reference query returned no rows.', { exact: false })).toBeInTheDocument();
     expect(screen.getByText(': The cross-check did not match.', { exact: false })).toBeInTheDocument();
+  });
+
+  it('leaves out what the server says about every batch that the headline and the list of dropped questions already say, and keeps the rest', async () => {
+    const { fake } = await open();
+    const original = fake.functions.evalGenerate.invoke.getMockImplementation()!;
+    fake.functions.evalGenerate.invoke.mockImplementation(async (input) => {
+      const output = await original(input);
+      const routine = `Added ${output.added} questions (batch ${input.batch + 1} of 5).`;
+      return { ...output, notice: input.batch === 3 ? `${routine} The agent stopped before it finished, but its questions were kept.` : routine };
+    });
+    press('Generate 25 questions');
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(screen.getByText('The agent stopped before it finished, but its questions were kept.')).toBeVisible();
+    expect(screen.queryByText(/Added 5 questions \(batch/)).toBeNull();
   });
 
   it('says so when the assistant writes nothing, without treating it as a failure', async () => {
@@ -378,6 +392,95 @@ describe('writing the questions', () => {
     await screen.findByText('Done: the assistant added 25 questions.');
     expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
   });
+  it('offers a whole new set, not a button that does nothing, once every batch is written', async () => {
+    const { fake } = await open(ready(4));
+    expect(screen.queryByRole('button', { name: /^Generate/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
+    expect(screen.getByText('The assistant has written all 5 batches. Writing a new set replaces every question in step 2, including the ones you added or changed.')).toBeVisible();
+    expect(fake.functions.evalGenerate.invoke).not.toHaveBeenCalled();
+  });
+
+  it('asks before it replaces every question, and changes nothing when the answer is no', async () => {
+    const { fake } = await open(ready(4));
+    const opener = screen.getByRole('button', { name: 'Write a new set of questions' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: 'Replace all the questions?' });
+    expect(dialog).toHaveTextContent('This deletes the 4 questions in the test set, including the ones you added or changed.');
+    expect(dialog).toHaveTextContent('The results of earlier runs stay in the history, but their answers are no longer listed');
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    expect(fake.functions.evalGenerate.invoke).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(4);
+  });
+
+  it('empties the set first, which lets the server write every batch again, and writes all five with the context on the page', async () => {
+    const { fake } = await open(ready(4, { set: { approved: true, source: 'edited', context: 'The old context.', targetCount: 25, batchesDone: ALL_BATCHES } }));
+    fireEvent.change(screen.getByRole('textbox', { name: /Business context/ }), { target: { value: 'A new context.' } });
+    press('Write a new set of questions');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(fake.functions.evalSaveQuestions.invoke).toHaveBeenCalledTimes(1);
+    expect(savedList(fake, 0)).toEqual([]);
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.context === 'A new context.')).toBe(true);
+    expect(rows()).toHaveLength(25);
+    expect(rows()[0]).toHaveTextContent(question(5).id);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('0 questions saved.')).toBeNull();
+  });
+
+  it('shows the progress of the new set where the writing is, and moves the reader there', async () => {
+    const { fake } = await open(ready(4));
+    const held = holdBatches(fake);
+    press('Write a new set of questions');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
+    const panel = (await screen.findByText('Batch 1 of 5')).closest('[tabindex="-1"]');
+    await waitFor(() => expect(panel).toHaveFocus());
+    expect(screen.queryByRole('table', { name: 'Test questions' })).toBeNull();
+    for (const batch of ALL_BATCHES) await held.release(batch);
+    await screen.findByText('Done: the assistant added 25 questions.');
+  });
+
+  it('writes nothing, and says why, when the set cannot be emptied', async () => {
+    const { fake } = await open(ready(4));
+    fake.functions.evalSaveQuestions.invoke.mockRejectedValueOnce(new Error('UserThrown: The question set is locked.'));
+    press('Write a new set of questions');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The question set is locked.');
+    expect(fake.functions.evalGenerate.invoke).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(4);
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
+  });
+
+  it('writes a whole set without asking when the server says every batch is written but holds no question', async () => {
+    const { fake } = await open(evalState({ set: { approved: false, source: 'none', context: '', targetCount: 25, batchesDone: ALL_BATCHES } }));
+    press('Generate 25 questions');
+    expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
+  });
+
+  it('does not offer to write questions the set has no room for, but still offers a new set', async () => {
+    const full = { maxQuestions: 4, concurrency: 2, batches: 5 };
+    const partly = await open(ready(4, { limits: full, set: { approved: true, source: 'generated', context: '', targetCount: 25, batchesDone: [0] } }));
+    expect(screen.getByRole('button', { name: 'Generate the remaining questions' })).toBeDisabled();
+    expect(screen.getByText('The set already holds the most questions it can (4). Delete some to add more.')).toBeVisible();
+    partly.unmount();
+    await open(ready(4, { limits: full }));
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
+  });
+
+  it('offers the batches that are left, and only those, after some were written', async () => {
+    const { fake } = await open(ready(10, { set: { approved: true, source: 'generated', context: '', targetCount: 25, batchesDone: [0, 1] } }));
+    press('Generate the remaining questions');
+    await screen.findByText('Done: the assistant added 15 questions.');
+    expect(batchesAsked(fake)).toEqual([2, 3, 4]);
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+  });
 });
 
 describe('reviewing the questions', () => {
@@ -423,27 +526,66 @@ describe('reviewing the questions', () => {
     expect(screen.getByText(/It takes about 1 minute per question, two at a time: about 2 minutes for 4 questions\./)).toBeVisible();
   });
 
+  it('checks the questions it could not use again, with the list as it is, because the model may have changed since', async () => {
+    const { fake } = await open(mixed());
+    const review = step('Step 2: Review the questions');
+    fireEvent.click(within(review).getByRole('button', { name: 'Check again' }));
+    expect(await within(review).findByText('5 questions saved.')).toBeVisible();
+    expect(savedList(fake).map((item) => item.id)).toEqual(['q01', 'q02', 'q03', 'q04', 'q05']);
+    expect(rows()[4]).toHaveTextContent('Ready');
+    expect(within(review).queryByRole('button', { name: 'Check again' })).toBeNull();
+    expect(within(review).queryByText(/needs a fix before it can run/)).toBeNull();
+  });
+
+  it('shows what the server found when checking again does not help', async () => {
+    const stuck = question(2, { status: 'invalid', invalidReason: 'Not checked yet: the time for this step ran out.', referenceDax: 'EVALUATE FAIL', ground: undefined });
+    await open(ready(0, { questions: [question(1), stuck] }));
+    const review = step('Step 2: Review the questions');
+    expect(rows()[1]).toHaveTextContent('Not checked yet: the time for this step ran out.');
+    fireEvent.click(within(review).getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(rows()[1]).toHaveTextContent('The reference query returned no rows.'));
+    expect(within(review).getByRole('button', { name: 'Check again' })).toBeEnabled();
+  });
+
+  it('does not check again while something else is running, or when nobody is signed in', async () => {
+    const { rerender, props } = await open(mixed());
+    rerender(<EvaluatePage {...props} shellBusy />);
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeDisabled();
+    rerender(<EvaluatePage {...props} signedIn={false} />);
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeDisabled();
+  });
+
   it('opens a question to show its reference query and the expected result that was worked out for it', async () => {
     await open(mixed());
-    const toggle = screen.getByRole('button', { name: 'Show details of q01' });
+    const toggle = screen.getByRole('button', { name: '12 rows, show details of q01' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveTextContent('12 rows');
     fireEvent.click(toggle);
-    expect(screen.getByRole('button', { name: 'Hide details of q01' })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: '12 rows, hide details of q01' })).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('EVALUATE ROW("Total", [Total Sales 1])')).toBeVisible();
+    expect(screen.getByRole('region', { name: 'Reference query' })).toHaveAttribute('tabindex', '0');
     const sample = screen.getByRole('region', { name: 'Expected result of q01' });
     expect(within(sample).getAllByRole('columnheader').map((header) => header.textContent)).toEqual(['Region', 'Total Sales']);
     expect(within(sample).getByText('1,200.5')).toBeVisible();
     expect(within(sample).getByText('(blank)')).toBeVisible();
     expect(screen.getByText('Showing the first 3 of 12 rows.')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Hide details of q01' }));
+    fireEvent.click(screen.getByRole('button', { name: '12 rows, hide details of q01' }));
     expect(screen.queryByRole('region', { name: 'Expected result of q01' })).toBeNull();
+  });
+
+  it('names the button that opens a question with the words it shows, so that a voice command and a screen reader agree', async () => {
+    await open(mixed());
+    for (const [id, shown] of [['q01', '12 rows'], ['q04', 'No answer expected'], ['q05', 'Not available']]) {
+      const toggle = screen.getByRole('button', { name: `${shown}, show details of ${id}` });
+      expect(toggle.getAttribute('aria-label')).toContain(toggle.textContent ?? '');
+    }
   });
 
   it('explains an unanswerable question, and why an invalid one is not run', async () => {
     await open(mixed());
-    fireEvent.click(screen.getByRole('button', { name: 'Show details of q04' }));
+    fireEvent.click(screen.getByRole('button', { name: 'No answer expected, show details of q04' }));
     expect(screen.getByText(/The model has no data for this question\. The assistant passes only by saying that it cannot answer/)).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Show details of q05' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Not available, show details of q05' }));
     expect(screen.getByText(/The reference query returned no rows\. Edit it to fix this, or delete it\. It is not run until it is valid\./)).toBeVisible();
   });
 
@@ -498,7 +640,7 @@ describe('adding and changing a question', () => {
     });
     expect(rows()).toHaveLength(3);
     expect(screen.getByText('3 questions saved.')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Add my own question' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add my own question' })).toHaveFocus());
   });
 
   it('asks for the user\'s own token for every call that needs one, with the sign-in scopes only, and never keeps it', async () => {
@@ -528,6 +670,20 @@ describe('adding and changing a question', () => {
     expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
     fill(dialog, 'Delete everything?', '// totals\nEVALUATE ROW("x", 1)');
     expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('refuses a query that is longer than the server keeps, before anything is sent', async () => {
+    const { fake } = await open(ready(1));
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'A very long query?', `EVALUATE ROW("x", ${'1+'.repeat(3000)}1)`);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveAccessibleDescription(expect.stringContaining('Keep the query to 6,000 characters or fewer.'));
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    fill(dialog, 'A very long query?', `EVALUATE ROW("x", ${'1+'.repeat(2900)}1)`);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(fake.functions.evalSaveQuestions.invoke).toHaveBeenCalledTimes(1);
   });
 
   it('counts the characters of the question and refuses one that is too long', async () => {
@@ -631,7 +787,7 @@ describe('adding and changing a question', () => {
     });
     expect(list[0]).toMatchObject({ id: 'q01', text: question(1).text });
     expect(rows()[1]).toHaveTextContent('Top 5 regions by sales?');
-    expect(screen.getByRole('button', { name: 'Edit q02' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Edit q02' })).toHaveFocus());
   });
 
   it('shows a problem in a field of the extra options by opening them', async () => {
@@ -669,7 +825,7 @@ describe('adding and changing a question', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(savedList(fake).map((item) => item.id)).toEqual(['q01', 'q03']);
     expect(rows()).toHaveLength(2);
-    expect(screen.getByRole('heading', { name: 'Step 2: Review the questions' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Step 2: Review the questions' })).toHaveFocus());
   });
 
   it('shows why a question could not be deleted, inside the dialog', async () => {
@@ -706,7 +862,7 @@ describe('adding and changing a question', () => {
     for (const name of ['Edit q01', 'Delete q02', 'Add my own question', 'Import CSV']) expect(screen.getByRole('button', { name })).toBeDisabled();
     expect(screen.getByText(/The app is busy with another operation/)).toBeVisible();
     rerender(<EvaluatePage {...props} signedIn={false} />);
-    for (const name of ['Edit q01', 'Add my own question', 'Generate more questions']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    for (const name of ['Edit q01', 'Add my own question', 'Write a new set of questions']) expect(screen.getByRole('button', { name })).toBeDisabled();
     expect(screen.getByText(/Sign in with Microsoft on the Review page to write, change or run questions/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Open the Review page' }));
     expect(props.goTo).toHaveBeenCalledWith('review');
@@ -976,6 +1132,45 @@ describe('running the evaluation', () => {
     expect(screen.getByRole('button', { name: 'Run the evaluation again' })).toBeEnabled();
   });
 
+  it('does not offer to carry on once the questions were saved after the run started, because the server grades a run against the questions it began with', async () => {
+    const state = unfinished();
+    state.set.updatedAt = '2026-11-10T09:30:00.000Z';
+    const { fake } = await open(state);
+    expect(screen.getByText('The questions were changed after it started, so it cannot be continued. Start a new run to include the changes.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    press('Run the evaluation again');
+    await finished();
+    expect(fake.functions.evalStartRun.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps offering to carry on when the questions were last saved before the run started', async () => {
+    const state = unfinished();
+    state.set.updatedAt = '2026-11-10T08:30:00.000Z';
+    await open(state);
+    expect(screen.getByRole('button', { name: 'Continue the evaluation' })).toBeEnabled();
+  });
+
+  it('stops offering to carry on as soon as a question is changed while the run waits', async () => {
+    await open(unfinished());
+    expect(screen.getByRole('button', { name: 'Continue the evaluation' })).toBeEnabled();
+    press('Edit q03');
+    const dialog = screen.getByRole('dialog', { name: 'Edit question q03' });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Question' }), { target: { value: 'What is the total sales for region 3 this year?' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    expect(screen.getByText(/The questions were changed after it started/)).toBeVisible();
+  });
+
+  it('lets the list of questions that scrolls while a run goes be reached from the keyboard', async () => {
+    const { fake } = await open(ready(3));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    expect(await screen.findByRole('list', { name: 'Progress of each question' })).toHaveAttribute('tabindex', '0');
+    await held.release('q01', 'q02', 'q03');
+    await finished();
+  });
+
   it('starts a new run instead of continuing when asked', async () => {
     const { fake } = await open(unfinished());
     press('Start a new run instead');
@@ -1091,7 +1286,7 @@ describe('running the evaluation', () => {
     const held = holdAnswers(fake);
     press('Run evaluation');
     const panel = (await screen.findByText('0 of 3 questions answered')).closest('[tabindex="-1"]');
-    expect(panel).toHaveFocus();
+    await waitFor(() => expect(panel).toHaveFocus());
     expect(panel).toContainElement(screen.getByRole('button', { name: 'Stop after the current questions' }));
     await held.release('q01', 'q02', 'q03');
     await finished();
@@ -1199,7 +1394,7 @@ describe('running the evaluation', () => {
     expect(screen.getByText('Sign in with Microsoft on the Review page first.')).toBeVisible();
     rerender(<EvaluatePage {...props} foundryReady={false} />);
     expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Generate more questions' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Add my own question' })).toBeEnabled();
     expect(screen.getByText('The Foundry agents are not ready yet. The Review page shows what is missing.')).toBeVisible();
     expect(screen.getByText(/The Foundry agents are not ready, so questions cannot be written or answered yet\./)).toBeVisible();
@@ -1236,6 +1431,59 @@ describe('running the evaluation', () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(batchesAsked(fake)).toEqual([0]);
     expect(error).not.toHaveBeenCalled();
+  });
+});
+
+describe('telling the shell what the page is busy with', () => {
+  it('says so while it writes questions, and that it is idle again once the writing has ended', async () => {
+    const { fake, props } = await open();
+    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+    const held = holdBatches(fake);
+    press('Generate 25 questions');
+    await screen.findByText('Batch 1 of 5');
+    expect(props.setBusy).toHaveBeenLastCalledWith('The assistant is writing the test questions.');
+    press('Stop after this batch');
+    await held.release(0);
+    expect(await screen.findByText(/^Stopped after 1 of 5 batches/)).toBeVisible();
+    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+  });
+
+  it('says so while it answers the questions, from the moment the run starts until the answers are scored', async () => {
+    const { fake, props } = await open(ready(2));
+    const held = holdAnswers(fake);
+    press('Run evaluation');
+    await waitFor(() => expect(props.setBusy).toHaveBeenLastCalledWith('The evaluation is answering the test questions.'));
+    await waitFor(() => expect(fake.inFlight).toBe(2));
+    await held.release('q01', 'q02');
+    await screen.findByRole('button', { name: 'Run the evaluation again' });
+    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+  });
+
+  it('says it is busy while it writes a whole new set too, and not while it only empties the set', async () => {
+    const { fake, props } = await open(ready(2));
+    const held = holdBatches(fake);
+    press('Write a new set of questions');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
+    await screen.findByText('Batch 1 of 5');
+    expect(props.setBusy).toHaveBeenLastCalledWith('The assistant is writing the test questions.');
+    for (const batch of ALL_BATCHES) await held.release(batch);
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(props.setBusy).toHaveBeenLastCalledWith(null);
+  });
+
+  it('says nothing about the quick actions, which are over before anyone could leave', async () => {
+    const stuck = question(2, { status: 'invalid', invalidReason: 'Broken.', ground: undefined });
+    const { props } = await open(ready(0, { questions: [question(1), stuck] }));
+    fireEvent.click(within(step('Step 2: Review the questions')).getByRole('button', { name: 'Check again' }));
+    await screen.findByText('2 questions saved.');
+    expect(vi.mocked(props.setBusy!).mock.calls.every(([reason]) => reason === null)).toBe(true);
+  });
+
+  it('works in a shell that has no way to hear it', async () => {
+    const { fake } = await open(ready(2), { setBusy: undefined });
+    press('Run evaluation');
+    await screen.findByRole('button', { name: 'Run the evaluation again' });
+    expect(fake.asked()).toEqual(['q01', 'q02']);
   });
 });
 
@@ -1420,6 +1668,46 @@ describe('reading the results', () => {
     expect(within(resultsStep()).queryByRole('region', { name: 'What to fix first' })).toBeNull();
   });
 
+  it('keeps a step of the evaluation itself, such as asking a question again, out of what to fix first, and sends nobody to Improve for it', async () => {
+    const again = { route: 'process' as const, text: 'Run this question again; if it keeps happening, check the status of the Foundry service.' };
+    const state = finishedState(['error', 'error', 'pass']);
+    state.results[0].fix = [again];
+    state.results[1].fix = [again];
+    await open(state);
+    expect(within(resultsStep()).queryByRole('region', { name: 'What to fix first' })).toBeNull();
+    fireEvent.click(within(rowOf('q01')).getByRole('button', { name: /Score 0 %/ }));
+    expect(within(rowOf('q01')).getByText(again.text)).toBeVisible();
+    expect(within(rowOf('q01')).getByText('Process')).toBeVisible();
+    expect(within(rowOf('q01')).queryByRole('button', { name: 'Open Improve' })).toBeNull();
+  });
+
+  it('still offers Improve when some of the fixes of a result are changes to the model', async () => {
+    const state = finishedState(['fail', 'pass']);
+    state.results[0].fix = [
+      { route: 'process', text: 'Fix or delete this question on the Evaluate page: its reference query no longer works on the model.' },
+      { route: 'user-config', text: 'Add synonyms for the business terms in this question.' },
+    ];
+    await open(state);
+    expect(within(within(resultsStep()).getByRole('region', { name: 'What to fix first' })).getAllByRole('listitem')).toHaveLength(1);
+    fireEvent.click(within(rowOf('q01')).getByRole('button', { name: /Score 0 %/ }));
+    expect(within(rowOf('q01')).getByText(/Fix or delete this question on the Evaluate page/)).toBeVisible();
+    expect(within(rowOf('q01')).getByRole('button', { name: 'Open Improve' })).toBeVisible();
+  });
+
+  it('says how many answers are not listed because their questions changed after the run, and that the confidence still counts them', async () => {
+    const state = finishedState(['pass', 'fail', 'pass', 'pass']);
+    state.results = state.results.slice(0, 2);
+    await open(state);
+    const card = resultsStep();
+    expect(within(card).getByText('2 answers are not listed, because their questions were changed or deleted after this run. The confidence still counts them. Run the evaluation again to test the questions as they are now.')).toBeVisible();
+    expect(within(card).getByText('Showing 2 of 2 results, the ones that need attention first.')).toBeVisible();
+  });
+
+  it('says nothing about answers that are not listed when every answer is', async () => {
+    await open(finishedState(['pass', 'fail']));
+    expect(within(resultsStep()).queryByText(/not listed/)).toBeNull();
+  });
+
   it('shows where the model is strong and where it is weak, by difficulty and by category', async () => {
     const state = finishedState(['pass', 'fail']);
     state.runs[0].byDifficulty = { complex: { total: 5, passed: 1 }, simple: { total: 9, passed: 9 }, medium: { total: 6, passed: 4 } };
@@ -1436,6 +1724,7 @@ describe('reading the results', () => {
     state.runs[1] = runSummary('ev-1', { confidence: 0.9, label: 'high', status: 'stopped', answered: 3, questionCount: 5, current: false });
     await open(state);
     const table = within(resultsStep()).getByRole('table', { name: 'Evaluation history, newest first' });
+    expect(within(resultsStep()).getByRole('region', { name: 'Evaluation history' })).toHaveAttribute('tabindex', '0');
     const body = within(table).getAllByRole('row').slice(1);
     expect(body).toHaveLength(2);
     expect(body[0]).toHaveTextContent('Latest');
@@ -1460,6 +1749,21 @@ describe('reading the results', () => {
     expect(within(card).getByText(/This run did not finish: 2 of 3 questions have an answer\. The score covers only those, and the approval does not use it until a run has finished\./)).toBeVisible();
     fireEvent.click(within(card).getByRole('button', { name: 'Go to step 3' }));
     expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
+  });
+
+  it('says that every question ended in an error when that is what happened, instead of saying the run did not finish', async () => {
+    const state = finishedState(['error', 'error', 'error']);
+    Object.assign(state.runs[0], { status: 'error' });
+    for (const key of ['confidence', 'label', 'passRate'] as const) delete state.runs[0][key];
+    await open(state);
+    const card = resultsStep();
+    expect(within(card).getByText('Not scored yet')).toBeVisible();
+    expect(within(card).getByText(/Every question ended in an error, so there is no score\. That usually means the assistant could not run, not that the model is wrong\./)).toBeVisible();
+    expect(within(card).queryByText(/did not finish/)).toBeNull();
+    const flow = screen.getByRole('navigation', { name: 'Evaluation steps' });
+    expect(within(flow).getAllByRole('listitem').map((item) => item.getAttribute('aria-current'))).toEqual([null, null, 'step', null]);
+    expect(flow).toHaveTextContent('Stopped by an error');
+    expect(within(step('Step 3: Run the evaluation')).getByRole('button', { name: 'Run the evaluation again' })).toBeEnabled();
   });
 
   it('says that the results appear when the run has finished, while it goes', async () => {
@@ -1525,7 +1829,7 @@ describe('reading the results', () => {
     expect(await screen.findByText('No questions yet')).toBeVisible();
     expect(screen.getByText('No results yet')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Delete my evaluation data' })).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Step 1: Write the test questions' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Step 1: Write the test questions' })).toHaveFocus());
   });
 
   it('shows why the data could not be deleted, inside the dialog, and keeps it', async () => {

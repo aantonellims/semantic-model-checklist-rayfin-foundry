@@ -1,10 +1,10 @@
-import test, { describe, it } from 'node:test';
+import test, { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -14,6 +14,7 @@ const ci = join(root, 'infra', 'ci');
 const read = (file) => readFileSync(join(ci, file), 'utf8').replace(/\r\n/g, '\n');
 
 const { buildBundle, LOCAL_ONLY } = await import(pathToFileURL(join(functions, 'src', 'core', 'bundle.js')).href);
+const fabricStandIn = await import(pathToFileURL(join(functions, 'test', 'helpers', 'fakeFabric.mjs')).href);
 const { unzipSync } = createRequire(join(functions, 'package.json'))('fflate');
 let yamlLib;
 try { yamlLib = createRequire(join(root, 'rayfin-app', 'package.json'))('yaml'); } catch { yamlLib = undefined; }
@@ -22,6 +23,19 @@ try { yamlLib = createRequire(join(root, 'rayfin-app', 'package.json'))('yaml');
 // The programs the scripts need, found once
 
 const run = (file, args, options = {}) => spawnSync(file, args, { encoding: 'utf8', timeout: 120_000, ...options });
+// The scripts take seconds each (many git calls, and Git Bash on Windows is slow to start programs), so they run side by side.
+const runAsync = (file, args, { cwd, env, timeout = 240_000 } = {}) => new Promise((resolve) => {
+  const child = spawn(file, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const timer = setTimeout(() => child.kill(), timeout);
+  child.on('error', (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr, error }); });
+  child.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+});
 const works = (file, args) => { const result = run(file, args); return !result.error && result.status === 0; };
 const hasGit = works('git', ['--version']);
 
@@ -35,6 +49,8 @@ const bash = findBash();
 const powershells = ['pwsh', 'powershell'].filter((name) => works(name, ['-NoProfile', '-Command', 'exit 0']));
 const scratch = mkdtempSync(join(tmpdir(), 'smc-ci-kit-'));
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
+const emptyGitConfig = join(scratch, 'empty-gitconfig');
+writeFileSync(emptyGitConfig, '');
 let counter = 0;
 const fresh = (name) => join(scratch, `${name}-${++counter}`);
 
@@ -69,6 +85,16 @@ function stubResources() {
   };
 }
 
+/** The same, with the real tool and the real code it needs: what the app puts into a bundle. */
+function realResources() {
+  const core = join(functions, 'src', 'core');
+  return {
+    ...stubResources(),
+    cli: readFileSync(join(root, 'scripts', 'model-ci.mjs'), 'utf8'),
+    core: { definitionApply: readFileSync(join(core, 'definition-apply.js'), 'utf8'), fingerprint: readFileSync(join(core, 'fingerprint.js'), 'utf8') },
+  };
+}
+
 function unpack(bytes, dir) {
   for (const [name, data] of Object.entries(unzipSync(bytes))) {
     const full = join(dir, name);
@@ -78,13 +104,13 @@ function unpack(bytes, dir) {
   chmodSync(join(dir, 'apply-bundle.sh'), 0o755);
 }
 
-function makeBundle(dir, name = 'Sales') {
+function makeBundle(dir, name = 'Sales', resources = stubResources()) {
   const bundle = buildBundle({
     model: { workspaceId: '11111111-2222-4333-8444-555555555555', modelId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', displayName: name },
     baseline: BASELINE(name),
     proposed: PROPOSED(name),
     changes: [{ proposalId: 'p-1', itemId: 'i30', title: 'Describe Amount', route: 'agent-editable', risk: 'safe', summary: 'Adds a description', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: 'Sales[Amount]' }] }],
-    resources: stubResources(),
+    resources,
     now: '2026-11-11T10:32:07Z',
   });
   unpack(bundle.bytes, dir);
@@ -92,10 +118,8 @@ function makeBundle(dir, name = 'Sales') {
 }
 
 function gitEnv(extra = {}) {
-  const empty = join(scratch, 'empty-gitconfig');
-  if (!existsSync(empty)) writeFileSync(empty, '');
   const env = {
-    ...process.env, GIT_CONFIG_GLOBAL: empty, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+    ...process.env, GIT_CONFIG_GLOBAL: emptyGitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com', ...extra,
   };
   // Windows has one PATH whatever the case of its name, and a copy of the environment may carry two spellings of it.
@@ -157,7 +181,10 @@ if (args[0] === 'pr') { if (${createOk}) { console.log('https://github.com/examp
 process.exit(0);
 `);
   if (process.platform === 'win32') writeFileSync(join(bin, 'gh.cmd'), `@"${process.execPath}" "%~dp0fake-gh.mjs" %*\r\n`);
-  else { writeFileSync(join(bin, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/fake-gh.mjs" "$@"\n`); chmodSync(join(bin, 'gh'), 0o755); }
+  // Git Bash finds a program by its name or by .exe, never by .cmd: it gets a script of its own.
+  const node = process.execPath.replace(/\\/g, '/');
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\nexec "${node}" "$(dirname "$0")/fake-gh.mjs" "$@"\n`);
+  chmodSync(join(bin, 'gh'), 0o755);
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
   return { bin, calls };
 }
@@ -166,12 +193,14 @@ const withBin = (bin) => ({ PATH: `${bin}${process.platform === 'win32' ? ';' : 
 
 const scriptsOf = {
   // Windows PowerShell started from a process that PowerShell 7 started inherits its module path and can no longer find its own modules: it is given none.
-  ps: (host) => ({ host, run: (world, args, env = {}) => run(host, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(world.bundleDir, 'apply-bundle.ps1'), ...args], { cwd: world.bundleDir, env: Object.fromEntries(Object.entries(gitEnv(env)).filter(([key]) => !(host === 'powershell' && /^psmodulepath$/i.test(key)))) }), flags: { repo: '-Repo', branch: '-Branch', base: '-Base', folder: '-ModelFolder', dry: '-DryRun', noPr: '-NoPr' } }),
-  sh: () => ({ host: 'bash', run: (world, args, env = {}) => run(bash, [join(world.bundleDir, 'apply-bundle.sh'), ...args], { cwd: world.bundleDir, env: gitEnv(env) }), flags: { repo: '--repo', branch: '--branch', base: '--base', folder: '--model-folder', dry: '--dry-run', noPr: '--no-pr' } }),
+  ps: (host) => ({ host, run: (world, args, env = {}) => runAsync(host, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(world.bundleDir, 'apply-bundle.ps1'), ...args], { cwd: world.bundleDir, env: Object.fromEntries(Object.entries(gitEnv(env)).filter(([key]) => !(host === 'powershell' && /^psmodulepath$/i.test(key)))) }), flags: { repo: '-Repo', branch: '-Branch', base: '-Base', folder: '-ModelFolder', dry: '-DryRun', noPr: '-NoPr' } }),
+  sh: () => ({ host: 'bash', run: (world, args, env = {}) => runAsync(bash, [join(world.bundleDir, 'apply-bundle.sh'), ...args], { cwd: world.bundleDir, env: gitEnv(env) }), flags: { repo: '--repo', branch: '--branch', base: '--base', folder: '--model-folder', dry: '--dry-run', noPr: '--no-pr' } }),
 };
 const hosts = [...powershells.map((name) => [`PowerShell (${name})`, scriptsOf.ps(name)]), ...(bash ? [['bash', scriptsOf.sh()]] : [])];
-// The first PowerShell and bash also run the whole table of refusals: the scripts are two implementations of one behaviour.
-const extendedHosts = [...hosts.slice(0, powershells.length ? 1 : 0), ...hosts.filter(([label]) => label === 'bash')];
+// The first PowerShell and bash also run the whole table of refusals: the scripts are two implementations of one behaviour. Git Bash on Windows is slow
+// (it adds minutes), and Linux and macOS run the same script natively, so there the table is run only when SMC_CI_KIT_FULL=1.
+const bashTable = process.platform !== 'win32' || process.env.SMC_CI_KIT_FULL === '1';
+const extendedHosts = [...hosts.slice(0, powershells.length ? 1 : 0), ...(bashTable ? hosts.filter(([label]) => label === 'bash') : [])];
 const repoArg = (script, world) => (script.host === 'bash' ? world.cloneDir.replace(/\\/g, '/') : world.cloneDir);
 
 const branches = (cwd) => gitOk(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).split('\n').filter(Boolean).sort();
@@ -224,12 +253,12 @@ test('the list of files that belong to a person\'s machine is the same in the bu
   assert.deepEqual([...quoted(/const LOCAL_ONLY_NAMES = \[([^\]]*)\]/.exec(cli)[1]), ...quoted(/const LOCAL_ONLY_PATHS = \[([^\]]*)\]/.exec(cli)[1])].sort(), wanted);
 });
 
-describe('apply-bundle: every host puts the bundle into a clone the same way', { skip: !hasGit || !hosts.length ? 'git or a shell is missing' : false, concurrency: 3 }, () => {
+describe('apply-bundle: every host puts the bundle into a clone the same way', { skip: !hasGit || !hosts.length ? 'git or a shell is missing' : false, concurrency: 4 }, () => {
   for (const [label, script] of hosts) {
-    it(`${label}: a dry run shows every step and changes nothing`, () => {
+    it(`${label}: a dry run shows every step and changes nothing`, async () => {
       const world = makeWorld({ github: true });
       const before = { head: gitOk(world.cloneDir, ['rev-parse', 'HEAD']), branches: branches(world.cloneDir), files: filesIn(world.cloneDir), remote: remoteBranches(world) };
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.dry, script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.dry, script.flags.noPr]);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       const out = result.stdout;
       assert.match(out, /Dry run: nothing will be changed\./);
@@ -245,10 +274,10 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.equal(gitOk(world.cloneDir, ['status', '--porcelain']), '');
     });
 
-    it(`${label}: it creates the branch with the baseline, the changes and the kit, pushes it, and leaves everything else as it was`, () => {
+    it(`${label}: it creates the branch with the baseline, the changes and the kit, pushes it, and leaves everything else as it was`, async () => {
       const world = makeWorld({ github: true, model: false });
       const readme = readFileSync(join(world.cloneDir, 'README.md'), 'utf8');
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       const branch = gitOk(world.cloneDir, ['symbolic-ref', '--short', 'HEAD']);
       assert.match(branch, /^smc\/sales-\d{12}$/);
@@ -269,7 +298,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.match(result.stdout, /git switch main/);
     });
 
-    it(`${label}: when the repository already holds the model (with accents in its name), it keeps the files of a person's machine, removes only files of the model, and writes the name correctly everywhere`, () => {
+    it(`${label}: when the repository already holds the model (with accents in its name), it keeps the files of a person's machine, removes only files of the model, and writes the name correctly everywhere`, async () => {
       const world = makeWorld({ name: 'Ventas año', github: false, model: true, files: { 'other/keep.txt': 'x\n' } });
       const folder = join(world.cloneDir, 'Ventas año.SemanticModel');
       writeFileSync(join(folder, 'definition', 'tables', 'Stale.tmdl'), 'table Stale\n');
@@ -277,7 +306,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       gitOk(world.cloneDir, ['commit', '-m', 'stale file']);
       gitOk(world.cloneDir, ['push', 'origin', 'main']);
       // The baseline of the bundle has no Stale.tmdl: the baseline commit removes it. The ignored local file stays.
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.match(gitOk(world.cloneDir, ['symbolic-ref', '--short', 'HEAD']), /^smc\/ventas-a-o-\d{12}$/);
       const log = git(world.cloneDir, ['-c', 'core.quotepath=false', 'log', '--format=%s', 'main..HEAD']).stdout.split('\n').filter(Boolean);
@@ -292,10 +321,10 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.match(result.stdout, /no workflow added: this does not look like a GitHub repository/);
     });
 
-    it(`${label}: it opens the pull request with gh from inside the clone: base, head, title from the commit message, and the text of the bundle`, () => {
+    it(`${label}: it opens the pull request with gh from inside the clone: base, head, title from the commit message, and the text of the bundle`, async () => {
       const world = makeWorld({ github: true });
       const gh = fakeGh(world.dir);
-      const result = script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       const calls = gh.calls();
       assert.deepEqual(calls[0].args, ['auth', 'status']);
@@ -310,10 +339,10 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.match(result.stdout, /opened: https:\/\/github\.com\/example\/repo\/pull\/7/);
     });
 
-    it(`${label}: a pull request that cannot be opened is reported after the push, with what to do`, () => {
+    it(`${label}: a pull request that cannot be opened is reported after the push, with what to do`, async () => {
       const world = makeWorld({ github: true });
       const gh = fakeGh(world.dir, { createOk: false });
-      const result = script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
       assert.equal(result.status, 1);
       assert.match(result.stdout + result.stderr, /The branch was pushed, but the pull request could not be opened: [^]*nope/);
       assert.match(result.stdout + result.stderr, /Open it yourself from smc\/sales-\d{12} into main, with PR-BODY\.md as the description/);
@@ -322,7 +351,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
   }
 
   for (const [label, script] of extendedHosts) {
-    it(`${label}: when the repository holds exactly the baseline, there is no baseline commit, and a kit that is already there is kept`, () => {
+    it(`${label}: when the repository holds exactly the baseline, there is no baseline commit, and a kit that is already there is kept`, async () => {
       const world = makeWorld({ github: true, model: false });
       const folder = join(world.cloneDir, 'Sales.SemanticModel');
       for (const entry of BASELINE('Sales')) { mkdirSync(dirname(join(folder, entry.path)), { recursive: true }); writeFileSync(join(folder, entry.path), Buffer.from(entry.payload, 'base64')); }
@@ -336,7 +365,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       gitOk(world.cloneDir, ['add', '-A']);
       gitOk(world.cloneDir, ['commit', '-m', 'model and kit']);
       gitOk(world.cloneDir, ['push', 'origin', 'main']);
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.deepEqual(subjects(world.cloneDir, 'main..HEAD'), ['Improve semantic model Sales: 1 change (1 safe, 0 to review)']);
       assert.match(result.stdout, /the repository already holds this baseline: no commit needed/);
@@ -345,11 +374,11 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.equal(readFileSync(join(world.cloneDir, '.smc', 'model-ci.mjs'), 'utf8'), '// my own version\n');
     });
 
-    const refuses = (name, setup, args, expected) => it(`${label}: it refuses ${name}, and changes nothing`, () => {
+    const refuses = (name, setup, args, expected) => it(`${label}: it refuses ${name}, and changes nothing`, async () => {
       const world = makeWorld({ github: true });
       const extra = setup?.(world) ?? {};
       const before = { head: gitOk(world.cloneDir, ['rev-parse', 'HEAD']), branches: branches(world.cloneDir), files: filesIn(world.cloneDir), remote: remoteBranches(world) };
-      const result = script.run(world, typeof args === 'function' ? args(script, world) : args, extra.env ?? {});
+      const result = await script.run(world, typeof args === 'function' ? args(script, world) : args, extra.env ?? {});
       assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout + result.stderr, expected);
       assert.deepEqual({ head: gitOk(world.cloneDir, ['rev-parse', 'HEAD']), branches: branches(world.cloneDir), remote: remoteBranches(world) }, { head: before.head, branches: before.branches, remote: before.remote });
@@ -368,26 +397,26 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       refuses(`a model folder with ${why}`, null, (s, w) => [...common(s, w), s.flags.folder, folder], /ModelFolder|model-folder/i);
     }
     refuses('gh that is not signed in', (world) => ({ env: withBin(fakeGh(world.dir, { authOk: false }).bin) }), (s, w) => [s.flags.repo, repoArg(s, w)], /gh is not signed in/);
-    it(`${label}: it needs an origin for a pull request, and creates only the commits without one when asked not to`, () => {
+    it(`${label}: it needs an origin for a pull request, and creates only the commits without one when asked not to`, async () => {
       const world = makeWorld({ remote: false });
       const gh = fakeGh(world.dir);
-      const refused = script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
+      const refused = await script.run(world, [script.flags.repo, repoArg(script, world)], withBin(gh.bin));
       assert.equal(refused.status, 1);
       assert.match(refused.stdout + refused.stderr, /no remote called origin/);
-      const local = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
+      const local = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
       assert.equal(local.status, 0, `${local.stdout}\n${local.stderr}`);
       assert.match(local.stdout, /no remote called origin: the commits stay in this clone/);
       assert.deepEqual(subjects(world.cloneDir, 'main..HEAD').length, 3);
     });
 
-    it(`${label}: it uses the branch and the base it is given, and a model folder below the top of the repository`, () => {
+    it(`${label}: it uses the branch and the base it is given, and a model folder below the top of the repository`, async () => {
       const world = makeWorld({ github: true });
       gitOk(world.cloneDir, ['checkout', '-b', 'develop']);
       writeFileSync(join(world.cloneDir, 'develop.txt'), 'x\n');
       gitOk(world.cloneDir, ['add', '-A']);
       gitOk(world.cloneDir, ['commit', '-m', 'develop']);
       gitOk(world.cloneDir, ['push', 'origin', 'develop']);
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr, script.flags.branch, 'smc/mine', script.flags.base, 'develop', script.flags.folder, 'models\\Sales.SemanticModel']);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr, script.flags.branch, 'smc/mine', script.flags.base, 'develop', script.flags.folder, 'models\\Sales.SemanticModel']);
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
       assert.equal(gitOk(world.cloneDir, ['symbolic-ref', '--short', 'HEAD']), 'smc/mine');
       assert.deepEqual(subjects(world.cloneDir, 'origin/develop..HEAD').length, 3);
@@ -397,7 +426,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       assert.equal(readFileSync(join(world.cloneDir, 'develop.txt'), 'utf8'), 'x\n');
     });
 
-    it(`${label}: a link inside the model folder stops it before anything is written`, { skip: process.platform === 'win32' && script.host === 'bash' ? 'junctions are not links to Git Bash' : false }, () => {
+    it(`${label}: a link inside the model folder stops it before anything is written`, { skip: process.platform === 'win32' && script.host === 'bash' ? 'junctions are not links to Git Bash' : false }, async () => {
       const world = makeWorld({ github: true, model: true });
       const outside = join(world.dir, 'outside');
       mkdirSync(outside);
@@ -406,7 +435,7 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
       gitOk(world.cloneDir, ['add', '-A']);
       gitOk(world.cloneDir, ['commit', '-m', 'a link']);
       gitOk(world.cloneDir, ['push', 'origin', 'main']);
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.noPr]);
       assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
       assert.match(result.stdout + result.stderr, /is a link/);
       assert.equal(readFileSync(join(outside, 'precious.txt'), 'utf8'), 'keep\n');
@@ -426,11 +455,11 @@ describe('apply-bundle: every host puts the bundle into a clone the same way', {
     assert.match(spelled.stdout, /Dry run finished/);
   });
 
-  it('a folder that is not an unzipped bundle is refused', { skip: powershells.length || bash ? false : 'no shell' }, () => {
+  it('a folder that is not an unzipped bundle is refused', { skip: powershells.length || bash ? false : 'no shell' }, async () => {
     const world = makeWorld();
     rmSync(join(world.bundleDir, 'PR-BODY.md'));
     for (const [label, script] of hosts) {
-      const result = script.run(world, [script.flags.repo, repoArg(script, world), script.flags.dry, script.flags.noPr]);
+      const result = await script.run(world, [script.flags.repo, repoArg(script, world), script.flags.dry, script.flags.noPr]);
       assert.equal(result.status, 1, label);
       assert.match(result.stdout + result.stderr, /does not look like an unzipped bundle: PR-BODY\.md is missing/, label);
     }
@@ -593,6 +622,218 @@ describe('the settings check of the GitHub workflow, run as it is shipped', { sk
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// The workflow, step by step, on a repository and a Fabric on this computer
+
+describe('the GitHub workflow, run step by step on a repository and a Fabric on this computer', { skip: !bash || !hasGit || !yamlLib ? 'bash, git or the yaml package is missing' : false }, () => {
+  const { TOKEN, WORKSPACE_ID, MODEL_ID, createFakeFabric, startFakeFabricServer, json } = fabricStandIn;
+  const guid = '11111111-2222-4333-8444-555555555555';
+  const NAMES = {
+    check: /Check the settings/, find: /Find the model folder/, backup: /Back up the live model/, apply: /Apply the change/,
+    restore: /Restore the live model/, verify: /Verify the live model/, summary: /Write the summary/,
+  };
+  const forward = (path) => path.replace(/\\/g, '/');
+  const texts = (parts) => Object.fromEntries(parts.map((entry) => [entry.path, Buffer.from(entry.payload, 'base64').toString('utf8')]));
+  let flow;
+  let fake;
+  let server;
+  let runs = 0;
+
+  /** What the list and the lookup of semantic models answer; the stand-in of the apply code's tests only has the definition. */
+  const withCatalog = (inner) => async (url, init = {}) => {
+    const target = new URL(url);
+    const list = /^\/v1\/workspaces\/([^/]+)\/semanticModels$/.exec(target.pathname);
+    const one = /^\/v1\/workspaces\/([^/]+)\/semanticModels\/([^/]+)$/.exec(target.pathname);
+    if (!list && !one) return inner.fetch(url, init);
+    if (new Headers(init.headers ?? {}).get('authorization') !== `Bearer ${TOKEN}`) return json(401, { errorCode: 'Unauthorized' });
+    const model = { id: MODEL_ID, displayName: 'Sales', type: 'SemanticModel', workspaceId: WORKSPACE_ID };
+    if (one) return one[2] === MODEL_ID ? json(200, model) : json(404, { errorCode: 'ItemNotFound' });
+    return json(200, { value: [model] });
+  };
+
+  /** A repository the way a merged pull request leaves it: the baseline commit, then the commit with the change, the change set and the kit. */
+  function buildFlow() {
+    const dir = fresh('flow');
+    const clone = join(dir, 'repo');
+    const bundleDir = join(dir, 'bundle');
+    mkdirSync(clone, { recursive: true });
+    mkdirSync(bundleDir, { recursive: true });
+    makeBundle(bundleDir, 'Sales', realResources());
+    gitOk(clone, ['init', '--initial-branch=main']);
+    writeFileSync(join(clone, 'README.md'), 'hello\n');
+    gitOk(clone, ['add', '-A']);
+    gitOk(clone, ['commit', '-m', 'init']);
+    cpSync(join(bundleDir, 'baseline', 'Sales.SemanticModel'), join(clone, 'Sales.SemanticModel'), { recursive: true });
+    gitOk(clone, ['add', '-A']);
+    gitOk(clone, ['commit', '-m', 'Baseline']);
+    const baseline = gitOk(clone, ['rev-parse', 'HEAD']);
+    rmSync(join(clone, 'Sales.SemanticModel'), { recursive: true });
+    cpSync(join(bundleDir, 'proposed', 'Sales.SemanticModel'), join(clone, 'Sales.SemanticModel'), { recursive: true });
+    cpSync(join(bundleDir, '.smc'), join(clone, '.smc'), { recursive: true });
+    mkdirSync(join(clone, '.smc', 'change-sets'), { recursive: true });
+    cpSync(join(bundleDir, 'change-set.json'), join(clone, '.smc', 'change-sets', 'Sales.SemanticModel.json'));
+    gitOk(clone, ['add', '-A']);
+    gitOk(clone, ['commit', '-m', 'Improve semantic model Sales']);
+    return { dir, clone, baseline, head: gitOk(clone, ['rev-parse', 'HEAD']) };
+  }
+
+  /** One step of the workflow, as the runner starts a bash step: the script of the step, a file, bash with the options of the runner. */
+  function step(pattern, env) {
+    const found = stepNamed(workflow, pattern);
+    assert.ok(found?.run, `the workflow has a step like ${pattern}`);
+    const script = join(flow.dir, `step-${++runs}.sh`);
+    writeFileSync(script, found.run);
+    return run(bash, ['--noprofile', '--norc', '-e', '-o', 'pipefail', script], { cwd: flow.clone, env });
+  }
+
+  /** The steps of a run that has something to run, in the order of the workflow, each with what the earlier ones left for it. */
+  function runFlow({ mode, ref = '', folder = '', from = flow.baseline, to = flow.head, event = 'push', model = '' }) {
+    const tmp = join(flow.dir, `run-${++runs}`);
+    mkdirSync(tmp, { recursive: true });
+    const output = join(tmp, 'output');
+    const summary = join(tmp, 'summary');
+    writeFileSync(output, '');
+    writeFileSync(summary, '');
+    rmSync(join(flow.clone, 'backups'), { recursive: true, force: true });
+    rmSync(join(flow.clone, 'smc-source'), { recursive: true, force: true });
+    git(flow.clone, ['worktree', 'prune']);
+    const env = gitEnv({
+      PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? process.env.Path}`,
+      MODE: mode, WORKSPACE_ID, MODEL_ID: model, INPUT_REF: ref, INPUT_FOLDER: folder, EVENT_NAME: event, BEFORE_SHA: from, AFTER_SHA: to, REF_NAME: 'main', DEFAULT_BRANCH: 'main',
+      AZURE_CLIENT_ID: guid, AZURE_TENANT_ID: guid, ACTOR: 'octo cat',
+      RUNNER_TEMP: forward(tmp), GITHUB_OUTPUT: forward(output), GITHUB_STEP_SUMMARY: forward(summary),
+      FABRIC_TOKEN: TOKEN, FABRIC_BASE_URL: server.baseUrl,
+    });
+    const results = {};
+    let outputs = {};
+    const go = (key, extra = {}) => { results[key] = step(NAMES[key], { ...env, ...extra }); return results[key].status === 0; };
+    const finish = () => {
+      step(NAMES.summary, { ...env, FOLDER: outputs.path ?? '' });
+      return { results, outputs, summary: readFileSync(summary, 'utf8'), backups: existsSync(join(flow.clone, 'backups')) ? readdirSync(join(flow.clone, 'backups')).sort() : [] };
+    };
+    if (!go('check')) return finish();
+    if (mode === 'restore' || (mode === 'verify' && ref)) gitOk(flow.clone, ['worktree', 'add', '--detach', 'smc-source', ref]);
+    if (!go('find')) return finish();
+    outputs = Object.fromEntries(readFileSync(output, 'utf8').split('\n').filter(Boolean).map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+    const shared = { FOLDER: outputs.path, CHANGE_SET: outputs.change_set };
+    if ((mode === 'apply' || mode === 'restore') && !go('backup', shared)) return finish();
+    if (mode === 'apply' && !go('apply', shared)) return finish();
+    if (mode === 'restore' && !go('restore', shared)) return finish();
+    go('verify', shared);
+    return finish();
+  }
+
+  const everything = (flowRun) => [flowRun.summary, ...Object.values(flowRun.results).flatMap((result) => [result.stdout, result.stderr])].join('\n');
+
+  before(async () => {
+    flow = buildFlow();
+    fake = createFakeFabric({ parts: BASELINE('Sales'), readMode: 'immediate', writeMode: 'immediate' });
+    server = await startFakeFabricServer({ fetch: withCatalog(fake), config: fake.config });
+  });
+  after(async () => { await server?.close(); });
+
+  it('applies what a pull request merged: it finds the folder from the push, backs up, applies with the change set, verifies, and writes the summary', () => {
+    fake.setParts(BASELINE('Sales'));
+    const written = fake.counts.updateDefinition;
+    const flowRun = runFlow({ mode: 'apply' });
+    for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
+    assert.deepEqual(Object.keys(flowRun.results), ['check', 'find', 'backup', 'apply', 'verify']);
+    assert.deepEqual(flowRun.outputs, { path: 'Sales.SemanticModel', change_set: '.smc/change-sets/Sales.SemanticModel.json' });
+    assert.equal(fake.counts.updateDefinition - written, 1, 'one update');
+    assert.deepEqual(texts(fake.parts), texts(PROPOSED('Sales')), 'the live model is the proposed one');
+    assert.match(flowRun.results.apply.stdout, /Applied: the live model "Sales" matches the folder\./);
+    assert.doesNotMatch(flowRun.results.apply.stdout, /no check against changes made since/, 'the change set is what the check of the base is made from');
+    assert.match(flowRun.results.verify.stdout, /The live model matches the folder/);
+    assert.equal(flowRun.backups.length, 2);
+    assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')).sort(), ['before-apply', 'manual']);
+    for (const name of flowRun.backups) assert.ok(existsSync(join(flow.clone, 'backups', name, 'manifest.json')));
+    for (const heading of ['## Semantic model: apply', '- Folder: `Sales.SemanticModel`', '- Started by: octo_cat', '### backup', '### apply', '### verify']) assert.ok(flowRun.summary.includes(heading), heading);
+    assert.ok(!flowRun.summary.includes('### restore'));
+    assert.ok(!everything(flowRun).includes(TOKEN), 'the token is nowhere');
+  });
+
+  it('does nothing when it runs again after the change was applied, and finds the model by the id in the variable', () => {
+    fake.setParts(PROPOSED('Sales'));
+    const written = fake.counts.updateDefinition;
+    const flowRun = runFlow({ mode: 'apply', model: MODEL_ID });
+    for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
+    assert.match(flowRun.results.apply.stdout, /Nothing to do: the live model already matches the folder\./);
+    assert.equal(fake.counts.updateDefinition, written);
+    assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')), ['manual'], 'only the backup of the first step');
+  });
+
+  it('stops with exit code 2 and the annotation when the live model changed since the change was prepared, and writes nothing', () => {
+    fake.setParts(BASELINE('Sales'));
+    fake.mutate((parts) => parts.map((entry) => (entry.path === 'definition/model.tmdl' ? part(entry.path, 'model Model\n\tculture: de-DE\n') : entry)));
+    const written = fake.counts.updateDefinition;
+    const flowRun = runFlow({ mode: 'apply' });
+    assert.equal(flowRun.results.apply.status, 2, everything(flowRun));
+    assert.match(flowRun.results.apply.stdout, /::error::The live model is not the one these changes were prepared on\. Nothing was written\./);
+    assert.match(flowRun.results.apply.stdout, /The model changed since the proposal was made, so nothing was written\./);
+    assert.equal(flowRun.results.verify, undefined, 'the run stopped at the apply step');
+    assert.equal(fake.counts.updateDefinition, written);
+    assert.equal(texts(fake.parts)['definition/model.tmdl'], 'model Model\n\tculture: de-DE\n', 'the change made in the service is still there');
+    assert.ok(flowRun.summary.includes('### apply'));
+    assert.ok(!everything(flowRun).includes(TOKEN));
+  });
+
+  it('restores the version of a commit: it reads it from a second checkout, backs up what is there, writes it back, and verifies', () => {
+    fake.setParts(PROPOSED('Sales'));
+    const flowRun = runFlow({ mode: 'restore', ref: flow.baseline });
+    for (const [key, result] of Object.entries(flowRun.results)) assert.equal(result.status, 0, `${key}\n${result.stdout}\n${result.stderr}`);
+    assert.deepEqual(Object.keys(flowRun.results), ['check', 'find', 'backup', 'restore', 'verify']);
+    assert.equal(flowRun.outputs.path, 'smc-source/Sales.SemanticModel');
+    assert.deepEqual(texts(fake.parts), texts(BASELINE('Sales')), 'the live model is the baseline again');
+    assert.deepEqual(flowRun.backups.map((name) => name.replace(/^\d{8}T\d{6}Z-/, '')).sort(), ['before-restore', 'manual']);
+    assert.match(flowRun.results.restore.stdout, /Restored: the live model "Sales" matches the folder\./);
+    assert.ok(flowRun.summary.includes('### restore'));
+    assert.ok(!everything(flowRun).includes(TOKEN));
+  });
+
+  it('compares from a push or by hand: exit code 2 and the annotation when the live model is not the folder, 0 when it is', () => {
+    fake.setParts(BASELINE('Sales'));
+    const differs = runFlow({ mode: 'verify', event: 'workflow_dispatch' });
+    assert.equal(differs.results.verify.status, 2, everything(differs));
+    assert.match(differs.results.verify.stdout, /::error::The live model is different from the folder in the repository\./);
+    assert.match(differs.results.verify.stdout, /The live model is different from the folder/);
+    assert.equal(differs.backups.length, 0, 'verify saves nothing');
+    fake.setParts(PROPOSED('Sales'));
+    const written = fake.counts.updateDefinition;
+    const same = runFlow({ mode: 'verify', event: 'workflow_dispatch', folder: 'Sales.SemanticModel' });
+    assert.equal(same.results.verify.status, 0, everything(same));
+    assert.equal(fake.counts.updateDefinition, written);
+    const older = runFlow({ mode: 'verify', event: 'workflow_dispatch', ref: flow.baseline });
+    assert.equal(older.outputs.path, 'smc-source/Sales.SemanticModel');
+    assert.equal(older.results.verify.status, 2, 'the live model is not the older version');
+  });
+
+  it('stops before it signs in or reads anything from Fabric when a push changed two model folders, or none', () => {
+    const second = join(flow.clone, 'Other.SemanticModel');
+    try {
+      cpSync(join(flow.clone, 'Sales.SemanticModel'), second, { recursive: true });
+      writeFileSync(join(flow.clone, 'Sales.SemanticModel', 'definition', 'tables', 'Sales.tmdl'), 'table Sales\n\n\tcolumn Amount\n\t\tdataType: double\n');
+      gitOk(flow.clone, ['add', '-A']);
+      gitOk(flow.clone, ['commit', '-m', 'two models']);
+      const two = gitOk(flow.clone, ['rev-parse', 'HEAD']);
+      writeFileSync(join(flow.clone, 'notes.md'), 'x\n');
+      gitOk(flow.clone, ['add', '-A']);
+      gitOk(flow.clone, ['commit', '-m', 'notes']);
+      const none = gitOk(flow.clone, ['rev-parse', 'HEAD']);
+      const calls = fake.calls.length;
+      const twoModels = runFlow({ mode: 'apply', from: flow.head, to: two });
+      assert.equal(twoModels.results.find?.status, 1, everything(twoModels));
+      assert.match(twoModels.results.find.stderr, /More than one model folder was changed: Other\.SemanticModel, Sales\.SemanticModel\./);
+      assert.equal(twoModels.results.backup, undefined);
+      const noModels = runFlow({ mode: 'apply', from: two, to: none });
+      assert.match(noModels.results.find.stderr, /None of the files this push changed is in a \*\.SemanticModel folder\./);
+      assert.equal(fake.calls.length, calls, 'Fabric was not called');
+    } finally {
+      gitOk(flow.clone, ['reset', '--hard', flow.head]);
+      gitOk(flow.clone, ['clean', '-fdx']);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // The pipeline for Azure DevOps
 
 const azureText = read('azure-pipelines.yml');
@@ -695,10 +936,15 @@ test('the guide of the kit names every variable the workflows use, and the optio
   for (const text of ['Service principals can use Fabric APIs', 'Contributor', 'repo:OWNER/REPO:environment:fabric', 'api://AzureADTokenExchange', 'Required reviewers', 'private repository', '90 days']) assert.ok(guide.includes(text), text);
   const cli = readFileSync(join(root, 'scripts', 'model-ci.mjs'), 'utf8');
   const usage = /export const USAGE = `([^`]*)`/.exec(cli)[1];
-  const known = new Set([...usage.matchAll(/^ {2}--([a-z][a-z-]+)/gm)].map((match) => match[1]));
+  const known = new Set([...usage.matchAll(/--([a-z][a-z-]+)/g)].map((match) => match[1]));
   assert.ok(known.size >= 10, [...known].join(', '));
-  const used = new Set([...guide.matchAll(/--([a-z][a-z-]+)/g)].map((match) => match[1]));
+  const used = new Set(guide.split('\n').filter((line) => /model-ci\.mjs/.test(line) || /^ {2}--[a-z]/.test(line)).flatMap((line) => [...line.matchAll(/--([a-z][a-z-]+)/g)].map((match) => match[1])));
+  assert.ok(used.has('workspace') && used.has('folder') && used.has('backup-dir'), 'the guide shows the tool with its options');
   for (const option of used) assert.ok(known.has(option), `--${option} is in the guide but the tool does not know it`);
+  const shownInGuide = /```text\n(node \.smc\/model-ci\.mjs <command> \[options\][^`]*)```/.exec(guide)?.[1];
+  assert.ok(shownInGuide, 'the guide shows the options of the tool');
+  const optionLines = (text) => text.replace(/\r\n/g, '\n').split('\n').filter((line) => /^ {2}--|^ {28}\S/.test(line));
+  assert.deepEqual(optionLines(shownInGuide), optionLines(usage), 'the options in the guide are those of --help, word for word');
 });
 
 test('every file the bundle script copies exists in the kit folder', () => {

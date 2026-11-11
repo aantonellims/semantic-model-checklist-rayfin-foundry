@@ -31,21 +31,27 @@ const WORKING: Record<OperationState, string> = {
   done: 'Finished.', failed: 'Stopped.',
 };
 
+/** The steps of an apply or a restore as a row of marks, with the one that is under way spinning while the page carries it on. */
+function StepList({ steps, label, driving }: { steps: { label: string; mark: StepMark }[]; label: string; driving: boolean }) {
+  return (
+    <ol aria-label={label} className={`grid gap-2 ${steps.length > 4 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'}`}>
+      {steps.map((step, index) => (
+        <li key={`${index}-${step.label}`} aria-current={step.mark === 'current' ? 'step' : undefined}
+          className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm ${step.mark === 'current' ? 'bg-primary/8 ring-1 ring-inset ring-primary/30' : step.mark === 'problem' ? 'bg-amber-50 ring-1 ring-inset ring-amber-300' : ''}`}>
+          <span className={`grid size-6 shrink-0 place-items-center rounded-full text-xs font-semibold ${DOT[step.mark]}`} aria-hidden>
+            {step.mark === 'done' ? <Check className="size-3.5" strokeWidth={3} /> : step.mark === 'problem' ? <TriangleAlert className="size-3.5" /> : step.mark === 'current' && driving ? <LoaderCircle className="size-3.5 animate-spin" /> : index + 1}
+          </span>
+          <span className={step.mark === 'todo' ? 'text-slate-500' : 'font-medium text-slate-900'}><span className="sr-only">{SAID[step.mark]}</span>{step.label}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 function Progress({ operation, driving, onContinue, disabled }: { operation: ImproveOperation; driving: boolean; onContinue: () => void; disabled: boolean }) {
-  const steps = progressSteps(operation);
   return (
     <div className="space-y-3">
-      <ol aria-label={operation.kind === 'apply' ? 'Progress of the apply' : 'Progress of the restore'} className={`grid gap-2 ${steps.length > 4 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'}`}>
-        {steps.map((step, index) => (
-          <li key={`${index}-${step.label}`} aria-current={step.mark === 'current' ? 'step' : undefined}
-            className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm ${step.mark === 'current' ? 'bg-primary/8 ring-1 ring-inset ring-primary/30' : step.mark === 'problem' ? 'bg-amber-50 ring-1 ring-inset ring-amber-300' : ''}`}>
-            <span className={`grid size-6 shrink-0 place-items-center rounded-full text-xs font-semibold ${DOT[step.mark]}`} aria-hidden>
-              {step.mark === 'done' ? <Check className="size-3.5" strokeWidth={3} /> : step.mark === 'problem' ? <TriangleAlert className="size-3.5" /> : step.mark === 'current' && driving ? <LoaderCircle className="size-3.5 animate-spin" /> : index + 1}
-            </span>
-            <span className={step.mark === 'todo' ? 'text-slate-500' : 'font-medium text-slate-900'}><span className="sr-only">{SAID[step.mark]}</span>{step.label}</span>
-          </li>
-        ))}
-      </ol>
+      <StepList steps={progressSteps(operation)} label={operation.kind === 'apply' ? 'Progress of the apply' : 'Progress of the restore'} driving={driving} />
       <p role="status" aria-live="polite" className="text-sm leading-relaxed text-slate-800">{operation.message || WORKING[operation.state]}</p>
       {driving
         ? <p className="text-xs leading-relaxed text-slate-600">Keep this page open until it finishes. If you leave, nothing is lost: come back here and choose Continue.</p>
@@ -80,6 +86,7 @@ function Result({ finished, onRerun, onGoTo, onDismiss, disabled }: { finished: 
   const stopped = `${apply ? 'The changes were not applied.' : 'The restore did not finish.'}${finished.rolledBack ? ' The model was put back as it was.' : ''}`;
   return (
     <div className="space-y-3">
+      {finished.ok && <StepList steps={progressSteps({ kind: finished.kind, state: 'done' })} label={apply ? 'Steps of the apply' : 'Steps of the restore'} driving={false} />}
       {finished.ok ? (
         <div role="status" className={`${callout.success} flex-col`}>
           <p className="flex items-start gap-2 font-semibold">

@@ -1,6 +1,6 @@
 import { Clock, LoaderCircle, Play, Square } from 'lucide-react';
 import { useEffect, useRef } from 'react';
-import { latestRunOf, plural, validQuestions, type EvalState } from '@/eval-data';
+import { latestRunOf, plural, validQuestions, whyNotContinue, type EvalState } from '@/eval-data';
 import { Chip, VerdictBadge } from '@/evaluate/chips';
 import { formatWhen, minutesFor } from '@/evaluate/format';
 import { Alert, StepCard } from '@/evaluate/Frame';
@@ -47,7 +47,7 @@ function Progress({ state, view, onStop }: { state: EvalState; view: RunView; on
       </div>
       {total > 0 && <progress className="meter" aria-label="Evaluation progress" value={done} max={total} />}
       {total > 0 && (
-        <ul aria-label="Progress of each question" className="grid max-h-64 gap-1.5 overflow-auto sm:grid-cols-2">
+        <ul aria-label="Progress of each question" tabIndex={0} className="grid max-h-64 gap-1.5 overflow-auto rounded-lg sm:grid-cols-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
           {view.order.map((id) => (
             <li key={id} className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm">
               <span className="font-mono text-xs text-slate-500">{id}</span>
@@ -72,7 +72,8 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
   const minutes = minutesFor(valid.length, concurrency);
   const latest = latestRunOf(state);
   const unfinished = latest && (latest.status === 'running' || latest.status === 'stopped') && !runView;
-  const canContinue = !!unfinished && latest.current;
+  const cannotContinue = unfinished ? whyNotContinue(state, latest) : undefined;
+  const canContinue = !!unfinished && !cannotContinue;
   const hasRuns = state.runs.length > 0;
   return (
     <StepCard step="run" number={3} title="Run the evaluation" done={latest?.status === 'complete'}
@@ -89,7 +90,11 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
           <p className="font-medium">
             {`An evaluation from ${formatWhen(latest.createdAt) || 'earlier'} did not finish: ${latest.answered} of ${latest.questionCount} questions have an answer.`}
           </p>
-          <p>{canContinue ? 'You can carry on where it stopped. The answers already saved are kept.' : 'The model has changed since then, so it cannot be continued. Start a new run to test the model as it is now.'}</p>
+          <p>
+            {cannotContinue === 'questions-changed' ? 'The questions were changed after it started, so it cannot be continued. Start a new run to include the changes.'
+              : cannotContinue ? 'The model has changed since then, so it cannot be continued. Start a new run to test the model as it is now.'
+                : 'You can carry on where it stopped. The answers already saved are kept.'}
+          </p>
         </div>
       )}
       {notice && !runView && <p role="status" className={callout.warn}>{notice}</p>}

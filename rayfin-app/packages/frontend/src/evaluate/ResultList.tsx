@@ -1,6 +1,6 @@
 import { ArrowRight, ChevronDown, ChevronRight } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { percent, VERDICT_ORDER, type EvalQuestion, type EvalResult, type Verdict } from '@/eval-data';
+import { isModelFix, percent, VERDICT_ORDER, type EvalQuestion, type EvalResult, type Verdict } from '@/eval-data';
 import { RouteTag, TagChip, VerdictBadge } from '@/evaluate/chips';
 import { domId } from '@/evaluate/format';
 import { ASSISTANT_STATUS_LABEL } from '@/evaluate/labels';
@@ -31,7 +31,7 @@ function Query({ label, text }: { label: string; text: string }) {
   return (
     <details className="text-sm">
       <summary className={`w-fit cursor-pointer rounded font-medium text-primary ${focusRing}`}>{label}</summary>
-      <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800">{text}</pre>
+      <pre role="region" aria-label={label} tabIndex={0} className="mt-2 max-h-56 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
     </details>
   );
 }
@@ -74,7 +74,7 @@ function Details({ result, question, onImprove }: { result: EvalResult; question
               </li>
             ))}
           </ul>
-          <button type="button" className={button} onClick={onImprove}>Open Improve<ArrowRight className="size-4" aria-hidden /></button>
+          {result.fix.some(isModelFix) && <button type="button" className={button} onClick={onImprove}>Open Improve<ArrowRight className="size-4" aria-hidden /></button>}
         </Section>
       )}
       {seconds > 0 && <p className="text-xs text-slate-500">{`Answered in ${seconds} s.`}</p>}

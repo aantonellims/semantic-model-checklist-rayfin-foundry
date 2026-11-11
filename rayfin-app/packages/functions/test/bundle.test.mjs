@@ -370,6 +370,17 @@ test('the scripts and texts of the kit are written with LF line endings even whe
   for (const path of ['apply-bundle.sh', 'apply-bundle.ps1', '.smc/README.md', '.smc/github/apply-semantic-model.yml', 'PR-BODY.md', 'README.md']) assert.ok(!textOf(entries, path).includes('\r'), path);
 });
 
+test('the tool and the code it needs are written with LF line endings even when they were read with CRLF, and the bundle is the same as from LF files', () => {
+  const crlf = resources();
+  const windows = (text) => text.replace(/\n/g, '\r\n');
+  crlf.cli = windows(crlf.cli);
+  crlf.core = { definitionApply: windows(crlf.core.definitionApply), fingerprint: windows(crlf.core.fingerprint) };
+  const built = buildBundle(input({ resources: crlf }));
+  const entries = entriesOf(built);
+  for (const path of ['.smc/model-ci.mjs', '.smc/definition-apply.mjs', '.smc/fingerprint.mjs']) assert.ok(!textOf(entries, path).includes('\r'), path);
+  assert.equal(sha(built.bytes), sha(buildBundle(input()).bytes));
+});
+
 test('the tool is handed to people who have nothing installed: a package, or a neighbour that is not shipped, stops the build with a plain message', () => {
   const cliWith = (line) => ({ ...resources(), cli: `${resources().cli}${line}\n` });
   const coreWith = (line) => ({ ...resources(), core: { ...resources().core, definitionApply: `${resources().core.definitionApply}${line}\n` } });

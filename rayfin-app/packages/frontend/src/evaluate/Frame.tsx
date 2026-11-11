@@ -84,12 +84,13 @@ export type FlowStep = { key: StepKey; title: string; caption: string; state: 'd
 const TILE: Record<FlowStep['state'], string> = {
   done: 'bg-emerald-50/70 text-emerald-950 hover:bg-emerald-50',
   current: 'bg-primary/8 text-slate-900 ring-1 ring-inset ring-primary/30 hover:bg-primary/10',
-  todo: 'text-slate-500 hover:bg-slate-50',
+  todo: 'text-slate-600 hover:bg-slate-50',
 };
+const CAPTION: Record<FlowStep['state'], string> = { done: 'text-emerald-900', current: 'text-slate-700', todo: 'text-slate-600' };
 const DOT: Record<FlowStep['state'], string> = {
   done: 'bg-emerald-500 text-white',
   current: 'bg-primary text-primary-foreground shadow-[0_0_0_4px_rgb(15_108_189/0.15)]',
-  todo: 'bg-slate-100 text-slate-500 ring-1 ring-inset ring-slate-200',
+  todo: 'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-200',
 };
 const SAID: Record<FlowStep['state'], string> = { done: 'Completed:', current: 'Current step:', todo: 'Not started:' };
 
@@ -107,7 +108,7 @@ export function FlowSteps({ steps, onJump }: { steps: FlowStep[]; onJump: (key: 
               </span>
               <span className="min-w-0">
                 <span className="block text-sm font-semibold"><span className="sr-only">{SAID[step.state]}</span>{' '}{step.title}</span>
-                <span className="block truncate text-xs opacity-80">{step.caption}</span>
+                <span className={`block truncate text-xs ${CAPTION[step.state]}`}>{step.caption}</span>
               </span>
             </button>
           </li>

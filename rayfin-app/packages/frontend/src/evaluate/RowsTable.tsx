@@ -43,7 +43,7 @@ export function RowsTable({ caption, columns, rows, rowCount, truncated, empty =
                     const text = formatCell(cell);
                     return (
                       <td key={columnIndex} title={text.length > 40 ? text : undefined}
-                        className={`max-w-56 truncate px-2.5 py-1.5 ${isNumeric(rows, columnIndex) ? 'text-right tabular-nums' : ''} ${cell === null ? 'italic text-slate-400' : 'text-slate-800'}`}>
+                        className={`max-w-56 truncate px-2.5 py-1.5 ${isNumeric(rows, columnIndex) ? 'text-right tabular-nums' : ''} ${cell === null ? 'italic text-slate-500' : 'text-slate-800'}`}>
                         {text}
                       </td>
                     );

@@ -190,7 +190,7 @@
     {
       "type": "function",
       "name": "record_eval_questions",
-      "description": "Record the business questions of this batch. Every answerable question needs the reference DAX you ran with run_dax (it must return rows). An unanswerable question has no DAX.",
+      "description": "Record business questions of this batch. Call it as soon as one or more questions are ready, and again for the next ones: every call adds to the batch, and whatever is recorded when time runs out is kept. Every answerable question needs the reference DAX you ran with run_dax (it must return rows). An unanswerable question has no DAX.",
       "parameters": {
         "type": "object",
         "properties": {

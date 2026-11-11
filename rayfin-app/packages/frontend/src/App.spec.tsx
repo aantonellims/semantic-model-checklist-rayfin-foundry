@@ -721,6 +721,499 @@ describe('the pages of a loaded review', () => {
   });
 });
 
+/** What a page does when it starts or ends work that stops when it is left. */
+function setBusy(page: PageProps, reason: string | null | undefined) {
+  const report = page.setBusy;
+  if (!report) throw new Error('The shell gave the page no setBusy.');
+  act(() => report(reason as string | null));
+}
+/** What the Improve page does when it knows how many proposals wait for review. */
+function reportCount(count: unknown) {
+  const report = improvePage().reportCount;
+  if (!report) throw new Error('The shell gave the Improve page no reportCount.');
+  act(() => report(count as number | null));
+}
+const anotherReview = () => ({ ...store.saved, run: { ...run, id: 'another-run', displayName: 'Another model' } });
+
+describe('leaving a page that is busy', () => {
+  const APPLYING = 'A change is being applied to the model.';
+  const WHAT_HAPPENS = 'If you leave this page, the step that is running now finishes on the server and its result is kept, but the next steps wait until you come back and continue.';
+  const WORKING = 'Working…';
+  const question = () => screen.queryByRole('alertdialog');
+  const stay = () => screen.getByRole('button', { name: 'Stay on this page' });
+  const leave = () => screen.getByRole('button', { name: 'Leave this page' });
+  const strip = () => screen.getByRole('tablist').parentElement as HTMLElement;
+  const liveMessage = () => strip().querySelector('[aria-live="polite"]') as HTMLElement;
+
+  /** A complete review with the given page open and busy. */
+  async function busyOn(name: 'Improve' | 'Evaluate' = 'Improve', reason = APPLYING) {
+    store.saved.results = [finding('i01')];
+    await openSavedReview();
+    await showPage(name);
+    setBusy(name === 'Improve' ? improvePage() : evaluatePage(), reason);
+  }
+
+  it('gives each page a way to say that it is busy, and only the Improve page a way to count its proposals', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    expect(improvePage().setBusy).toBeTypeOf('function');
+    expect(improvePage().reportCount).toBeTypeOf('function');
+    await showPage('Evaluate');
+    expect(evaluatePage().setBusy).toBeTypeOf('function');
+    expect(evaluatePage().reportCount).toBeUndefined();
+  });
+
+  it('gives a page the same function for as long as it is open, and a new one each time it is opened', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    const first = improvePage().setBusy;
+    setBusy(improvePage(), APPLYING);
+    setBusy(improvePage(), null);
+    expect(improvePage().setBusy).toBe(first);
+    await showPage('Evaluate');
+    await showPage('Improve');
+    expect(improvePage().setBusy).not.toBe(first);
+  });
+
+  it('goes to another page at once while the page has not said that it is busy', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    fireEvent.click(tab('Evaluate'));
+    expect(question()).toBeNull();
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(tab('Evaluate')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('asks before leaving a page that is busy, and says what is going on and what will happen', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    const dialog = screen.getByRole('alertdialog', { name: 'Leave this page?' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveAccessibleDescription(`${APPLYING} ${WHAT_HAPPENS}`);
+    expect(within(dialog).getAllByRole('button').map((entry) => entry.textContent)).toEqual(['Stay on this page', 'Leave this page']);
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('region', { name: 'Improve page' })).toBeVisible();
+  });
+
+  it('puts the keyboard focus on Stay on this page, and keeps the page behind the question out of reach', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    expect(stay()).toHaveFocus();
+    const behind = document.querySelector('[inert]');
+    expect(behind?.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(behind?.contains(screen.getByRole('alertdialog'))).toBe(false);
+  });
+
+  it('stays on the page, as it was, when the person chooses to stay, and gives the keyboard focus back to what asked', async () => {
+    await busyOn();
+    const region = screen.getByRole('region', { name: 'Improve page' });
+    tab('Review').focus();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(stay());
+    expect(question()).toBeNull();
+    expect(screen.getByRole('region', { name: 'Improve page' })).toBe(region);
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(within(tab('Improve')).getByText(WORKING)).toBeInTheDocument();
+    await waitFor(() => expect(tab('Review')).toHaveFocus());
+    expect(document.querySelector('[inert]')).toBeNull();
+  });
+
+  it('gives the focus back to the tab of the open page when nothing had it, as after a click in a browser that does not focus buttons', async () => {
+    await busyOn();
+    (document.activeElement as HTMLElement).blur();
+    expect(document.body).toHaveFocus();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(stay());
+    await waitFor(() => expect(tab('Improve')).toHaveFocus());
+  });
+
+  it('asks again each time the person tries to leave after staying', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(stay());
+    fireEvent.click(tab('Evaluate'));
+    expect(question()).not.toBeNull();
+    fireEvent.click(leave());
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+  });
+
+  it('leaves the page when the person chooses to leave, with the keyboard focus on the tab of the page shown next', async () => {
+    await busyOn();
+    fireEvent.click(tab('Evaluate'));
+    fireEvent.click(leave());
+    expect(question()).toBeNull();
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Improve page' })).toBeNull();
+    expect(tab('Evaluate')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('Evaluate')).toHaveFocus();
+    expect(screen.queryByText(WORKING)).toBeNull();
+    expect(document.querySelector('[inert]')).toBeNull();
+  });
+
+  it('does not ask again about the page that was left, nor about the one that is opened next, which has said nothing', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(leave());
+    fireEvent.click(tab('Improve'));
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(question()).toBeNull();
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('means stay on Escape', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(question()).toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(screen.getByText(WORKING)).toBeInTheDocument();
+  });
+
+  it('never leaves because of a click outside the question, nor because of Enter pressed on the dialog', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    const dialog = screen.getByRole('alertdialog');
+    const backdrop = dialog.parentElement as HTMLElement;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+    expect(question()).toBe(dialog);
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(stay()).toHaveFocus();
+  });
+
+  it('keeps Tab inside the question', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    expect(fireEvent.keyDown(stay(), { key: 'Tab' })).toBe(false);
+    expect(leave()).toHaveFocus();
+    expect(fireEvent.keyDown(leave(), { key: 'Tab' })).toBe(false);
+    expect(stay()).toHaveFocus();
+  });
+
+  it('asks for a tab chosen with the keyboard as it does for a click: moving to the tab asks nothing, opening it does', async () => {
+    await busyOn();
+    tab('Improve').focus();
+    fireEvent.keyDown(tab('Improve'), { key: 'ArrowRight' });
+    expect(tab('Evaluate')).toHaveFocus();
+    expect(question()).toBeNull();
+    fireEvent.click(document.activeElement as HTMLElement);
+    expect(stay()).toHaveFocus();
+    fireEvent.keyDown(stay(), { key: 'Escape' });
+    await waitFor(() => expect(tab('Evaluate')).toHaveFocus());
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(tab('Evaluate'));
+    fireEvent.click(leave());
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(tab('Evaluate')).toHaveFocus();
+  });
+
+  it('does not ask when the tab chosen is the one that is open', async () => {
+    await busyOn();
+    fireEvent.click(tab('Improve'));
+    expect(question()).toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText(WORKING)).toBeInTheDocument();
+  });
+
+  it.each([[null], [undefined]])('goes to another page at once again when the page says that it is idle (%s)', async (idle) => {
+    await busyOn();
+    setBusy(improvePage(), idle);
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(question()).toBeNull();
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('forgets what a page said when it is left, and ignores what that page says afterwards', async () => {
+    await busyOn();
+    const left = improvePage();
+    fireEvent.click(tab('Review'));
+    fireEvent.click(leave());
+    setBusy(left, 'A late word from the page that was left.');
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Evaluate'));
+    expect(question()).toBeNull();
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    setBusy(left, 'And another.');
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(question()).toBeNull();
+  });
+
+  it('forgets the reason when another review replaces the page, so that the page is not busy when its review comes back', async () => {
+    await busyOn();
+    act(() => improvePage().applyReviewState(reviewJson(anotherReview())));
+    await waitFor(() => expect(tab('Review')).toHaveAttribute('aria-selected', 'true'));
+    expect(screen.queryByText(WORKING)).toBeNull();
+    act(() => improvePage().applyReviewState(reviewJson(store.saved)));
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toHaveTextContent('Improve page of Sample model');
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(question()).toBeNull();
+  });
+
+  it.each([
+    ['only blanks', '   ', 'Work on this page is still running.'],
+    ['spaces around its sentence', '  Applying the change  ', 'Applying the change.'],
+    ['a very long text', 'x'.repeat(400), `${'x'.repeat(300)}.`],
+  ])('asks with a plain sentence when the page gave %s', async (_what, reason, sentence) => {
+    await busyOn('Improve', reason);
+    fireEvent.click(tab('Review'));
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(`${sentence} ${WHAT_HAPPENS}`);
+  });
+
+  it('asks when the page itself sends the person to another page, and goes there only when the person agrees', async () => {
+    await busyOn();
+    act(() => improvePage().goTo('evaluate'));
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(`${APPLYING} ${WHAT_HAPPENS}`);
+    expect(screen.getByRole('region', { name: 'Improve page' })).toBeVisible();
+    fireEvent.click(leave());
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(tab('Evaluate')).toHaveFocus();
+  });
+
+  it('asks when a button of the page itself goes back to Review', async () => {
+    await busyOn();
+    fireEvent.click(screen.getByRole('button', { name: 'Improve: back to Review' }));
+    expect(question()).not.toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(leave());
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('opens the details of a finding that a page asked for only once the person agreed to leave', async () => {
+    await busyOn();
+    act(() => improvePage().openFinding('i01'));
+    expect(question()).not.toBeNull();
+    expect(api.itemDetails.invoke).not.toHaveBeenCalled();
+    fireEvent.click(leave());
+    expect(await screen.findByRole('dialog', { name: 'Finding details' })).toBeVisible();
+    expect(api.itemDetails.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id, itemId: 'i01' });
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(question()).toBeNull();
+  });
+
+  it('stays where it is, without asking, when a page asks for a finding the checklist does not have', async () => {
+    await busyOn();
+    act(() => improvePage().openFinding('i99'));
+    expect(question()).toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('runs checks again that a page asked for only once the person agreed to leave', async () => {
+    await busyOn();
+    act(() => improvePage().rerunItems(['i01']));
+    expect(question()).not.toBeNull();
+    expect(api.runReviewItems.invoke).not.toHaveBeenCalled();
+    fireEvent.click(leave());
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern }, { timeoutMs: 245_000 }));
+  });
+
+  it('forgets what a page asked for when the person stays, and does not do it later on another request to leave', async () => {
+    await busyOn();
+    act(() => improvePage().rerunItems(['i01']));
+    fireEvent.click(stay());
+    expect(api.runReviewItems.invoke).not.toHaveBeenCalled();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(tab('Evaluate'));
+    fireEvent.click(leave());
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(api.runReviewItems.invoke).not.toHaveBeenCalled();
+  });
+
+  it('asks when the person goes back to Review from the notice that the Review page has an error', async () => {
+    api.runReviewItems.invoke.mockRejectedValue(new Error('Foundry is busy.'));
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await screen.findByRole('alert');
+    await showPage('Improve');
+    setBusy(improvePage(), APPLYING);
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Open the Review page' }));
+    expect(question()).not.toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(leave());
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy.');
+  });
+
+  it('says that the work is over when the page finished it while the question was open, and does not leave by itself', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    setBusy(improvePage(), null);
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription('The work on this page has finished, so you can leave it now.');
+    expect(screen.queryByText(WORKING)).toBeNull();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(leave());
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('follows what the page says about its work while the question is open', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    setBusy(improvePage(), 'The proposal is ready to look at.');
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(`The proposal is ready to look at. ${WHAT_HAPPENS}`);
+  });
+
+  it('closes the question when the page goes away while it is open, and does not bring it back with the page', async () => {
+    await busyOn();
+    fireEvent.click(tab('Review'));
+    expect(question()).not.toBeNull();
+    act(() => improvePage().applyReviewState(reviewJson(anotherReview())));
+    await waitFor(() => expect(question()).toBeNull());
+    expect(document.querySelector('[inert]')).toBeNull();
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    act(() => improvePage().applyReviewState(reviewJson(store.saved)));
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(question()).toBeNull();
+    expect(document.querySelector('[inert]')).toBeNull();
+  });
+
+  it('never asks about the checks of the Review page, which go on while another page is shown', async () => {
+    let finish!: () => void;
+    api.runReviewItems.invoke.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      store.saved = { ...store.saved, run: { ...run, status: 'partial' }, results: [finding('i01')] };
+      return reviewJson(store.saved);
+    });
+    await openSavedReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Run full checklist' }));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledTimes(1));
+    fireEvent.click(tab('Improve'));
+    expect(question()).toBeNull();
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(improvePage().shellBusy).toBe(true);
+    expect(screen.queryByText(WORKING)).toBeNull();
+    fireEvent.click(tab('Review'));
+    expect(question()).toBeNull();
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    await act(async () => { finish(); });
+    expect(await screen.findByText('Done. Open a finding or the full report.')).toBeVisible();
+  });
+
+  it('marks the tab of the page that is busy with Working…, and tells a screen reader politely', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    expect(liveMessage()).toBeEmptyDOMElement();
+    expect(screen.queryByText(WORKING)).toBeNull();
+    setBusy(improvePage(), APPLYING);
+    expect(within(tab('Improve')).getByText(WORKING)).toHaveAttribute('aria-hidden', 'true');
+    expect(tab('Improve')).toHaveAccessibleDescription(`Working. ${APPLYING}`);
+    expect(liveMessage()).toHaveTextContent(`Improve is working. ${APPLYING}`);
+    setBusy(improvePage(), 'A proposal is being prepared.');
+    expect(liveMessage()).toHaveTextContent('Improve is working. A proposal is being prepared.');
+    setBusy(improvePage(), null);
+    expect(screen.queryByText(WORKING)).toBeNull();
+    expect(liveMessage()).toBeEmptyDOMElement();
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+  });
+
+  it('does the same for the Evaluate page, and asks about it the same way', async () => {
+    await busyOn('Evaluate', 'Questions are being written.');
+    expect(within(tab('Evaluate')).getByText(WORKING)).toBeInTheDocument();
+    expect(liveMessage()).toHaveTextContent('Evaluate is working. Questions are being written.');
+    fireEvent.click(tab('Review'));
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(`Questions are being written. ${WHAT_HAPPENS}`);
+    fireEvent.click(leave());
+    expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByText(WORKING)).toBeNull();
+  });
+
+  it('keeps the name of the tab to its word, and does not mix the live message up with the notices of the shell', async () => {
+    await busyOn();
+    expect(screen.getByRole('tab', { name: 'Improve' })).toBeVisible();
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+});
+
+describe('the proposals that wait for review, on the Improve tab', () => {
+  const waiting = (count: number) => `${count} ${count === 1 ? 'proposal is' : 'proposals are'} waiting for your review.`;
+
+  it('shows no number until the Improve page says how many proposals wait', async () => {
+    await openSavedReview();
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+    await showPage('Improve');
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+    expect(within(tab('Improve')).queryByText(/^\d+$/)).toBeNull();
+  });
+
+  it('shows the number on the Improve tab, as a badge and in words for a screen reader, and follows it', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    reportCount(3);
+    expect(within(tab('Improve')).getByText('3')).toHaveAttribute('aria-hidden', 'true');
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(3));
+    reportCount(1);
+    expect(within(tab('Improve')).getByText('1')).toBeVisible();
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(1));
+    reportCount(12);
+    expect(within(tab('Improve')).getByText('12')).toBeVisible();
+  });
+
+  it('keeps the name of the tab to its word', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    reportCount(3);
+    expect(screen.getByRole('tab', { name: 'Improve' })).toBeVisible();
+  });
+
+  it.each([[0], [null], [-1], [2.5], [Number.NaN], [Number.POSITIVE_INFINITY], ['3']])('shows no badge for %s', async (count) => {
+    await openSavedReview();
+    await showPage('Improve');
+    reportCount(2);
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(2));
+    reportCount(count);
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+    expect(within(tab('Improve')).queryByText(/^\d+$/)).toBeNull();
+  });
+
+  it('keeps it while another page is shown, and when the Improve page is opened again', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    reportCount(2);
+    fireEvent.click(tab('Review'));
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(2));
+    await showPage('Evaluate');
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(2));
+    await showPage('Improve');
+    expect(tab('Improve')).toHaveAccessibleDescription(waiting(2));
+    reportCount(0);
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+  });
+
+  it('does not show the count of another review, and ignores a page of the review that was replaced', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    const replaced = improvePage().reportCount;
+    reportCount(2);
+    act(() => improvePage().applyReviewState(reviewJson(anotherReview())));
+    await waitFor(() => expect(tab('Review')).toHaveAttribute('aria-selected', 'true'));
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+    act(() => replaced?.(7));
+    expect(tab('Improve')).not.toHaveAccessibleDescription();
+  });
+
+  it('shows the count together with Working… on the same tab', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    reportCount(2);
+    setBusy(improvePage(), 'A proposal is being prepared.');
+    expect(tab('Improve')).toHaveAccessibleDescription(`${waiting(2)} Working. A proposal is being prepared.`);
+    expect(within(tab('Improve')).getByText('2')).toBeVisible();
+    expect(within(tab('Improve')).getByText('Working…')).toBeVisible();
+  });
+
+  it('does not give the Evaluate page a way to count, so that nothing but the Improve tab can show a number', async () => {
+    await openSavedReview();
+    await showPage('Evaluate');
+    expect(evaluatePage().reportCount).toBeUndefined();
+  });
+});
+
 describe('the next steps once every check has a result', () => {
   const NEXT = 'Improve the model, then test it with questions';
 

@@ -17,6 +17,7 @@ const TABS: readonly { page: Page; label: string; icon: LucideIcon }[] = [
 const tabId = (base: string, page: Page) => `${base}-tab-${page}`;
 const panelId = (base: string, page: Page) => `${base}-panel-${page}`;
 const noteId = (base: string, page: Page) => `${base}-note-${page}`;
+const workId = (base: string, page: Page) => `${base}-work-${page}`;
 
 type Chip = { text: string; note: string; tone?: string };
 
@@ -30,6 +31,8 @@ type TabsProps = {
   evaluation?: EvaluationGate;
   /** How many proposals are waiting on the Improve page, when that is known. */
   improveCount?: number;
+  /** What the page that is open is busy with, if anything: its tab says "Working…", and a screen reader is told once, politely. */
+  working?: { page: Page; reason: string };
   modelName?: string;
   /** Receives the selected tab, so that the page can put the keyboard focus on it after it switched pages. */
   selectedRef?: Ref<HTMLButtonElement>;
@@ -49,9 +52,10 @@ function chipsOf({ assessed, total, evaluation, improveCount }: Pick<TabsProps, 
  * The pages of a loaded review. The tab you choose is shown; the arrow keys, Home and End only move the focus (the pages ask the server for
  * their state when they open, so passing over a tab must not open it), and Enter or Space opens the tab that has the focus.
  */
-export function PageTabs({ base, page, onSelect, assessed, total, evaluation, improveCount, modelName, selectedRef }: TabsProps) {
+export function PageTabs({ base, page, onSelect, assessed, total, evaluation, improveCount, working, modelName, selectedRef }: TabsProps) {
   const chips = chipsOf({ assessed, total, evaluation, improveCount });
   const tabs = TABS.map((tab) => ({ ...tab, chip: chips[tab.page] }));
+  const workingLabel = working && TABS.find((tab) => tab.page === working.page)?.label;
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
@@ -68,9 +72,11 @@ export function PageTabs({ base, page, onSelect, assessed, total, evaluation, im
       <div role="tablist" aria-label="Pages" className="flex flex-wrap gap-1" onKeyDown={onKeyDown}>
         {tabs.map(({ page: tab, label, icon: Icon, chip }) => {
           const selected = tab === page;
+          const busy = working?.page === tab;
+          const describedBy = [chip ? noteId(base, tab) : undefined, busy ? workId(base, tab) : undefined].filter(Boolean).join(' ');
           return (
             <button key={tab} ref={selected ? selectedRef : undefined} type="button" role="tab" id={tabId(base, tab)} aria-selected={selected} aria-controls={panelId(base, tab)}
-              aria-describedby={chip ? noteId(base, tab) : undefined} tabIndex={selected ? 0 : -1} onClick={() => onSelect(tab)}
+              aria-describedby={describedBy || undefined} tabIndex={selected ? 0 : -1} onClick={() => onSelect(tab)}
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors ${focusRing} ${selected
                 ? 'bg-primary text-primary-foreground shadow-sm'
                 : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'}`}>
@@ -81,11 +87,18 @@ export function PageTabs({ base, page, onSelect, assessed, total, evaluation, im
                   ? 'bg-white text-primary ring-white'
                   : 'bg-slate-100 text-slate-700 ring-slate-200')}`}>{chip.text}</span>
               )}
+              {busy && (
+                <span aria-hidden className={`inline-flex items-center gap-1 text-[11px] font-semibold ${selected ? 'text-primary-foreground' : 'text-primary'}`}>
+                  <LoaderCircle className="size-3 motion-safe:animate-spin" />Working…
+                </span>
+              )}
             </button>
           );
         })}
       </div>
       {tabs.map(({ page: tab, chip }) => chip && <span key={tab} hidden id={noteId(base, tab)}>{chip.note}</span>)}
+      {working && <span hidden id={workId(base, working.page)}>{`Working. ${working.reason}`}</span>}
+      <div aria-live="polite" aria-atomic="true" className="sr-only">{working ? `${workingLabel} is working. ${working.reason}` : ''}</div>
       {modelName && <p title={modelName} className="ml-auto min-w-0 max-w-full truncate px-3 text-xs text-slate-500">{`Model: ${modelName}`}</p>}
     </div>
   );

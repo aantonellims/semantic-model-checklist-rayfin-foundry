@@ -212,6 +212,28 @@ test('a setting the user configures becomes a draft, a hopeless finding a no-cha
   assert.equal(model.updates.length, 0);
 });
 
+test('when the agent ends without finishing, the page is told in the words of this page and nothing is kept', async () => {
+  const { ctx, runId } = await reviewed();
+  await assert.rejects(improvePropose(ctx, runId, 'i13'), /^Error: The agent ended without finishing this proposal, and nothing was kept\. Try again\.$/);
+  assert.deepEqual((await stateOf(ctx, runId)).proposals, []);
+});
+
+test('a model with an incremental refresh policy is never changed from here: the page says why, apply and restore refuse before anything is stored or written, and the export still works', async () => {
+  model.files.set('definition/tables/Sales.tmdl', `${SALES}\n\trefreshPolicy\n\t\tpolicyType: basic\n\t\trollingWindowGranularity: month\n\t\trollingWindowPeriods: 12\n\t\tincrementalGranularity: day\n\t\tincrementalPeriods: 3\n`);
+  const { ctx, runId } = await reviewed();
+  const state = await stateOf(ctx, runId);
+  assert.equal(state.writes.enabled, false);
+  assert.match(state.writes.reason, /incremental refresh policy \(Sales\).*is not changed from here\. Export the change for your pipeline instead\.$/);
+  const proposalId = (await proposeEdit(ctx, runId, 'i13', [describe(), finish()])).proposalId;
+  await assert.rejects(improveApply(ctx, runId, [proposalId], 'Test model', token), /incremental refresh policy \(Sales\)/);
+  const backup = JSON.parse(await improveBackup(ctx, runId, token));
+  await assert.rejects(improveRestore(ctx, runId, backup.backupId, 'Test model', token), /incremental refresh policy \(Sales\)/);
+  assert.equal(model.updates.length, 0);
+  assert.equal((await stateOf(ctx, runId)).operation, undefined, 'no operation was stored');
+  const exported = JSON.parse(await improveExport(ctx, runId, [proposalId], token));
+  assert.ok(exported.export.files > 0, 'the pipeline route is open');
+});
+
 test('a proposal made for an older version of the model is marked stale, and discarding removes it', async () => {
   const { ctx, runId, rows } = await reviewed();
   const { proposalId } = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
@@ -303,7 +325,10 @@ test('an export refuses what cannot be exported: nothing chosen, drift, stale pr
   await assert.rejects(improveExport(ctx, runId, ['gone'], token), /The proposal no longer exists/);
   await assert.rejects(improveExport(ctx, runId, 'x', token), /Choose the proposals/);
   const conflicting = await proposeEdit(ctx, runId, 'i09', [noSum(), finish()]);
-  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId, conflicting.proposalId], token), /cannot be combined.*Export them separately/s);
+  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId, conflicting.proposalId], token), /"[^"]+" cannot be combined with the proposals chosen before it: it changes lines that they also change after "[^"]+".*Export them separately/s);
+  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId, conflicting.proposalId], 'Test model', token), /cannot be combined with the proposals chosen before it.*Apply them one at a time/s);
+  assert.equal(model.updates.length, 0, 'an overlap is found before anything is written');
+  assert.deepEqual(await listBackups(ctx, runId), [], 'and before a backup is made');
   model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// someone else was here\n`);
   await assert.rejects(improveExport(ctx, runId, [proposal.proposalId], token), /The model in Fabric changed since this review/);
   const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);

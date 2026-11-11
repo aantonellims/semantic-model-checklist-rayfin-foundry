@@ -50,7 +50,7 @@ const TOKEN_SHAPE = /^[A-Za-z0-9._~+/=-]{20,8192}$/;
 const SUFFIX = '.SemanticModel';
 const LIMITS = Object.freeze({ files: 5000, fileBytes: 32_000_000, totalBytes: 96_000_000, pathChars: 240, pages: 100, changeSetBytes: 5_000_000, listed: 12 });
 const RUN_LIMIT_MS = 45 * 60_000;
-const STEP_MS = 30_000;
+const STEP_MS = 150_000;
 // Files that belong to a person's machine, not to the model: never read into a definition, never sent, never removed. Lower case.
 const LOCAL_ONLY_NAMES = ['.gitignore', '.gitattributes', '.ds_store', 'thumbs.db', 'desktop.ini'];
 const LOCAL_ONLY_PATHS = ['.pbi/localsettings.json', '.pbi/cache.abf'];
@@ -247,7 +247,7 @@ export async function getToken({ env, runCommand = runProgram, platform = proces
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // Fabric: only to the base URL, only with the token, never more than the two reads the tool needs itself
 
-/** The base URL: Fabric's, or (for tests and for a sovereign cloud) one from FABRIC_BASE_URL that is Fabric's host or this computer. */
+/** The base URL: Fabric's, or one from FABRIC_BASE_URL that is a Fabric host over https, or this computer (which is how the tests run it). */
 export function resolveBaseUrl(env) {
   const raw = env.FABRIC_BASE_URL;
   if (raw === undefined || raw === '') return DEFAULT_BASE_URL;
@@ -278,10 +278,18 @@ async function fabricGet(ctx, pathAndQuery) {
   const url = new URL(`${ctx.baseUrl}${pathAndQuery}`);
   if (url.origin !== new URL(ctx.baseUrl).origin) throw new CliError('Refusing to send the token anywhere but to Fabric.');
   let response;
-  try {
-    response = await ctx.fetch(url.toString(), { method: 'GET', headers: { Authorization: `Bearer ${ctx.token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
-  } catch {
-    throw new CliError('Could not reach Fabric. Check the network and try again.');
+  for (let attempt = 1; ; attempt++) {
+    try {
+      response = await ctx.fetch(url.toString(), { method: 'GET', headers: { Authorization: `Bearer ${ctx.token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
+    } catch {
+      throw new CliError('Could not reach Fabric. Check the network and try again.');
+    }
+    // A call that Fabric asks to be repeated, or that it answered with an error of its own, is tried again twice before it is reported.
+    if ((response.status === 429 || response.status >= 500) && attempt < 3) {
+      await ctx.sleep(Math.min(Math.max(Number(response.headers?.get?.('retry-after')) || 3, 1), 30) * 1000);
+      continue;
+    }
+    break;
   }
   if (!response.ok) throw new CliError(explainStatus(response.status, response.headers?.get?.('retry-after')), { details: { httpStatus: response.status } });
   let body;
@@ -372,6 +380,7 @@ export function readModelFolder(dir, fsApi = fs) {
     }
   };
   walk(dir, '');
+  parts.sort((a, b) => byText(a.path, b.path));
   const have = new Set(parts.map((part) => part.path));
   if (have.has('model.bim')) throw new CliError('The folder holds the model in the TMSL format (model.bim). Only the TMDL format (definition/model.tmdl) is supported.');
   if (!have.has('definition.pbism') || !have.has('definition/model.tmdl')) {
@@ -455,6 +464,8 @@ function makeBackupStore({ dir, model, now, fsApi = fs }) {
       const label = BACKUP_REASONS.has(reason) ? reason : 'manual';
       const live = inlineParts(parts);
       if (!live.length) throw new CliError('The live model has no files, so there is nothing to back up.');
+      const unsafe = live.find((part) => isLocalOnly(part.path));
+      if (unsafe) throw new CliError(`The live model contains a file the tool cannot save as it is: ${shown(unsafe.path, 80)}. Nothing was changed.`);
       let id = `${stamp(now())}-${label}`;
       for (let attempt = 2; fsApi.existsSync(path.join(root, id)); attempt++) id = `${stamp(now())}-${label}-${attempt}`;
       const target = locate(id);
@@ -571,12 +582,19 @@ function describeModel(out, model) {
   out.say(`Model: "${shown(model.displayName)}" (${model.modelId}) in workspace ${model.workspaceId}`);
 }
 
-async function readLive(ctx, model) {
+async function readLive(ctx, model, io) {
   requireCore('getDefinition', 'fingerprintParts');
-  try {
-    return await core.getDefinition(ctx, model.workspaceId, model.modelId);
-  } catch (error) {
-    throw new CliError(shown(scrub(error?.message ?? 'The model could not be read.', [ctx.token]), 400) || 'The model could not be read.');
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await core.getDefinition(ctx, model.workspaceId, model.modelId);
+    } catch (error) {
+      // The apply code has already waited for what Fabric asked for; a blip of Fabric's own is tried again twice before it is reported.
+      if (error?.transient === true && attempt < 3) {
+        await io.sleep(Math.min(Math.max(Number(error.retryAfter) || 5, 1), 30) * 1000);
+        continue;
+      }
+      throw new CliError(shown(scrub(error?.message ?? 'The model could not be read.', [ctx.token]), 400) || 'The model could not be read.');
+    }
   }
 }
 
@@ -595,13 +613,14 @@ const differencesOf = (comparison) => ({ changed: comparison.changed.slice(0, 50
 async function commandBackup(options, io) {
   const { output: out } = io;
   const workspaceId = requireGuid(options.workspace, '--workspace');
+  const backupDir = backupDirOf(options, io);
   const folder = options.folder ? readModelFolder(path.resolve(io.cwd, options.folder)) : undefined;
   if (!options.model && !folder) throw new CliError('Say which model: --model <id or name>, or --folder with a .platform file.');
   const ctx = await connect(io);
   const model = await resolveModel(ctx, workspaceId, { model: options.model, folder });
   describeModel(out, model);
-  const live = await readLive(ctx, model);
-  const store = makeBackupStore({ dir: backupDirOf(options, io), model, now: io.now });
+  const live = await readLive(ctx, model, io);
+  const store = makeBackupStore({ dir: backupDir, model, now: io.now });
   const saved = await store.save(live, 'manual');
   await store.load(saved.id);
   const where = store.dirOf(saved.id);
@@ -622,7 +641,7 @@ async function commandVerify(options, io) {
   const ctx = await connect(io);
   const model = await resolveModel(ctx, workspaceId, { model: options.model, folder });
   describeModel(out, model);
-  const live = await readLive(ctx, model);
+  const live = await readLive(ctx, model, io);
   const fingerprint = core.fingerprintParts(live);
   if (expected) {
     if (fingerprint === expected) return { ok: true, status: 'base-matches', exitCode: EXIT.ok, message: 'The live model is still the one the change was prepared on.', model, fingerprint };
@@ -650,25 +669,32 @@ function backupDirOf(options, io) {
 }
 
 function operationSummary(operation) {
-  return { id: operation.id, kind: operation.kind, state: operation.state, message: operation.message, done: operation.done, ok: operation.ok, backupId: operation.backupId, verification: operation.verification };
+  return {
+    id: operation.id, kind: operation.kind, state: operation.state, message: operation.message, done: operation.done, ok: operation.ok, backupId: operation.backupId,
+    verification: operation.verification, rolledBack: operation.rolledBack === true, needsAttention: operation.needsAttention === true,
+  };
 }
 
 /** Drives the resumable operation of the apply code until it is done. Progress is shown, and a summary is kept next to the backups. */
 async function runOperation(ctx, operation, store, io, label) {
   const { output: out } = io;
   const started = io.now();
-  const deps = {
-    saveBackup: (parts, reason) => store.save(parts, reason),
-    loadBackup: (id) => store.load(id),
-  };
   let last = '';
   let current = operation;
   const journal = path.join(store.root, `${stamp(started)}-${label}-operation.json`);
-  const remember = () => {
+  const remember = (state) => {
     try {
       fs.mkdirSync(store.root, { recursive: true });
-      fs.writeFileSync(journal, `${JSON.stringify(operationSummary(current), null, 2)}\n`);
+      fs.writeFileSync(journal, `${JSON.stringify(operationSummary(state), null, 2)}\n`);
     } catch { /* the summary is a convenience: the backups are what matters */ }
+  };
+  const show = (state) => {
+    if (state.message && state.message !== last) { out.say(`  ${shown(state.message, 400)}`); last = state.message; }
+  };
+  const deps = {
+    saveBackup: (parts, reason) => store.save(parts, reason),
+    loadBackup: (id) => store.load(id),
+    onProgress: (state) => { show(state); remember(state); },
   };
   while (!current.done) {
     if (io.now() - started > RUN_LIMIT_MS) {
@@ -681,8 +707,8 @@ async function runOperation(ctx, operation, store, io, label) {
       throw new CliError(`${shown(scrub(error?.message ?? 'The update stopped.', [ctx.token]), 400)} The model may have been changed: check it in Fabric and run verify. Backups so far are in ${shown(store.root)}.`);
     }
     if (typeof current?.done !== 'boolean') throw new CliError('The apply code answered in a way this tool does not understand.');
-    if (current.message && current.message !== last) { out.say(`  ${shown(current.message, 400)}`); last = current.message; }
-    remember();
+    show(current);
+    remember(current);
     if (!current.done && `${current.state}|${current.message}` === before) await io.sleep(2000);
   }
   return current;
@@ -697,6 +723,7 @@ async function commandApply(options, io) {
   const workspaceId = requireGuid(options.workspace, '--workspace');
   if (!options.folder) throw new CliError('apply needs the folder that the model must become: --folder <dir>.');
   requireCore('getDefinition', 'newOperation', 'advanceOperation', 'fingerprintParts');
+  const backupDir = backupDirOf(options, io);
   const folder = readModelFolder(path.resolve(io.cwd, options.folder));
   const changeSet = options['change-set'] ? readChangeSet(path.resolve(io.cwd, options['change-set'])) : undefined;
   let expected = options['base-fingerprint'] ? requireFingerprint(options['base-fingerprint'], '--base-fingerprint') : '';
@@ -708,7 +735,7 @@ async function commandApply(options, io) {
   const model = await resolveModel(ctx, workspaceId, { model: options.model, folder });
   describeModel(out, model);
   if (folder.ignored.length) out.say(`Left out (not part of the model): ${list(folder.ignored, 6)}`);
-  const live = await readLive(ctx, model);
+  const live = await readLive(ctx, model, io);
   const comparison = compareParts(live, folder.parts);
   const verdict = sameAsTarget(live, folder.parts, comparison);
   if (verdict.equal) {
@@ -727,7 +754,7 @@ async function commandApply(options, io) {
   if (options['dry-run']) {
     return { ok: true, status: 'dry-run', exitCode: EXIT.ok, message: 'Dry run: nothing was written and nothing was saved.', model, differences: differencesOf(comparison), checkedAgainstBase: Boolean(expected) };
   }
-  const store = makeBackupStore({ dir: backupDirOf(options, io), model, now: io.now });
+  const store = makeBackupStore({ dir: backupDir, model, now: io.now });
   const changedPaths = [...comparison.changed, ...comparison.added].sort(byText);
   const operation = core.newOperation({ kind: 'apply', workspaceId: model.workspaceId, modelId: model.modelId, expectedFingerprint: expected, targetParts: folder.parts, changedPaths });
   out.say('Applying (a backup of the live model is saved first):');
@@ -740,6 +767,7 @@ async function commandRestore(options, io) {
   const workspaceId = requireGuid(options.workspace, '--workspace');
   if (!options.folder) throw new CliError('restore needs the folder that the model must go back to: --folder <dir>.');
   requireCore('getDefinition', 'newOperation', 'advanceOperation', 'fingerprintParts');
+  const backupDir = backupDirOf(options, io);
   const folderPath = path.resolve(io.cwd, options.folder);
   const checked = readBackup(folderPath, { requireManifest: false });
   const folder = checked.folder;
@@ -751,7 +779,7 @@ async function commandRestore(options, io) {
   }
   describeModel(out, model);
   if (folder.ignored.length) out.say(`Left out (not part of the model): ${list(folder.ignored, 6)}`);
-  const live = await readLive(ctx, model);
+  const live = await readLive(ctx, model, io);
   const comparison = compareParts(live, folder.parts);
   const verdict = sameAsTarget(live, folder.parts, comparison);
   if (verdict.equal) {
@@ -763,7 +791,7 @@ async function commandRestore(options, io) {
   if (options['dry-run']) {
     return { ok: true, status: 'dry-run', exitCode: EXIT.ok, message: 'Dry run: nothing was written and nothing was saved.', model, differences: differencesOf(comparison) };
   }
-  const store = makeBackupStore({ dir: backupDirOf(options, io), model, now: io.now });
+  const store = makeBackupStore({ dir: backupDir, model, now: io.now });
   const changedPaths = [...comparison.changed, ...comparison.added, ...comparison.removed].sort(byText);
   const operation = core.newOperation({ kind: 'restore', workspaceId: model.workspaceId, modelId: model.modelId, expectedFingerprint: '', targetParts: folder.parts, changedPaths });
   out.say('Restoring (a backup of the live model is saved first):');
@@ -773,17 +801,19 @@ async function commandRestore(options, io) {
 
 function finishOperation(done, { model, store, comparison, label, drift }) {
   const backup = done.backupId ? { id: done.backupId, dir: store.dirOf(done.backupId), folder: store.folderName } : undefined;
-  const message = shown(done.message, 600);
+  const raw = String(done.message ?? '');
   const common = { model, backup, operation: operationSummary(done), differences: differencesOf(comparison) };
   if (done.ok) {
     const checked = done.verification;
     const detail = checked ? ` Read back and compared: ${plural(checked.changedPaths?.length ?? 0, 'changed file')} equal to the folder, ${plural(checked.unchangedChecked ?? 0, 'other file')} identical to before.` : '';
     return { ok: true, status: label === 'apply' ? 'applied' : 'restored', exitCode: EXIT.ok, message: `${label === 'apply' ? 'Applied' : 'Restored'}: the live model "${shown(model.displayName)}" matches the folder.${detail}${backup ? ` Backup of the model as it was: ${shown(backup.dir)}` : ''}`, ...common };
   }
-  const rolledBack = /rolled back/i.test(done.message ?? '');
-  const changedSince = drift && /changed since/i.test(done.message ?? '');
-  if (changedSince) return { ok: false, status: 'drift', exitCode: EXIT.differs, message, ...common };
-  return { ok: false, status: rolledBack ? 'rolled-back' : 'failed', exitCode: EXIT.failure, message: `${message}${backup ? ` Backup: ${shown(backup.dir)}` : ''}`, ...common };
+  if (drift && /changed since/i.test(raw)) return { ok: false, status: 'drift', exitCode: EXIT.differs, message: shown(raw, 600), ...common };
+  const status = done.rolledBack === true ? 'rolled-back' : done.needsAttention === true ? 'needs-attention' : 'failed';
+  const text = status === 'needs-attention' ? raw.replace(/: download it from the backup list and restore it, or restore it with the command line tool\.$/, '.') : raw;
+  const where = backup ? ` Backup: ${shown(backup.dir)}` : '';
+  const how = status === 'needs-attention' && backup ? ` To put the model back, run restore with --folder "${shown(path.join(backup.dir, backup.folder))}".` : '';
+  return { ok: false, status, exitCode: EXIT.failure, message: `${shown(text, 600)}${where}${how}`, ...common };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -817,7 +847,8 @@ function cleanRelative(value, option) {
   if (!text || text.startsWith('/') || /^[A-Za-z]:/.test(text) || /[\u0000-\u001f\u007f]/.test(text) || text.split('/').some((segment) => !segment || segment === '.' || segment === '..' || segment === '.git')) {
     throw new CliError(`${option} must be a folder inside the checkout, such as Sales.SemanticModel.`);
   }
-  if (!text.split('/').at(-1).endsWith(SUFFIX)) throw new CliError(`${option} must be a ${SUFFIX} folder: ${shown(text, 80)}`);
+  const leaf = text.split('/').at(-1);
+  if (!leaf.endsWith(SUFFIX) || leaf.length <= SUFFIX.length) throw new CliError(`${option} must be a ${SUFFIX} folder with a name in front of it, such as Sales${SUFFIX}: ${shown(text, 80)}`);
   return text;
 }
 

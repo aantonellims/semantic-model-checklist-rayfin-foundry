@@ -317,6 +317,21 @@ test('an answer that needed something the AI data schema hides says so and says 
   assert.ok(!text.tags.includes('hidden-from-ai'), 'names inside a string are not references');
 });
 
+test('a measure the AI data schema hides is not one the assistant could have chosen, so only the schema is blamed', () => {
+  const reference = 'EVALUATE SUMMARIZECOLUMNS(Products[Category], "Units", [Total Inventory Qty])';
+  const evaluatorDax = 'EVALUATE SUMMARIZECOLUMNS(Products[Category], "On hand", SUM(Inventory[Qty]))';
+  const scored = finish(table(['Products[Category]', '[Units]'], ['Motors', 203985], ['Pumps', 269208]), table(['Products[Category]', '[On hand]'], ['Motors', 1879], ['Pumps', 2467]));
+  const found = diagnoseCase({ ...scored, referenceDax: reference, evaluatorDax, hidden: { measures: ['Business Measures[Total Inventory Qty]'] } });
+  assert.deepEqual([...found.tags].sort(), ['hidden-from-ai', 'value-mismatch']);
+  assert.match(found.hint, /^The expected answer needs Business Measures\[Total Inventory Qty\], which the AI data schema hides from the assistant\. /);
+  assert.deepEqual(found.fix.map((entry) => entry.route), ['user-config', 'user-config']);
+  assert.match(found.fix[0].text, /^Include Business Measures\[Total Inventory Qty\] in the AI data schema/);
+  assert.ok(!found.fix.some((entry) => /routes this kind of question|Improve the description/.test(entry.text)), 'nothing to route to or describe while the measure is hidden');
+  const visible = diagnoseCase({ ...scored, referenceDax: reference, evaluatorDax, hidden: { measures: ['Business Measures[Another One]'] } });
+  assert.ok(visible.tags.includes('different-measure'), 'a measure that was visible and skipped is still a different measure');
+  assert.ok(!visible.tags.includes('hidden-from-ai'));
+});
+
 test('an answer to a question the model cannot answer is a hallucination, with the advice to say so', () => {
   const found = diagnose({ question: { kind: 'unanswerable' }, verdict: 'fail', status: 'answered' });
   assert.deepEqual(found.tags, ['hallucinated']);

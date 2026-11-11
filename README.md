@@ -3,7 +3,9 @@
 Paste a Power BI / Fabric semantic model and let **Microsoft Foundry agents** run the whole
 [Semantic Model Data Agent Checklist](https://github.com/microsoft/fabric-toolbox/blob/main/samples/data_agent_checklist_notebooks/Semantic%20Model%20Data%20Agent%20Checklist.md)
 against the live model. Every one of the 79 checks is executed by an agent, nothing is left for a person to verify, and the result is
-plain-language findings with **what to do**, a copy-only **fix preview**, and a report.
+plain-language findings with **what to do**, and a report. Two more pages take it from findings to a model you can trust with Copilot:
+**Improve** turns the findings into exact, reviewable changes (with a backup, and a way back), and **Evaluate** asks a simulated AI assistant
+25 business questions about the model and scores the answers against ground truth the app computed itself.
 
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
@@ -22,23 +24,38 @@ see only the workspaces and models their own account can see, and need no local 
   [best practices for Data Agent](https://learn.microsoft.com/en-us/fabric/data-science/semantic-model-best-practices) name: the Q&A
   setting for value indexing, descriptive titles on report visuals). 61 checks apply to any model; 18 more apply when you also paste
   the URL of an existing Data Agent.
-- **Agents.** Five Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP for grounding) read the model
-  definition, run read-only DAX through the Power BI authoring MCP, and judge each check. No check ends as "manual".
+- **Agents.** Eight Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP for grounding): the reviewers
+  read the model definition, run read-only DAX through the Power BI authoring MCP, and judge each check, so no check ends as "manual";
+  the improver proposes changes, and a question writer and an evaluator run the evaluation.
 - **Prep for AI included.** Verified answers, AI instructions and the AI data schema are read from the model definition; report-level
-  measures, the Data Agent definition and the workspace's Git connection are collected for the agents.
+  measures, the Data Agent definition and the workspace's Git connection are collected for the agents. What only you can configure
+  there (AI instructions, the AI data schema, verified answers, the Q&A setting) is **drafted** for you to paste, never written.
+- **Every finding has a route.** *The app can fix it*, *you configure it in Prep data for AI*, *it is a Data Agent setting*, *it is
+  changed in the Power BI service*, or *it is a process*. The route is part of the finding, so you always see who can act on it.
+- **Improve.** The improver agent makes exact edits to a copy of the model's definition. The app replays them itself, grades every
+  change as **safe**, **needs review** or **blocked** (never applied), and shows the diff. You can **export** the change for your own
+  pipeline (a pull request and a GitHub Actions or Azure Pipelines workflow with approval, backup, drift check and restore), or, if the
+  deployment allows it, **back up and apply** it directly and **restore** any backup afterwards.
+- **Evaluate.** One agent writes 25 business questions grounded in the model, and the app runs the reference DAX itself to freeze the
+  ground truth. A second agent, who sees only what an AI assistant would see, answers each one; a deterministic comparator scores it
+  and explains every miss. The final approval shows the result before you make the model available to Copilot and MCP clients. It is a
+  simulation: a way to find gaps, not a certificate.
 - **Your permissions, not the app's.** Every model read and query uses the signed-in user's own token. There is no shared service
   identity that can see customer models.
-- **Read-only.** The source model is never changed. A fix is prepared on a copy and shown as a diff, with a downloadable patch.
+- **Read-only unless you say otherwise.** The agents never write to a model. By default neither does the app: a change is prepared
+  on a copy, shown as a diff, and exported. Only a deployment made with `--model-writes enabled` lets the Improve page apply a change
+  itself, with the user's own token, after a verified backup and a typed confirmation.
 
 How it fits together:
 
 ```mermaid
 flowchart LR
   user([User in Fabric]) -->|Microsoft sign-in| app[Rayfin app<br/>UI + functions + database]
-  app -->|user's own token| fabric[(Fabric / Power BI<br/>model definition, read-only DAX)]
+  app -->|user's own token| fabric[(Fabric / Power BI<br/>model definition, read-only DAX,<br/>changes only if enabled)]
   app -->|service principal| agents[Foundry agents<br/>Copilot harness + Skills]
   agents -->|calls back| app
   agents --> learn[Microsoft Learn MCP]
+  app -.->|export| ci[Your pipeline<br/>pull request + CI/CD]
 ```
 
 More detail, including the identity boundaries: [docs/architecture.md](docs/architecture.md).
@@ -49,8 +66,8 @@ Two commands, in this order. Both are safe to run again: every step is idempoten
 
 | Step | Command | What it does |
 |---|---|---|
-| **1. Provision** | `node scripts/provision.mjs --subscription <id>` | Everything outside Fabric: the **Microsoft Foundry** account, project and model deployment in a new Azure resource group, the Entra service principal that calls the agents, and the Foundry Skills, Power BI MCP connection and five agents. |
-| **2. Deploy the app** | `node scripts/deploy-rayfin.mjs` | The Fabric app, created and deployed by the **Rayfin CLI** (`rayfin up`): workspace, protected UI, database, authentication and functions. Then what `rayfin up` cannot do for you: the app's Microsoft sign-in registration and its secrets, taken from what step 1 recorded. |
+| **1. Provision** | `node scripts/provision.mjs --subscription <id>` | Everything outside Fabric: the **Microsoft Foundry** account, project and model deployment in a new Azure resource group, the Entra service principal that calls the agents, and the Foundry Skills, Power BI MCP connection and eight agents. |
+| **2. Deploy the app** | `node scripts/deploy-rayfin.mjs` | The Fabric app, created and deployed by the **Rayfin CLI** (`rayfin up`): workspace, protected UI, database, authentication and functions. Then what `rayfin up` cannot do for you: the app's Microsoft sign-in registration and its secrets, taken from what step 1 recorded. Add `--model-writes enabled` to let the Improve page apply changes itself (off by default). |
 
 `node scripts/deploy.mjs --subscription <id>` runs both steps in one command.
 
@@ -65,7 +82,7 @@ Two commands, in this order. Both are safe to run again: every step is idempoten
 | **Microsoft Entra** | Permission to create app registrations (for example the *Application Developer* role). Two are created. You do not need to be an administrator to deploy; step 4 covers the one approval that does need one. |
 | **Fabric** | An **active** Fabric capacity (F2 or larger, trial, or P1+) on which you can create workspaces and Rayfin apps, with Fabric Apps (Rayfin) available in your tenant. |
 | **Tenant setting** | A Fabric administrator turns on **Users can use the Power BI Model Context Protocol server endpoint** for the people who will use the app. The deployment cannot check this. |
-| **App users** | A Fabric account that can run the app, and **Read + Write** on each semantic model they review (Fabric's *Get definition* requires it; the app never writes). |
+| **App users** | A Fabric account that can run the app, and **Read + Write** on each semantic model they review (Fabric's *Get definition* requires it). The app writes to a model only if the deployment enabled it (`--model-writes enabled`) and the user confirms, and then with their own permission. |
 
 ### 2. Get the code and sign in
 
@@ -111,6 +128,7 @@ to start answering, and connections to it can time out for a minute or two: the 
 | Fabric capacity for a new workspace | `--capacity-name <name>` or `--capacity-id <guid>` | the only active one; with several, you are asked |
 | Fabric workspace | `--workspace-name <name>`, or `--workspace-id <guid>` for one you have | `Semantic Model Checklist` |
 | Rayfin app item | `--item-name <name>` | `semantic-model-checklist-foundry` |
+| Whether the Improve page may write to a model (step 2) | `--model-writes enabled` or `disabled` | `disabled` |
 
 The names are checked before anything is created, a Foundry name that is already taken and a resource group that belongs to someone else are refused, and a name you chose is kept for the reruns of that environment.
 [docs/deployment.md](docs/deployment.md#choosing-names-and-the-capacity) has the rules and an example.
@@ -123,10 +141,10 @@ Rayfin deployment; about 5 when the dependencies are already installed); a rerun
 | | Preflight | Nothing: Node, Azure CLI, sign-in, subscription, quota and azd (step 1), the Fabric capacity (step 2) are checked. |
 | 1 | Azure | A resource group `rg-<environment>-foundry` with a Microsoft Foundry account, project and model deployment, and role assignments ([infra/main.bicep](infra/main.bicep)). Entra-only access: no API keys exist. |
 | 1 | Entra | An app registration `sp-<environment>-rayfin` (a service principal the Rayfin functions use to call the agents). |
-| 1 | Foundry | Nine versioned Skills, an authenticated Power BI MCP connection and five Copilot-harness agents, through `azd` ([scripts/deploy-agents.mjs](scripts/deploy-agents.mjs)). azd runs in its own profile inside this repository, signed in as your Azure CLI account, so your global azd settings are untouched. |
+| 1 | Foundry | Nine versioned Skills, an authenticated Power BI MCP connection and eight Copilot-harness agents, through `azd` ([scripts/deploy-agents.mjs](scripts/deploy-agents.mjs)). azd runs in its own profile inside this repository, signed in as your Azure CLI account, so your global azd settings are untouched. |
 | 2 | Fabric | A workspace "Semantic Model Checklist" on your capacity, then the Rayfin app, created and deployed by `rayfin up` (the script prints the exact commands): protected UI, database, authentication and functions. |
 | 2 | Entra | A second app registration `sp-<environment>-rayfin-signin`, a single-page app with delegated Power BI scopes, so each user signs in with their own account. No secret and no implicit grant. It needs the hosting URL that `rayfin up` reports, which is why it comes after it. |
-| 2 | Secrets | The Foundry endpoint, model deployment, service principal and sign-in client id are stored as Rayfin secrets with `rayfin secret set`. Values are never printed. |
+| 2 | Secrets | The Foundry endpoint, model deployment, service principal, sign-in client id and the `MODEL_WRITES` setting (`disabled` unless you asked for `--model-writes enabled`) are stored as Rayfin secrets with `rayfin secret set`. Values are never printed, except `MODEL_WRITES`, which is not sensitive. |
 | 2 | Check | Nothing is changed. The Azure, Entra and Fabric resources are looked at again, the hosted UI is shown to refuse a caller who is not signed in, and the names of the secrets the app holds are compared with the ones it declares (values are never read). When your Azure CLI sign-in carries the `Item.Execute.All` permission (one `az login --scope`, see [Check a deployment](docs/deployment.md#check-a-deployment)), **it also opens a session on the deployed app** and calls two read-only functions: that shows that the app's database answers and that it can reach the Foundry agents. Without that permission the check says so, as a warning, and nothing fails ([`node scripts/smoke.mjs`](scripts/smoke.mjs)). |
 
 State is saved under `infra/.deployment/<environment>/state.json` (git-ignored). **It contains the service principal's client secret:
@@ -147,7 +165,8 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
 model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about an hour on a small model (68 minutes were measured for all 79 checks), longer on a large one, and
-needs the browser tab to stay open; **Resume** continues one that was interrupted. See [docs/usage.md](docs/usage.md).
+needs the browser tab to stay open; **Resume** continues one that was interrupted. Then use the tabs: **Improve** to turn the findings into changes, **Evaluate** to test the model with business questions, and
+**Final approval** at the end of **Review** before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 
 ## Update, move, remove
 
@@ -168,19 +187,21 @@ workspaces, capacities or the subscription. All options: [docs/deployment.md](do
 ## Costs and security in one paragraph
 
 You pay for the **Fabric capacity** (keep it running while people use the app; a paused capacity makes the app unreachable) and for
-**Foundry model usage** (a full review of one model makes several hundred model calls). Set Azure budgets: model capacity is a rate
+**Foundry model usage** (a full review of one model makes several hundred model calls; a proposal and an evaluation of 25 questions make some dozens each). Set Azure budgets: model capacity is a rate
 limit, not a spending limit. The Foundry account is Entra-only, the service principal can only call the Foundry project, tokens of users
-are passed per call and never stored or logged, review records are isolated per user by row-level policies, and the agents' tools are
-read-only. [docs/architecture.md](docs/architecture.md) lists every identity and what it can reach.
+are passed per call and never stored or logged, review records are isolated per user by row-level policies, and the agents' tools cannot write to a model:
+the code replays the edits an agent recorded, and writes only when the deployment enabled it (`--model-writes`), with the user's own token, after a verified backup.
+[docs/architecture.md](docs/architecture.md) lists every identity and what it can reach.
 
 ## Documentation
 
 | | |
 |---|---|
 | [docs/deployment.md](docs/deployment.md) | Prerequisites in depth, every option, redeploying, environments, secrets, teardown |
-| [docs/usage.md](docs/usage.md) | Using the app, results, recovery from interruptions |
+| [docs/usage.md](docs/usage.md) | Using the app: Review, Improve, Evaluate, the final approval, results, recovery from interruptions |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
-| [docs/architecture.md](docs/architecture.md) | Identities, agents and Skills, MCP, Prep for AI, reliability |
+| [docs/architecture.md](docs/architecture.md) | Identities, agents and Skills, MCP, Prep for AI, routes, Improve and Evaluate, reliability |
+| [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
 
@@ -189,12 +210,14 @@ read-only. [docs/architecture.md](docs/architecture.md) lists every identity and
 ```text
 scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-rayfin.mjs (step 2: the app, with rayfin up), deploy.mjs (both steps),
                          preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
-                         deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's)
-infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas)
+                         deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
+                         model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore)
+infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),
+                         ci/ (the pipeline templates that an Improve export carries)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
   packages/functions/
-    src/core/            the checklist engine shared code (prompts, Fabric client, fixes, reports)
-    resources/           the bundled checklist and the repository Skill, embedded into the functions at build time
+    src/core/            the checklist engine shared code (prompts, Fabric client, fixes, reports, change sets, the apply machine, the evaluation comparator)
+    resources/           the bundled checklist, the repository Skills and the CI kit, embedded into the functions at build time
 test/                    tests of the deployment scripts
 docs/                    guides
 ```

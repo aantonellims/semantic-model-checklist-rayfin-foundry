@@ -559,9 +559,13 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   }
 
   const wanted = referencedObjects(referenceDax);
+  /** @param {string} name */
+  const bareMeasure = (name) => `[${(/\[([^\]]*)\]$/.exec(name)?.[1] ?? name).toLowerCase()}]`;
+  const hiddenMeasures = new Set((hidden?.measures ?? []).map(bareMeasure));
   if (!unanswerable && comparison && status === 'answered' && !error && evaluatorDax) {
     const used = referencedObjects(evaluatorDax);
-    const skipped = wanted.measures.filter((measure) => !used.measures.includes(measure) && !used.local.includes(measure));
+    // A measure the schema hides could not have been chosen: that is the finding, and routing or describing it would not help yet.
+    const skipped = wanted.measures.filter((measure) => !used.measures.includes(measure) && !used.local.includes(measure) && !hiddenMeasures.has(measure));
     if (skipped.length) {
       tags.add('different-measure');
       const names = listNames(skipped.map((measure) => wanted.labels[measure] ?? measure));

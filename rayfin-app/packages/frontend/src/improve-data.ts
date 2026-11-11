@@ -320,6 +320,20 @@ export function selectedProposals(proposals: readonly Proposal[], choices: Choic
   return proposals.filter((proposal) => isSelected(proposal, choices));
 }
 
+/** How many proposals wait for the user: the ones made on the model as it is now, so not the ones that have to be proposed again. */
+export function readyProposals(proposals: readonly Proposal[]): number {
+  return proposals.filter((proposal) => !proposal.stale).length;
+}
+
+/** The plain error of the server when proposals that change the same lines are chosen together: apply and export both say it. */
+export function isOverlapError(text: string): boolean {
+  return /cannot be combined/i.test(text);
+}
+export const OVERLAP_HELP = {
+  why: 'Each proposal is made on its own, from the same version of the model, so two that change the same lines cannot go in together.',
+  what: 'Apply or export one of them first, without the others. When that change has gone through, the model is a new version and the other proposals are out of date: propose them again, then apply or export the next one.',
+} as const;
+
 export const RISK_TEXT: Record<ProposalRisk, { label: string; note: string }> = {
   safe: { label: 'Safe', note: 'Descriptions, visibility, formats and new measures. Reports keep working, though a format can change how a number looks.' },
   review: { label: 'Needs review', note: 'Changes DAX, names or relationships. Numbers or reports that use these names can change.' },

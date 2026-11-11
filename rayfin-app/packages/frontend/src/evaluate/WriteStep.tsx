@@ -134,7 +134,7 @@ export function WriteStep({ state, context, onContext, generation, report, impor
         <p id={counterId} className="text-right text-xs tabular-nums text-slate-500">{context.length} / {MAX_CONTEXT}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2.5">
-        <button type="button" className={replacing ? button : primary} disabled={!canWrite} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
+        <button type="button" className={replacing ? button : primary} disabled={!canWrite || (full && !replacing)} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
           <Sparkles className="size-4" aria-hidden />{label}
         </button>
         <button type="button" className={button} disabled={!canEdit || full} onClick={(event) => onAdd(event.currentTarget)}><Plus className="size-4" aria-hidden />Add my own question</button>
@@ -177,7 +177,7 @@ export function WriteStep({ state, context, onContext, generation, report, impor
             <strong> category</strong> and <strong>reference_dax</strong>, the read-only EVALUATE query that returns the right answer. Other columns, such as expected_answer, are ignored.
           </p>
           <p>The app runs every reference query to fix the expected answer. A question without one is kept but marked invalid until you add it.</p>
-          <pre className="overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs text-slate-800">{CSV_EXAMPLE}</pre>
+          <pre role="region" aria-label="Example CSV file" tabIndex={0} className="overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{CSV_EXAMPLE}</pre>
         </div>
       </details>
     </StepCard>

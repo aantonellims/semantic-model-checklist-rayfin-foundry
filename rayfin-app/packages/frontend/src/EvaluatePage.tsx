@@ -17,6 +17,7 @@ import { button, callout, card } from '@/ui';
 type Dialog =
   | { kind: 'edit'; question?: EvalQuestion; opener: HTMLElement }
   | { kind: 'delete'; question: EvalQuestion; opener: HTMLElement }
+  | { kind: 'replace'; opener: HTMLElement }
   | { kind: 'purge'; opener: HTMLElement };
 
 const stepHeading = (key: StepKey) => document.getElementById(stepAnchor(key))?.querySelector<HTMLElement>('h2');
@@ -37,12 +38,16 @@ function Loading() {
 }
 
 function Evaluation(props: PageProps) {
-  const { signedIn, foundryReady, shellBusy, goTo, run } = props;
+  const { signedIn, foundryReady, shellBusy, goTo, run, setBusy } = props;
   const ev = useEvaluation(props);
   const [draftContext, setDraftContext] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
   const shownFinish = useRef(0);
   const { state } = ev;
+
+  // Writing and running are driven from this page one call at a time, so they stop when the page is left: the shell asks before that happens.
+  const busyReason = ev.generation ? 'The assistant is writing the test questions.' : ev.runView ? 'The evaluation is answering the test questions.' : null;
+  useEffect(() => { setBusy?.(busyReason); }, [busyReason, setBusy]);
 
   // A run that finished takes the reader to its results; the first render has nothing to show yet.
   useEffect(() => {
@@ -77,7 +82,7 @@ function Evaluation(props: PageProps) {
 
   const hasQuestions = state.questions.length > 0;
   const unfinished = !!latest && (latest.status === 'running' || latest.status === 'stopped');
-  const current = ev.runView || unfinished ? 2 : latest?.status === 'complete' ? 3 : hasQuestions ? 1 : 0;
+  const current = ev.runView || unfinished || latest?.status === 'error' ? 2 : latest?.status === 'complete' ? 3 : hasQuestions ? 1 : 0;
   const answeredNow = ev.runView ? ev.runView.order.filter((id) => isAnswered(ev.runView?.statuses[id] ?? 'waiting')).length : 0;
   const stateOf = (index: number): FlowStep['state'] => (index < current ? 'done' : index === current ? 'current' : 'todo');
   const steps: FlowStep[] = [
@@ -122,10 +127,12 @@ function Evaluation(props: PageProps) {
       )}
       {shellBusy && !working && <p role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />The app is busy with another operation, such as loading the model or running checks. The buttons here work again when it finishes.</p>}
       <WriteStep state={state} context={draftContext ?? state.set.context} onContext={setDraftContext} generation={ev.generation} report={ev.writeReport} importReport={ev.importReport}
-        problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onGenerate={() => void ev.generate(draftContext ?? state.set.context)} onStop={ev.stopWriting}
+        problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onStop={ev.stopWriting}
+        onGenerate={() => void ev.generate(draftContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches)}
+        onReplace={(opener) => setDialog({ kind: 'replace', opener })}
         onAdd={(opener) => edit(undefined, opener)} onImport={(file) => void ev.importFile(file)} onReview={() => bringIntoView(stepHeading('review'))} onReconnect={ev.reconnect} />
       <ReviewStep state={state} canEdit={canEdit} busy={busy} notice={ev.reviewNotice} problem={ev.problem} onEdit={edit} onDelete={(question, opener) => setDialog({ kind: 'delete', question, opener })}
-        onExport={(format) => void ev.exportFile('review', '', format)} onNext={() => bringIntoView(stepHeading('run'))} onReconnect={ev.reconnect} />
+        onExport={(format) => void ev.exportFile('review', '', format)} onRecheck={() => void ev.recheck()} onNext={() => bringIntoView(stepHeading('run'))} onReconnect={ev.reconnect} />
       <RunStep state={state} runView={ev.runView} notice={ev.runNotice} problem={ev.problem} blocked={blocked} onRun={() => void ev.drive('new')}
         onContinue={() => void ev.drive('continue')} onStop={ev.stopRunning} onReconnect={ev.reconnect} />
       <ResultsStep state={state} problem={ev.problem} runView={ev.runView} busy={busy} canRetry={canRetry}
@@ -138,6 +145,17 @@ function Evaluation(props: PageProps) {
           returnTo={dialog.opener} fallbackFocus={backToReview}>
           <p className="rounded-lg bg-slate-50 px-3 py-2 font-medium text-slate-900">{dialog.question.text}</p>
           <p>This takes the question out of the test set. The results of earlier runs are not changed.</p>
+        </ConfirmDialog>
+      )}
+      {dialog?.kind === 'replace' && (
+        <ConfirmDialog title="Replace all the questions?" confirmLabel="Replace and write new questions" busyLabel="Starting..." onClose={closeDialog} returnTo={dialog.opener}
+          fallbackFocus={() => stepHeading('write') ?? null}
+          onConfirm={async () => {
+            void ev.generate(draftContext ?? state.set.context, true);
+            return { kind: 'done', value: undefined } as const;
+          }}>
+          <p>{`This deletes the ${plural(state.questions.length, 'question')} in the test set, including the ones you added or changed. The assistant then writes a new set from your model, which takes a few minutes.`}</p>
+          <p>The results of earlier runs stay in the history, but their answers are no longer listed, because the questions they belong to are gone.</p>
         </ConfirmDialog>
       )}
       {dialog?.kind === 'purge' && (

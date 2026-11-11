@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as cli from '../scripts/model-ci.mjs';
 import { fingerprintParts } from '../rayfin-app/packages/functions/src/core/fingerprint.js';
-import { rewriteCliSource, rewriteCoreSource, sanitizeFolderName as bundleStem } from '../rayfin-app/packages/functions/src/core/bundle.js';
+import { buildBundle, rewriteCliSource, rewriteCoreSource, sanitizeFolderName as bundleStem } from '../rayfin-app/packages/functions/src/core/bundle.js';
 import {
   MODEL_ID, TOKEN, WORKSPACE_ID, createClock, createFakeFabric, json, makeParts, partText, startFakeFabricServer, storeAsFabricDoes,
 } from '../rayfin-app/packages/functions/test/helpers/fakeFabric.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const { unzipSync } = createRequire(join(root, 'rayfin-app', 'packages', 'functions', 'package.json'))('fflate');
 const scratch = mkdtempSync(join(tmpdir(), 'smc-model-ci-'));
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
 let counter = 0;
@@ -817,11 +819,17 @@ describe('apply', () => {
   it('puts the backup back and says the model was rolled back when the update fails after it changed something', async () => {
     const world = makeWorld({ fabric: { polls: 1 } });
     world.fake.config.updateOutcome = 'fail-after-apply';
+    world.fake.config.transform = (sent) => sent.filter((part) => part.path !== 'definition/tables/Business Measures.tmdl');
+    world.fake.inject('updateDefinition', () => {
+      if (world.fake.counts.updateDefinition === 2) { world.fake.config.updateOutcome = 'succeed'; world.fake.config.transform = null; }
+      return undefined;
+    }, { times: 3 });
     const result = await world.run(['apply', ...world.base, '--folder', world.folder, '--json']);
     assert.equal(result.code, 1, result.all);
     assert.equal(result.json.status, 'rolled-back');
     assert.match(result.json.message, /rolled back/);
     assert.match(result.json.message, /Backup: /);
+    assert.equal(world.fake.counts.updateDefinition, 2, 'the change, then the backup');
     assert.deepEqual(texts(world.fake.parts), LIVE, 'the model is what it was');
     noToken(result.all);
   });
@@ -829,13 +837,27 @@ describe('apply', () => {
   it('puts the backup back when the model does not read back as it was sent, and does not keep a half-applied model', async () => {
     const world = makeWorld();
     world.fake.config.transform = (sent) => sent.map((part) => (part.path === 'definition.pbism' ? { ...part, payload: Buffer.from('{"version":"9"}\n').toString('base64') } : part));
-    let restored = false;
-    world.fake.inject('updateDefinition', () => { if (world.fake.counts.updateDefinition === 2) { world.fake.config.transform = null; restored = true; } return undefined; });
+    world.fake.inject('updateDefinition', () => { if (world.fake.counts.updateDefinition === 2) world.fake.config.transform = null; return undefined; }, { times: 3 });
     const result = await world.run(['apply', ...world.base, '--folder', world.folder, '--json']);
     assert.equal(result.code, 1, result.all);
     assert.equal(result.json.status, 'rolled-back');
-    assert.equal(restored, true);
+    assert.equal(world.fake.counts.updateDefinition, 2);
     assert.deepEqual(texts(world.fake.parts), LIVE);
+  });
+
+  it('says plainly that the model may not be what it was, and how to put it back, when the backup cannot be put back either', async () => {
+    const world = makeWorld();
+    world.fake.config.transform = (sent) => sent.map((part) => (part.path === 'definition.pbism' ? { ...part, payload: Buffer.from('{"version":"9"}\n').toString('base64') } : part));
+    const result = await world.run(['apply', ...world.base, '--folder', world.folder, '--json']);
+    assert.equal(result.code, 1, result.all);
+    assert.equal(result.json.status, 'needs-attention');
+    assert.equal(result.json.operation.needsAttention, true);
+    assert.match(result.json.message, /The model could not be restored automatically and may not be in the state you expect\. These files still differ from the backup: definition\.pbism\./);
+    assert.ok(!/backup list|command line tool/.test(result.json.message), 'the words of the web page are not shown on a command line');
+    assert.ok(result.json.message.includes(`To put the model back, run restore with --folder "${join(result.json.backup.dir, 'Sales.SemanticModel')}".`), result.json.message);
+    assert.equal(result.json.backup.folder, 'Sales.SemanticModel');
+    assert.deepEqual(texts(cli.readBackup(join(result.json.backup.dir, 'Sales.SemanticModel')).parts), LIVE, 'the backup is whole, so the advice holds');
+    noToken(result.all);
   });
 
   it('stops without writing when the backup cannot be saved, and tells where the problem is', async () => {
@@ -861,8 +883,9 @@ describe('apply', () => {
     assert.deepEqual(filesOf(world.dir).filter((file) => !file.startsWith('Sales.SemanticModel/')), []);
     const drift = await world.run(['apply', ...world.base, '--folder', world.folder, '--dry-run', '--base-fingerprint', 'a'.repeat(64)]);
     assert.equal(drift.code, 2);
-    const removal = makeWorld({ folder: { ...PROPOSED, 'definition/database.tmdl': undefined } });
-    rmSync(join(removal.folder, 'definition', 'database.tmdl'), { force: true });
+    const withoutDatabase = { ...PROPOSED };
+    delete withoutDatabase['definition/database.tmdl'];
+    const removal = makeWorld({ folder: withoutDatabase });
     assert.equal((await removal.run(['apply', ...removal.base, '--folder', removal.folder, '--dry-run'])).code, 1);
   });
 
@@ -1005,10 +1028,11 @@ describe('restore', () => {
   it('puts the backup back when the restore cannot be verified, and says so', async () => {
     const world = makeWorld({ live: PROPOSED, folder: LIVE });
     world.fake.config.transform = (sent) => sent.map((part) => (part.path === 'definition.pbism' ? { ...part, payload: Buffer.from('{"version":"0"}\n').toString('base64') } : part));
-    world.fake.inject('updateDefinition', () => { if (world.fake.counts.updateDefinition === 2) world.fake.config.transform = null; return undefined; });
+    world.fake.inject('updateDefinition', () => { if (world.fake.counts.updateDefinition === 2) world.fake.config.transform = null; return undefined; }, { times: 3 });
     const result = await world.run(['restore', ...world.base, '--folder', world.folder, '--json']);
     assert.equal(result.code, 1, result.all);
-    assert.equal(result.json.status, 'rolled-back');
+    assert.equal(result.json.status, 'rolled-back', result.all);
+    assert.equal(world.fake.counts.updateDefinition, 2);
     assert.deepEqual(texts(world.fake.parts), PROPOSED);
   });
 });
@@ -1025,7 +1049,11 @@ describe('detect', () => {
   };
   const detect = async (options, runCommand) => {
     const io = sink();
-    const code = await cli.main(['detect', ...options], { stdout: io.stdout, stderr: io.stderr, cwd: scratch, runCommand: runCommand ?? (async () => ({ status: 1 })) });
+    const args = [...options];
+    const at = args.indexOf('--source');
+    let cwd = scratch;
+    if (at >= 0 && isAbsolute(args[at + 1] ?? '')) { cwd = args[at + 1]; args[at + 1] = '.'; }
+    const code = await cli.main(['detect', ...args], { stdout: io.stdout, stderr: io.stderr, cwd, runCommand: runCommand ?? (async () => ({ status: 1 })) });
     return { code, out: io.out(), err: io.err() };
   };
 
@@ -1276,3 +1304,72 @@ describe('as a program', () => {
     assert.equal(source.match(/Bearer \$\{/g).length, 1, 'there is one place where the token leaves this file');
   });
 });
+
+    describe('a bundle built from the real files', () => {
+      it('brings a tool that applies the change set it carries, restores from its baseline, and refuses a model that changed since', async () => {
+        const core = join(root, 'rayfin-app', 'packages', 'functions', 'src', 'core');
+        const kit = join(root, 'infra', 'ci');
+        const text = (file) => readFileSync(file, 'utf8');
+        const bundle = buildBundle({
+          model: { workspaceId: WORKSPACE_ID, modelId: MODEL_ID, displayName: 'Sales' },
+          baseline: makeParts(LIVE),
+          proposed: makeParts(PROPOSED),
+          changes: [{ proposalId: 'p-1', itemId: 'i30', title: 'Describe Amount', route: 'agent-editable', risk: 'safe', summary: 'Adds a description', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: 'Sales[Amount]' }] }],
+          resources: {
+            cli: text(join(root, 'scripts', 'model-ci.mjs')),
+            core: { definitionApply: text(join(core, 'definition-apply.js')), fingerprint: text(join(core, 'fingerprint.js')) },
+            githubWorkflow: text(join(kit, 'github-actions.yml')),
+            azurePipeline: text(join(kit, 'azure-pipelines.yml')),
+            readme: text(join(kit, 'README.md')),
+            applyPs1: text(join(kit, 'apply-bundle.ps1.tpl')),
+            applySh: text(join(kit, 'apply-bundle.sh.tpl')),
+            prBody: text(join(kit, 'pr-body.md.tpl')),
+            bundleReadme: text(join(kit, 'bundle-readme.md.tpl')),
+          },
+          now: '2026-11-11T10:32:07Z',
+        });
+        const dir = fresh('real-bundle');
+        for (const [name, data] of Object.entries(unzipSync(bundle.bytes))) {
+          mkdirSync(dirname(join(dir, name)), { recursive: true });
+          writeFileSync(join(dir, name), data);
+        }
+        const changeSet = JSON.parse(readFileSync(join(dir, 'change-set.json'), 'utf8'));
+        assert.equal(changeSet.base.fingerprint, fingerprintParts(makeParts(LIVE)), 'the bundle and the tool compute the same fingerprint');
+        assert.equal(changeSet.proposed.fingerprint, fingerprintParts(makeParts(PROPOSED)));
+
+        const world = makeWorld({ folder: LIVE, fabric: { readMode: 'immediate', writeMode: 'immediate' } });
+        const server = await startFakeFabricServer({ ...world.fake, fetch: withCatalog(world.fake, [{ id: MODEL_ID, displayName: 'Sales' }]), config: world.fake.config });
+        try {
+          const env = { FABRIC_TOKEN: TOKEN, FABRIC_BASE_URL: server.baseUrl };
+          const tool = join(dir, '.smc', 'model-ci.mjs');
+          const proposed = join(dir, 'proposed', 'Sales.SemanticModel');
+          const baseline = join(dir, 'baseline', 'Sales.SemanticModel');
+          const common = ['--workspace', WORKSPACE_ID, '--backup-dir', join(dir, 'backups'), '--json'];
+          const apply = () => runNode([tool, 'apply', ...common, '--folder', proposed, '--change-set', join(dir, 'change-set.json')], { env, cwd: dir });
+
+          const original = world.fake.parts;
+          world.fake.mutate((parts) => parts.map((part) => (part.path === 'definition/model.tmdl' ? makeParts({ [part.path]: `${partText(parts, part.path)}\t/// Edited in the service.\n` })[0] : part)));
+          const drifted = await apply();
+          assert.equal(drifted.status, 2, `${drifted.stdout}\n${drifted.stderr}`);
+          assert.equal(JSON.parse(drifted.stdout).status, 'drift');
+          assert.equal(world.fake.counts.updateDefinition, 0, 'nothing was written');
+          assert.equal(existsSync(join(dir, 'backups')), false, 'nothing was saved');
+
+          world.fake.setParts(original);
+          const applied = await apply();
+          assert.equal(applied.status, 0, `${applied.stdout}\n${applied.stderr}`);
+          assert.equal(JSON.parse(applied.stdout).status, 'applied');
+          assert.deepEqual(texts(world.fake.parts), PROPOSED);
+
+          const verified = await runNode([tool, 'verify', '--workspace', WORKSPACE_ID, '--folder', proposed, '--json'], { env, cwd: dir });
+          assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
+          const back = await runNode([tool, 'restore', ...common, '--folder', baseline], { env, cwd: dir });
+          assert.equal(back.status, 0, `${back.stdout}\n${back.stderr}`);
+          assert.equal(JSON.parse(back.stdout).status, 'restored');
+          assert.deepEqual(texts(world.fake.parts), LIVE, 'the baseline of the bundle puts the model back');
+          noToken(applied.stdout, applied.stderr, back.stdout, back.stderr, drifted.stdout, drifted.stderr);
+        } finally {
+          await server.close();
+        }
+      });
+    });

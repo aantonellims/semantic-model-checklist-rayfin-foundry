@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  advanceFrom, backupMadeFrom, backupZipFrom, exportFrom, improveEnvelopeFrom, proposedFrom, reloadFrom,
+  advanceFrom, backupMadeFrom, backupZipFrom, exportFrom, improveEnvelopeFrom, proposedFrom, readyProposals, reloadFrom,
   type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Verification,
 } from '@/improve-data';
 import { downloadBase64 } from '@/improve/download';
 import { improveTiming } from '@/improve/timing';
+import { useShellReports } from '@/improve/use-shell-reports';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
 import { isSessionLost, isStepLost, rememberInterruptedReview, renewSessionBeforeLongCall } from '@/session-recovery';
@@ -20,6 +21,15 @@ export type Exported = Omit<ExportBundle, 'zip'>;
 export type Reloaded = { matched: Matched; message: string };
 export type Progress = { index: number; total: number; title: string };
 type ByArea = Partial<Record<Area, string>>;
+
+/** What stops when the page is left, in the words the shell shows when the person tries to leave. */
+const BUSY_REASON = {
+  proposing: 'A proposal is being prepared.',
+  applying: 'A change is being applied to the model.',
+  restoring: 'A backup is being restored.',
+} as const;
+type Activity = keyof typeof BUSY_REASON;
+const operating = (kind: OperationKind): Activity => (kind === 'apply' ? 'applying' : 'restoring');
 
 const LOST_PROPOSAL = 'The server did not answer in time. The agent may still have finished: the list below was refreshed, so look there before you ask again.';
 const LOST_OPERATION = 'The server stopped answering. The operation may still be running there: choose Continue to check on it. If it already finished, the result is in the change log.';
@@ -56,6 +66,7 @@ export function useImprove(props: PageProps) {
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState('');
+  const [activity, setActivity] = useState<Activity>();
   const [driving, setDriving] = useState(false);
   const [working, setWorking] = useState('');
   const [progress, setProgress] = useState<Progress>();
@@ -106,10 +117,11 @@ export function useImprove(props: PageProps) {
   }
 
   /** Runs one action: only one at a time, with its own area for the failure and the confirmation. Resolves to whether it worked. */
-  async function act(area: Area, label: string, work: () => Promise<void>): Promise<boolean> {
+  async function act(area: Area, label: string, work: () => Promise<void>, kind?: Activity): Promise<boolean> {
     if (!idle.current) return false;
     idle.current = false;
     setBusy(label);
+    setActivity(kind);
     clear(area);
     try {
       await work();
@@ -122,6 +134,7 @@ export function useImprove(props: PageProps) {
       idle.current = true;
       if (alive.current) {
         setBusy('');
+        setActivity(undefined);
         setWorking('');
       }
     }
@@ -152,7 +165,7 @@ export function useImprove(props: PageProps) {
       setWorking(itemId);
       await proposeItem(itemId);
       say('plan', `A proposal for "${title}" is ready below.`);
-    });
+    }, 'proposing');
   }
 
   function proposeAll(items: { itemId: string; title: string }[]) {
@@ -180,7 +193,7 @@ export function useImprove(props: PageProps) {
         }
       }
       say('plan', stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`);
-    });
+    }, 'proposing');
   }
 
   function stopProposing() {
@@ -301,10 +314,11 @@ export function useImprove(props: PageProps) {
   }
 
   /** Starts an apply or a restore (the call that creates the operation is the one the confirmation dialog waits for) and then drives it in the background. */
-  async function beginOperation(label: string, itemIds: string[], start: (userToken: string) => Promise<unknown>): Promise<void> {
+  async function beginOperation(kind: OperationKind, label: string, itemIds: string[], start: (userToken: string) => Promise<unknown>): Promise<void> {
     if (!idle.current) throw new Error(STILL_RUNNING);
     idle.current = false;
     setBusy(label);
+    setActivity(operating(kind));
     clear('apply');
     setFinished(undefined);
     setExported(undefined);
@@ -321,12 +335,18 @@ export function useImprove(props: PageProps) {
       // A start that nobody answered may have started anyway: the state is read again, so that an operation that is waiting shows up and is not started twice.
       if (isStepLost(failure)) await syncState();
       idle.current = true;
-      if (alive.current) setBusy('');
+      if (alive.current) {
+        setBusy('');
+        setActivity(undefined);
+      }
       throw isStepLost(failure) ? new Error(LOST_START) : failure;
     }
     if (!operation) {
       idle.current = true;
-      if (alive.current) setBusy('');
+      if (alive.current) {
+        setBusy('');
+        setActivity(undefined);
+      }
       throw new Error(NOT_REPORTED);
     }
     operationItems.current = itemIds;
@@ -337,16 +357,19 @@ export function useImprove(props: PageProps) {
   function run(driven: Promise<void>): Promise<void> {
     return driven.catch((failure: unknown) => report('apply', failure)).finally(() => {
       idle.current = true;
-      if (alive.current) setBusy('');
+      if (alive.current) {
+        setBusy('');
+        setActivity(undefined);
+      }
     });
   }
 
   function beginApply(proposalIds: string[], itemIds: string[], confirm: string) {
-    return beginOperation('Applying the changes to the model...', itemIds, (userToken) => latest.current.client.functions.improveApply.invoke({ runId, proposalIds, confirm, userToken }, { timeoutMs: 120_000 }));
+    return beginOperation('apply', 'Applying the changes to the model...', itemIds, (userToken) => latest.current.client.functions.improveApply.invoke({ runId, proposalIds, confirm, userToken }, { timeoutMs: 120_000 }));
   }
 
   function beginRestore(backupId: string, confirm: string) {
-    return beginOperation('Restoring the backup...', [], (userToken) => latest.current.client.functions.improveRestore.invoke({ runId, backupId, confirm, userToken }, { timeoutMs: 120_000 }));
+    return beginOperation('restore', 'Restoring the backup...', [], (userToken) => latest.current.client.functions.improveRestore.invoke({ runId, backupId, confirm, userToken }, { timeoutMs: 120_000 }));
   }
 
   /** Carries on an operation that was started earlier and left unfinished, for instance by a page that was reloaded. */
@@ -356,6 +379,7 @@ export function useImprove(props: PageProps) {
     const { changes } = state;
     idle.current = false;
     setBusy(operation.kind === 'apply' ? 'Carrying on with the apply...' : 'Carrying on with the restore...');
+    setActivity(operating(operation.kind));
     clear('apply');
     setFinished(undefined);
     void run(drive(operation, changes));
@@ -377,6 +401,12 @@ export function useImprove(props: PageProps) {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [driving]);
+
+  // An operation that is not finished counts even when nothing carries it on right now (a page that was reloaded, a lost connection):
+  // the model may be half way through a change, and the change is only carried on while this page is open.
+  const unfinished = state?.operation && !state.operation.done ? state.operation.kind : undefined;
+  const doing = unfinished ? operating(unfinished) : activity;
+  useShellReports(props, doing ? BUSY_REASON[doing] : null, state ? readyProposals(state.proposals) : null);
 
   return {
     state, loading, busy, driving, working, progress, stopping, errors, notes, exported, finished, reloaded,

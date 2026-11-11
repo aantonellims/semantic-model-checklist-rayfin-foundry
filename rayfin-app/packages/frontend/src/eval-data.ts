@@ -543,6 +543,14 @@ export const percentOf = (ratioValue: number) => Math.round(ratioValue * 100);
 export const percent = (ratioValue: number) => `${percentOf(ratioValue)} %`;
 export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
+/**
+ * What the server says about a batch that went as planned (how many questions were added, how many were dropped) is already in the headline and in the
+ * list of dropped questions. What is left of a notice when those sentences are taken out is what is worth reading.
+ */
+export function beyondRoutine(notice: string): string {
+  return notice.replace(/Added \d+ questions? \(batch \d+ of \d+\)\.\s*/g, '').replace(/\d+ questions? (?:was|were) dropped: see the list\.\s*/g, '').trim();
+}
+
 /** Worst verdict first, so the questions that need attention are the first ones read. */
 export const VERDICT_ORDER: Record<Verdict, number> = { error: 0, fail: 1, partial: 2, abstained: 3, pass: 4 };
 

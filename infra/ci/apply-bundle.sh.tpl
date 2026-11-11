@@ -40,7 +40,14 @@ NO_PR=0
 REPO_ROOT=''
 ORIGINAL_BRANCH='<your branch>'
 GIT_OUT=''
+GIT_ERR=''
 PROGRESS=()
+
+# What a program prints on its standard output is its answer; what it prints on the error stream (warnings, hints) is kept apart, for a message.
+ERR_FILE=$(mktemp 2>/dev/null) || ERR_FILE=''
+cleanup() { if [ -n "$ERR_FILE" ]; then rm -f "$ERR_FILE"; fi; }
+trap cleanup EXIT
+read_errors() { if [ -n "$ERR_FILE" ]; then cat "$ERR_FILE" 2>/dev/null || true; fi; }
 
 show() { printf '%s\n' "$*"; }
 plan() { if [ "$DRY_RUN" = 1 ]; then printf '  would: %s\n' "$*"; else printf '  %s\n' "$*"; fi; }
@@ -97,16 +104,18 @@ is_local_only() {
   return 1
 }
 
-# Runs git in the repository; the output is in GIT_OUT, the result is git's exit code.
+# Runs git in the repository; the answer is in GIT_OUT, what it said on the error stream in GIT_ERR, the result is git's exit code.
 git_do() {
   local code=0
-  GIT_OUT=$(git -C "$REPO_ROOT" "$@" 2>&1) || code=$?
+  GIT_OUT=$(git -C "$REPO_ROOT" "$@" 2>"${ERR_FILE:-/dev/null}") || code=$?
+  GIT_ERR=$(read_errors)
   return "$code"
 }
 
 git_must() {
   if ! git_do "$@"; then fail "git $* failed.
-$GIT_OUT"; fi
+${GIT_ERR:+$GIT_ERR
+}$GIT_OUT"; fi
 }
 
 assert_no_links() {
@@ -288,7 +297,11 @@ if [ "$NO_PR" = 0 ]; then
 fi
 
 if [ ! -d "$REPO" ]; then fail "The folder given with --repo does not exist: $REPO"; fi
-if ! REPO_ROOT=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null); then fail "$REPO is not a Git repository. Clone your repository first and give that folder."; fi
+if ! REPO_ROOT=$(git -C "$REPO" rev-parse --show-toplevel 2>"${ERR_FILE:-/dev/null}"); then
+  GIT_ERR=$(read_errors)
+  fail "$REPO is not a Git repository. Clone your repository first and give that folder.${GIT_ERR:+
+git said: $GIT_ERR}"
+fi
 if [ -n "$(git -C "$REPO" rev-parse --show-prefix)" ]; then fail "--repo must be the top folder of the clone (the one that holds .git), and $REPO is inside it."; fi
 if ! git_do var GIT_AUTHOR_IDENT; then fail 'Git does not know who you are. Run: git config --global user.name "Your Name"   and   git config --global user.email "you@example.com"'; fi
 git_must status --porcelain
@@ -435,9 +448,11 @@ elif [ "$DRY_RUN" = 1 ]; then
   plan "gh pr create --base $BASE --head $BRANCH --title '$TITLE' --body-file PR-BODY.md"
 else
   PR_CODE=0
-  PR_OUT=$(cd "$REPO_ROOT" && gh pr create --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$BUNDLE_ROOT/PR-BODY.md" 2>&1) || PR_CODE=$?
+  PR_OUT=$(cd "$REPO_ROOT" && gh pr create --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$BUNDLE_ROOT/PR-BODY.md" 2>"${ERR_FILE:-/dev/null}") || PR_CODE=$?
+  PR_ERR=$(read_errors)
   if [ "$PR_CODE" -ne 0 ]; then
-    fail "The branch was pushed, but the pull request could not be opened: $PR_OUT
+    fail "The branch was pushed, but the pull request could not be opened: ${PR_ERR:+$PR_ERR
+}$PR_OUT
 Open it yourself from $BRANCH into $BASE, with PR-BODY.md as the description."
   fi
   plan "opened: $PR_OUT"

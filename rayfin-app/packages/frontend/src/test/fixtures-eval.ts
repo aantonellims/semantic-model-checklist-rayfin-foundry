@@ -107,21 +107,31 @@ export class FakeEval {
   notice = '';
   private nextQuestion: number;
   private nextRun = 1;
+  private tick = 0;
 
   constructor(state: EvalState = evalState()) {
     this.state = clone(state);
     this.nextQuestion = this.state.questions.length + 1;
   }
 
+  /** The server's clock: every change it saves is a second later than the one before, starting just after `NOW`. */
+  private stamp() {
+    return new Date(Date.parse(NOW) + ++this.tick * 1000).toISOString();
+  }
+
   readonly functions = {
     evalState: { invoke: vi.fn(async () => ({ state: clone(this.state) })) },
     evalGenerate: {
       invoke: vi.fn(async (input: { runId: string; batch: number; context: string; userToken: string }) => {
+        if (this.state.set.batchesDone.includes(input.batch)) {
+          return { state: clone(this.state), added: 0, dropped: [], notice: `Batch ${input.batch + 1} of 5 was already written. Delete the questions you do not want to get a fresh set.` };
+        }
         const added = Array.from({ length: this.perBatch }, () => question(this.nextQuestion++, { difficulty: input.batch < 2 ? 'simple' : 'medium' }));
         this.state.questions.push(...added);
         if (!this.state.set.batchesDone.includes(input.batch)) this.state.set.batchesDone.push(input.batch);
         this.state.set.source = 'generated';
         this.state.set.context = input.context;
+        this.state.set.updatedAt = this.stamp();
         return { state: clone(this.state), added: added.length, dropped: this.dropped, notice: this.notice };
       }),
     },
@@ -140,8 +150,10 @@ export class FakeEval {
             ...(bad || item.kind === 'unanswerable' ? {} : { ground: ground() }),
           } satisfies EvalQuestion;
         });
-        this.state.set.approved = true;
-        this.state.set.source = incoming.some((item) => item.origin === 'imported') ? 'mixed' : 'edited';
+        this.state.set.approved = incoming.length > 0;
+        this.state.set.source = !incoming.length ? 'none' : incoming.some((item) => item.origin === 'imported') ? 'mixed' : 'edited';
+        if (!incoming.length) this.state.set.batchesDone = [];
+        this.state.set.updatedAt = this.stamp();
         return { state: clone(this.state), notice: `${incoming.length} questions saved.` };
       }),
     },
@@ -149,7 +161,7 @@ export class FakeEval {
       invoke: vi.fn(async () => {
         const id = `ev-${this.nextRun++}`;
         const valid = this.state.questions.filter((item) => item.status === 'ok');
-        this.state.runs.unshift(runSummary(id, { status: 'running', finishedAt: undefined, questionCount: valid.length, answered: 0 }));
+        this.state.runs.unshift(runSummary(id, { status: 'running', createdAt: this.stamp(), finishedAt: undefined, questionCount: valid.length, answered: 0 }));
         this.state.latestRunId = id;
         this.state.results = [];
         return { state: clone(this.state), evalRunId: id };
@@ -227,7 +239,7 @@ export function pageProps(fake: FakeEval, over: Partial<PageProps> = {}): PagePr
   return {
     client: fake.client, run, sections: [], results: [], signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false,
     withToken: vi.fn(async (_needs: unknown, work: (userToken: string) => Promise<unknown>) => work(`test-token-${++fake.tokens}`)) as unknown as PageProps['withToken'],
-    applyReviewState: vi.fn(), openFinding: vi.fn(), rerunItems: vi.fn(), goTo: vi.fn(),
+    applyReviewState: vi.fn(), openFinding: vi.fn(), rerunItems: vi.fn(), goTo: vi.fn(), setBusy: vi.fn(),
     ...over,
   };
 }

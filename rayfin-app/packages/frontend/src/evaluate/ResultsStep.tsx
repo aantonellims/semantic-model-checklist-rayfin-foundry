@@ -1,4 +1,4 @@
-import { Download, Gauge, RotateCw, Trash2 } from 'lucide-react';
+import { Download, Gauge, Info, RotateCw, Trash2 } from 'lucide-react';
 import { groupFixes, latestRunOf, plural, previousRunOf, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { Menu } from '@/evaluate/Menu';
@@ -30,6 +30,7 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
   const results = state.results;
   const hasData = !!latest && (results.length > 0 || latest.confidence !== undefined);
   const errors = results.filter((result) => result.verdict === 'error').length;
+  const unlisted = latest ? Math.max(0, latest.answered - results.length) : 0;
   const anything = state.questions.length > 0 || state.runs.length > 0;
   return (
     <StepCard step="results" number={4} title="Results" done={latest?.status === 'complete'}
@@ -62,6 +63,14 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
               { id: 'md', label: 'Markdown report', hint: 'A readable summary with the confidence, the breakdown and the failures.', onSelect: () => onExport('md') },
             ]} />
           </div>
+          {unlisted > 0 && !runView && (
+            <p className={callout.info}>
+              <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span className="min-w-0 flex-1">
+                {`${plural(unlisted, 'answer is', 'answers are')} not listed, because ${unlisted === 1 ? 'its question was' : 'their questions were'} changed or deleted after this run. The confidence still counts ${unlisted === 1 ? 'it' : 'them'}. Run the evaluation again to test the questions as they are now.`}
+              </span>
+            </p>
+          )}
           <ResultList results={results} questions={state.questions} onImprove={onImprove} />
           <RunHistory runs={state.runs} latestId={latest.id} />
           <ApprovalLink gate={state.gate} onGo={onGoReview} />

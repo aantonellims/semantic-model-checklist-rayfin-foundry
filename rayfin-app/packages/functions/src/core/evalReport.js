@@ -95,6 +95,7 @@ export function runToMarkdown({ model, run, questions, results }) {
     else if (result.expected) lines.push('**Expected:**', '', mdCode(renderResultText(result.expected)), '');
     if (result.actual) lines.push('**Got:**', '', mdCode(renderResultText(result.actual)), '');
     else if (result.answer) lines.push(`**Assistant said:** ${mdText(result.answer)}`, '');
+    if (result.assumptions) lines.push(`**Assistant's assumptions:** ${mdText(result.assumptions)}`, '');
     if (result.fix.length) lines.push('**Suggested changes:**', '', ...result.fix.map((entry) => `- ${mdText(ROUTE_WORDS[/** @type {keyof typeof ROUTE_WORDS} */ (entry.route)] ?? entry.route)}: ${mdText(entry.text)}`), '');
   }
   if (notRun.length) lines.push('## Questions without a result', '', ...notRun.map((question) => `- ${mdText(question.id)}: ${mdText(question.text)}`), '');

@@ -194,8 +194,11 @@ const now = (ctx) => (typeof ctx.now === 'function' ? ctx.now() : Date.now());
 function sleep(ctx, ms) {
   if (typeof ctx.sleep === 'function') return ctx.sleep(ms);
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    ctx.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new ApplyError('The operation was stopped.', { code: 'aborted' })); }, { once: true });
+    const stopped = () => new ApplyError('The operation was stopped.', { code: 'aborted' });
+    if (ctx.signal?.aborted) { reject(stopped()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(stopped()); };
+    const timer = setTimeout(() => { ctx.signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    ctx.signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -738,6 +741,41 @@ function jsonEquivalent(expected, actual) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Models that an update of the definition can harm
+
+function collectObjects(node, visit, trail = []) {
+  for (const child of node.children) {
+    visit(child, trail);
+    collectObjects(child, visit, [...trail, child]);
+  }
+}
+
+const listNames = (names) => `${[...names].sort().slice(0, 5).map((name) => scrub(name, '', 60)).join(', ')}${names.size > 5 ? ` and ${names.size - 5} more` : ''}`;
+
+/**
+ * What an update of the definition can do to a model beyond what the definition says. With an incremental refresh policy, the partitions
+ * that a refresh created are not in the definition that an update replaces, so such a model is never updated from here (`blocked`). The
+ * members of a security role are not part of the definition and cannot be read back, so they are only reported (`warnings`).
+ * @param {Part[]} parts
+ * @returns {{ blocked: string[], warnings: string[] }} plain sentences
+ */
+export function modelRisks(parts) {
+  const policies = new Set();
+  const roles = new Set();
+  for (const part of normalizeParts(parts, { allowEmpty: true })) {
+    if (!isTmdlPath(part.path)) continue;
+    collectObjects(parseTmdlTree(textOf(part)), (node, trail) => {
+      if (node.type === 'refreshpolicy') policies.add(trail.find((parent) => parent.type === 'table')?.name || 'a table');
+      else if (node.type === 'role' && !trail.length) roles.add(node.name || 'a role');
+    });
+  }
+  return {
+    blocked: policies.size ? [`This model has an incremental refresh policy (${listNames(policies)}). An update of its definition could remove the partitions that refresh created, so it is not changed from here.`] : [],
+    warnings: roles.size ? [`This model has security roles (${listNames(roles)}). Their members are not part of the definition and cannot be checked from here: check them in Fabric after the change.`] : [],
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // Verification
 
 /**
@@ -836,6 +874,8 @@ export function newOperation({ kind, workspaceId, modelId, expectedFingerprint =
     ambiguousUpdate: false,
     reason: '',
     appliedFingerprint: '',
+    warnings: [],
+    validationFailed: false,
     recovery: { phase: 'check', submitted: false, operationUrl: '', startedAt: 0, attempts: 0, pollFailures: 0, verifyAttempts: 0, checks: 0 },
     rolledBack: false,
     needsAttention: false,
@@ -849,6 +889,7 @@ export function publicOperation(operation) {
   if (operation.backupId) view.backupId = operation.backupId;
   if (operation.verification) view.verification = operation.verification;
   if (operation.appliedFingerprint) view.appliedFingerprint = operation.appliedFingerprint;
+  if (Array.isArray(operation.warnings) && operation.warnings.length) view.warnings = [...operation.warnings];
   if (operation.rolledBack) view.rolledBack = true;
   if (operation.needsAttention) view.needsAttention = true;
   return view;
@@ -867,6 +908,8 @@ function loadOperation(input) {
   op.changedPaths = Array.isArray(op.changedPaths) ? op.changedPaths.filter((path) => isSafePartPath(path)) : [];
   op.recovery = { phase: 'check', submitted: false, operationUrl: '', startedAt: 0, attempts: 0, pollFailures: 0, verifyAttempts: 0, checks: 0, ...(op.recovery ?? {}) };
   op.log = Array.isArray(op.log) ? op.log.slice(-39) : [];
+  op.warnings = Array.isArray(op.warnings) ? op.warnings.filter((text) => typeof text === 'string').slice(0, 5).map((text) => scrub(text, '', 400)) : [];
+  op.validationFailed = op.validationFailed === true;
   return op;
 }
 
@@ -893,6 +936,7 @@ function finish(run, { ok, text, rolledBack = false, needsAttention = false }) {
 }
 
 const backupLabel = (op) => (op.backupId ? `backup ${shortId(op.backupId)}` : 'the backup');
+const upperFirst = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 async function nap(run, ms) {
   const room = run.deadline - run.now();
@@ -938,6 +982,10 @@ async function stepNew(run) {
   if (matchesTarget(op, live)) {
     return finish(run, { ok: true, text: op.kind === 'apply' ? 'The model already matches the proposed definition. Nothing was changed.' : 'The model already matches this backup. Nothing was changed.' });
   }
+  const risks = [modelRisks(live), modelRisks(op.targetParts)];
+  op.warnings = [...new Set(risks.flatMap((risk) => risk.warnings))];
+  const blocked = [...new Set(risks.flatMap((risk) => risk.blocked))];
+  if (blocked.length) return finish(run, { ok: false, text: `${blocked[0]} Nothing was changed.` });
   if (op.expectedFingerprint && op.expectedFingerprint !== op.liveFingerprint) {
     return finish(run, { ok: false, text: op.kind === 'apply' ? 'The model changed since the proposal was made. Nothing was written. Make the proposal again from the current model.' : 'The model changed since you chose this backup. Nothing was written. Check the model and try again.' });
   }
@@ -992,7 +1040,7 @@ async function submitUpdate(run) {
     result = await updateDefinition({ ...run.ctx, deadline: run.deadline }, op.workspaceId, op.modelId, op.targetParts);
   } catch (error) {
     if (error.code === 'aborted') { op.submitted = false; throw error; }
-    op.ambiguousUpdate = !(error instanceof ApplyError) || ['network', 'timeout', 'server', 'protocol', 'untrusted_host'].includes(error.code);
+    op.ambiguousUpdate = !(error instanceof ApplyError) || ['network', 'timeout', 'server', 'protocol', 'untrusted_host', 'conflict'].includes(error.code);
     op.reason = error instanceof ApplyError ? error.message : 'The update did not go through.';
     return go(run, 'recovering', 'The update did not go through. Checking that the model is unchanged.');
   }
@@ -1026,8 +1074,20 @@ async function waitForUpdate(run) {
   }
   if (status.state === 'running') return nap(run, POLL_MS);
   if (status.state === 'succeeded') return go(run, 'verifying', 'Fabric finished the update. Checking the result.');
-  op.reason = `Fabric reported that the update failed${status.error ? `: ${status.error}` : ''}.`;
+  op.reason = `Fabric reported that the update failed${status.error ? `: ${status.error.replace(/[.\s]+$/, '')}` : ''}.`;
   return go(run, 'recovering', 'The update failed. Checking that the model is unchanged.');
+}
+
+/** Runs the caller's check of the changed measures on the model as Fabric holds it. A check that fails, throws or answers nonsense is a failed check. */
+async function validateChange(run, parts, changedPaths) {
+  const failed = (problems) => ({ ok: false, problems: problems.length ? problems : ['The changed measures did not pass the check that runs them.'] });
+  try {
+    const verdict = await run.deps.validate({ parts, changedPaths: [...changedPaths] });
+    if (verdict && verdict.ok === true) return { ok: true, problems: [] };
+    return failed(Array.isArray(verdict?.problems) ? verdict.problems.filter((text) => typeof text === 'string').slice(0, 5).map((text) => scrub(text, run.ctx.token, 300)).filter(Boolean) : []);
+  } catch {
+    return failed(['The changed measures could not be run to check them.']);
+  }
 }
 
 async function stepVerifying(run) {
@@ -1035,31 +1095,46 @@ async function stepVerifying(run) {
   const after = await readLive(run, { fresh: true });
   const before = await backupParts(run);
   const result = verifyApplied({ before, after, target: op.targetParts, changedPaths: verifiedPaths(op, before), strict: op.kind === 'restore', equivalent: deps?.equivalent });
+  let validationFailed = false;
+  if (result.ok && op.kind === 'apply' && typeof deps?.validate === 'function') {
+    const verdict = await validateChange(run, after, result.changedPaths);
+    if (!verdict.ok) {
+      result.ok = false;
+      result.problems = verdict.problems;
+      validationFailed = true;
+    }
+  }
   op.verification = { ok: result.ok, problems: result.problems, changedPaths: result.changedPaths, unchangedChecked: result.unchangedChecked };
   op.readFailures = 0;
   if (result.ok) {
     op.appliedFingerprint = fingerprintParts(after);
     const changed = result.changedPaths.length;
+    const note = op.warnings.length ? ` ${op.warnings.join(' ')}` : '';
     return finish(run, {
       ok: true,
-      text: op.kind === 'apply'
+      text: `${op.kind === 'apply'
         ? `The model was updated and checked: ${changed} file${changed === 1 ? '' : 's'} changed as intended and ${result.unchangedChecked} other file${result.unchangedChecked === 1 ? ' is' : 's are'} identical to the backup (${shortId(op.backupId)}).`
-        : `The model was restored from the backup and checked. A backup of the state before the restore was kept (${shortId(op.backupId)}).`,
+        : `The model was restored from the backup and checked. A backup of the state before the restore was kept (${shortId(op.backupId)}).`}${note}`,
     });
+  }
+  if (validationFailed) {
+    op.validationFailed = true;
+    op.reason = `The changed measures did not pass the check that runs them: ${result.problems[0].replace(/[.\s]+$/, '')}.`;
+    return go(run, 'recovering', 'The check of the changed measures did not pass. Restoring the backup.');
   }
   op.verifyAttempts += 1;
   if (op.verifyAttempts < (op.pollGaveUp ? MAX_GAVE_UP_VERIFY_ATTEMPTS : MAX_VERIFY_ATTEMPTS)) {
     say(run, 'The check did not match yet. Looking again in a few seconds.');
     return nap(run, VERIFY_RETRY_MS);
   }
-  op.reason = `The model does not match the change: ${result.problems[0] ?? 'it differs'}`;
+  op.reason = op.pollGaveUp && op.reason ? op.reason : `The model does not match the change: ${result.problems[0] ?? 'it differs'}`;
   return go(run, 'recovering', 'The check did not pass. Checking the model and restoring the backup if needed.');
 }
 
 async function stepRecovering(run) {
   const { op } = run;
   const recovery = op.recovery;
-  const attention = (text) => finish(run, { ok: false, needsAttention: true, text: `${text} ${backupLabel(op)} holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.` });
+  const attention = (text) => finish(run, { ok: false, needsAttention: true, text: `${text} ${upperFirst(backupLabel(op))} holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.` });
   if (recovery.phase === 'check') {
     const live = await readLive(run, { fresh: true });
     if (fingerprintParts(live) === op.backupFingerprint) {
@@ -1068,9 +1143,10 @@ async function stepRecovering(run) {
         say(run, 'Waiting a moment to be sure that the update did not arrive late.');
         return nap(run, 10_000);
       }
-      return finish(run, { ok: false, text: `${op.reason || 'The change could not be applied.'} The model was not changed.` });
+      const unsure = op.ambiguousUpdate || op.pollGaveUp;
+      return finish(run, { ok: false, text: `${op.reason || 'The change could not be applied.'} ${unsure ? `The model has not changed so far. If Fabric still applies the change later, restore ${backupLabel(op)} to undo it.` : 'The model was not changed.'}` });
     }
-    if (matchesTarget(op, live)) return go(run, 'verifying', 'The model contains the change after all. Checking it again.');
+    if (!op.validationFailed && matchesTarget(op, live)) return go(run, 'verifying', 'The model contains the change after all. Checking it again.');
     recovery.phase = 'restore';
     return say(run, 'Restoring the backup.');
   }
@@ -1139,7 +1215,7 @@ function handleError(run, error) {
   if (op.state === 'recovering') {
     op.recovery.attempts += 1;
     if (apply.transient && op.recovery.attempts < MAX_RECOVERY_ATTEMPTS + 2) { say(run, `${apply.message} Trying again.`); run.pending = (apply.retryAfter || 0) * 1000 || POLL_MS; return; }
-    finish(run, { ok: false, needsAttention: true, text: `The model could not be checked or restored automatically: ${apply.message} ${backupLabel(op)} holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.` });
+    finish(run, { ok: false, needsAttention: true, text: `The model could not be checked or restored automatically: ${apply.message} ${upperFirst(backupLabel(op))} holds the original definition: download it from the backup list and restore it, or restore it with the command line tool.` });
     return;
   }
   op.readFailures += 1;
@@ -1151,11 +1227,12 @@ function handleError(run, error) {
 /**
  * Runs as many steps as it can before `deadline` (epoch ms) and returns the updated operation. Keep it (it is plain JSON) and pass it
  * in again until `done`. Every step looks at the real state of the model again, so a call that was cut short can simply be repeated.
- * `deps` is `{ saveBackup(parts, reason) -> { id, fingerprint }, loadBackup(id) -> parts }` plus, optionally, `onProgress(operation)` and
- * `equivalent(file)` (see verifyApplied).
+ * `deps` is `{ saveBackup(parts, reason) -> { id, fingerprint }, loadBackup(id) -> parts }` plus, optionally, `onProgress(operation)`,
+ * `equivalent(file)` (see verifyApplied) and `validate({ parts, changedPaths }) -> { ok, problems? }`, which an apply runs on the model as
+ * Fabric holds it after the text has been checked: Fabric accepts DAX that cannot run, so a measure that fails there rolls the change back.
  * @param {Ctx} ctx
  * @param {object} operation from newOperation or an earlier call
- * @param {{ saveBackup: Function, loadBackup: Function, onProgress?: Function, equivalent?: Function }} deps
+ * @param {{ saveBackup: Function, loadBackup: Function, onProgress?: Function, equivalent?: Function, validate?: Function }} deps
  * @param {{ deadline?: number }} [options]
  */
 export async function advanceOperation(ctx, operation, deps, { deadline } = {}) {

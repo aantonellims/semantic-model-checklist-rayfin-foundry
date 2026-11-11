@@ -146,13 +146,15 @@ node .smc/model-ci.mjs <command> [options]
 Options
   --workspace <id>          The Fabric workspace, a GUID. Required, except for detect.
   --model <id|name>         The semantic model: its id, or its exact name. A name must match exactly one model.
-                            Optional when the folder has a .platform file (its displayName is used).
-  --folder <dir>            A model folder (<Name>.SemanticModel).
+                            Optional when the folder has a .platform file (its displayName is used). A model is never created.
+  --folder <dir>            A model folder (<Name>.SemanticModel). For detect: the folder the request names.
   --backup-dir <dir>        Where backups are saved. Default: ./smc-backups.   (--out is the same option)
   --base-fingerprint <hex>  apply, verify: the fingerprint of the model the change was prepared on.
   --change-set <file>       apply: a change-set.json; its base fingerprint is used when the folder is the proposed model of that change set.
   --dry-run                 apply, restore: read and report; nothing is written, nothing is saved.
-  --json                    Print one JSON object instead of the report.
+  --source <dir>            detect: the checkout to look in. Default: .
+  --from <sha> --to <sha>   detect: the commits a push changed.
+  --json                    Print one JSON object instead of the report (progress goes to stderr).
   --help                    Print this text.
 ```
 
@@ -179,16 +181,17 @@ Options
 | `AADSTS700213` or `No matching federated identity record found` when signing in | The subject of the federated credential does not match. It must be `repo:OWNER/REPO:environment:fabric` (or your environment name), exactly, with the right case. |
 | `AADSTS700016` or `Application ... was not found` | `AZURE_CLIENT_ID` or `AZURE_TENANT_ID` is wrong. |
 | The tool says it could not get a token | In a pipeline: the sign-in step did not run or failed. On your computer: run `az login`, or set `FABRIC_TOKEN`. |
-| `401` or "not signed in" from Fabric | The token has expired or is for another resource. Sign in again. |
+| `401` or "did not accept" from Fabric | The token has expired or is for another resource. Sign in again. |
 | `403` or "Read and Write permission are needed" | The principal is not a Contributor of the workspace, or **Service principals can use Fabric APIs** is off for its group. Check steps 2 and 3. |
 | `404` or "was not found" | `FABRIC_WORKSPACE_ID` or `FABRIC_MODEL_ID` is wrong, or the principal cannot see the workspace. |
 | `429` or "try again" | Fabric is limiting the calls. The tool waits for the time Fabric asks for. Run it again later. |
 | "More than one model folder" | The push changed two models. Run the workflow by hand with `model_folder` set. |
-| "No model named ..." or "more than one model named ..." | The name in `.platform` is not the name of exactly one model in the workspace. Set `FABRIC_MODEL_ID`, or fix `displayName` in `.platform`. |
+| "No semantic model named ..." or "More than one semantic model is named ..." | The name in `.platform` is not the name of exactly one model in the workspace. Set `FABRIC_MODEL_ID`, or fix `displayName` in `.platform`. |
 | "The folder says the model is called ..." | The model was renamed after the folder was exported. Update `displayName` in the folder's `.platform` file. |
 | "The model changed since the proposal was made" (exit code 2) | Somebody changed the live model after the bundle was prepared. Nothing was written. Export the changes again from the app, or run `verify` to see what is different. |
 | "The folder is missing N files that the live model has" | The folder is older than the live model (for example the AI settings of Copilot were added in the service). Nothing was written. Export the model again into the folder, or add the files. The tool does not remove parts of a model when it applies. |
-| "The model was rolled back" | The model did not read back as expected, so the backup was put back and compared. Nothing is lost. Read the message of the run for what differed, and check the backup artifact. |
+| "... so the model was rolled back" (for a restore: "... returned to the state it had before") | The model did not read back as expected, so the backup was put back and compared. Nothing is lost. Read the message of the run for what differed, and check the backup artifact. |
+| "The model could not be restored automatically" | The change did not read back as expected, and putting the backup back did not work either, so the model may be partly changed. The message names the backup folder: run `restore` with it (`--folder`), then `verify`. Do not run `apply` again before that. |
 | "The update did not finish in time" | Fabric is still working on it. Do not run anything else yet: check the model in Fabric, then run `verify`. |
 | `ERR_MODULE_NOT_FOUND` | The files of `.smc` are not together. Keep `model-ci.mjs`, `definition-apply.mjs` and `fingerprint.mjs` in the same folder. |
 

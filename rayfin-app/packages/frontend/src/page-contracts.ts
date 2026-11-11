@@ -29,4 +29,15 @@ export interface PageProps {
   rerunItems: (itemIds: string[]) => void;
   /** Switches page. */
   goTo: (page: Page) => void;
+  /**
+   * A page calls this with a short plain sentence (for example "A change is being applied to the model.") while it has work that stops
+   * when the page is left, and with null when it is idle. The shell then asks before the person leaves the page, and marks its tab as working.
+   * The sentence is cleared by the shell when the page is left; a page needs no clean-up call.
+   */
+  setBusy?: (reason: string | null) => void;
+  /**
+   * The Improve page calls this with the number of proposals that wait for review, or with null when it does not know. The shell shows it on
+   * the Improve tab, also while another page is shown (hidden for null and for 0).
+   */
+  reportCount?: (count: number | null) => void;
 }

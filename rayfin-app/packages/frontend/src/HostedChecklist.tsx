@@ -7,6 +7,7 @@ import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
 import { Hero } from '@/Hero';
 import ImprovePage from '@/ImprovePage';
+import { LeavePageDialog } from '@/LeavePageDialog';
 import { getRayfinClient } from '@/lib/rayfin-client';
 import { NextSteps } from '@/NextSteps';
 import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
@@ -37,6 +38,13 @@ const REPORT_SCAN_ITEM = 'i14';
 
 /** Room kept above the tabs when the page scrolls back to them. */
 const TABS_MARGIN_ABOVE = 16;
+
+/** What a page that says it is busy without saying with what is taken to be doing, and the most of a sentence that is kept. */
+const GENERIC_WORK = 'Work on this page is still running.';
+const MAX_REASON_LENGTH = 300;
+
+/** What a page that asked to be left should do once the Review page is showing: open a finding's details, or run checks again. */
+type Follow = { open: string } | { rerun: string[] };
 
 /** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
 function startedOn(createdAt?: string): string {
@@ -77,13 +85,20 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
-  // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page.
-  const [view, setView] = useState<{ runId: string; page: Page }>();
+  // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page. Each time the page
+  // changes it is a new `instance`: what a page that was left says afterwards (that it is busy, say) is ignored, and the reason a page gave for
+  // being busy goes with it.
+  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string }>();
+  // The person asked to leave a page that is busy, and has not answered yet.
+  const [leaving, setLeaving] = useState<{ next: Page; follow?: Follow; instance: number }>();
+  // How many proposals the Improve page said are waiting, for the review it said it about.
+  const [proposals, setProposals] = useState<{ runId: string; count: number | null }>();
   const tabsBase = useId();
   const selectedTab = useRef<HTMLButtonElement>(null);
   const shownPage = useRef<Page>('review');
   const drawer = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const leaveOpener = useRef<HTMLElement | null>(null);
   // The review that was running when the session ended: once the session is back it is restored and its unfinished checks carry on.
   const interrupted = useRef<string | undefined | null>(null);
   if (interrupted.current === null) interrupted.current = peekInterruptedReview();
@@ -112,8 +127,35 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const staleInputs = !!run && showPickers && (!loaded || loaded.modelUrl !== modelUrl || loaded.dataAgentUrl !== dataAgentUrl);
   const canRun = !!run && foundryReady && !busy && !staleInputs && !!account;
   const runId = run?.id;
-  const page: Page = runId && view?.runId === runId ? view.page : 'review';
-  const showPage = useCallback((next: Page) => { if (runId) setView({ runId, page: next }); }, [runId]);
+  const shown = runId && view?.runId === runId ? view : undefined;
+  const page: Page = shown?.page ?? 'review';
+  const instance = shown?.instance ?? 0;
+  // What the open page says it is busy with: leaving it asks first. The Review page has none: its checks go on when it is left.
+  const reason = page === 'review' ? undefined : shown?.reason;
+  const showPage = useCallback((next: Page) => {
+    if (!runId) return;
+    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1 }));
+  }, [runId]);
+  const reportBusy = useCallback((from: number, why: string | null) => {
+    const text = typeof why === 'string' ? why.trim().slice(0, MAX_REASON_LENGTH) || GENERIC_WORK : undefined;
+    setView((previous) => (previous && previous.instance === from && previous.reason !== text ? { ...previous, reason: text } : previous));
+  }, []);
+  // One function for each time a page is opened, so that a page that was left cannot speak for the one that replaced it.
+  const setPageBusy = useMemo(() => (why: string | null) => reportBusy(instance, why), [instance, reportBusy]);
+  const reportProposals = useCallback((count: number | null) => {
+    if (runId) setProposals({ runId, count: typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : null });
+  }, [runId]);
+  const improveCount = runId && proposals?.runId === runId && proposals.count !== null ? proposals.count : undefined;
+  const asking = !!leaving && leaving.instance === instance;
+  // When the page that is open goes away, because another page is shown or another review is loaded, what it said about being busy and a
+  // question about leaving it go with it.
+  useEffect(() => {
+    const mounted = instance;
+    return () => {
+      reportBusy(mounted, null);
+      setLeaving((previous) => (previous?.instance === mounted ? undefined : previous));
+    };
+  }, [instance, runId, reportBusy]);
   // After the page changed, the keyboard focus goes to its tab (the control that was used may be on the page that was just hidden), and the
   // tabs are brought into view when the person had scrolled past them.
   useEffect(() => {
@@ -134,6 +176,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     const reviewTab = selectedTab.current;
     return () => (opener.current?.isConnected ? opener.current : reviewTab)?.focus();
   }, [detailOpen]);
+  // The question about leaving a busy page is a dialog too: when it closes the focus goes back to what asked it (to the tab of the open page
+  // when that is gone). When the page was left, the effect above then moves it to the tab of the new page.
+  useEffect(() => {
+    if (!asking) return;
+    const pageTab = selectedTab.current;
+    return () => (leaveOpener.current?.isConnected ? leaveOpener.current : pageTab)?.focus();
+  }, [asking]);
 
   const applyReview = useCallback((value: unknown) => {
     const state = object(functionOutput(value));
@@ -620,16 +669,38 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
+  // A page that says it is busy is only left once the person agreed: what it was asked to do afterwards waits for that answer.
+  function goToPage(next: Page, follow?: Follow) {
+    if (next !== page && reason) {
+      const active = document.activeElement;
+      leaveOpener.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      setLeaving({ next, follow, instance });
+      return;
+    }
+    showPage(next);
+    followUp(follow);
+  }
+  function followUp(follow?: Follow) {
+    if (!follow) return;
+    if ('rerun' in follow) {
+      void runItems(follow.rerun);
+      return;
+    }
+    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === follow.open);
+    if (item && results.some((result) => result.itemId === item.id)) void openDetails(item);
+  }
+  function leavePage() {
+    if (!leaving) return;
+    setLeaving(undefined);
+    showPage(leaving.next);
+    followUp(leaving.follow);
+  }
   // The pages other than Review reach back into it through these: they open a finding's details, or run checks again after a change.
   function openFinding(itemId: string) {
-    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-    if (!item) return;
-    showPage('review');
-    if (results.some((result) => result.itemId === itemId)) void openDetails(item);
+    if (sections.some((section) => section.items.some((candidate) => candidate.id === itemId))) goToPage('review', { open: itemId });
   }
   function rerunItems(itemIds: string[]) {
-    showPage('review');
-    void runItems(itemIds);
+    goToPage('review', { rerun: itemIds });
   }
 
   const total = sections.reduce((count, section) => count + section.items.length, 0);
@@ -662,7 +733,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const previewLabel = detailFinding?.fixable ? 'Preview fix' : detailFinding?.draftable ? 'Draft it' : undefined;
   const pageProps: PageProps | undefined = client && run ? {
     client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
-    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: showPage,
+    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy,
   } : undefined;
   const signInBar = (
     <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
@@ -673,9 +744,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   return (
     <main className="min-h-screen bg-[#f3f5f9] text-slate-900">
       <Hero health={health} ready={foundryReady} total={total} />
-      <div inert={detail ? true : undefined} className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
+      <div inert={detail || asking ? true : undefined} className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
         <Stepper steps={steps} />
-        {pageProps && <PageTabs base={tabsBase} page={page} onSelect={showPage} assessed={assessed.length} total={total} evaluation={approval?.evaluation} modelName={pageProps.run.displayName} selectedRef={selectedTab} />}
+        {pageProps && <PageTabs base={tabsBase} page={page} onSelect={(next) => goToPage(next)} assessed={assessed.length} total={total} evaluation={approval?.evaluation} improveCount={improveCount}
+          working={reason ? { page, reason } : undefined} modelName={pageProps.run.displayName} selectedRef={selectedTab} />}
         <PageTabPanel base={tabsBase} page="review" active={page === 'review'} tabbed={!!pageProps} className="space-y-5">
         {/* Down to the closing PageTabPanel is the Review page, as it was; its lines keep their old indentation so that the change stays readable. */}
         <section aria-labelledby={modelHeadingId} className={`${card} rise`}>
@@ -788,12 +860,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         )}
         </PageTabPanel>
         {pageProps && page !== 'review' && (
-          <PageNotices busy={busy} error={error} signIn={signInNeeded ? signInBar : undefined} onShowReview={() => showPage('review')} onReconnect={reconnectAndResume} />
+          <PageNotices busy={busy} error={error} signIn={signInNeeded ? signInBar : undefined} onShowReview={() => goToPage('review')} onReconnect={reconnectAndResume} />
         )}
         {pageProps && (
           <>
             <PageTabPanel base={tabsBase} page="improve" active={page === 'improve'}>
-              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} />}
+              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} />}
             </PageTabPanel>
             <PageTabPanel base={tabsBase} page="evaluate" active={page === 'evaluate'}>
               {page === 'evaluate' && <EvaluatePage key={pageProps.run.id} {...pageProps} />}
@@ -801,6 +873,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           </>
         )}
       </div>
+      {asking && <LeavePageDialog reason={reason} onStay={() => setLeaving(undefined)} onLeave={leavePage} />}
       {detail && (
         <>
           <div aria-hidden className="fixed inset-0 z-20 bg-slate-950/35 backdrop-blur-[2px]" onClick={() => { if (!busy) { setDetail(undefined); setFix(undefined); } }} />
