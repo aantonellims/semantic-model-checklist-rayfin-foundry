@@ -1,6 +1,6 @@
-import { Play, RotateCw } from 'lucide-react';
+import { History, Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
-import { ACTIONABLE, checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, checkTitle, keptAfterFailedRerun, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
 import { StatusBadge } from '@/status';
 import { assessedIn, sectionAnchor } from '@/sections';
@@ -66,6 +66,12 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                           <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge status={finding.status} />
                             {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
+                            {keptAfterFailedRerun(finding) && (
+                              <span title="The latest run of this check did not finish, so this is the result of an earlier run on this model. Re-run it to refresh the result."
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900 ring-1 ring-inset ring-amber-300">
+                                <History className="size-3.5 shrink-0" aria-hidden />Re-run did not finish
+                              </span>
+                            )}
                           </div>
                           <p className="leading-snug text-slate-600">{finding.headline}</p>
                         </div>

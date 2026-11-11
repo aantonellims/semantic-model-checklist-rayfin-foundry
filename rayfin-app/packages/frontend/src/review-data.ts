@@ -53,6 +53,18 @@ export const ACTIONABLE = ['warn', 'fail', 'manual'];
 /** A critical check is shown with a badge, so the warning sign the checklist source puts in front of its text is dropped. */
 export const checkTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?)+/u, '');
 
+/**
+ * A verdict that stays although the latest run of its check did not finish starts its evidence with this note (the server writes it: RERUN_FAILED_MARK in
+ * the functions' verdicts.ts). The page tells such a verdict by the note, so it never depends on having seen the step that failed.
+ */
+export const RERUN_FAILED_MARK = '- **Re-run did not finish';
+/** The check keeps the result of an earlier run on this model, because the run that was meant to replace it did not finish. */
+export const keptAfterFailedRerun = (finding: Finding) => finding.status !== 'error' && finding.evidence.startsWith(RERUN_FAILED_MARK);
+/** The latest run of the check did not finish: it has no result at all, or only the one of an earlier run. */
+export const lastRunFailed = (finding: Finding) => finding.status === 'error' || keptAfterFailedRerun(finding);
+/** The checks that cannot run before the validation questions (i70) exist. */
+export const NEEDS_QUESTIONS = /^i7[1-5]$/;
+
 export function functionOutput(value: unknown): unknown {
   // Rayfin 1.36.2 decodes JSON-string outputs on the deployed transport.
   return typeof value === 'string' ? JSON.parse(value) : value;

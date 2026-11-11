@@ -14,7 +14,7 @@ import { PowerBiQueries } from './powerbi.js';
 import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
 import { within } from './deadline.js';
 import { describeTokenWindow } from './sessionToken.js';
-import { failedVerdict, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
+import { failedVerdict, keptEvidence, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
@@ -281,8 +281,11 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
   const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) };
   step.pending = pending;
+  let kept: string[] = [];
   try {
-    changed.push(...await saveVerdicts(ctx, id, verdicts));
+    const saved = await saveVerdicts(ctx, id, verdicts);
+    changed.push(...saved.changed);
+    kept = saved.kept;
   } catch (error) {
     if (!pending) throw error;
     step.problem = true;
@@ -298,19 +301,31 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
       .catch(() => console.error('Could not save a conversation reference.'));
   }
-  note('verdicts saved');
+  note(kept.length ? `verdicts saved; the earlier verdict of ${kept.join(', ')} was kept because this run did not finish` : 'verdicts saved');
   // The verdicts are saved: failing to read the review back must not turn the step into a failure, the page asks for the state itself.
   const state = await reviewState(ctx, id).then((value) => JSON.parse(value) as Record<string, unknown>, (error: unknown) => {
     note(`the review could not be read back: ${publicError(error)}`);
     return undefined;
   });
-  return JSON.stringify({ ...(state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
+  return JSON.stringify({ ...(state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), kept, tools: result.toolCalls.slice(0, 40) });
 }
 
-/** Writes each verdict as the one row of its check (the id is derived from run and check, so writing again only replaces it). */
-export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verdict[]): Promise<{ itemId: string; status: string }[]> {
+/** What writing the verdicts of a step did to the review. */
+export interface SavedVerdicts {
+  /** The checks that got a new verdict: a tick made against an older verdict no longer counts for them. */
+  changed: { itemId: string; status: string }[];
+  /** The checks that keep the verdict of an earlier run because the run meant to replace it did not finish. */
+  kept: string[];
+}
+
+/**
+ * Writes each verdict as the one row of its check (the id is derived from run and check, so writing again only replaces it).
+ * An execution error is not an assessment, so it never replaces a real verdict of the same review: that verdict stays, under a note that
+ * its latest run did not finish. A check that never had a verdict is the only one that is left as an execution error.
+ */
+export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verdict[]): Promise<SavedVerdicts> {
   const data = ctx.getDataClient();
-  const changed: { itemId: string; status: string }[] = [];
+  const saved: SavedVerdicts = { changed: [], kept: [] };
   for (const finding of verdicts) {
     const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
@@ -318,6 +333,15 @@ export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verd
       recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
     };
     const existing = await data.ReviewFinding.select(['id']).where({ id: { eq: findingId } }).first(1).execute();
+    if (existing.length && finding.status === 'error') {
+      const [earlier] = await data.ReviewFinding.select(['id', 'status', 'evidence']).where({ id: { eq: findingId } }).first(1).execute();
+      if (earlier && STATUSES.includes(earlier.status as Status)) {
+        // The stamp moves too: a page that lost the answer of this step tells that it was saved by it.
+        await data.ReviewFinding.update({ id: findingId }, { evidence: keptEvidence(String(earlier.evidence ?? ''), finding), updatedAt: new Date() });
+        saved.kept.push(finding.itemId);
+        continue;
+      }
+    }
     if (existing.length) await data.ReviewFinding.update({ id: findingId }, fields);
     else {
       try {
@@ -327,9 +351,9 @@ export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verd
         await data.ReviewFinding.update({ id: findingId }, fields).catch(() => { throw error; });
       }
     }
-    changed.push({ itemId: finding.itemId, status: finding.status });
+    saved.changed.push({ itemId: finding.itemId, status: finding.status });
   }
-  return changed;
+  return saved;
 }
 
 /** A tick made against an older verdict is withdrawn (reads already ignore it). This is secondary to the verdicts and must never cost one. */
@@ -345,7 +369,7 @@ export async function saveReviewFindings(ctx: StoreContext, id: string, payload:
   const run = await loadRun(ctx, id);
   const inScope = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
   if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
-  await withdrawStaleSignoffs(ctx, id, await saveVerdicts(ctx, id, verdicts));
+  await withdrawStaleSignoffs(ctx, id, (await saveVerdicts(ctx, id, verdicts)).changed);
   // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
   if (Object.keys(diagnostics).length) {
     await within(5_000, writeArtifact(ctx, id, STEP_TRACE_ARTIFACT, JSON.stringify({ ...diagnostics, state: 'saved by the page', savedAt: new Date().toISOString() })), undefined);

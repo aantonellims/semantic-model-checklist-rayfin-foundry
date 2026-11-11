@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
-import type { Finding, Section } from '@/review-data';
+import { RERUN_FAILED_MARK, type Finding, type Section } from '@/review-data';
 import { peekInterruptedReview, recoveryTiming } from '@/session-recovery';
 import { api, authSettings, finding, getClient, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
@@ -26,6 +26,12 @@ const sectionOf = (ids: string[], id = 's1', name = title): Section => ({
   ...sections[0], id, title: name, items: ids.map((itemId) => ({ id: itemId, text: `Check ${itemId}`, critical: false })),
 });
 const failedFinding = (itemId: string): Finding => ({ ...finding(itemId, 'error'), fixable: false });
+/** What the server saves for a check that was assessed before and whose latest run did not finish: the earlier result, under a note. */
+let stamps = 0;
+const keptFinding = (earlier: Finding): Finding => ({
+  ...earlier, updatedAt: `2026-11-10T21:${String(++stamps % 60).padStart(2, '0')}:00.000Z`,
+  evidence: `${RERUN_FAILED_MARK} (2026-11-10 21:12 UTC):** the agent ran out of time. The result below is from an earlier run on this model.\n${earlier.evidence.replace(/^- \*\*Re-run did not finish.*\n/, '')}`,
+});
 const requested = () => api.runReviewItems.invoke.mock.calls.map(([args]) => args.itemIds);
 const tokens = () => api.runReviewItems.invoke.mock.calls.map(([args]) => args.userToken);
 const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
@@ -34,7 +40,8 @@ type Response = ReturnType<typeof reviewJson>;
 
 /**
  * Replaces the fake backend's runReviewItems. `failing` names the checks of a call (numbered from 1) that run out of their
- * backend step and are saved as `error`; every other requested check passes.
+ * backend step; every other requested check passes. A failing check is saved as `error`, unless it was assessed before:
+ * then, as on the server, it keeps that result under a note.
  */
 function answerWith(
   failing: (itemIds: string[], call: number) => string[] | Promise<string[]>,
@@ -44,7 +51,11 @@ function answerWith(
   api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => {
     const errors = await failing(itemIds, ++calls);
     const updated = new Map(store.saved.results.map((result) => [result.itemId, result]));
-    for (const id of itemIds) updated.set(id, errors.includes(id) ? failedFinding(id) : finding(id, 'pass'));
+    for (const id of itemIds) {
+      const earlier = updated.get(id);
+      if (!errors.includes(id)) updated.set(id, finding(id, 'pass'));
+      else updated.set(id, earlier && earlier.status !== 'error' ? keptFinding(earlier) : failedFinding(id));
+    }
     store.saved = {
       ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: [...updated.values()],
       questionsReady: store.saved.questionsReady || (itemIds.includes('i70') && updated.get('i70')?.status !== 'error'),
@@ -197,6 +208,123 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app and choose Resume last review to continue.');
     expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
     expect(screen.getByText('2 / 3 checks assessed')).toBeVisible();
+  });
+});
+
+describe('a check that was assessed before and does not finish when run again', () => {
+  const assessed = (ids: string[], status = 'fail') => { store.saved.results = ids.map((id) => finding(id, status)); };
+  const stillShown = /did not finish when run again, so it keeps the result of the earlier run on this model: i02\./;
+
+  it('keeps its earlier result instead of an execution error, retries it on its own, and shows nothing wrong once that works', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    assessed(['i01', 'i02', 'i03']);
+    const solo = latch();
+    answerWith(async (_ids, call) => {
+      if (call === 2) await solo.opened;
+      return call === 1 ? ['i02'] : [];
+    });
+    await openSavedReview();
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    press('Run full checklist');
+    expect(await screen.findByText(`Foundry agent re-checking ${title}: i02 on its own...`)).toBeVisible();
+    // Until it is run again, the check counts with the result it had: the review never gets worse because a run did not finish.
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.getByText('fail: 1')).toBeVisible();
+    expect(screen.getByText('error: 0')).toBeVisible();
+    expect(screen.getByText(stillShown)).toBeVisible();
+    expect(screen.getByText('Re-run did not finish')).toBeVisible();
+    await act(async () => { solo.open(); });
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
+    expect(screen.getByText('pass: 3')).toBeVisible();
+    expect(screen.queryByText(stillShown)).toBeNull();
+    expect(screen.queryByText('Re-run did not finish')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a pass that still did not finish it with the earlier result and a way to run it again, not with an error', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    assessed(['i01', 'i02', 'i03'], 'warn');
+    answerWith((ids, call) => ids.filter((id) => id === 'i02' && call < 3));
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.getByText('warn: 1')).toBeVisible();
+    expect(screen.getByText('error: 0')).toBeVisible();
+    expect(screen.getByText(stillShown)).toBeVisible();
+    expect(screen.getByRole('row', { name: /Check i02/ })).toHaveTextContent('Re-run did not finish');
+    expect(screen.getByRole('row', { name: /Check i01/ })).not.toHaveTextContent('Re-run did not finish');
+    // The earlier result is a real one, so the review is complete and the summary is written.
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
+    press('Retry failed checks');
+    await waitFor(() => expect(requested()).toHaveLength(3));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(requested().at(-1)).toEqual(['i02']);
+    expect(screen.queryByText(stillShown)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry failed checks' })).toBeNull();
+    expect(screen.getByText('pass: 3')).toBeVisible();
+  });
+
+  it('knows a kept result from the note the server saved, so reopening the review shows it too', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    store.saved.results = [finding('i01', 'pass'), keptFinding(finding('i02', 'fail'))];
+    await openSavedReview();
+    expect(screen.getByText(stillShown)).toBeVisible();
+    expect(screen.getByText('2 / 2 checks assessed')).toBeVisible();
+    expect(screen.getByRole('row', { name: /Check i02/ })).toHaveTextContent('Re-run did not finish');
+    press('Retry failed checks');
+    await waitFor(() => expect(requested()).toEqual([['i02']]));
+    await waitFor(() => expect(screen.queryByText(stillShown)).toBeNull());
+  });
+
+  it('retries the kept checks one per step, with the checks that failed outright, when asked to retry', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    store.saved.results = [keptFinding(finding('i01', 'warn')), failedFinding('i02'), finding('i03', 'pass'), keptFinding(finding('i04', 'fail'))];
+    answerWith(() => []);
+    await openSavedReview();
+    expect(screen.getByText('3 / 4 checks assessed')).toBeVisible();
+    press('Retry failed checks');
+    await waitFor(() => expect(requested()).toHaveLength(3));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+    expect(requested()).toEqual([['i01'], ['i02'], ['i04']]);
+    expect(screen.getByText('4 / 4 checks assessed')).toBeVisible();
+    expect(screen.queryByText(/did not finish when run again/)).toBeNull();
+  });
+
+  it('repeats a kept check on its own after a step whose answer never arrived', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    assessed(['i01', 'i02']);
+    // The server finished and saved (i01 passes, i02 keeps its result) but the answer was lost on the way.
+    answerWith((ids, call) => (call === 1 ? ids.filter((id) => id === 'i02') : []), (response, ids) => {
+      if (ids.length === 2) throw new Error('Request timed out after 245000ms');
+      return response;
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02'], ['i02']]);
+    expect(screen.getByText('pass: 2')).toBeVisible();
+    expect(screen.queryByText(/did not finish when run again/)).toBeNull();
+  });
+
+  it('retries a failed i70 together with the checks that were waiting for its questions', async () => {
+    store.saved.sections = [sectionOf(['i70', 'i71', 'i72'], 's8', 'Question validation')];
+    answerWith((ids, call) => (call === 1 ? ids.filter((id) => id === 'i70') : []));
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
+    expect(requested()).toEqual([['i70']]);
+    expect(screen.getByText('0 / 3 checks assessed')).toBeVisible();
+    press('Retry failed checks');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i70'], ['i70'], ['i71', 'i72']]);
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.summarizeReview.invoke).toHaveBeenCalledTimes(1);
   });
 });
 

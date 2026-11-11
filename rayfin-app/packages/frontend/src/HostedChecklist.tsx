@@ -17,8 +17,8 @@ import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
-  sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  NEEDS_QUESTIONS, object, runFrom, sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -370,10 +370,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setFix(undefined);
     setReport(undefined);
     const targets = new Set(ids);
-    if (!questionsReady && ids.some((id) => /^i7[1-5]$/.test(id))) targets.add('i70');
+    if (!questionsReady && ids.some((id) => NEEDS_QUESTIONS.test(id))) targets.add('i70');
     // Checks that have all failed before are retried one per backend step from the start: sharing a step is what starved them.
-    const batchSize = ids.every((id) => results.some((result) => result.itemId === id && result.status === 'error')) ? 1 : 3;
-    const dependent = (item: Item) => /^i7[1-5]$/.test(item.id);
+    const batchSize = ids.every((id) => results.some((result) => result.itemId === id && lastRunFailed(result))) ? 1 : 3;
+    const dependent = (item: Item) => NEEDS_QUESTIONS.test(item.id);
     const stopped = () => {
       if (!stopRequested.current) return false;
       setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
@@ -438,7 +438,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           return !!row && (row.updatedAt === undefined ? row.status !== 'error' : row.updatedAt !== before.get(item.id));
         };
         const stillRunning = () => batch.filter((item) => !saved(item));
-        const toRepeat = () => batch.filter((item) => !saved(item) || rowOf(item)?.status === 'error');
+        const toRepeat = () => batch.filter((item) => {
+          const row = rowOf(item);
+          return !row || !saved(item) || lastRunFailed(row);
+        });
         const elapsed = () => recoveryTiming.now() - startedAt;
         const readSaved = async (timeoutMs = 60_000) => {
           const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
@@ -508,12 +511,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           if (stopped()) return;
           if (batch.some(dependent) && !prepared) continue;
           await check(batch, section.title, 'Foundry agent checking');
-          // Checks that shared a backend step may have run out of time together: each one that failed gets a single retry with a whole step to itself.
-          // A check that already had a step to itself gets the same single retry when it ends in an execution error, because a one-off delay of the
+          // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
+          // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried on request (they already are alone), not i70 (the checks that
           // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
           if (batch.length < 2 && (batchSize === 1 || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
-          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && result.status === 'error'))) {
+          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
             if (stopped()) return;
             if (dependent(item) && !prepared) continue;
             await check([item], section.title, 'Foundry agent re-checking', ' on its own');
@@ -739,6 +742,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
   const failed = results.filter((result) => result.status === 'error').map((result) => result.itemId);
+  // A check whose latest run did not finish still shows the result of an earlier run, which counts as assessed: the page says so, and offers to run it again.
+  const kept = results.filter(keptAfterFailedRerun).map((result) => result.itemId);
+  // What Retry failed checks runs: the checks without a result, the ones that kept an earlier result, and the checks that wait for the questions of a failed i70.
+  const retryable = [...new Set([...failed, ...kept, ...(failed.includes('i70') ? missing.filter((id) => NEEDS_QUESTIONS.test(id)) : [])])];
   const unverifiedIds = new Set(approval?.unverified.map((entry) => entry.itemId) ?? []);
   const countOf = (status: string) => results.filter((result) => result.status === status).length;
   const percent = Math.round((assessed.length / (total || 1)) * 100);
@@ -833,7 +840,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>
             <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}><ListChecks className="size-4" aria-hidden />Run selected</button>
             {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
-            {!!failed.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(failed)}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
+            {!!retryable.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(retryable)}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
             {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}><Sparkles className="size-4" aria-hidden />Generate summary</button>}
             {running && <button type="button" className={stop} onClick={() => { stopRequested.current = true; }}><Square className="size-3.5" aria-hidden />Stop after current batch</button>}
             <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}><FileText className="size-4" aria-hidden />Open full report</button>
@@ -850,6 +857,15 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
           </div>
           {!!run && !!authSettings && !account && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to run checks with your own access.</p>}
+          {!!kept.length && (
+            <p className={callout.warn}>
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span>
+                {kept.length === 1 ? '1 check' : `${kept.length} checks`} did not finish when run again, so {kept.length === 1 ? 'it keeps' : 'they keep'} the result of the earlier run on this model: {kept.join(', ')}.
+                {' '}Use Retry failed checks to run {kept.length === 1 ? 'it' : 'them'} again.
+              </span>
+            </p>
+          )}
           <div className="space-y-3 border-t border-slate-100 pt-4">
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-sm font-semibold text-slate-900">{assessed.length} / {total} checks assessed</span>

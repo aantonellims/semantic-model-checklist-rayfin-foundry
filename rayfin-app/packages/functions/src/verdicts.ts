@@ -14,6 +14,21 @@ export const failedVerdict = (itemId: string, reason?: string): Verdict => ({
   recommendation: '- **Run this check again** with the Re-run button. An execution error is not an assessment: the review is complete only when this check has a verdict.',
 });
 
+/** The evidence of a verdict that was kept because the run meant to replace it did not finish starts with this: the page recognises it by it. */
+export const RERUN_FAILED_MARK = '- **Re-run did not finish';
+
+/**
+ * The evidence of a verdict that stays although a later run of its check did not finish. A run that gave no verdict says nothing about the check, so what
+ * an earlier run found on the same review is not thrown away: a note above it says that the last run did not finish and why (once, however often it happens).
+ */
+export function keptEvidence(previous: string, attempt: Pick<Verdict, 'evidence'>, at: Date = new Date()): string {
+  const reason = attempt.evidence.replace(/^- \*\*Reason:\*\*\s*/, '').replace(/\s+/g, ' ').trim() || 'no verdict was returned within the time available';
+  const note = `${RERUN_FAILED_MARK} (${at.toISOString().slice(0, 16).replace('T', ' ')} UTC):** ${/[.!?]$/.test(reason) ? reason : `${reason}.`} The result below is from an earlier run on this model.`;
+  const cut = previous.startsWith(RERUN_FAILED_MARK) ? previous.indexOf('\n') : -2;
+  const earlier = cut === -2 ? previous : cut < 0 ? '' : previous.slice(cut + 1);
+  return `${note}\n${earlier}`.slice(0, 4000);
+}
+
 /** Verdicts a step could not save, signed by the server so that the page can hand them back to be saved but cannot write verdicts of its own. */
 export interface SealedVerdicts { payload: string; seal: string }
 /** What the step knew about itself when it handed its verdicts back: stage names and timings, never content. The page that saves the verdicts leaves it as the trace of the step. */

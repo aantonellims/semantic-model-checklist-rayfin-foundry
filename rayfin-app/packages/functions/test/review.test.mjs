@@ -195,6 +195,99 @@ test('a failed agent becomes an execution error that survives reload and cannot 
   assert.equal(rows.ReviewRun[0].status, 'partial');
 });
 
+test('a re-run that does not finish keeps the verdict of the earlier run, says so, and keeps its tick', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await setItemSignoff(ctx, run.id, 'i01', true);
+  const stamp = rows.ReviewFinding[0].updatedAt;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  output = [];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  const [kept] = answer.results;
+  assert.equal(kept.status, 'warn', 'an execution error is not an assessment, so it never replaces one');
+  assert.equal(kept.headline, 'Finding i01');
+  assert.equal(kept.recommendation, '- Use none for ID summarization.');
+  assert.match(kept.evidence, /^- \*\*Re-run did not finish \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\):\*\* .*without recording.* The result below is from an earlier run on this model\.\n- \*\*Column:\*\* A\[ID\]$/);
+  assert.deepEqual(answer.kept, ['i01']);
+  assert.match(answer.errors.i01, /without recording/, 'the page still learns why the run did not finish');
+  assert.ok(rows.ReviewFinding[0].updatedAt > stamp, 'the stamp moves, which is how a page that lost the answer tells that the step saved it');
+  assert.equal(rows.ReviewSignoff[0].done, true, 'the tick stays: the verdict it was made against did not change');
+  assert.deepEqual(JSON.parse(await reviewState(ctx, run.id)).results, answer.results);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01')).events.join('\n'), /the earlier verdict of i01 was kept because this run did not finish/);
+  assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /Re-run did not finish/, 'the report says which results are from an earlier run');
+});
+
+test('the note about a re-run that did not finish is never stacked, and a run that finishes replaces both the result and the note', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'fail')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const original = rows.ReviewFinding[0].evidence;
+  output = [];
+  for (let attempt = 0; attempt < 3; attempt++) await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(rows.ReviewFinding[0].status, 'fail');
+  assert.equal(rows.ReviewFinding[0].evidence.split('Re-run did not finish').length, 2, 'one note however often it happens');
+  assert.ok(rows.ReviewFinding[0].evidence.endsWith(`\n${original}`), 'the earlier evidence is untouched below it');
+
+  output = [verdict('i01', 'pass')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.results[0].status, 'pass');
+  assert.equal(answer.results[0].evidence, '- **Column:** A[ID]');
+  assert.deepEqual(answer.kept, []);
+});
+
+test('a check that never had a verdict is still an execution error, and a later failure only replaces its reason', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [];
+  const first = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(first.results[0].status, 'error');
+  assert.deepEqual(first.kept, []);
+  rows.ReviewFinding[0].evidence = '- **Reason:** an older reason';
+  const second = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(second.results[0].status, 'error');
+  assert.match(second.results[0].evidence, /without recording/);
+  assert.deepEqual(second.kept, []);
+  assert.equal(rows.ReviewFinding.length, 1);
+});
+
+test('a question set that could not be prepared again leaves the earlier one, the verdict of i70 and the checks that use it as they were', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+  await runReviewItems(ctx, run.id, ['i70'], token);
+  output = [verdict('i71', 'warn')];
+  await runReviewItems(ctx, run.id, ['i71'], token);
+  const questions = await readArtifact(ctx, run.id, 'validation-questions');
+
+  output = [];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i70'], token));
+  assert.deepEqual(answer.kept, ['i70']);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i70:pass', 'i71:warn']);
+  assert.equal(answer.questionsReady, true);
+  assert.equal(await readArtifact(ctx, run.id, 'validation-questions'), questions);
+  assert.ok(!rows.ReviewFinding.find((finding) => finding.itemId === 'i71').evidence.includes('Re-run did not finish'), 'the dependent check was not touched');
+});
+
+test('verdicts that a step hands back are kept in front of an execution error the same way', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const sealed = sealVerdicts(ctx, run.id, [
+    { itemId: 'i01', status: 'error', headline: 'The agent could not complete this check.', evidence: '- **Reason:** the step ran out of time', recommendation: '- Run it again.', fixable: false },
+    { itemId: 'i02', status: 'error', headline: 'The agent could not complete this check.', evidence: '- **Reason:** the step ran out of time', recommendation: '- Run it again.', fixable: false },
+  ]);
+  const state = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  const byItem = Object.fromEntries(state.results.map((entry) => [entry.itemId, entry]));
+  assert.equal(byItem.i01.status, 'warn');
+  assert.match(byItem.i01.evidence, /^- \*\*Re-run did not finish \(.*\):\*\* the step ran out of time\. The result below is from an earlier run/);
+  assert.equal(byItem.i02.status, 'error', 'a check that never had a verdict stays an execution error');
+});
+
 test('re-running a check updates the same record and does not inflate counters or mutate source files', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -406,7 +499,8 @@ test('the trace of a step that ended with an execution error is kept under a nam
 
   output = [];
   const failed = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02'], token));
-  assert.deepEqual(failed.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:error', 'i02:error']);
+  // i01 had a verdict, which an execution error does not replace (the next tests cover that); i02 never had one.
+  assert.deepEqual(failed.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:error']);
   const kept = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01-i02'));
   assert.deepEqual(kept.items, ['i01', 'i02']);
   assert.equal(kept.state, 'finished');

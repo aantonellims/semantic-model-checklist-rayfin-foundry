@@ -110,6 +110,13 @@ test('the functions are typed with the secrets the app declares, no more and no 
   assert.ok(typed.includes('MODEL_WRITES'));
 });
 
+test('the page recognises a result kept after a re-run that did not finish by the note the server writes in front of its evidence', () => {
+  const mark = (file) => /export const RERUN_FAILED_MARK = '([^']+)';/.exec(read(file))?.[1];
+  const server = mark(`${functions}/src/verdicts.ts`);
+  assert.ok(server, 'the server defines the note');
+  assert.equal(mark('rayfin-app/packages/frontend/src/review-data.ts'), server, 'the page looks for the very text the server writes');
+});
+
 // The counts that the guides state in words, so that a guide cannot keep saying "five agents" when the manifest lists more, or "six secrets" when the app declares seven.
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
 function statedCounts(markdown, noun) {

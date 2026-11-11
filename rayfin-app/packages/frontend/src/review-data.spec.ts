@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, httpsLink,
-  isRoute, listingFrom, message, modelUrlOf, percentText, planBatches, ROUTES, sectionsFrom, signoffsFrom,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
 } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
@@ -129,6 +129,28 @@ describe('server data decoding', () => {
 
 const rawFinding = (overrides: Record<string, unknown> = {}) => ({
   itemId: 'i01', status: 'warn', headline: 'Headline', evidence: 'Evidence', recommendation: 'Recommendation', fixable: true, ...overrides,
+});
+
+describe('a check whose latest run did not finish', () => {
+  const [kept] = findingsFrom([rawFinding({ status: 'fail', evidence: `${RERUN_FAILED_MARK} (2026-11-10 21:12 UTC):** ran out of time. The result below is from an earlier run on this model.\n- **Column:** A[ID]` })]);
+  const [plain] = findingsFrom([rawFinding()]);
+  const [failed] = findingsFrom([rawFinding({ status: 'error', evidence: '- **Reason:** ran out of time' })]);
+
+  it('is told by the note the server puts in front of the earlier result, and only when there is an earlier result', () => {
+    expect(keptAfterFailedRerun(kept)).toBe(true);
+    expect(keptAfterFailedRerun(plain)).toBe(false);
+    expect(keptAfterFailedRerun(failed)).toBe(false);
+    expect(keptAfterFailedRerun({ ...plain, evidence: `The agent wrote: ${RERUN_FAILED_MARK}` })).toBe(false);
+    expect(keptAfterFailedRerun({ ...failed, evidence: `${RERUN_FAILED_MARK} (2026-11-10 21:12 UTC):** a note over an error is no kept result` })).toBe(false);
+  });
+
+  it('has to be run again whether it has no result or only the earlier one', () => {
+    expect([kept, failed, plain].map(lastRunFailed)).toEqual([true, true, false]);
+  });
+
+  it('knows which checks cannot run before the validation questions exist', () => {
+    expect(['i70', 'i71', 'i75', 'i76', 'i06'].map((id) => NEEDS_QUESTIONS.test(id))).toEqual([false, true, true, false, false]);
+  });
 });
 
 describe('findings with a route', () => {
