@@ -1,5 +1,5 @@
 import { guidanceFor } from './core/prompts.js';
-import { EXAMPLE_PROMPTS_ITEM, INSTRUCTION_ITEMS, SERVICE_ONLY_ITEMS } from './prepForAi.js';
+import { routeOf } from './routes.js';
 
 interface Guidance { how: string; manual?: boolean }
 
@@ -84,17 +84,24 @@ export const FOUNDRY_OVERRIDES: Record<string, Guidance> = {
   i79: { how: 'The task includes a snapshot of the report visuals in the reports of this model\'s workspace that are connected to this model: pages, hidden pages and visuals, and the title of each visual that shows data (text boxes, images, shapes, buttons and slicers are left out). The Data Agent reads the visual title, fields and filters to ground its DAX, and Microsoft asks that hidden visuals and pages get descriptive titles too. A descriptive title says what is measured and for whom or by what ("Waste rate by oven, last 30 days"); "Chart 1", "Sheet1", "Table", the name of the visual type or an empty title are not descriptive. pass = every visual that shows data has a descriptive title; warn = some have none or a generic one (list each report, page and visual with a title proposed from its fields); fail = most have none. No connected report = not_applicable (say how many reports were inspected). When the scan could not run or could not cover everything (reports that could not be read, more reports than were inspected, a report format that was not read), record warn and say what was inspected and what was not. Count a title that is switched off in the report as a title and list it separately. Reports in other workspaces cannot be listed from here: say so in the evidence. Set fixable to false: titles are edited in the reports, not in the semantic model.' },
 };
 
-const SERVICE_ONLY_NOTE = ' Set fixable to false: verified answers are created in the Power BI service, not by editing the definition.';
-const INSTRUCTIONS_FIX_NOTE = ' Set fixable to true only when Copilot/Instructions/instructions.md already exists with content (the fix preview edits existing files and cannot create one), otherwise to false.';
-const EXAMPLE_PROMPTS_FIX_NOTE = ' Set fixable to true only when Copilot/examplePrompts.json already exists (the fix preview edits existing files and cannot create one), otherwise to false.';
+/** Settings the user configures in Power BI are never edited in the definition: the app turns the recommendation into a paste-ready draft. */
+const USER_CONFIG_NOTE = ' Set fixable to false: this is a setting the user configures in Prep data for AI, not an edit of the model definition. The app turns your recommendation into a paste-ready draft, so make it concrete and complete enough to paste.';
+const DATA_AGENT_NOTE = ' Set fixable to false: this is a setting of the Data Agent, not an edit of the model definition. The app turns your recommendation into a paste-ready draft, so make it concrete and complete enough to paste.';
 
 /** Extra steps added after the shared (and rewritten) guidance of checks that also look at the AI data schema. */
 const FOUNDRY_APPENDICES: Record<string, string> = {
   i03: ' The analysis is your own, made on the live storage metadata: never present it as the output of the Semantic Model Memory Analyzer notebook.',
   i07: ' Say that the timings are your own measurements, not Performance Analyzer output.',
+  i08: ' Copilot reads names literally (AMT is not Sales Amount): propose business names in the language users ask in, and rely on synonyms for alternative terms rather than on a single name.',
+  i09: ' Judge the descriptions by what Copilot reads: only the first 200 characters of a description are read, so preferred usage, disambiguation against similar fields, grain and units must come first, and a description that only restates the field name adds nothing. A calculation group column should list its calculation items and how to use them (the items are not surfaced as metadata). Related fields must not contradict each other. Propose a description only where the model tells you what the field means: never invent business facts.',
+  i17: ' Recommend a change of AI visibility only where it should differ from the model\'s own visibility (for example a measure that stays visible in reports but should be excluded from AI); do not mirror the report visibility as an AI schema change.',
   i18: ' Then compare with the AI data schema in the Prep for AI configuration: report every dependency that is excluded from it or hidden in the model while a measure that needs it is selected.',
   i19: ' Then say which of these helper measures are still selected (Visible) in the AI data schema of the Prep for AI configuration and which are already excluded.',
   i20: ' Then say which of these duplicate measures are still selected (Visible) in the AI data schema of the Prep for AI configuration and which are already excluded.',
+  i30: ' Tie each term to the exact model object, written with its fully qualified name.',
+  i32: ' Include routing for ambiguous terms ("when users ask about margin, use [Standard Margin]").',
+  i34: ' When you judge or draft these, also consider: polarity (which direction is good, for example "a lower attrition % is positive"), clarification-asking rules (when the AI should ask the user, for example for the location when asked about product sales), prioritized tables for a type of question, and visualization preferences. Missing ones are suggestions in the recommendation; on their own they do not turn a pass into a warn.',
+  i37: ' Instructions are not the place for rules the model itself should enforce (fix the model), nor for text that repeats descriptions: say so when you find such lines.',
 };
 
 /**
@@ -138,15 +145,14 @@ export function daxErrorHint(message: string): string {
 }
 
 export function foundryGuidance(id: string): Guidance {
+  const route = routeOf(id, true);
+  const note = route === 'user-config' ? USER_CONFIG_NOTE : route === 'data-agent' ? DATA_AGENT_NOTE : '';
   const override = FOUNDRY_OVERRIDES[id];
-  if (override) {
-    const fixNote = SERVICE_ONLY_ITEMS.has(id) ? SERVICE_ONLY_NOTE : INSTRUCTION_ITEMS.has(id) ? INSTRUCTIONS_FIX_NOTE : id === EXAMPLE_PROMPTS_ITEM ? EXAMPLE_PROMPTS_FIX_NOTE : '';
-    return { ...override, how: `${override.how}${fixNote}` };
-  }
+  if (override) return { ...override, how: `${override.how}${FOUNDRY_APPENDICES[id] ?? ''}${note}` };
   const shared = guidanceFor(id) as Guidance;
   const rewrites = FOUNDRY_REWRITES[id];
   const appendix = FOUNDRY_APPENDICES[id];
-  if (!rewrites && !appendix) return shared;
+  if (!rewrites && !appendix && !note) return shared;
   const how = (rewrites ?? []).reduce((text, [from, to]) => text.replace(from, to), shared.how);
-  return { ...shared, how: `${how}${appendix ?? ''}` };
+  return { ...shared, how: `${how}${appendix ?? ''}${note}` };
 }

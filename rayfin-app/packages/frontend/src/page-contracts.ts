@@ -25,6 +25,8 @@ export interface PageProps {
   applyReviewState: (state: unknown) => void;
   /** Opens the details of one finding on the Review page. */
   openFinding: (itemId: string) => void;
+  /** Switches to the Review page and runs these checks again (used after a change was applied to the model). */
+  rerunItems: (itemIds: string[]) => void;
   /** Switches page. */
   goTo: (page: Page) => void;
 }

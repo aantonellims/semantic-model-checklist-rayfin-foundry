@@ -380,24 +380,34 @@ test('an AI schema entry whose id matches no lineage tag is matched by name, and
   assert.match(digest, /- Lines: columns 2\/2 \(Manufacturer, LineID\)/);
 });
 
-test('the fix preview is only offered where it can work: verified answers are made in the service, and it cannot create the AI instructions file', () => {
-  for (const id of ['i24', 'i25', 'i26', 'i27']) assert.equal(fixableInDefinition(id, configured), false, id);
-  for (const id of ['i30', 'i33', 'i37']) {
-    assert.equal(fixableInDefinition(id, configured), true, `${id} with instructions`);
-    assert.equal(fixableInDefinition(id, bare), false, `${id} without instructions`);
+test('a definition edit is only offered for model metadata: Prep data for AI and Data Agent settings are drafted, never edited', () => {
+  const userConfig = ['i10', 'i17', 'i18', 'i19', 'i20', 'i21', 'i23', 'i24', 'i25', 'i26', 'i27', 'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38'];
+  for (const id of userConfig) {
+    assert.equal(fixableInDefinition(id, configured), false, `${id} is configured by the user, with or without a Copilot/ part`);
+    assert.equal(fixableInDefinition(id, bare), false, id);
   }
-  assert.equal(fixableInDefinition('i31', new Map([['Copilot/Instructions/instructions.md', '  \r\n']])), false, 'a blank file cannot be edited either');
-  for (const id of ['i10', 'i17', 'i21', 'i28']) assert.equal(fixableInDefinition(id, bare), true, `${id} is left to the agent`);
-  assert.equal(fixableInDefinition('i23', configured), true, 'the example prompts file exists');
-  assert.equal(fixableInDefinition('i23', bare), false, 'the preview cannot create the example prompts file');
-  assert.match(foundryGuidance('i23').how, /Set fixable to true only when Copilot\/examplePrompts\.json already exists/);
-  assert.match(foundryGuidance('i24').how, /Set fixable to false: verified answers are created in the Power BI service/);
-  assert.match(foundryGuidance('i30').how, /Set fixable to true only when Copilot\/Instructions\/instructions\.md already exists/);
-  assert.doesNotMatch(foundryGuidance('i10').how, /fixable/);
+  for (const id of ['i22', 'i39', 'i44', 'i55', 'i56']) assert.equal(fixableInDefinition(id, configured), false, `${id} is a Data Agent setting`);
+  for (const id of ['i04', 'i07', 'i16', 'i29', 'i45', 'i54']) assert.equal(fixableInDefinition(id, configured), false, `${id} is a process step`);
   for (const id of ['i78', 'i79']) assert.equal(fixableInDefinition(id, configured), false, `${id}: the remedy is a model setting or a report, not a definition file`);
-  for (const id of ['i76', 'i77']) assert.equal(fixableInDefinition(id, bare), true, `${id}: a synonym, a description or an instruction can be a model edit`);
+  for (const id of ['i01', 'i05', 'i08', 'i09', 'i28', 'i57', 'i70', 'i76', 'i77']) assert.equal(fixableInDefinition(id, bare), true, `${id}: model metadata can be a definition edit`);
+  const settingNote = /Set fixable to false: this is a setting the user configures in Prep data for AI, not an edit of the model definition\. The app turns your recommendation into a paste-ready draft/;
+  for (const id of userConfig) assert.match(foundryGuidance(id).how, settingNote, id);
+  assert.match(foundryGuidance('i22').how, /Set fixable to false: this is a setting of the Data Agent/);
   assert.match(foundryGuidance('i78').how, /Set fixable to false: the setting is changed in the semantic model settings/);
   assert.match(foundryGuidance('i79').how, /Set fixable to false: titles are edited in the reports/);
+  assert.doesNotMatch(foundryGuidance('i08').how, /Set fixable to false: this is a setting/);
+  assert.doesNotMatch(foundryGuidance('i24').how, /created in the Power BI service/, 'the old service-only note is gone');
+});
+
+test('the authoring workflow notes reach the checks they belong to: descriptions, instruction content, the AI schema and verified answers', () => {
+  assert.match(foundryGuidance('i09').how, /only the first 200 characters of a description are read/);
+  assert.match(foundryGuidance('i09').how, /calculation group column should list its calculation items/);
+  assert.match(foundryGuidance('i08').how, /Copilot reads names literally \(AMT is not Sales Amount\)/);
+  assert.match(foundryGuidance('i34').how, /polarity .*clarification-asking rules.*prioritized tables.*visualization preferences/s);
+  assert.match(foundryGuidance('i37').how, /not the place for rules the model itself should enforce/);
+  assert.match(foundryGuidance('i17').how, /do not mirror the report visibility as an AI schema change/);
+  assert.match(foundryGuidance('i17').how, /^Assess the AI data schema selection/, 'the override text is kept ahead of the appendix');
+  assert.match(foundryGuidance('i03').how, /never present it as the output of the Semantic Model Memory Analyzer notebook/);
 });
 
 test('the AI readiness checks that judge the configuration get its digest, and a verdict on the Q&A setting is never offered as a file fix', async () => {
@@ -430,7 +440,7 @@ test('the AI readiness checks that judge the configuration get its digest, and a
   assert.deepEqual(['i76', 'i77', 'i78'].map((id) => verdicts.get(id)), [true, true, false]);
 });
 
-test('a verdict the fix preview could not carry out is never marked fixable, whatever the agent says', async () => {
+test('a verdict on a setting the user configures is never marked fixable, whatever the agent says; model metadata stays fixable', async () => {
   const run = async (files, ids) => {
     globalThis.fetch = async (url) => {
       if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
@@ -445,6 +455,6 @@ test('a verdict the fix preview could not carry out is never marked fixable, wha
     });
     return ids.map((id) => result.findings.get(id).fixable);
   };
-  assert.deepEqual(await run(bare, ['i24', 'i30', 'i10']), [false, false, true]);
-  assert.deepEqual(await run(configured, ['i24', 'i30', 'i10']), [false, true, true]);
+  assert.deepEqual(await run(bare, ['i24', 'i30', 'i10', 'i23', 'i08']), [false, false, false, false, true]);
+  assert.deepEqual(await run(configured, ['i24', 'i30', 'i10', 'i23', 'i08']), [false, false, false, false, true], 'the Copilot/ parts being present changes nothing');
 });

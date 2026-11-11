@@ -21,6 +21,7 @@ import { checklist, findings, loadRun, scoped } from './runs.js';
 import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
+import { withRoute } from './routes.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -151,7 +152,7 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute()
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
 }
 
 /** What one invocation shares with the function that wraps it: when it began, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
@@ -406,15 +407,18 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
 export async function previewReviewFix(ctx: StoreContext, id: string, itemId: string): Promise<string> {
   const { run, files, info } = await loadSnapshot(ctx, id);
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-  const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
-  if (!item || !finding?.fixable) throw new Error('This finding does not support a model-definition fix preview.');
+  const stored = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
+  const finding = stored && withRoute(stored);
+  if (!item || !finding?.route || !(finding.fixable || finding.draftable)) throw new Error('This finding does not support a model-definition fix preview.');
   const fix = await proposeFix(foundryClient(ctx), {
-    model: { loadDefinition: async () => files }, item, finding, info,
+    model: { loadDefinition: async () => files }, item, finding, info, route: finding.route,
     skillsDir: join(resourceDir(), 'skills'), timeoutMs: FIX_TIMEOUT_MS,
   });
+  const edits = fix.draft ? undefined : fix.changes;
   return JSON.stringify({
-    summary: fix.summary, warnings: fix.warnings, noFix: fix.noFix,
-    html: `<style>${DIFF_CSS}</style>${renderDiffHtml(fix.changes)}`,
-    patch: toPatch(fix.changes), zip: Buffer.from(toZip(fix.files)).toString('base64'),
+    summary: fix.summary, warnings: fix.warnings, noFix: fix.noFix, route: finding.route,
+    ...(fix.draft ? { draft: fix.draft } : {}),
+    html: edits ? `<style>${DIFF_CSS}</style>${renderDiffHtml(edits)}` : '',
+    patch: edits ? toPatch(edits) : '', zip: edits ? Buffer.from(toZip(fix.files)).toString('base64') : '',
   });
 }

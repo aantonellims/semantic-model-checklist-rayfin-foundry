@@ -476,6 +476,47 @@ test('a complete summary requires all in-scope items and zero execution errors',
   assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /All recorded assessments/);
 });
 
+test('actionable findings carry the route of the change they ask for; a stale fixable flag on a user setting becomes a draft', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'pass'), verdict('i04', 'warn'), verdict('i13', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01', 'i04', 'i13'], token);
+  output = [verdict('i30', 'fail')];
+  await runReviewItems(ctx, run.id, ['i30'], token);
+  output = [verdict('i78', 'warn')];
+  await runReviewItems(ctx, run.id, ['i78'], token);
+  // A review saved before routes existed may have marked a setting fixable.
+  rows.ReviewFinding.find((row) => row.itemId === 'i30').fixable = true;
+  const results = JSON.parse(await reviewState(ctx, run.id)).results;
+  const shape = (id) => { const row = results.find((entry) => entry.itemId === id); return [row.route, row.fixable, row.draftable]; };
+  assert.deepEqual(shape('i01'), [undefined, false, undefined], 'a check that passed has no route');
+  assert.deepEqual(shape('i04'), ['process', false, false]);
+  assert.deepEqual(shape('i13'), ['agent-editable', true, false]);
+  assert.deepEqual(shape('i30'), ['user-config', false, true]);
+  assert.deepEqual(shape('i78'), ['service-only', false, false]);
+});
+
+test('a setting the user configures gets a paste-ready draft instead of a diff, and a finding nothing can change is refused', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i30'), /does not support a model-definition fix preview/, 'a check that was not run');
+  output = [verdict('i30', 'fail')];
+  await runReviewItems(ctx, run.id, ['i30'], token);
+  const draft = { target: 'AI instructions', title: 'Starter AI instructions', text: 'When users ask about margin, use [Standard Margin].', steps: ['Open Prep data for AI', 'Paste the text'], warnings: [] };
+  output = [tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }), tool('finish_draft', draft)];
+  const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i30'));
+  assert.deepEqual(preview.draft, draft);
+  assert.equal(preview.route, 'user-config');
+  assert.deepEqual([preview.html, preview.patch, preview.zip], ['', '', ''], 'no diff, patch or ZIP for a draft');
+  assert.equal(preview.noFix, '');
+  output = [verdict('i78', 'warn')];
+  await runReviewItems(ctx, run.id, ['i78'], token);
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i78'), /does not support a model-definition fix preview/);
+  output = [verdict('i01', 'pass')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i01'), /does not support a model-definition fix preview/);
+});
+
 test('fix preview emits a real patch and ZIP from a copy, never a source write', async () => {
   const { ctx } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -487,6 +528,8 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   ];
   const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
   assert.match(preview.patch, /\+\t\tsummarizeBy: none/);
+  assert.equal(preview.route, 'agent-editable');
+  assert.equal(preview.draft, undefined);
   const { unzipSync, strFromU8 } = await import('fflate');
   const zip = unzipSync(Buffer.from(preview.zip, 'base64'));
   assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);

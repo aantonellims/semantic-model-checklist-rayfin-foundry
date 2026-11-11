@@ -5,6 +5,8 @@
  * only be answered "manual": nothing told the agents where the configuration is, and the largest part (the AI schema) is too big to read.
  */
 
+import { routeOf } from './routes.js';
+
 type Json = Record<string, unknown>;
 export type Visibility = 'Visible' | 'Hidden' | 'Auto';
 
@@ -334,14 +336,12 @@ export function scanModelObjects(files: Map<string, string>): ModelObjects {
 // ---- The digest. ----
 
 /**
- * Whether a warn or fail verdict can become a file edit in the fix preview. The preview edits existing definition files and cannot create
- * one, so adding AI instructions to a model that has none, or creating verified answers, is never offered as a fix.
+ * Whether a warn or fail verdict can become a file edit in the fix preview. Only TOM metadata can: AI instructions, the AI data schema
+ * with its synonyms, verified answers and example prompts are configured by the user in Power BI's "Prep data for AI", so the app drafts
+ * them as paste-ready text instead of editing their stored form. The files argument is kept for callers that pass the definition.
  */
-export function fixableInDefinition(itemId: string, files: Map<string, string>): boolean {
-  if (SERVICE_ONLY_ITEMS.has(itemId) || OUTSIDE_DEFINITION_ITEMS.has(itemId)) return false;
-  if (INSTRUCTION_ITEMS.has(itemId)) return !!readPrepForAi(files).instructions;
-  if (itemId === EXAMPLE_PROMPTS_ITEM) return [...files.keys()].some((path) => lower(path.replace(/\\/g, '/')) === 'copilot/exampleprompts.json');
-  return true;
+export function fixableInDefinition(itemId: string, _files: Map<string, string>): boolean {
+  return routeOf(itemId, true) === 'agent-editable';
 }
 
 const names = (items: string[], max: number) => `${items.slice(0, max).join(', ')}${items.length > max ? `, ... (${items.length - max} more)` : ''}`;
