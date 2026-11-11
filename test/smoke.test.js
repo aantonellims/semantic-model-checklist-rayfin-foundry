@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { APP_LOGIN, APP_SCOPE, formatSmoke, parseSmokeArgs, readRayfinSecrets, runSmoke, withRetry } from '../scripts/smoke.mjs';
+import { APP_LOGIN, APP_SCOPE, expectedAgents, formatSmoke, parseSmokeArgs, readRayfinSecrets, runSmoke, withRetry } from '../scripts/smoke.mjs';
 import { SIGNIN_SCOPES } from '../scripts/deploy.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const DECLARED = ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET', 'USER_AUTH_CLIENT_ID'];
+// What the app declares and the agents it needs are read from where they are declared, so a secret or an agent that is added there is expected here without another change.
+const DECLARED = [...readFileSync(join(root, 'rayfin-app', 'rayfin', 'rayfin.yml'), 'utf8').matchAll(/^\s*- name: ([A-Z][A-Z0-9_]*)\s*$/gm)].map((match) => match[1]);
+const AGENTS = JSON.parse(readFileSync(join(root, 'infra', 'foundry-native', 'agents.json'), 'utf8')).agents.map((agent) => agent.name);
 const SUB = '00000000-0000-4000-8000-0000000000aa';
 const WS = '00000000-0000-4000-8000-0000000000bb';
 const ITEM = '00000000-0000-4000-8000-0000000000cc';
@@ -73,7 +75,7 @@ function scenario(change = {}) {
     capacities: [{ id: CAP, displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3' }],
     http: async () => ({ status: 401 }),
     hosted: { sections: [{ id: 's1' }, { id: 's2' }], run: null, owner: 'o', auth: { clientId: SIGNIN_APP } },
-    status: { ready: true, model: 'checklist-gpt-54', agents: ['a', 'b', 'c', 'd', 'e'], missing: [], message: '' },
+    status: { ready: true, model: 'checklist-gpt-54', agents: AGENTS, missing: [], message: '' },
     connect: undefined,
     secretNames: DECLARED,
     tokenError: undefined,
@@ -310,7 +312,7 @@ test('the sign-in registration is compared with what the app needs, and consent 
   const skipped = scenario();
   const state = stateFixture();
   delete state.userSignIn;
-  const result = await runSmoke({ environment: 'testenv' }, { ...skipped.deps, state, connect: async () => ({ invoke: async (name) => (name === 'getHostedState' ? { sections: [{}], auth: null } : { ready: true, model: 'checklist-gpt-54', agents: [1, 2, 3, 4, 5] }), close: async () => {} }) });
+  const result = await runSmoke({ environment: 'testenv' }, { ...skipped.deps, state, connect: async () => ({ invoke: async (name) => (name === 'getHostedState' ? { sections: [{}], auth: null } : { ready: true, model: 'checklist-gpt-54', agents: AGENTS }), close: async () => {} }) });
   assert.equal(byId(result).signin.status, 'warn');
   assert.match(byId(result).signin.detail, /--skip-signin/);
   assert.equal(byId(result).consent, undefined, 'no consent check without a sign-in app');
@@ -477,7 +479,7 @@ test('the app must find its Foundry agents: a role that is still on its way is w
   waiting.deps.connect = async () => ({
     invoke: async (name) => {
       if (name === 'getHostedState') return { sections: [{}], auth: { clientId: SIGNIN_APP } };
-      return ++asked < 3 ? { ready: false, model: 'checklist-gpt-54', agents: [], missing: [], message: 'Foundry refused the app (403)' } : { ready: true, model: 'checklist-gpt-54', agents: [1, 2, 3, 4, 5] };
+      return ++asked < 3 ? { ready: false, model: 'checklist-gpt-54', agents: [], missing: [], message: 'Foundry refused the app (403)' } : { ready: true, model: 'checklist-gpt-54', agents: AGENTS };
     },
     close: async () => {},
   });
@@ -492,13 +494,59 @@ test('the app must find its Foundry agents: a role that is still on its way is w
   assert.equal(stuck.calls.filter((call) => call === 'invoke foundryStatus').length, 3, 'asked the configured number of times');
   assert.match(byId(stuck)['app-foundry'].fix, /troubleshooting/);
 
-  assert.match(byId(await run({ status: { ready: true, model: 'another-model', agents: [1, 2, 3, 4, 5] } }))['app-foundry'].detail, /uses the model deployment "another-model", not "checklist-gpt-54"/);
-  assert.equal(byId(await run({ status: { ready: true, model: 'checklist-gpt-54', agents: [1, 2, 3, 4] } }))['app-foundry'].detail, '4 of 5 agents were found');
+  assert.match(byId(await run({ status: { ready: true, model: 'another-model', agents: AGENTS } }))['app-foundry'].detail, /uses the model deployment "another-model", not "checklist-gpt-54"/);
+  assert.equal(byId(await run({ status: { ready: true, model: 'checklist-gpt-54', agents: AGENTS.slice(1) } }))['app-foundry'].detail, `${AGENTS.length - 1} of ${AGENTS.length} agents were found`);
   assert.equal(byId(await run({ status: { ready: false, model: '', agents: [], missing: [], message: '' } }))['app-foundry'].detail, 'the app says its Foundry agents are not ready');
 });
 
+test('the number of agents the app must find is the number the manifest lists, and what is missing is named', async () => {
+  assert.deepEqual(expectedAgents(), AGENTS);
+  assert.ok(AGENTS.length >= 8 && AGENTS.includes('smc-native-improver') && AGENTS.includes('smc-native-question-writer') && AGENTS.includes('smc-native-evaluator'), 'the new agents are in the manifest');
+  const healthy = await run({ status: { ready: true, model: 'checklist-gpt-54', agents: AGENTS } });
+  assert.equal(byId(healthy)['app-foundry'].detail, `ready from inside the app: model checklist-gpt-54, ${AGENTS.length} agents`);
+
+  // An app that was deployed before the three agents were added asks for the five it knows: it is ready, and still short of what the manifest lists.
+  const earlier = AGENTS.filter((name) => !['smc-native-improver', 'smc-native-question-writer', 'smc-native-evaluator'].includes(name));
+  const old = await run({ status: { ready: true, model: 'checklist-gpt-54', agents: earlier } });
+  assert.deepEqual([byId(old)['app-foundry'].status, old.ok], ['fail', false]);
+  assert.equal(byId(old)['app-foundry'].detail, `${earlier.length} of ${AGENTS.length} agents were found`);
+  assert.match(byId(old)['app-foundry'].fix, /not reported: smc-native-improver, smc-native-question-writer, smc-native-evaluator\)/);
+  assert.match(byId(old)['app-foundry'].fix, /Run step 1 again[^]*then step 2/);
+  assert.match(formatSmoke(old.checks), /\[FAIL\] Foundry agents +[^\n]*\n +-> Run step 1 again/);
+
+  // Anything the manifest lists is expected, whatever it is called: three agents listed, three needed.
+  for (const [agents, expected] of [[['x', 'y', 'z'], 'ok'], [['x', 'y'], 'fail']]) {
+    const s = scenario({ status: { ready: true, model: 'checklist-gpt-54', agents, missing: [], message: '' } });
+    const result = await runSmoke({ environment: 'testenv' }, { ...s.deps, agents: ['x', 'y', 'z'] });
+    assert.equal(byId(result)['app-foundry'].status, expected, agents.join());
+    if (expected === 'fail') assert.equal(byId(result)['app-foundry'].detail, '2 of 3 agents were found');
+  }
+  // An answer without names (or without a list) names nothing but still counts.
+  const unnamed = await run({ status: { ready: true, model: 'checklist-gpt-54', agents: [1, 2], missing: [], message: '' } });
+  assert.equal(byId(unnamed)['app-foundry'].detail, `2 of ${AGENTS.length} agents were found`);
+  assert.doesNotMatch(byId(unnamed)['app-foundry'].fix, /not reported/);
+  const none = await run({ status: { ready: true, model: 'checklist-gpt-54', missing: [], message: '' } });
+  assert.equal(byId(none)['app-foundry'].detail, `0 of ${AGENTS.length} agents were found`);
+
+  // The message of an app that is not ready points at the row of the troubleshooting guide that names missing agents.
+  const missing = await run({ status: { ready: false, model: 'm', agents: earlier, missing: ['smc-native-improver'], message: 'Missing Foundry agents: smc-native-improver. Run the deployment script.' } });
+  assert.match(byId(missing)['app-foundry'].fix, /troubleshooting\.md, "Missing Foundry agents"/);
+});
+
+test('the manifest of the agents is read with its names, and one that lists none is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-agents-'));
+  try {
+    const manifest = (value) => { const file = join(dir, 'agents.json'); writeFileSync(file, JSON.stringify(value)); return file; };
+    assert.deepEqual(expectedAgents(manifest({ agents: [{ key: 'a', name: 'smc-native-a' }, { key: 'b', name: 'smc-native-b' }] })), ['smc-native-a', 'smc-native-b']);
+    for (const bad of [{}, { agents: [] }, { agents: 'x' }, { agents: [{ key: 'a' }] }, { agents: [{ name: '' }] }, { agents: [null] }]) {
+      assert.throws(() => expectedAgents(manifest(bad)), /does not list the agents/, JSON.stringify(bad));
+    }
+    assert.throws(() => expectedAgents(join(dir, 'missing.json')), /ENOENT/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('the secrets of the deployed app are compared with the ones it declares, by name only; a missing one is a defect, not being able to look is not', async () => {
-  assert.match(byId(await run()).secrets.detail, /has all 6 secrets it declares \(names only: values are never read\)/);
+  assert.match(byId(await run()).secrets.detail, new RegExp(`has all ${DECLARED.length} secrets it declares \\(names only: values are never read\\)`));
   const absent = await run({ secretNames: DECLARED.filter((name) => name !== 'FOUNDRY_CLIENT_SECRET') });
   assert.deepEqual([byId(absent).secrets.status, absent.ok], ['fail', false]);
   assert.match(byId(absent).secrets.detail, /the deployed app lacks FOUNDRY_CLIENT_SECRET, which it declares/);
@@ -522,6 +570,36 @@ test('the secrets of the deployed app are compared with the ones it declares, by
   assert.match(byId(unreadable).secrets.detail, /not looked at: the Rayfin CLI is not installed/);
   const paused = await run({ capacities: [{ id: CAP, displayName: 'cap-one', sku: 'F8', state: 'Inactive', region: 'x' }] });
   assert.equal(byId(paused).secrets, undefined, 'nothing is read from an app whose capacity is paused');
+});
+
+test('the MODEL_WRITES secret is held to the rule of the others: a deployed app without it has a defect, named by its name only', async () => {
+  assert.ok(DECLARED.includes('MODEL_WRITES'), 'the app declares the switch of the Improve page');
+  const absent = await run({ secretNames: DECLARED.filter((name) => name !== 'MODEL_WRITES') });
+  assert.deepEqual([byId(absent).secrets.status, absent.ok], ['fail', false]);
+  assert.equal(byId(absent).secrets.detail, 'the deployed app lacks MODEL_WRITES, which it declares');
+  assert.match(byId(absent).secrets.fix, /Run step 2 again: it sets the secrets/);
+  assert.match(formatSmoke(absent.checks), /\[FAIL\] Rayfin secrets +the deployed app lacks MODEL_WRITES/);
+
+  // Without a sign-in app the one that is rightly missing is USER_AUTH_CLIENT_ID; a missing MODEL_WRITES next to it is still a defect, and both are named.
+  const state = stateFixture();
+  delete state.userSignIn;
+  const skipped = scenario({ secretNames: DECLARED.filter((name) => !['USER_AUTH_CLIENT_ID', 'MODEL_WRITES'].includes(name)) });
+  const result = await runSmoke({ environment: 'testenv', skipApp: true }, { ...skipped.deps, state });
+  assert.deepEqual([byId(result).secrets.status, byId(result).secrets.detail], ['fail', 'the deployed app lacks USER_AUTH_CLIENT_ID, MODEL_WRITES, which it declares']);
+
+  // Only the names are taken from what the CLI lists: a value that came with them (it does not) would not be passed on, so it can never be printed.
+  const dir = mkdtempSync(join(tmpdir(), 'smc-model-writes-'));
+  try {
+    const cliDir = join(dir, 'node_modules', '@microsoft', 'rayfin-cli');
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(join(dir, 'rayfin'), { recursive: true });
+    writeFileSync(join(cliDir, 'package.json'), JSON.stringify({ bin: { rayfin: 'cli.js' } }));
+    writeFileSync(join(dir, 'rayfin', 'rayfin.yml'), readFileSync(join(root, 'rayfin-app', 'rayfin', 'rayfin.yml'), 'utf8'));
+    const listing = JSON.stringify({ status: 'success', secrets: [{ name: 'MODEL_WRITES', value: 'enabled' }, { name: 'FOUNDRY_CLIENT_SECRET', value: 'hunter2-hunter2' }] });
+    const found = readRayfinSecrets({ itemId: ITEM, appDir: dir, token: () => 'fabric-token', run: () => ({ status: 0, stdout: listing, stderr: '' }) });
+    assert.deepEqual(found, { names: ['MODEL_WRITES', 'FOUNDRY_CLIENT_SECRET'], declared: DECLARED });
+    assert.ok(!JSON.stringify(found).includes('enabled') && !JSON.stringify(found).includes('hunter2-hunter2'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('without the permission for the app\'s token exchange the app is not asked, with the sign-in that gives it, and nothing fails', async () => {

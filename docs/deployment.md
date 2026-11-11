@@ -9,14 +9,15 @@ The [README](../README.md) has the short path. This page is the reference: what 
 | 1 | Azure | Resource group | `rg-<environment>-foundry` (tags `workload=semantic-model-checklist`, `environment=<environment>`), or `--resource-group` | yes |
 | 1 | Azure | Microsoft Foundry account, project, model deployment, role assignments | `aif-<environment>-<suffix>`, `<environment>-project`, `checklist-<model>`, or `--foundry-name`, `--foundry-project`, `--model-deployment` | yes (with the resource group; the soft-deleted account is purged) |
 | 1 | Microsoft Entra | App registration for the Foundry service principal, with a client secret valid for one year | `sp-<environment>-rayfin`, or `--service-principal` | yes |
-| 1 | Foundry | Nine versioned Skills, the `smc-powerbi-readonly` MCP connection, five agents `smc-native-*` | inside the project | yes (with the project) |
+| 1 | Foundry | Nine versioned Skills, the `smc-powerbi-readonly` MCP connection, eight agents `smc-native-*` (the reviewers, the summary writer, and the improver, question writer and evaluator of the Improve and Evaluate pages) | inside the project | yes (with the project) |
 | 2 | Fabric | Workspace (unless you pass `--workspace-id`) | `Semantic Model Checklist`, or `--workspace-name` | only with `--delete-workspace` |
 | 2 | Fabric | The Rayfin app item, created and deployed by `rayfin up`: protected static UI, SQL database, authentication, functions | `semantic-model-checklist-foundry`, or `--item-name` | yes |
 | 2 | Microsoft Entra | Single-page-app registration users sign in with (no secret, no implicit grant) | `<service principal name>-signin`, by default `sp-<environment>-rayfin-signin` | yes |
-| 2 | Rayfin | Secrets `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL_DEPLOYMENT`, `FOUNDRY_TENANT_ID`, `FOUNDRY_CLIENT_ID`, `FOUNDRY_CLIENT_SECRET`, `USER_AUTH_CLIENT_ID` | in the app item | yes (with the item) |
+| 2 | Rayfin | Secrets `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_MODEL_DEPLOYMENT`, `FOUNDRY_TENANT_ID`, `FOUNDRY_CLIENT_ID`, `FOUNDRY_CLIENT_SECRET`, `USER_AUTH_CLIENT_ID`, and `MODEL_WRITES` (`enabled` or `disabled`: whether the Improve page may write to a model; `disabled` unless you pass `--model-writes enabled`) | in the app item | yes (with the item) |
 
 The deployment never changes the semantic models you review, never grants anyone access to a workspace, never changes tenant settings,
-and never gives consent unless you pass `--grant-admin-consent`.
+and never gives consent unless you pass `--grant-admin-consent`. What the app itself may do to a model is a setting of the deployment, `--model-writes`, which is off
+unless you turn it on ([below](#letting-the-improve-page-write-to-a-model)).
 
 ## Prerequisites in depth
 
@@ -43,7 +44,7 @@ configuration and sign-in are not touched. Set `AZD_CONFIG_DIR` yourself if you 
 - **Fabric:** you can create a workspace on the capacity and deploy a Rayfin app into it (an Admin or Member of the workspace). Fabric Apps (Rayfin)
   must be available in your tenant.
 - **Each user of the app:** a Fabric account that can run the app, **Read + Write** on every semantic model they review (Fabric's *Get definition*
-  requires it, although the app never writes to the model), and the same on a Data Agent if they select one.
+  requires it; the app itself writes to a model only when you turned on [`--model-writes`](#letting-the-improve-page-write-to-a-model)), and the same on a Data Agent if they select one.
 
 ### Capacity and quota
 
@@ -88,6 +89,7 @@ at once, says so, and lists the environments that are recorded. Each script refu
 | `--workspace-id <guid>` | the workspace recorded for the environment | 2 | Deploy into an existing workspace. It must have a capacity. |
 | `--workspace-name <name>` | `Semantic Model Checklist` | 2 | Workspace to create, or reuse when one with exactly this name exists. |
 | `--item-name <name>` | `semantic-model-checklist-foundry`, or the name recorded | 2 | Name of the Rayfin app item in the workspace. |
+| `--model-writes <enabled\|disabled>` | the value recorded for the environment, else `disabled` | 2 | Whether the Improve page may write approved changes to a semantic model, after a backup (the `MODEL_WRITES` secret). Anything but the two words is refused before anything is done. It is recorded, so a rerun without the option keeps it. See [Letting the Improve page write to a model](#letting-the-improve-page-write-to-a-model). |
 | `--environment <name>` | `smchecklist` | both | 3-20 lowercase letters or digits; prefixes every Azure and Entra name and selects the state folder. One environment per workspace. Give step 2 the one of step 1. |
 | `--location <region>` | `swedencentral` | 1 | Azure region of the Foundry resources. |
 | `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` | 1 | Model, version and capacity (thousand tokens per minute). |
@@ -131,7 +133,26 @@ node scripts/deploy-rayfin.mjs --environment contoso --capacity-name "Contoso F8
 - **The capacity** only matters when a workspace is created. `--capacity-name` and `--capacity-id` name the same thing (give one); with neither, and with several active capacities,
   the script asks which one when it runs in a terminal, before it creates anything. A rerun uses the workspace recorded for the environment and asks nothing.
 - **The workspace** named by `--workspace-name` is reused when one with exactly that name exists, and created otherwise. `--workspace-id` uses a workspace you already have.
-- **What cannot be chosen:** the names of the five agents (`smc-native-*`), of the Skills and of the Power BI MCP connection. The app looks the agents up by these names.
+- **What cannot be chosen:** the names of the eight agents (`smc-native-*`), of the Skills and of the Power BI MCP connection. The app looks the agents up by these names.
+
+### Letting the Improve page write to a model
+
+By default the app only reads. The Improve page proposes changes to a copy of a model, shows them as a diff, and exports them as a bundle for your own pipeline (CI/CD) or for a pull request; it cannot change a model.
+`--model-writes` is the setting that lets it do more. It is a choice of step 2 and is stored as the Rayfin secret `MODEL_WRITES`. Its value, `enabled` or `disabled`, is not sensitive, so the summary at the end of the step prints it.
+
+```powershell
+node scripts/deploy-rayfin.mjs --environment <name> --model-writes enabled     # the Improve page may apply approved changes itself
+node scripts/deploy-rayfin.mjs --environment <name> --model-writes disabled    # back to proposing and exporting only
+```
+
+- **`disabled` (the default).** The app never writes to a semantic model. Proposals, diffs, drafts, backups you download and the export for CI/CD all work.
+- **`enabled`.** The Improve page also offers **Back up and apply**. The user selects the changes and types the model's name to confirm; the app saves a backup of the model's definition, writes the changes with the
+  signed-in user's own token (so Fabric's permissions still decide who may change a model: **Read + Write** on the model), reads the model back to check it, and puts the backup back when the check fails.
+  Use it for a development or demonstration environment; for models that matter, export the change to your pipeline instead.
+- **It is kept.** The choice is recorded with the environment (`modelWrites` in `infra/.deployment/<environment>/state.json`), before anything is deployed, so a rerun without the option keeps it and a run that stopped early does not lose it.
+  A value in that file that is not one of the two words is read as `disabled`. Give the option again to change it: step 2 runs again as a whole, like any rerun of it.
+- **An environment deployed before the setting existed** has no `MODEL_WRITES` secret yet. The check ([Check a deployment](#check-a-deployment)) says that the app lacks it; run step 2 again to set it (to `disabled`, unless you pass `--model-writes enabled`).
+- **`--skip-rayfin`** skips step 2 and so the setting; `deploy.mjs` says so when you also give `--model-writes`.
 
 ### What each phase does
 
@@ -140,7 +161,7 @@ Step 1, `provision.mjs`:
 1. **Preflight** reads only. It checks Node.js, Azure CLI, sign-in, subscription, whether you can read app registrations, model quota and azd.
 2. **Azure** creates (or updates) the Entra service principal, then deploys [`infra/main.bicep`](../infra/main.bicep) at subscription scope.
 3. **Foundry** ([`scripts/deploy-agents.mjs`](../scripts/deploy-agents.mjs)) prepares azd's private profile, then, with azd, registers each Skill package (a changed
-   package becomes a new immutable version; an unchanged one keeps its recorded version), creates the Power BI MCP connection and publishes the five agents. Each agent
+   package becomes a new immutable version; an unchanged one keeps its recorded version), creates the Power BI MCP connection and publishes the eight agents. Each agent
    is verified after publishing: the Copilot harness, the pinned Skill versions, no harness built-in tool enabled, and the MCP policy. Nothing is ever deleted here.
 
 Step 2, `deploy-rayfin.mjs`:
@@ -148,7 +169,7 @@ Step 2, `deploy-rayfin.mjs`:
 1. **Preflight** reads only. It checks Node.js, Azure CLI, sign-in, subscription, Fabric access and the Fabric capacity or workspace.
 2. **Fabric and Rayfin** resolve the workspace, preview with `rayfin up --dry-run`, then run `rayfin up`, which creates and deploys the app (this installs the app's dependencies with `npm ci` the first time).
 3. **Sign-in** creates or repairs the single-page-app registration for the hosting origin the previous step reported, resolving the Power BI scope ids from your tenant.
-4. **Secrets** are set with `rayfin secret set`, through standard input, so values never appear on a command line or in the output.
+4. **Secrets** are set with `rayfin secret set`, through standard input, so values never appear on a command line or in the output. `MODEL_WRITES` is set with them (`disabled` unless you chose otherwise), and the summary says what it is set to.
 5. **Check** runs [`scripts/smoke.mjs`](../scripts/smoke.mjs) (see [Check a deployment](#check-a-deployment)) and prints its result before the way into the app. A problem it finds is the exit code of the script, so a pipeline stops on it.
 
 ### Running the Rayfin step by hand
@@ -169,7 +190,7 @@ before it works, and that is all the rest of the script is for:
 
 1. **The sign-in registration.** The browser signs each user in with an Entra single-page-app registration whose redirect URIs include the hosting origin that `rayfin up`
    has just reported, so it can only be created or updated afterwards (and it needs the Power BI scope ids of your tenant).
-2. **The six secrets.** `npx rayfin secret set <NAME> --stdin` for each name in [`rayfin.yml`](../rayfin-app/rayfin/rayfin.yml), with the values step 1 recorded.
+2. **The seven secrets.** `npx rayfin secret set <NAME> --stdin` for each name in [`rayfin.yml`](../rayfin-app/rayfin/rayfin.yml), with the values step 1 recorded (and `disabled`, or `enabled`, for `MODEL_WRITES`: see [Letting the Improve page write to a model](#letting-the-improve-page-write-to-a-model)).
 
 Prefer the script: it also records the workspace and item for teardown and puts back the file that `rayfin up` edits.
 
@@ -180,6 +201,15 @@ Every phase is idempotent, and state is reused: run the same command again to up
 only: run step 2 (`node scripts/deploy-rayfin.mjs --environment <name>`). To change agent instructions or Skills only: `node scripts/deploy-agents.mjs --environment <name>` (`--agent <key>` for one agent,
 `--skip-skills` to reuse registered Skill versions, `--republish` to publish agents whose definition did not change, `--render-only` to regenerate the local declarations without cloud writes).
 An agent whose rendered definition is unchanged is not published again (publishing takes about a minute per agent); the published agent is still verified.
+
+**An environment deployed before the Improve and Evaluate pages existed** does not have the agents they use (`smc-native-improver`, `smc-native-question-writer` and `smc-native-evaluator`). An app from this version says
+`Missing Foundry agents` until they are published, and `smoke.mjs` reports the same (agent names are per Foundry project, so this is needed once for each environment). Bring the environment up to date in this order, with the same `--environment`:
+
+```powershell
+node scripts/deploy-agents.mjs --environment <name>     # publishes the new agents (about a minute each), publishes the older ones again only if their definition changed, and verifies them all
+node scripts/deploy-rayfin.mjs --environment <name>     # deploys the matching app and sets the new MODEL_WRITES secret (disabled unless you pass --model-writes enabled)
+node scripts/smoke.mjs --environment <name>             # checks that the app finds every agent of the manifest and holds every secret it declares
+```
 
 The scripts also guard against a change of tenant. The Azure CLI keeps one sign-in for every terminal of your user, and an `az login` to another account, in this terminal or in another one, makes that account the default for all of them: every az command that is not given `--subscription`, and every Fabric or Microsoft Graph token, then goes to the other tenant, which answers "not found" for things that exist. The deployment scripts select the subscription of the deployment (`az account set`, which changes the default subscription of your Azure CLI, as they always did) when they start, before the capacity question and the preflight, so a default subscription elsewhere does not matter at that point. They then compare the tenant with the one recorded for the environment after each long step and before anything is requested from Fabric, Microsoft Graph or the Rayfin CLI (before a workspace is looked up; before one is created, with the token that creates it already taken, so that a workspace that is created is the checked tenant's; before one that was only looked up is recorded; before the Rayfin token, before the sign-in app and before each write to Microsoft Graph), and stop, with the command that fixes it, if it changed. When a long step (the Azure deployment, the agents, the Rayfin step) fails, the tenant is compared once more: if it changed, that is what is reported, with the first lines of the failure under it, instead of the "not found" or "could not authenticate" that the other tenant answered. `teardown.mjs`, `smoke.mjs`, `deploy-agents.mjs` run on its own and `preflight.mjs` run on its own select nothing, because they work with the sign-in you have, so they make the comparison when they start (the preflight compares the tenant of the subscription it is asked about with that of the default subscription, and stops before it looks at Microsoft Entra and Fabric in the wrong one: it was seen listing twenty capacities of another tenant as the ones to choose from); teardown makes it again before each step after the first, since one step takes minutes. Run what the message prints, then the same command again: `az account set --subscription <id>` selects the environment's subscription again (an `az login` adds an account and does not remove the earlier one, so this needs no browser), or `az login --tenant <tenant id>` when `az account list` no longer shows it.
 
@@ -197,7 +227,7 @@ Use that same terminal for every step, the check and the teardown. The second ha
 
 | File | Contains | Notes |
 |---|---|---|
-| `infra/.deployment/<environment>/state.json` | Azure outputs, the service principal **client secret**, the sign-in app, the Skill versions and hashes, the Rayfin item and workspace | Mode 0600 where the OS supports it. Back it up privately; never commit or share it. |
+| `infra/.deployment/<environment>/state.json` | Azure outputs, the service principal **client secret**, the sign-in app, the Skill versions and hashes, the Rayfin item and workspace, and the model-writes choice (`modelWrites`) | Mode 0600 where the OS supports it. Back it up privately; never commit or share it. |
 | `infra/.deployment/azd/` | azd's private profile (sign-in cache, extensions) | |
 | `infra/foundry-native/smc-native-model-reviewer/.azure/<environment>-native/` | azd environment values | |
 | `rayfin-app/rayfin/.deployments.json`, `.env`, `.temp/` | Rayfin's own record of the deployment | |
@@ -230,7 +260,7 @@ Step 2 runs it at the end, and you can run it again at any time, for example bef
 | Sign-in app, tenant consent | The registration is a secretless single-page app for the hosting origin with the Power BI permissions the app asks for. Whether a tenant administrator has approved them (a warning when not: README, step 4). |
 | Fabric items, capacity | The app, its SQL database and its functions are in the workspace, on an active capacity. A paused capacity is named, and the checks that would only repeat that are not run. |
 | App hosting, Rayfin secrets | The hosted UI refuses a caller who is not signed in. The address of the app is behind Azure Front Door: **a new one can take several minutes to start answering, and connections to it have been seen to time out for a minute or two even for an address that had answered before** (the cause is not established), so a network error is asked again several times. For 15 minutes after a deployment an address that still does not answer is reported as a warning, not a failure; later it is a failure. The app holds every secret its [`rayfin.yml`](../rayfin-app/rayfin/rayfin.yml) declares: the names are listed with the Rayfin CLI of `rayfin-app` (a value is never read). A secret that is missing is a failure; being unable to look (the Rayfin project of `rayfin-app` is set to another app, or the CLI is not installed) is a warning. |
-| App sign-in, app state, Foundry agents | **The app itself is asked**, when your Azure CLI sign-in carries the `Item.Execute.All` permission (see below). It is exchanged for a session on the app (the exchange the Fabric portal makes for a user, with the Rayfin SDK installed in `rayfin-app`), then two read-only functions are called: `getHostedState` reads the app's database and configuration (the checklist, the sign-in app it is configured with), and `foundryStatus` asks the app whether its five Foundry agents are ready, which shows that the secrets reached the functions and that they can reach Foundry. The session is ended afterwards. |
+| App sign-in, app state, Foundry agents | **The app itself is asked**, when your Azure CLI sign-in carries the `Item.Execute.All` permission (see below). It is exchanged for a session on the app (the exchange the Fabric portal makes for a user, with the Rayfin SDK installed in `rayfin-app`), then two read-only functions are called: `getHostedState` reads the app's database and configuration (the checklist, the sign-in app it is configured with), and `foundryStatus` asks the app whether its eight Foundry agents are ready, which shows that the secrets reached the functions and that they can reach Foundry. The number of agents it must find is the number the manifest ([`agents.json`](../infra/foundry-native/agents.json)) lists, so it follows the manifest. The session is ended afterwards. |
 
 A failure prints the command that fixes it. A call to the app that fails while it is still starting is repeated for a couple of minutes, and a refusal is not. A read from Microsoft Graph that fails for a moment is asked again twice (a refusal, a "not found" and a bad request are not), and a command that fails is reported with what it said, not only that it failed.
 
@@ -246,12 +276,12 @@ open the app in a browser instead. What the check cannot do is sign a person in 
 
 ### Verify
 
-After step 1, before the app exists: the resource group `rg-<environment>-foundry` in the Azure portal has the Foundry account and project, and the Foundry portal shows the five `smc-native-*` agents
+After step 1, before the app exists: the resource group `rg-<environment>-foundry` in the Azure portal has the Foundry account and project, and the Foundry portal shows the eight `smc-native-*` agents
 with the *Microsoft Copilot harness*. A check of the agents without the app: `node scripts/review.mjs "<semantic model URL>" i01,i09 --foundry-service-principal --environment <environment>` (see [validation](validation.md)).
 
 After step 2: the [check above](#check-a-deployment) has already looked at everything but a person. Then:
 
-1. Open the link the script printed. You should see **Microsoft Foundry agents ready**, the model deployment name and five agents. (A brand-new app can need several minutes before its address answers, and the page does not load until it does:
+1. Open the link the script printed. You should see **Microsoft Foundry agents ready**, the model deployment name and eight agents. (A brand-new app can need several minutes before its address answers, and the page does not load until it does:
    wait, then run the [check](#check-a-deployment) again.)
 2. Pick a model you can edit, **Load model**, and run a few checks (select rows, then **Run selected**). Findings should appear within a couple of minutes.
 

@@ -151,7 +151,12 @@ export async function connectToApp({ apiUrl, publishableKey, itemId, workspaceId
   };
 }
 
-const AGENT_COUNT = 5;
+// The agents the app needs are the ones infra/foundry-native/agents.json lists (step 1 publishes them), so an agent that is added there is expected here without another change.
+export function expectedAgents(manifestFile = path.join(root, 'infra', 'foundry-native', 'agents.json')) {
+  const agents = JSON.parse(fs.readFileSync(manifestFile, 'utf8')).agents;
+  if (!Array.isArray(agents) || !agents.length || !agents.every((agent) => typeof agent?.name === 'string' && agent.name)) throw new Error('infra/foundry-native/agents.json does not list the agents');
+  return agents.map((agent) => agent.name);
+}
 // The address of the app is behind Azure Front Door. A new one can take several minutes to start answering after `rayfin up` has reported it, and connections
 // to it were seen to time out for about 100 s even for an address that had answered twice before (the cause is not established). So a network error is
 // asked again, and for this long after a deployment an address that still does not answer is a warning (and is waited for longer), not a failure.
@@ -409,14 +414,18 @@ export async function runSmoke(options, deps = {}) {
         say(`  Foundry agents: ${String(status?.message ?? 'not ready').slice(0, 160)}; asking again in ${Math.round((deps.statusWaitMs ?? 20_000) / 1000)} s (${tries}/${(deps.statusAttempts ?? 6) - 1})`);
         await wait(deps.statusWaitMs ?? 20_000);
       }
-      if (!status?.ready) return check('app-foundry', 'Foundry agents', 'fail', status?.message || 'the app says its Foundry agents are not ready', 'docs/troubleshooting.md, "Foundry credentials/model/agents not ready".');
+      if (!status?.ready) return check('app-foundry', 'Foundry agents', 'fail', status?.message || 'the app says its Foundry agents are not ready', 'docs/troubleshooting.md, "Missing Foundry agents" when the message names agents, otherwise "Foundry credentials/model/agents not ready".');
       if (state.azure?.modelDeploymentName && status.model !== state.azure.modelDeploymentName) {
         return check('app-foundry', 'Foundry agents', 'fail', `the app uses the model deployment "${status.model}", not "${state.azure.modelDeploymentName}"`, 'Run step 2 again: it sets the secret.');
       }
+      const wanted = deps.agents ?? expectedAgents();
       const count = Array.isArray(status.agents) ? status.agents.length : 0;
-      return count >= AGENT_COUNT
-        ? check('app-foundry', 'Foundry agents', 'ok', `ready from inside the app: model ${status.model}, ${count} agents`)
-        : check('app-foundry', 'Foundry agents', 'fail', `${count} of ${AGENT_COUNT} agents were found`, 'Run step 1 again.');
+      if (count >= wanted.length) return check('app-foundry', 'Foundry agents', 'ok', `ready from inside the app: model ${status.model}, ${count} agents`);
+      // The names the app did not report, when it reports names: an app deployed before an agent was added does not ask for it, and step 1 may have published it already.
+      const absent = Array.isArray(status.agents) ? wanted.filter((name) => !status.agents.includes(name)) : [];
+      const named = absent.length && absent.length < wanted.length ? ` (not reported: ${absent.join(', ')})` : '';
+      return check('app-foundry', 'Foundry agents', 'fail', `${count} of ${wanted.length} agents were found`,
+        `Run step 1 again, which publishes the agents of infra/foundry-native/agents.json that are missing${named}, then step 2, which deploys the app that asks for all of them.`);
     });
   } finally {
     await app.close?.();
