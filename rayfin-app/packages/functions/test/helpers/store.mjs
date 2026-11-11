@@ -15,7 +15,7 @@ export function userToken(overrides = {}, secondsFromNow = 3600) {
 }
 
 export function testStore() {
-  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [], ReviewSignoff: [], ReviewApproval: [] };
+  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [], ReviewSignoff: [], ReviewApproval: [], EvalRun: [], ModelBackup: [], ModelChange: [] };
   class Query {
     constructor(table, fields) { this.table = table; this.fields = fields; this.limit = 100; this.offset = 0; this.filter = {}; }
     select(fields) { this.fields = fields; return this; }

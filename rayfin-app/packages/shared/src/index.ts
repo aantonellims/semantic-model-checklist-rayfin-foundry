@@ -50,10 +50,52 @@ export interface ReviewApprovalRecord {
   modelFingerprint: string;
   createdAt: Date;
 }
+export interface EvalRunRecord {
+  id: string;
+  owner_id: string;
+  runId: string;
+  backend: string;
+  status: string;
+  fingerprint: string;
+  questionCount: number;
+  passedCount: number;
+  confidencePermille: number;
+  createdAt: Date;
+  finishedAt: Date;
+}
+export interface ModelBackupRecord {
+  id: string;
+  owner_id: string;
+  runId: string;
+  fingerprint: string;
+  reason: string;
+  label: string;
+  partCount: number;
+  bytes: number;
+  pristine: boolean;
+  createdAt: Date;
+}
+export interface ModelChangeRecord {
+  id: string;
+  owner_id: string;
+  runId: string;
+  kind: string;
+  outcome: string;
+  actor: string;
+  backupId: string;
+  fingerprintBefore: string;
+  fingerprintAfter: string;
+  summary: string;
+  detail: string;
+  createdAt: Date;
+}
 export type UniversalAppSchema = {
   ReviewRun: ReviewRunRecord;
   ReviewFinding: ReviewFindingRecord;
   AgentArtifact: AgentArtifactRecord;
   ReviewSignoff: ReviewSignoffRecord;
   ReviewApproval: ReviewApprovalRecord;
+  EvalRun: EvalRunRecord;
+  ModelBackup: ModelBackupRecord;
+  ModelChange: ModelChangeRecord;
 };

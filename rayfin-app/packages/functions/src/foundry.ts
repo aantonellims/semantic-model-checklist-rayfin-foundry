@@ -12,6 +12,9 @@ export const AGENT_NAMES = {
   prepai: 'smc-native-prepai-reviewer',
   summary: 'smc-native-summarizer',
   fix: 'smc-native-fix-author',
+  improve: 'smc-native-improver',
+  questions: 'smc-native-question-writer',
+  evaluate: 'smc-native-evaluator',
 } as const;
 export type AgentKey = keyof typeof AGENT_NAMES;
 

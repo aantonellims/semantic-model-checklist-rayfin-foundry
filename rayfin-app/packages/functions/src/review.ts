@@ -76,7 +76,7 @@ export async function foundryStatus(ctx: StoreContext): Promise<string> {
   }
 }
 
-function modelClient(url: string, userToken: string) {
+export function modelClient(url: string, userToken: string) {
   return new SemanticModelClient({
     ...parseModelUrl(url),
     signal: AbortSignal.timeout(190_000),
@@ -118,7 +118,7 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   }
 }
 
-async function loadSnapshot(ctx: StoreContext, id: string) {
+export async function loadSnapshot(ctx: StoreContext, id: string) {
   const run = await loadRun(ctx, id);
   const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'model-definition'), 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
@@ -127,7 +127,7 @@ async function loadSnapshot(ctx: StoreContext, id: string) {
   return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName } };
 }
 
-async function loadModel(ctx: StoreContext, id: string, userToken: string) {
+export async function loadModel(ctx: StoreContext, id: string, userToken: string) {
   const { run, info, files } = await loadSnapshot(ctx, id);
   const model = modelClient(run.modelUrl, userToken);
   model.info = info;

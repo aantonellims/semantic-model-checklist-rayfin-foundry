@@ -61,6 +61,33 @@
       "toolSets": ["model", "fix"],
       "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring"],
       "mcp": false
+    },
+    {
+      "key": "improve",
+      "name": "smc-native-improver",
+      "description": "Copilot-harness model improver: proposes copy-only TMDL edits and paste-ready drafts that follow the Semantic Model AI Readiness workflow; never changes the source model.",
+      "instructions": ["native-common.md", "improver.md"],
+      "toolSets": ["model", "improveEdit"],
+      "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring"],
+      "mcp": false
+    },
+    {
+      "key": "questions",
+      "name": "smc-native-question-writer",
+      "description": "Copilot-harness question writer: composes grounded business questions with executed reference DAX for model evaluation.",
+      "instructions": ["native-common.md", "question-writer.md"],
+      "toolSets": ["model", "dax", "evalWriter"],
+      "skills": ["semantic-model-consumption", "fabriciq", "semantic-model-review"],
+      "mcp": false
+    },
+    {
+      "key": "evaluate",
+      "name": "smc-native-evaluator",
+      "description": "Copilot-harness evaluator: answers business questions the way an AI assistant would, seeing only what the model exposes to AI.",
+      "instructions": ["evaluator.md"],
+      "toolSets": ["dax", "evalAnswer"],
+      "skills": ["fabriciq", "semantic-model-consumption"],
+      "mcp": false
     }
   ]
 }

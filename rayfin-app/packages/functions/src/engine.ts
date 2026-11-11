@@ -42,9 +42,9 @@ const TIME_LIMIT_NOTE = '\n\n_Concluded under time pressure: the agent was asked
 const NO_TIME_FOR_EVIDENCE = 'The step ran out of time before the agent could gather any evidence for this check. Run it again on its own.';
 /** Marks a verdict recorded after the wrap-up message, keeping the saved text within the evidence limit. */
 const withTimeLimitNote = (evidence: string) => `${evidence.length + TIME_LIMIT_NOTE.length > EVIDENCE_LIMIT ? `${evidence.slice(0, EVIDENCE_LIMIT - TIME_LIMIT_NOTE.length - 1)}…` : evidence}${TIME_LIMIT_NOTE}`;
-const clip = (text: string, limit = MAX_TOOL_CHARS) => text.length > limit ? `${text.slice(0, limit)}\n...[truncated ${text.length - limit} chars]` : text;
-const str = (value: unknown, limit: number) => typeof value === 'string' ? value.slice(0, limit) : '';
-function requiredText(value: unknown, name: string, limit: number, allowEmpty = false): string {
+export const clip = (text: string, limit = MAX_TOOL_CHARS) => text.length > limit ? `${text.slice(0, limit)}\n...[truncated ${text.length - limit} chars]` : text;
+export const str = (value: unknown, limit: number) => typeof value === 'string' ? value.slice(0, limit) : '';
+export function requiredText(value: unknown, name: string, limit: number, allowEmpty = false): string {
   if (typeof value !== 'string' || (!allowEmpty && !value.trim()) || value.length > limit) {
     throw new Error(`${name} must be ${allowEmpty ? '' : 'non-empty '}text of at most ${limit} characters.`);
   }
@@ -151,7 +151,7 @@ export function searchFiles(
   return sandbox.hits.length ? sandbox.hits.join('\n') : 'No matches.';
 }
 
-function modelTools(model: ModelAccess, files: Map<string, string>): Record<string, ToolHandler> {
+export function modelTools(model: ModelAccess, files: Map<string, string>): Record<string, ToolHandler> {
   const budget = createSearchBudget();
   return {
     list_model_files: async () => [...files].map(([path, content]) => `${path}\t${content.length}`).join('\n'),
