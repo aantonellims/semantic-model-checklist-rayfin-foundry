@@ -296,8 +296,14 @@ a new secret is added to the same app registration and recorded. Run step 2 (`no
 
 ### Change the model, region or capacity
 
-Use another `--model`, `--model-version`, `--model-capacity` (same region) and rerun step 1, then step 2 (the Rayfin secrets carry the deployment name). A different `--location` creates new Azure resources in that region for the same environment name's resource group,
+Use another `--model`, `--model-version`, `--model-capacity` (same region) and rerun step 1, then step 2 (the Rayfin secrets carry the deployment name). Step 1 adds the new deployment and **publishes again every agent that is not on it**
+(what an agent runs on is read from what is published, not from the rendered definition, which only holds a placeholder for the model, so the agents do change; `node scripts/deploy-agents.mjs --environment <name>` does the same on its own). The old deployment stays, and keeps its quota, until you delete it.
+A different `--location` creates new Azure resources in that region for the same environment name's resource group,
 so prefer a new `--environment`.
+
+**Which model.** The default is `gpt-5.4`, which every validation ran on. When steps run out of their 190 seconds (a review that ends with "Some checks could not finish" although the model deployment shows no throttling), `gpt-6.1-terra` is the measured alternative:
+`--model gpt-6.1-terra --model-version 2026-10-26 --model-capacity 300` (GlobalStandard; about 300 thousand tokens a minute is ample, one check uses roughly 100 thousand tokens). On the same 13 checks it needed about half the time and had no stalled response; `gpt-6.1-sol`, `gpt-6-luna` and `gpt-5.5` are slower per call and were not taken further
+(the table, the other agents and what was not verified are in [Which model for the agents](validation.md#which-model-for-the-agents)). More quota does not make a call faster: the quota was never reached.
 
 ### The app is unreachable or loading fails with a capacity message
 

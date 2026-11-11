@@ -101,6 +101,16 @@ test('published verification rejects missing Skills, changed runtime, unrestrict
   }
 });
 
+test('an agent published on another model deployment is not reported as unchanged when the environment moves to a new model', () => {
+  const agent = manifest.agents.find((agent) => agent.key === 'model');
+  const published = { ...buildNativeProject(skills).definitions[agent.name], model: 'checklist-gpt-54' };
+  // The rendered definition carries only a placeholder for the model, so its hash cannot tell; what is published can.
+  verifyNativeDefinition(published, agent, skills, 'checklist-gpt-54');
+  verifyNativeDefinition(published, agent, skills);
+  assert.throws(() => verifyNativeDefinition(published, agent, skills, 'checklist-gpt-61-terra'), /runs on checklist-gpt-54, not on checklist-gpt-61-terra/);
+  assert.throws(() => verifyNativeDefinition({ ...published, model: undefined }, agent, skills, 'checklist-gpt-54'), /runs on no model deployment/);
+});
+
 test('all nine native packages contain valid Skill manifests and self-contained Markdown references', () => {
   assert.equal(manifest.skills.length, 9);
   for (const name of manifest.skills) {
