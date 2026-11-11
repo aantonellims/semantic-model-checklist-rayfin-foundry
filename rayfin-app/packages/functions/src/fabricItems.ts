@@ -86,11 +86,12 @@ function definitionFailure(status: number): Error {
 /**
  * Reads an item definition with the caller's token. Fabric asks clients to wait 20 s before the first poll, but the operation is usually
  * finished within 2 s (measured on report definitions), so this polls every second instead of sleeping for the advertised delay.
+ * `format` names the definition format of an item that has several (a semantic model: TMDL).
  */
-export async function getItemDefinition(token: string, workspaceId: string, itemId: string, signal: AbortSignal): Promise<Map<string, string>> {
+export async function getItemDefinition(token: string, workspaceId: string, itemId: string, signal: AbortSignal, format?: 'TMDL'): Promise<Map<string, string>> {
   const base = `${FABRIC_API}/workspaces/${requireGuid(workspaceId, 'The workspace')}/items/${requireGuid(itemId, 'The item')}`;
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
-  let response = await fetch(`${base}/getDefinition`, { method: 'POST', headers, signal });
+  let response = await fetch(`${base}/getDefinition${format ? `?format=${format}` : ''}`, { method: 'POST', headers, signal });
   if (response.status === 202) {
     const location = response.headers.get('location') ?? '';
     let host = '';

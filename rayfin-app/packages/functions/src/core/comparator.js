@@ -44,6 +44,8 @@ const MAX_FIX = 3;
 const NUMERIC_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 /** Codes such as 007 are text, not numbers: reading them as 7 would make different codes equal. */
 const LEADING_ZERO_CODE = /^[+-]?0\d/;
+/** A number holds 15 digits exactly: a longer whole number is an identifier, and two of them that differ in the last digit must stay different. */
+const LONG_INTEGER = /^[+-]?\d{16,}$/;
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i;
 
 /** A date at midnight (UTC) is the date; any other time keeps its time and zone, written one way. @param {RegExpExecArray} match */
@@ -71,7 +73,7 @@ export function normalizeCell(value) {
   if (!text) return null;
   const folded = text.toLowerCase();
   if (folded === 'blank' || folded === '(blank)') return null;
-  if (NUMERIC_TEXT.test(text) && !LEADING_ZERO_CODE.test(text)) {
+  if (NUMERIC_TEXT.test(text) && !LEADING_ZERO_CODE.test(text) && !LONG_INTEGER.test(text)) {
     const number = Number(text);
     if (Number.isFinite(number)) return number === 0 ? 0 : number;
   }
@@ -125,8 +127,14 @@ export function displayColumns(columns) {
 
 // ---- Comparing cells and columns ----
 
-/** @param {number} a @param {number} b @param {Tolerance} tolerance */
-const closeTo = (a, b, { relTol, absTol }) => Math.abs(a - b) <= Math.max(absTol, relTol * Math.max(Math.abs(a), Math.abs(b)));
+/**
+ * Two whole numbers are the same only when they are equal: an identifier or a count that is off by one is a different answer, however large it is. The
+ * tolerance is for figures with decimals, where the order of a sum or a rounding moves the last digits.
+ * @param {number} a @param {number} b @param {Tolerance} tolerance
+ */
+const closeTo = (a, b, { relTol, absTol }) => (Number.isInteger(a) && Number.isInteger(b)
+  ? a === b
+  : Math.abs(a - b) <= Math.max(absTol, relTol * Math.max(Math.abs(a), Math.abs(b))));
 
 /** @param {Cell} a @param {Cell} b @param {Tolerance} tolerance */
 function cellsEqual(a, b, tolerance) {
@@ -402,7 +410,7 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
  * @param {string} dax
  */
 export function hasOrderBy(dax) {
-  const code = String(dax ?? '').replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, ' ');
+  const code = String(dax ?? '').replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, ' ');
   return /\bORDER\s+BY\b/i.test(code);
 }
 
@@ -414,7 +422,7 @@ const KEYWORDS = new Set(['evaluate', 'define', 'measure', 'column', 'table', 'v
  * @param {string} dax
  */
 function stripLiterals(dax) {
-  return dax.replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, (token) => {
+  return dax.replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, (token) => {
     if (token.startsWith('"')) return '""';
     return /^(?:\/\*|--|\/\/)/.test(token) ? ' ' : token;
   });
@@ -468,7 +476,7 @@ export function referencedObjects(dax) {
 }
 
 /** Which of the hidden objects a query uses, by the names they have in the model. @param {ReturnType<typeof referencedObjects>} used @param {HiddenObjects} [hidden] */
-function hiddenUsed(used, hidden = {}) {
+export function hiddenUsed(used, hidden = {}) {
   const found = [];
   for (const name of hidden.tables ?? []) if (used.tables.includes(name.toLowerCase())) found.push(name);
   for (const name of hidden.columns ?? []) if (used.columns.includes(name.toLowerCase())) found.push(name);

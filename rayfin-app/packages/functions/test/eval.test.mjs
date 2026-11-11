@@ -443,6 +443,23 @@ test('a question the model cannot answer is accepted without a query and without
   assert.deepEqual(env.log.queries, []);
 });
 
+test('a batch takes only as many unanswerable and ambiguous questions as its plan has room for, so that the easy ones cannot fill it', async () => {
+  const env = await setup();
+  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written({ text: 'What is our customer churn?', kind: 'unanswerable', reference_dax: '' }), written({ text: 'How many orders?', category: 'count', reference_dax: Q.count })] });
+  const none = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
+  assert.deepEqual(none.state.questions.map((entry) => entry.text), ['How many orders?'], 'batch 1 has no slot for a question the model cannot answer');
+  assert.deepEqual(none.dropped, [{ text: 'What is our customer churn?', reason: 'This batch has no room for another question that the model cannot answer.' }]);
+  const env2 = await setup();
+  env2.agent = async ({ tools }) => tools.record_eval_questions({ cases: [
+    written({ text: 'What is our churn?', kind: 'unanswerable', reference_dax: '' }), written({ text: 'What is our attrition?', kind: 'unanswerable', reference_dax: '' }),
+    written({ text: 'What is our turnover rate?', kind: 'unanswerable', reference_dax: '' }),
+    written({ text: 'What were sales?', category: 'ambiguous', difficulty: 'medium', variant_dax: [Q.net] }), written({ text: 'What was revenue?', category: 'ambiguous', difficulty: 'medium', variant_dax: [Q.net] }),
+  ] });
+  const batch = await json(env2.h.evalGenerate(env2.ctx, RUN, 4, '', token));
+  assert.deepEqual(batch.state.questions.map((entry) => entry.text), ['What is our churn?', 'What is our attrition?', 'What were sales?'], 'two unanswerable and one ambiguous, as planned');
+  assert.deepEqual(batch.dropped.map((entry) => entry.reason), ['This batch has no room for another question that the model cannot answer.', 'This batch has no room for another ambiguous question.']);
+});
+
 test('an agent that records nothing gives zero questions and a notice, and the batch can be tried again', async () => {
   const env = await setup();
   const result = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
@@ -1025,6 +1042,20 @@ test('an answer that needs an object the AI data schema hides is traced to it', 
   assert.equal(result.actual, undefined);
 });
 
+test('the evaluator cannot use an object that the AI data schema hides, even though the model would answer with it', async () => {
+  const { env, evalRunId } = await prepared({ list: [question({ text: 'What did the sales cost us?', referenceDax: Q.cost })] });
+  env.agent = async ({ tools }) => {
+    const reached = env.log.queries.length;
+    await assert.rejects(tools.run_dax({ query: Q.cost }), /Sales\[Cost\] is not available to you: the model hides it from AI/);
+    await assert.rejects(tools.submit_answer({ status: 'answered', dax: Q.cost, answer: '900' }), /Sales\[Cost\] is not available to you/);
+    assert.equal(env.log.queries.length, reached, 'the refused queries never reached the model');
+    await tools.submit_answer({ status: 'cannot_answer', answer: 'There is no cost column I can use.' });
+  };
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.evaluatorStatus], ['fail', 'cannot_answer']);
+  assert.ok(result.tags.includes('hidden-from-ai'));
+});
+
 test('a question the model cannot answer is passed by saying so, and answering anyway is a hallucination', async () => {
   const { env, evalRunId } = await prepared({ list: [question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our attrition?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our turnover rate?', kind: 'unanswerable', referenceDax: '' })] });
   env.agent = answersWith({ status: 'cannot_answer', answer: 'The model has no churn data.' });
@@ -1540,6 +1571,23 @@ test('an acknowledgment does not carry over to a different run or a different st
   assert.equal(env.rows.ReviewApproval.length, 3);
 });
 
+test('an acceptance of an old result does not carry over to a model that changed again after it', async () => {
+  const env = await setup();
+  const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
+  await env.writeSnapshot(CHANGED);
+  const first = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
+  assert.deepEqual([first.state, first.acknowledged], ['stale', true]);
+  await env.writeSnapshot(new Map([...CHANGED, ['definition/tables/Geo.tmdl', `${GEO}\tcolumn Country\n\tcolumn City\n`]]));
+  const later = await env.h.evaluationGate(env.ctx, RUN);
+  assert.deepEqual([later.state, later.runId, later.ackRequired, later.acknowledged], ['stale', evalRunId, true, false], 'the same state and the same run, but not the model that was accepted');
+  const second = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
+  assert.deepEqual([second.state, second.acknowledged], ['stale', true]);
+  assert.equal(env.rows.ReviewApproval.length, 2);
+  assert.notEqual(env.rows.ReviewApproval[0].modelFingerprint, env.rows.ReviewApproval[1].modelFingerprint);
+  assert.equal((await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate.acknowledged, true);
+  assert.equal(env.rows.ReviewApproval.length, 2, 'accepting the same model twice records once');
+});
+
 test('there is nothing to accept when the evaluation is fine, and a stale page cannot accept a different situation', async () => {
   const env = await setup();
   const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
@@ -1724,12 +1772,28 @@ test('the guard of the evaluator accepts queries on the model and refuses querie
   for (const dax of [
     Q.total, 'DEFINE MEASURE Sales[Mine] = 1 EVALUATE ROW("x", [Mine])', "EVALUATE ROW(\"x\", CALCULATE([Total Sales], 'Info.Table'[Info.Level] = 1))", 'EVALUATE ROW("INFO.TABLES", 1)',
     '-- INFO.TABLES is not used here\nEVALUATE ROW("x", 1)', '/* $SYSTEM */ EVALUATE ROW("x", 1)', 'EVALUATE ROW("x", "COLUMNSTATISTICS(")', 'EVALUATE ROW("Info", [Info])', 'EVALUATE ROW("x", [INFO.Level])',
+    '-- INFO.TABLES is not used here\r\nEVALUATE ROW("x", 1)',
   ]) assert.equal(guardEvaluatorDax(dax), dax, dax);
   for (const dax of [
     'EVALUATE INFO.TABLES()', 'EVALUATE info.measures()', 'EVALUATE INFO . COLUMNS()', 'EVALUATE ROW("c", COUNTROWS(INFO.VIEW.COLUMNS()))', 'EVALUATE $SYSTEM.TMSCHEMA_COLUMNS', 'EVALUATE COLUMNSTATISTICS ()',
     'EVALUATE TMSCHEMA_MEASURES', 'EVALUATE ROW("x", 1) EVALUATE INFO.TABLES()', 'EVALUATE ROW("a", "--") EVALUATE INFO.TABLES()',
-  ]) assert.throws(() => guardEvaluatorDax(dax), /Queries about the model itself/, dax);
+    // The engine may end a comment at any of these, so what follows is code that the check must read.
+    ...['\r', '\u0085', '\u2028', '\u2029'].flatMap((end) => [`EVALUATE ROW("a", 1) // x${end}EVALUATE INFO.MEASURES()`, `EVALUATE ROW("a", 1) -- x${end}EVALUATE INFO.MEASURES()`]),
+  ]) assert.throws(() => guardEvaluatorDax(dax), /Queries about the model itself/, JSON.stringify(dax));
   for (const dax of ['', '  ', 'REFRESH', 'SELECT 1', 5, null, undefined, 'EVALUATE ' + 'x'.repeat(20_001)]) assert.throws(() => guardEvaluatorDax(dax), /read-only|non-empty/, String(dax).slice(0, 20));
+});
+
+test('the guard of the evaluator also refuses the objects that the AI data schema hides, whatever way a query names them', () => {
+  const hidden = { tables: ['Secret'], columns: ['Sales[Cost]'], measures: ['Sales[Hidden Margin]'] };
+  for (const dax of [
+    'EVALUATE ROW("c", SUM(Sales[Cost]))', 'EVALUATE ROW("m", [Hidden Margin])', 'EVALUATE ROW("m", Sales[Hidden Margin])', "EVALUATE ROW(\"n\", COUNTROWS('Secret'))",
+    'EVALUATE ROW("c", SUM(Secret[Amount]))', 'EVALUATE ROW("c", sum(sales[cost]))', 'DEFINE MEASURE Sales[Mine] = SUM(Sales[Cost]) EVALUATE ROW("x", [Mine])',
+  ]) assert.throws(() => guardEvaluatorDax(dax, hidden), /is not available to you: the model hides it from AI|are not available to you: the model hides them from AI/, dax);
+  assert.throws(() => guardEvaluatorDax('EVALUATE ROW("a", SUM(Sales[Cost]), [Hidden Margin])', hidden), /Sales\[Cost\], Sales\[Hidden Margin\] are not available to you/);
+  for (const dax of [Q.total, Q.byRegion, 'EVALUATE ROW("x", SUM(Sales[Amount]))', '-- Sales[Cost] is hidden\nEVALUATE ROW("x", 1)', 'EVALUATE ROW("Sales[Cost]", 1)', 'EVALUATE ROW("x", [Cost])']) {
+    assert.equal(guardEvaluatorDax(dax, hidden), dax, dax);
+  }
+  assert.equal(guardEvaluatorDax(Q.cost), Q.cost, 'with no list of hidden objects nothing is refused for that reason');
 });
 
 // ---- The shapes the page parses ----

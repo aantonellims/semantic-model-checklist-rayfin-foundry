@@ -124,6 +124,17 @@ test('an item definition is read by polling every second instead of waiting for 
   assert.deepEqual(calls.map((call) => call.replace(/^(GET|POST) .*(\/operations\/.*|\/getDefinition)$/, '$1 $2')), ['POST /getDefinition', 'GET /operations/op-1', 'GET /operations/op-1/result']);
 });
 
+test('an item definition is asked for in the format the caller names, and in the default one otherwise', async () => {
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url).replace('https://api.fabric.microsoft.com/v1', ''));
+    return new Response(json({ definition: { parts: [{ path: 'definition/model.tmdl', payload: Buffer.from('model Model').toString('base64'), payloadType: 'InlineBase64' }] } }));
+  };
+  assert.deepEqual([...await getItemDefinition('token', WORKSPACE, MODEL, AbortSignal.timeout(5000), 'TMDL')], [['definition/model.tmdl', 'model Model']]);
+  await getItemDefinition('token', WORKSPACE, MODEL, AbortSignal.timeout(5000));
+  assert.deepEqual(urls, [`/workspaces/${WORKSPACE}/items/${MODEL}/getDefinition?format=TMDL`, `/workspaces/${WORKSPACE}/items/${MODEL}/getDefinition`]);
+});
+
 test('an operation location on another host is never followed with the token, and permission problems are worded for people', async () => {
   globalThis.fetch = async () => new Response('', { status: 202, headers: { location: 'https://evil.example/operations/1' } });
   await assert.rejects(getItemDefinition('token', WORKSPACE, MODEL, AbortSignal.timeout(5000)), /unexpected operation location/);

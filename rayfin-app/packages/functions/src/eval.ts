@@ -19,7 +19,8 @@ import {
   toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput, type CleanQuestion,
 } from './core/questions.js';
 import {
-  compareResults, diagnose, displayColumns, gradeComparison, hasOrderBy, normalizeResult, scoreQuestion, summarizeRun, type AnswerStatus, type Normalized, type Verdict,
+  compareResults, diagnose, displayColumns, gradeComparison, hasOrderBy, hiddenUsed, normalizeResult, referencedObjects, scoreQuestion, summarizeRun, type AnswerStatus, type Normalized,
+  type Verdict,
 } from './core/comparator.js';
 import { questionsToMarkdown, runToCsv, runToMarkdown, safeFileName } from './core/evalReport.js';
 import { publicError } from './errors.js';
@@ -145,7 +146,7 @@ const realDeps: EvalDeps = {
   verifyAccess: (token, workspaceId, modelId) => verifyModelAccess(token, workspaceId, modelId),
   openQueries,
   snapshot: (ctx, runId) => loadSnapshot(ctx, runId),
-  liveDefinition: (token, workspaceId, modelId, signal) => getItemDefinition(token, workspaceId, modelId, signal),
+  liveDefinition: (token, workspaceId, modelId, signal) => getItemDefinition(token, workspaceId, modelId, signal, 'TMDL'),
   sleep: (ms, signal) => sleep(ms, undefined, { signal }),
   limits: { stepMs: STEP_DEADLINE_MS, questionMs: QUESTION_DEADLINE_MS },
 };
@@ -525,15 +526,18 @@ async function currentFingerprint(ctx: StoreContext, runId: string, deps: EvalDe
 }
 
 async function ackRows(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewApproval.select(['id', 'message', 'createdAt']).where({ runId: { eq: runId }, setting: { eq: ACK_SETTING } }).first(200).execute();
+  return await ctx.getDataClient().ReviewApproval.select(['id', 'message', 'modelFingerprint', 'createdAt']).where({ runId: { eq: runId }, setting: { eq: ACK_SETTING } }).first(200).execute();
 }
 
-/** Whether the user accepted this exact situation: a saved acknowledgment names the same run (or none) and the same state. */
-function wasAcknowledged(rows: { message: string }[], evalRunId: string, state: GateState): boolean {
+/**
+ * Whether the user accepted this exact situation: a saved acknowledgment names the same run (or none), the same state and, once there is a run, the same
+ * model. A model that changed again after the acknowledgment is a situation nobody has accepted.
+ */
+function wasAcknowledged(rows: { message: string; modelFingerprint?: string | null }[], evalRunId: string, state: GateState, model: string): boolean {
   return rows.some((row) => {
     try {
       const message: unknown = JSON.parse(row.message);
-      return isRecord(message) && message.evalRunId === evalRunId && message.state === state;
+      return isRecord(message) && message.evalRunId === evalRunId && message.state === state && (evalRunId === '' || (row.modelFingerprint ?? '') === model);
     } catch {
       return false;
     }
@@ -544,13 +548,15 @@ async function computeGate(ctx: StoreContext, runId: string, rows: RunRow[], fin
   const latest = rows.find((row) => row.status === 'complete' && row.confidencePermille >= 0);
   let state: GateState = 'none';
   let score: number | undefined;
+  let model = '';
   if (latest) {
     score = latest.confidencePermille / 1000;
-    state = (await fingerprint()) !== latest.fingerprint ? 'stale' : score < GATE_THRESHOLD ? 'low' : 'ok';
+    model = (await fingerprint()) ?? '';
+    state = model !== latest.fingerprint ? 'stale' : score < GATE_THRESHOLD ? 'low' : 'ok';
   }
   return {
     state, ...(score === undefined ? {} : { score }), threshold: GATE_THRESHOLD, ...(latest ? { runId: latest.id, finishedAt: dateText(latest.finishedAt) } : {}),
-    ackRequired: state !== 'ok', acknowledged: state !== 'ok' && wasAcknowledged(await ackRows(ctx, runId), latest?.id ?? '', state),
+    ackRequired: state !== 'ok', acknowledged: state !== 'ok' && wasAcknowledged(await ackRows(ctx, runId), latest?.id ?? '', state, model),
   };
 }
 
@@ -676,6 +682,11 @@ const stepSignal = (deps: EvalDeps, started: number) => AbortSignal.timeout(Math
 async function verifyCases(queries: EvalQueries, cases: unknown[], batch: number, set: StoredSet, deps: EvalDeps, signal: AbortSignal, started: number) {
   const dropped: { text: string; reason: string }[] = [];
   const wanted = BATCH_PLAN[batch].questions.length;
+  // A question the model "cannot answer" needs no DAX, so it is the cheap way to fill a batch: only as many as the plan has room for count.
+  const room = {
+    unanswerable: BATCH_PLAN[batch].questions.filter((slot) => slot.kind === 'unanswerable').length,
+    ambiguous: BATCH_PLAN[batch].questions.filter((slot) => slot.category === 'ambiguous').length,
+  };
   const keys = new Set(set.questions.map((question) => questionKey(question.text)));
   const candidates: CleanQuestion[] = [];
   let extra = 0;
@@ -687,9 +698,13 @@ async function verifyCases(queries: EvalQueries, cases: unknown[], batch: number
     });
     if (!checked.ok) dropped.push({ text: oneLine(source.text, 300), reason: checked.errors[0] });
     else if (keys.has(questionKey(checked.question.text))) dropped.push({ text: checked.question.text, reason: 'It repeats a question that is already in the set.' });
+    else if (checked.question.kind === 'unanswerable' && room.unanswerable <= 0) dropped.push({ text: checked.question.text, reason: 'This batch has no room for another question that the model cannot answer.' });
+    else if (checked.question.category === 'ambiguous' && room.ambiguous <= 0) dropped.push({ text: checked.question.text, reason: 'This batch has no room for another ambiguous question.' });
     else if (candidates.length >= wanted) extra += 1;
     else {
       keys.add(questionKey(checked.question.text));
+      if (checked.question.kind === 'unanswerable') room.unanswerable -= 1;
+      if (checked.question.category === 'ambiguous') room.ambiguous -= 1;
       candidates.push(checked.question);
     }
   }
@@ -947,17 +962,23 @@ async function tidyRuns(ctx: StoreContext, runId: string, keepId: string, deps: 
   }
 }
 
-const DAX_TOKENS = /\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g;
+const DAX_TOKENS = /\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\r\n\u0085\u2028\u2029]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g;
 
 /**
  * The query the simulated assistant may run. Queries about the model itself would show it what the model hides, so only EVALUATE and DEFINE
- * queries on the objects it was told about are allowed.
+ * queries on the objects it was told about are allowed: a query that names an object the AI schema hides is refused too, because an assistant
+ * that uses such an object (an instruction or a description names it, say) would pass where Copilot, which cannot see it, would not.
+ * A comment ends at any line break the engine may recognise, so that nothing after one is taken for a comment by the check and for code by the engine.
  */
-export function guardEvaluatorDax(query: unknown): string {
+export function guardEvaluatorDax(query: unknown, hidden?: Parameters<typeof hiddenUsed>[1]): string {
   const dax = readOnlyDax(query);
   const code = dax.replace(DAX_TOKENS, ' ');
   if (/\bINFO\s*\.\s*[A-Za-z]/i.test(code) || /\$SYSTEM/i.test(code) || /\bCOLUMNSTATISTICS\s*\(/i.test(code) || /\bTMSCHEMA/i.test(code)) {
     throw new Error('Queries about the model itself (INFO.*, $SYSTEM, COLUMNSTATISTICS) are not available to you. Call get_ai_context to see what the model exposes, then query only those objects with EVALUATE.');
+  }
+  const used = hidden ? hiddenUsed(referencedObjects(dax), hidden) : [];
+  if (used.length) {
+    throw new Error(`${[...new Set(used)].slice(0, 5).join(', ')} ${used.length === 1 ? 'is' : 'are'} not available to you: the model hides ${used.length === 1 ? 'it' : 'them'} from AI. Call get_ai_context to see what the model exposes, then query only those objects.`);
   }
   return dax;
 }
@@ -975,14 +996,16 @@ async function readDefinition(ctx: StoreContext, runId: string, evalRunId: strin
 }
 
 /** The simulated assistant: it sees the AI context and may query the model; the answer it submits is run by the app itself. */
-async function askEvaluator(ctx: StoreContext, question: RunQuestion, aiText: string, displayName: string, queries: EvalQueries, started: number, deps: EvalDeps) {
+async function askEvaluator(
+  ctx: StoreContext, question: RunQuestion, aiText: string, displayName: string, queries: EvalQueries, started: number, deps: EvalDeps, hidden: Parameters<typeof hiddenUsed>[1],
+) {
   const submitted: { value?: Submission } = {};
   let attempts = 0;
   const timeoutMs = Math.min(QUESTION_AGENT_MS, agentBudget(started, deps.now()));
   const tools: Record<string, ToolHandler> = {
     get_ai_context: async () => aiText,
     run_dax: async ({ query }, signal) => {
-      const dax = guardEvaluatorDax(query);
+      const dax = guardEvaluatorDax(query, hidden);
       if (++attempts > MAX_EVALUATOR_QUERIES) throw new Error('You have used all your queries. Call submit_answer now with what you have.');
       return clip(JSON.stringify(await executeWithRetry(queries, dax, MAX_GROUND_ROWS, signal, deps)));
     },
@@ -994,7 +1017,7 @@ async function askEvaluator(ctx: StoreContext, question: RunQuestion, aiText: st
       if (status === 'answered') {
         if (!dax) throw new Error('An answered question needs the final DAX query in dax.');
         if (dax.length > MAX_DAX) throw new Error(`The query is longer than ${MAX_DAX} characters: write a shorter one.`);
-        guardEvaluatorDax(dax);
+        guardEvaluatorDax(dax, hidden);
       }
       submitted.value = { status, answer: oneLine(args.answer, MAX_ANSWER), assumptions: oneLine(args.assumptions, MAX_ASSUMPTIONS), dax: status === 'answered' ? dax : '' };
       return 'Answer recorded.';
@@ -1057,7 +1080,7 @@ async function evaluateQuestion(
         if (variant.ok) grounds.push(variant.result);
       }
     }
-    const { submission, problem, timedOut } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps);
+    const { submission, problem, timedOut } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps, aiContext.hidden);
     const status: AnswerStatus = submission?.status ?? 'none';
     let actual: Normalized | undefined;
     let error: string | undefined;

@@ -242,8 +242,8 @@ test('skill tools reject traversal and clearly report missing resources', async 
 });
 
 test('only read-only DAX is accepted, without silently truncating queries', () => {
-  for (const query of ['EVALUATE ROW("x", 1)', '-- comment\nDEFINE MEASURE A[X] = 1\nEVALUATE ROW("x", [X])', '/* comment */ EVALUATE {1}']) assert.equal(readOnlyDax(query), query);
-  for (const query of ['', 'DELETE FROM A', '<Execute>alter</Execute>', 'EVALUATE ' + 'x'.repeat(20_000), 1]) assert.throws(() => readOnlyDax(query));
+  for (const query of ['EVALUATE ROW("x", 1)', '-- comment\nDEFINE MEASURE A[X] = 1\nEVALUATE ROW("x", [X])', '/* comment */ EVALUATE {1}', '// comment\r\nEVALUATE {1}', '-- comment\rEVALUATE {1}', '// comment\u2028EVALUATE {1}']) assert.equal(readOnlyDax(query), query);
+  for (const query of ['', 'DELETE FROM A', '<Execute>alter</Execute>', 'EVALUATE ' + 'x'.repeat(20_000), 1, '-- EVALUATE {1}', '// comment\u0085DELETE FROM A']) assert.throws(() => readOnlyDax(query));
 });
 
 test('model search accepts ordinary patterns and stops catastrophic ones at a hard time limit', () => {
