@@ -385,9 +385,16 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
 
 const KEYWORDS = new Set(['evaluate', 'define', 'measure', 'column', 'table', 'var', 'return', 'order', 'by', 'asc', 'desc', 'start', 'at', 'true', 'false', 'in', 'not', 'and', 'or', 'null']);
 
-/** The query with comments and string literals blanked out, so that nothing inside them is read as a name. @param {string} dax */
+/**
+ * The query with comments and string literals blanked out, so that nothing inside them is read as a name. Quoted table names and bracketed names
+ * are scanned too, so that a comment marker inside one of them is not taken for a comment.
+ * @param {string} dax
+ */
 function stripLiterals(dax) {
-  return dax.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(?:--|\/\/)[^\n]*/g, ' ').replace(/"(?:[^"]|"")*"/g, '""');
+  return dax.replace(/\/\*[\s\S]*?\*\/|(?:--|\/\/)[^\n]*|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]/g, (token) => {
+    if (token.startsWith('"')) return '""';
+    return /^(?:\/\*|--|\/\/)/.test(token) ? ' ' : token;
+  });
 }
 
 /**

@@ -402,6 +402,7 @@ test('the objects of a DAX query are found by their names and their kind', () =>
     ["EVALUATE ROW(\"n\", CALCULATE([Sales], 'It''s'[Odd]]Name] = 1))", { measures: ['[sales]'], columns: ["it's[odd]name]"], tables: ["it's"] }],
     ['EVALUATE ROW("a", "[Not A Measure] and Sales[Nor This]")', { measures: [], columns: [], tables: [] }],
     ['-- [Commented]\nEVALUATE ROW("a", [Real]) // Geo[Gone]\n/* [Hidden] */', { measures: ['[real]'], columns: [], tables: [] }],
+    ["EVALUATE ROW(\"a\", CALCULATE([Net -- gross], 'Q1--Q2'[Col] = 1) + [After])", { measures: ['[net -- gross]', '[after]'], columns: ['q1--q2[col]'], tables: ['q1--q2'] }],
     ['DEFINE MEASURE Sales[Mine] = SUM(Sales[Amount])\nEVALUATE ROW("a", [Mine], [Theirs])', { measures: ['[theirs]'], columns: ['sales[amount]'], tables: ['sales'], local: ['[mine]'] }],
     ['DEFINE VAR _x = 1 EVALUATE ROW("a", _x + [M])', { measures: ['[m]'], columns: [], tables: [] }],
     ['EVALUATE TOPN(5, VALUES(Product[Name]), [Sales], DESC)', { measures: ['[sales]'], columns: ['product[name]'], tables: ['product'] }],
