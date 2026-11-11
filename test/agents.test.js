@@ -111,6 +111,15 @@ test('an agent published on another model deployment is not reported as unchange
   assert.throws(() => verifyNativeDefinition({ ...published, model: undefined }, agent, skills, 'checklist-gpt-54'), /runs on no model deployment/);
 });
 
+test('the deployment selects its own azd environment before it publishes, because the extensions resolve the default one', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts', 'deploy-agents.mjs'), 'utf8');
+  const created = source.indexOf("command(['env', 'new', nativeEnvironment");
+  const selected = source.indexOf("command(['env', 'select', nativeEnvironment])");
+  const published = source.indexOf("command(['deploy', agent.name");
+  assert.ok(created > 0 && selected > created && published > selected,
+    "without it, a deployment for one environment runs the hooks of another, or fails with \"'<environment>-native': environment not found\" once that one was torn down");
+});
+
 test('all nine native packages contain valid Skill manifests and self-contained Markdown references', () => {
   assert.equal(manifest.skills.length, 9);
   for (const name of manifest.skills) {

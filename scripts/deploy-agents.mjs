@@ -273,6 +273,9 @@ export function deployNative(args = process.argv.slice(2)) {
     if (!fs.existsSync(path.join(project, '.azure', nativeEnvironment, '.env'))) {
       command(['env', 'new', nativeEnvironment, '--subscription', state.azure.subscription, '--no-prompt']);
     }
+    // The hooks of the azd extensions resolve azd's default environment, not the one --environment names. Without this, the last one that was created
+    // is used for every other, and one that teardown removed stops the deployment: "'smcbench-native': environment not found".
+    command(['env', 'select', nativeEnvironment]);
     for (const [name, value] of Object.entries({
       FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
       AZURE_AI_PROJECT_ENDPOINT: state.azure.projectEndpoint,
