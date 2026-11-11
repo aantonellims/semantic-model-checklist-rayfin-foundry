@@ -86,7 +86,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   evalGenerate: {
-    input: { runId: string; batch: number; context: string; userToken: string };
+    input: { runId: string; batch: number; businessContext: string; userToken: string };
     output: string;
   };
   evalSaveQuestions: {
@@ -122,7 +122,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   improveSaveContext: {
-    input: { runId: string; context: string };
+    input: { runId: string; contextJson: string };
     output: string;
   };
   improvePropose: {

@@ -205,6 +205,23 @@ describe('the evaluation in the final approval', () => {
     expect(onReconnect).toHaveBeenCalledTimes(1);
   });
 
+  it('follows the evaluation it is given when that changes, as when the shell reads the approval again', () => {
+    const { rerender } = setup({ evaluation: OK });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+    rerender({ evaluation: NONE });
+    expect(screen.getByText('Not evaluated')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+    rerender({ evaluation: STALE });
+    expect(screen.getByText('The model changed since the last evaluation')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+    rerender({ evaluation: OK });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+  });
+
   it('shows the rest of the approval as it was', () => {
     setup({ evaluation: OK });
     expect(screen.getByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeVisible();

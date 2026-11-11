@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EvaluatePage from '@/EvaluatePage';
 import type { EvalState } from '@/eval-data';
+import { forgetContext } from '@/evaluate/draft';
+import { forgetAllFlights, lookingTiming } from '@/evaluate/flights';
 import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, recoveryTiming, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
@@ -20,6 +22,11 @@ beforeEach(() => {
   recoveryTiming.pollMs = 0;
   recoveryTiming.stepCeilingMs = 0;
   recoveryTiming.now = () => Date.now();
+  lookingTiming.forMs = 4 * 60_000;
+  lookingTiming.everyMs = 5;
+  lookingTiming.now = () => Date.now();
+  forgetAllFlights();
+  forgetContext();
 });
 afterEach(() => {
   vi.restoreAllMocks();

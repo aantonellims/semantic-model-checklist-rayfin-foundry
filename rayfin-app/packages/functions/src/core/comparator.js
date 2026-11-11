@@ -159,11 +159,16 @@ function containsAll(expected, actual, tolerance) {
 /** @param {string} header */
 const headerKey = (header) => cleanColumnName(header).toLowerCase().replace(/[\s_]+/g, ' ');
 
+const FILLER_WORDS = new Set(['a', 'an', 'and', 'by', 'for', 'in', 'of', 'per', 'the', 'to', 'pct', 'percent', 'percentage']);
+/** The words of a header that say what the column holds. @param {string} header */
+const headerWords = (header) => new Set((headerKey(header).match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => !FILLER_WORDS.has(word)));
+
 /**
  * Pairs every expected column with the actual column that holds the same thing: first by header (table prefix and brackets ignored), then by
  * the same values (all of them, then the expected values inside a longer column, then a shorter column inside the expected values), then by the
  * same values scaled by 100 (the signature of a percentage against a fraction). A number column that is still alone is paired with a number
- * column of the answer that nothing else claimed: it is most likely the same measure with other values, and saying so is clearer than "missing".
+ * column of the answer that nothing else claimed, the one whose header shares most words with it (else the first): it is most likely the same
+ * measure with other values, and saying so is clearer than "missing".
  * @param {Normalized} expected @param {Normalized} actual @param {Tolerance} tolerance
  * @returns {{ e: number, a: number, by: 'header' | 'values' | 'scaled' | 'guess' }[]}
  */
@@ -202,9 +207,13 @@ function mapColumns(expected, actual, tolerance) {
       if (match !== undefined) take(e, match, 'scaled');
     });
   }
-  expected.columns.forEach((_, e) => {
+  expected.columns.forEach((header, e) => {
     if (found.has(e) || !expected.numeric[e]) return;
-    const match = free().find((a) => actual.numeric[a]);
+    const wanted = headerWords(header);
+    const shared = (/** @type {number} */ a) => [...headerWords(actual.columns[a])].filter((word) => wanted.has(word)).length;
+    /** @type {number | undefined} */
+    let match;
+    for (const a of free()) if (actual.numeric[a] && (match === undefined || shared(a) > shared(match))) match = a;
     if (match !== undefined) take(e, match, 'guess');
   });
   return [...found].map(([e, { a, by }]) => ({ e, a, by })).sort((x, y) => x.e - y.e);

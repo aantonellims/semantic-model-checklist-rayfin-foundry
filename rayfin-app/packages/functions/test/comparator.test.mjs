@@ -200,6 +200,20 @@ test('a number column under another name with other numbers is a wrong value rat
   assert.equal(found.hint, 'For East, Sales is 11 where 10 was expected (and 3 other differences).');
 });
 
+test('a number column that nothing matches is paired with the answer column whose header shares its words, so the difference is told for the right column', () => {
+  const expected = table(['Plants[Plant Name]', '[Downtime Share %]'], ['Riverside Plant', 0.5319], ['Rheinland Plant', 0.4681]);
+  const actual = table(['[Rank]', 'Plants[Plant Name]', '[Downtime Minutes]', '[Share of Total Downtime]'], [1, 'Riverside Plant', 123774, 14.07], [2, 'Rheinland Plant', 123745, 14.0667]);
+  const comparison = compareResults(expected, actual, { ordered: true });
+  assert.deepEqual(comparison.mapping.map((entry) => [entry.expected, entry.actual, entry.by]), [['Plant Name', 'Plant Name', 'header'], ['Downtime Share %', 'Share of Total Downtime', 'guess']]);
+  assert.deepEqual(comparison.extraColumns, ['Rank', 'Downtime Minutes']);
+  assert.deepEqual(comparison.valueMismatches.map((entry) => [entry.row, entry.column, entry.expected, entry.actual]), [['Riverside Plant', 'Downtime Share %', 0.5319, 14.07], ['Rheinland Plant', 'Downtime Share %', 0.4681, 14.0667]]);
+  assert.match(diagnoseCase(finish(expected, actual)).hint, /^For Riverside Plant, Downtime Share % is 14\.07 where 0\.5319 was expected/);
+  const unrelated = compareResults(table(['Region', '[Sales]'], ['East', 1]), table(['Region', '[Rank]', '[Units]'], ['East', 5, 6]));
+  assert.deepEqual(unrelated.mapping.map((entry) => entry.actual), ['Region', 'Rank'], 'with no word in common the first free number column is the guess');
+  const accented = compareResults(table(['Region', '[Überschuss Betrag]'], ['East', 1]), table(['Region', '[Rank]', '[Betrag Überschuss]'], ['East', 5, 6]));
+  assert.equal(accented.mapping[1].actual, 'Betrag Überschuss', 'words are not only ASCII letters');
+});
+
 test('a column that is the same numbers times 100 is paired as a scaled column', () => {
   assert.equal(compareResults(table(['[Margin]'], [0.25]), table(['[Margin %]'], [25])).mapping[0].by, 'scaled');
   assert.equal(compareResults(table(['[Margin]'], [25]), table(['[Margin %]'], [0.25])).mapping[0].by, 'scaled');

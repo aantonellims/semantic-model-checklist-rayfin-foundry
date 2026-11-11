@@ -563,6 +563,8 @@ export function previousRunOf(state: EvalState, latest: EvalRunSummary): EvalRun
   const after = state.runs.slice(state.runs.indexOf(latest) + 1);
   return after.find((run) => run.status === 'complete' && run.confidence !== undefined);
 }
+/** The evaluation gate that the shell shows, as the server computed it. When it differs between two states, the shell's copy of it is out of date. */
+export const gateSignature = (state: EvalState) => JSON.stringify(state.gate);
 
 export interface FixGroup { route: Route; text: string; questionIds: string[] }
 /** Whether a suggested fix is a change to the model or its AI settings, which the Improve page helps with, and not a step of the evaluation itself, such as running a question again. */

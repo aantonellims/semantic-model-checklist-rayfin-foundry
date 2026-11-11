@@ -311,9 +311,12 @@ export function useImprove(props: PageProps) {
       await renewSessionBeforeLongCall(latest.current.client.auth);
       const answer = reloadFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveReload.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
       adopt(answer.state);
-      if (!alive.current) return;
-      setReloaded({ matched: answer.matched, message: answer.message });
-      refreshReview(answer.review, 'reload');
+      if (alive.current) {
+        setReloaded({ matched: answer.matched, message: answer.message });
+        refreshReview(answer.review, 'reload');
+      }
+      // A live model that is not the one that was reviewed makes the evaluation out of date. This comes after the refreshed review, which can carry its own approval.
+      if (answer.matched !== 'unchanged') latest.current.refreshGate?.();
     });
   }
 
@@ -328,6 +331,8 @@ export function useImprove(props: PageProps) {
   }
 
   function conclude(operation: ImproveOperation, changes: ChangeLogEntry[]) {
+    // The model may have changed, so the evaluation of the Final approval may be out of date: the shell reads it again, also when this page was left in the meantime.
+    latest.current.refreshGate?.();
     if (!alive.current) return;
     const needsAttention = !operation.ok && operation.needsAttention === true;
     const rolledBack = !operation.ok && !needsAttention

@@ -47,7 +47,7 @@ udf.func('approvalState', async (runId: string, ctx: RayfinContext<UniversalAppS
 udf.func('applyCopilotApproval', async (runId: string, setting: string, method: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => applyCopilotApproval(ctx, runId, setting, method, userToken)), []);
 
 udf.func('evalState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalState(ctx, runId)), []);
-udf.func('evalGenerate', async (runId: string, batch: number, context: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalGenerate(ctx, runId, batch, context, userToken)), []);
+udf.func('evalGenerate', async (runId: string, batch: number, businessContext: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalGenerate(ctx, runId, batch, businessContext, userToken)), []);
 udf.func('evalSaveQuestions', async (runId: string, questions: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalSaveQuestions(ctx, runId, questions, userToken)), []);
 udf.func('evalStartRun', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalStartRun(ctx, runId, userToken)), []);
 udf.func('evalRunQuestion', async (runId: string, evalRunId: string, questionId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalRunQuestion(ctx, runId, evalRunId, questionId, userToken)), []);
@@ -57,7 +57,7 @@ udf.func('evalExport', async (runId: string, evalRunId: string, format: string, 
 udf.func('evalDelete', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalDelete(ctx, runId)), []);
 
 udf.func('improveState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveState(ctx, runId)), []);
-udf.func('improveSaveContext', async (runId: string, context: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveSaveContext(ctx, runId, context)), []);
+udf.func('improveSaveContext', async (runId: string, contextJson: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveSaveContext(ctx, runId, contextJson)), []);
 udf.func('improvePropose', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improvePropose(ctx, runId, itemId)), []);
 udf.func('improveDiscard', async (runId: string, proposalId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveDiscard(ctx, runId, proposalId)), []);
 udf.func('improveExport', async (runId: string, proposalIds: string[], userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveExport(ctx, runId, proposalIds, userToken)), []);

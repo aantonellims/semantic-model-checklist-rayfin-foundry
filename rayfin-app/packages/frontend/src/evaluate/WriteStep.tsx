@@ -2,6 +2,7 @@ import { ArrowDown, LoaderCircle, Plus, Sparkles, Square, TriangleAlert, Upload 
 import { useEffect, useId, useRef, type ChangeEvent } from 'react';
 import { MAX_CONTEXT, plural, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
+import { GENERATE_REST_LABEL } from '@/evaluate/labels';
 import type { GenerationView, ImportReport, Problem, WriteReport } from '@/evaluate/use-evaluation';
 import { button, callout, field, primary, stop } from '@/ui';
 
@@ -112,7 +113,7 @@ export function WriteStep({ state, context, onContext, generation, report, impor
   const target = state.set.targetCount || 25;
   const full = state.questions.length >= state.limits.maxQuestions;
   const replacing = written >= batches && state.questions.length > 0;
-  const label = replacing ? 'Write a new set of questions' : written > 0 && written < batches ? 'Generate the remaining questions' : `Generate ${target} questions`;
+  const label = replacing ? 'Write a new set of questions' : written > 0 && written < batches ? GENERATE_REST_LABEL : `Generate ${target} questions`;
 
   function onPick(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];

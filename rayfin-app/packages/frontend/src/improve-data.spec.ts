@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
-  isSelected, isOverlapError, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
+  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, choiceKey, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
+  isSelected, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
 import { MODEL_ID, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
@@ -220,9 +220,34 @@ describe('the rules the page applies', () => {
     const review = parsed(reviewProposal());
     expect(isSelected(safe, {})).toBe(true);
     expect(isSelected(review, {})).toBe(false);
-    expect(isSelected(safe, { [safe.id]: false })).toBe(false);
-    expect(isSelected(review, { [review.id]: true })).toBe(true);
-    expect(selectedProposals([safe, review], { [review.id]: true }).map((entry) => entry.id)).toEqual(['p-i16', 'p-i17']);
+    expect(isSelected(safe, { [choiceKey(safe)]: false })).toBe(false);
+    expect(isSelected(review, { [choiceKey(review)]: true })).toBe(true);
+    expect(selectedProposals([safe, review], { [choiceKey(review)]: true }).map((entry) => entry.id)).toEqual(['p-i16', 'p-i17']);
+  });
+
+  it('keeps a choice for the proposal as it was made: the same id with other edits is a new proposal, and starts from its default', () => {
+    const consented = parsed(reviewProposal());
+    const again = parsed(reviewProposal({ createdAt: '2026-11-11T09:45:00.000Z', summary: 'Other edits.' }));
+    expect(again.id).toBe(consented.id);
+    expect(choiceKey(again)).not.toBe(choiceKey(consented));
+    const choices = { [choiceKey(consented)]: true };
+    expect(isSelected(consented, choices)).toBe(true);
+    expect(isSelected(again, choices)).toBe(false);
+    const safe = parsed();
+    const safeAgain = parsed({ createdAt: '2026-11-11T09:45:00.000Z' });
+    expect(isSelected(safeAgain, { [choiceKey(safe)]: false })).toBe(true);
+    expect(selectedProposals([safe, again], choices).map((entry) => entry.id)).toEqual(['p-i16']);
+  });
+
+  it('drops the choices of proposals that are no longer in the list, and keeps the very same object when nothing is dropped', () => {
+    const safe = parsed();
+    const review = parsed(reviewProposal());
+    const choices = { [choiceKey(safe)]: false, [choiceKey(review)]: true, 'p-gone:2026-11-11T09:30:00.000Z': true, [`${review.id}:2000-01-01T00:00:00.000Z`]: true };
+    expect(keptChoices(choices, [safe, review])).toEqual({ [choiceKey(safe)]: false, [choiceKey(review)]: true });
+    expect(keptChoices(choices, [])).toEqual({});
+    const clean = { [choiceKey(safe)]: false };
+    expect(keptChoices(clean, [safe, review])).toBe(clean);
+    expect(keptChoices({}, [safe])).toEqual({});
   });
 
   it('never selects what cannot be applied, whatever was chosen: blocked, out of date, a draft, no change, or nothing to write', () => {
@@ -233,7 +258,7 @@ describe('the rules the page applies', () => {
     const empty = parsed({ ops: [] });
     for (const entry of [blocked, stale, draft, nothing, empty]) {
       expect(isSelectable(entry), entry.id).toBe(false);
-      expect(isSelected(entry, { [entry.id]: true }), entry.id).toBe(false);
+      expect(isSelected(entry, { [choiceKey(entry)]: true }), entry.id).toBe(false);
     }
   });
 

@@ -183,6 +183,38 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     const pageTab = selectedTab.current;
     return () => (leaveOpener.current?.isConnected ? leaveOpener.current : pageTab)?.focus();
   }, [asking]);
+  // The evaluation gate comes with the approval, which each reply that carries it replaces. A page that changed what the evaluation says (a run
+  // finished, its data was deleted, a change made it out of date) asks for the approval to be read again, and so does coming back to the Review
+  // page. A read is a background job: nothing is shown while it runs, and when it fails the gate that is shown stays. The reads are numbered: one
+  // that is answered after a newer read, or after a reply that replaced the approval, is dropped, and so is an answer for a review that is no
+  // longer the open one.
+  const gateReads = useRef({ started: 0, applied: 0 });
+  const putApproval = useCallback((update: (previous: Approval | undefined) => Approval | undefined) => {
+    gateReads.current.applied = gateReads.current.started;
+    setApproval(update);
+  }, []);
+  const readGate = useCallback(async () => {
+    if (!client || !runId) return;
+    gateReads.current.started += 1;
+    const read = gateReads.current.started;
+    try {
+      const reply = object(functionOutput(await client.functions.approvalState.invoke({ runId }, { timeoutMs: 60_000 })));
+      const next = approvalFrom(reply.approval === undefined ? reply : reply.approval);
+      if (currentRun.current !== runId || read <= gateReads.current.applied) return;
+      gateReads.current.applied = read;
+      setApproval((previous) => carryEvaluation(next, previous));
+    } catch {
+      // The gate that is shown stays. The next read, when the person comes back to the Review page, tries again.
+    }
+  }, [client, runId]);
+  const refreshGate = useCallback(() => { void readGate(); }, [readGate]);
+  const cameBackToReview = useEffectEvent(() => { if (account) refreshGate(); });
+  const lastView = useRef<{ runId?: string; page: Page }>({ page: 'review' });
+  useEffect(() => {
+    const before = lastView.current;
+    lastView.current = { runId, page };
+    if (page === 'review' && before.page !== 'review' && before.runId === runId) cameBackToReview();
+  }, [page, runId]);
 
   const applyReview = useCallback((value: unknown) => {
     const state = object(functionOutput(value));
@@ -196,9 +228,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setResults(nextResults);
     setSignoffs(nextSignoffs);
     // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
-    setApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
+    putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(state.questionsReady === true);
-  }, []);
+  }, [putApproval]);
 
   useEffect(() => {
     let active = true;
@@ -614,7 +646,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         settle();
         if (currentRun.current !== runId) return;
         setSignoffs({ ...confirmed, ...Object.fromEntries(unsaved.current) });
-        setApproval((previous) => carryEvaluation(gate, previous));
+        putApproval((previous) => carryEvaluation(gate, previous));
       } catch (failure) {
         settle();
         if (currentRun.current !== runId) return;
@@ -638,7 +670,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         runId: run.id, setting, method, userToken,
       }, { timeoutMs: 120_000 }))));
       const next = approvalFrom(response.approval);
-      setApproval((previous) => carryEvaluation(next, previous));
+      putApproval((previous) => carryEvaluation(next, previous));
     } finally {
       operation.current = false;
       setBusy('');
@@ -662,7 +694,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         throw new Error(`Your choice was saved, but the approval could not be read again. ${message(failure).replace(/[.\s]*$/, '.')} Try again, or reload the app.`);
       }
       const next = approvalFrom(refreshed.approval === undefined ? refreshed : refreshed.approval);
-      setApproval((previous) => carryEvaluation(next, previous));
+      putApproval((previous) => carryEvaluation(next, previous));
     } finally {
       operation.current = false;
       setBusy('');
@@ -733,7 +765,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const previewLabel = detailFinding?.fixable ? 'Preview fix' : detailFinding?.draftable ? 'Draft it' : undefined;
   const pageProps: PageProps | undefined = client && run ? {
     client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
-    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy,
+    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy, refreshGate,
   } : undefined;
   const signInBar = (
     <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}

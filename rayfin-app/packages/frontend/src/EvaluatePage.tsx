@@ -3,8 +3,9 @@ import { useEffect, useRef, useState } from 'react';
 import { latestRunOf, percent, plural, validQuestions, type EvalQuestion } from '@/eval-data';
 import { ConfirmDialog } from '@/evaluate/ConfirmDialog';
 import { bringIntoView, stepAnchor } from '@/evaluate/dom';
+import { keepContext, keptContext } from '@/evaluate/draft';
 import { FlowSteps, Intro, type FlowStep } from '@/evaluate/Frame';
-import { RUN_STATUS_LABEL } from '@/evaluate/labels';
+import { BLOCKED_WHILE_LOOKING, LOOKING_REASON, LOOKING_TEXT, RUN_STATUS_LABEL } from '@/evaluate/labels';
 import { QuestionDialog } from '@/evaluate/QuestionDialog';
 import { ResultsStep } from '@/evaluate/ResultsStep';
 import { ReviewStep } from '@/evaluate/ReviewStep';
@@ -12,7 +13,7 @@ import { RunStep } from '@/evaluate/RunStep';
 import { isAnswered, useEvaluation, type StepKey } from '@/evaluate/use-evaluation';
 import { WriteStep } from '@/evaluate/WriteStep';
 import type { PageProps } from '@/page-contracts';
-import { button, callout, card } from '@/ui';
+import { button, callout, card, compact } from '@/ui';
 
 type Dialog =
   | { kind: 'edit'; question?: EvalQuestion; opener: HTMLElement }
@@ -40,13 +41,18 @@ function Loading() {
 function Evaluation(props: PageProps) {
   const { signedIn, foundryReady, shellBusy, goTo, run, setBusy } = props;
   const ev = useEvaluation(props);
-  const [draftContext, setDraftContext] = useState<string>();
+  // What was typed in step 1 survives leaving the page: the Evaluate tab is unmounted whenever another one is shown.
+  const [draftContext, setDraftContext] = useState<string | undefined>(() => keptContext(run.id));
   const [dialog, setDialog] = useState<Dialog>();
   const shownFinish = useRef(0);
   const { state } = ev;
+  const typeContext = (text: string) => {
+    setDraftContext(text);
+    keepContext(run.id, text);
+  };
 
   // Writing and running are driven from this page one call at a time, so they stop when the page is left: the shell asks before that happens.
-  const busyReason = ev.generation ? 'The assistant is writing the test questions.' : ev.runView ? 'The evaluation is answering the test questions.' : null;
+  const busyReason = ev.generation ? 'The assistant is writing the test questions.' : ev.runView ? 'The evaluation is answering the test questions.' : ev.looking ? LOOKING_REASON[ev.looking] : null;
   useEffect(() => { setBusy?.(busyReason); }, [busyReason, setBusy]);
 
   // A run that finished takes the reader to its results; the first render has nothing to show yet.
@@ -67,7 +73,7 @@ function Evaluation(props: PageProps) {
   }
 
   const working = !!ev.working;
-  const busy = working || shellBusy;
+  const busy = working || shellBusy || !!ev.looking;
   const valid = validQuestions(state);
   const invalid = state.questions.length - valid.length;
   const latest = latestRunOf(state);
@@ -77,7 +83,8 @@ function Evaluation(props: PageProps) {
     : !foundryReady ? 'The Foundry agents are not ready yet. The Review page shows what is missing.'
       : shellBusy ? 'Wait until the Review page finishes what it is doing.'
         : working ? 'Wait for the current step to finish.'
-          : valid.length === 0 ? 'Write or add at least one valid question first.' : '';
+          : ev.looking ? BLOCKED_WHILE_LOOKING
+            : valid.length === 0 ? 'Write or add at least one valid question first.' : '';
   const canRetry = canWrite && !!latest && latest.current && latest.status !== 'running';
 
   const hasQuestions = state.questions.length > 0;
@@ -110,7 +117,14 @@ function Evaluation(props: PageProps) {
         {working && !ev.generation && !ev.runView && (
           <p className="flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{ev.working}</p>
         )}
+        {ev.looking && (
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm text-slate-600">
+            <span className="inline-flex items-center gap-2"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{LOOKING_TEXT}</span>
+            <button type="button" className={`${button} ${compact}`} onClick={ev.stopLooking}>Stop waiting</button>
+          </p>
+        )}
       </div>
+      {ev.caughtUp && <p role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{ev.caughtUp}</p>}
       {!signedIn && (
         <div className={`${callout.warn} flex-wrap items-center`}>
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
@@ -126,7 +140,7 @@ function Evaluation(props: PageProps) {
         </div>
       )}
       {shellBusy && !working && <p role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />The app is busy with another operation, such as loading the model or running checks. The buttons here work again when it finishes.</p>}
-      <WriteStep state={state} context={draftContext ?? state.set.context} onContext={setDraftContext} generation={ev.generation} report={ev.writeReport} importReport={ev.importReport}
+      <WriteStep state={state} context={draftContext ?? state.set.context} onContext={typeContext} generation={ev.generation} report={ev.writeReport} importReport={ev.importReport}
         problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onStop={ev.stopWriting}
         onGenerate={() => void ev.generate(draftContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches)}
         onReplace={(opener) => setDialog({ kind: 'replace', opener })}

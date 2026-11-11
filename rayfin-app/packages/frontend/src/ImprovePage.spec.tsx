@@ -2,7 +2,8 @@ import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ImprovePage from '@/ImprovePage';
-import { forgetAllProposals, PROPOSAL_WAIT_MS, startedProposal } from '@/improve/in-flight';
+import { forgetAllDrafts } from '@/improve/context-draft';
+import { forgetAllProposals, PROPOSAL_WAIT_MS, startedProposal, type InFlight } from '@/improve/in-flight';
 import { improveTiming } from '@/improve/timing';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import {
@@ -66,6 +67,7 @@ beforeEach(() => {
   improveTiming.retryMs = 1;
   improveTiming.recoverMs = 1;
   forgetAllProposals();
+  forgetAllDrafts();
   downloads.length = 0;
   let current: Blob | undefined;
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: vi.fn((blob: Blob) => { current = blob; return 'blob:test'; }) });
@@ -82,6 +84,7 @@ afterEach(() => {
   improveTiming.retryMs = original.retryMs;
   improveTiming.recoverMs = original.recoverMs;
   forgetAllProposals();
+  forgetAllDrafts();
   vi.restoreAllMocks();
 });
 
@@ -1853,6 +1856,719 @@ describe('telling the shell what the page is doing', () => {
       click(/^Back up and apply/, within(screen.getByRole('dialog')));
       expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
       view.unmount();
+      expect(errors).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('the choice of a proposal that was made again', () => {
+  const consent = () => article('Rename 2 columns').getByRole('checkbox');
+  /** The model changed after the proposals were made, as a reload of the live model finds out: the proposals that were made on the old version are out of date. */
+  async function modelChanged(backend: Backend) {
+    backend.state.proposals = backend.state.proposals.map((entry) => (entry.id === 'p-i17' ? { ...entry, stale: true } : entry));
+    click('Reload the model');
+    await screen.findByText('The live model has the 2 changes you exported.');
+    expect(article('Rename 2 columns').getByText('Out of date', { selector: 'span' })).toBeVisible();
+  }
+  /** What the agent makes the second time: the server gives it the id of the first one, with other edits. */
+  const otherEdits = () => reviewProposal({
+    summary: 'Gives the quantity column a business name.',
+    ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'rename', risk: 'review', object: 'Sales[qty] -> Sales[Quantity]', note: 'Renames a column: reports that use it can break' }],
+  });
+
+  it('does not tick a proposal that was made again with the id of one the user ticked: it is another proposal, with a diff the user has not seen', async () => {
+    const { backend } = await ready(withProposals(proposal(), reviewProposal()));
+    fireEvent.click(consent());
+    expect(consent()).toBeChecked();
+    expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
+    await modelChanged(backend);
+    expect(consent()).not.toBeChecked();
+    expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+    backend.propose = otherEdits;
+    click('Propose again', article('Rename 2 columns'));
+    expect(await screen.findByText('A proposal for "Rename 2 columns" is ready below.')).toBeVisible();
+    expect(backend.state.proposals.find((entry) => entry.itemId === 'i17')?.id).toBe('p-i17');
+    const card = article('Rename 2 columns');
+    expect(card.getByText('Gives the quantity column a business name.')).toBeVisible();
+    expect(card.getByText('Sales[qty] -> Sales[Quantity]')).toBeVisible();
+    expect(consent()).toBeEnabled();
+    expect(consent()).not.toBeChecked();
+    expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+    expect(bar().getByRole('button', { name: 'Back up and apply 1 change' })).toBeVisible();
+    fireEvent.click(consent());
+    expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
+  });
+
+  it('shows nothing selected, and no Apply bar, when the only proposal that was ticked is made again', async () => {
+    const { backend } = await ready(withProposals(reviewProposal()));
+    expect(screen.queryByRole('region', { name: 'Apply' })).toBeNull();
+    fireEvent.click(consent());
+    expect(bar().getByText('1 change selected: 0 safe, 1 needs review.')).toBeVisible();
+    await modelChanged(backend);
+    expect(screen.queryByRole('region', { name: 'Apply' })).toBeNull();
+    backend.propose = otherEdits;
+    click('Propose again', article('Rename 2 columns'));
+    expect(await screen.findByText('A proposal for "Rename 2 columns" is ready below.')).toBeVisible();
+    expect(consent()).not.toBeChecked();
+    expect(screen.queryByRole('region', { name: 'Apply' })).toBeNull();
+    expect(screen.getByText('Select the changes you want to export or apply, and the Apply bar appears.')).toBeVisible();
+  });
+
+  it('says in the Apply bar that nothing is selected, and leaves its buttons off, when the bar is still there for an export', async () => {
+    const { backend } = await ready(withProposals(reviewProposal()));
+    fireEvent.click(consent());
+    click('Export for CI/CD', bar());
+    await bar().findByText(/Your export was downloaded/);
+    await modelChanged(backend);
+    backend.propose = otherEdits;
+    click('Propose again', article('Rename 2 columns'));
+    expect(await screen.findByText('A proposal for "Rename 2 columns" is ready below.')).toBeVisible();
+    expect(consent()).not.toBeChecked();
+    expect(bar().getByText('Nothing is selected.')).toBeVisible();
+    expect(bar().getByRole('button', { name: 'Export for CI/CD' })).toBeDisabled();
+    expect(bar().getByRole('button', { name: 'Back up and apply 0 changes' })).toBeDisabled();
+  });
+
+  it('does not tick a proposal that is proposed again after the first one was discarded', async () => {
+    await ready(withProposals(proposal(), reviewProposal()));
+    fireEvent.click(consent());
+    expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
+    click('Discard the proposal: Rename 2 columns');
+    click('Yes, discard');
+    expect(await screen.findByText('The proposal was discarded.')).toBeVisible();
+    expect(screen.queryByRole('article', { name: 'Rename 2 columns' })).toBeNull();
+    expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+    click('Propose: Columns have clear names');
+    expect(await screen.findByText('A proposal for "Columns have clear names" is ready below.')).toBeVisible();
+    expect(consent()).not.toBeChecked();
+    expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+  });
+
+  it('starts a safe proposal that was made again from its default, which is selected, whatever was chosen before', async () => {
+    const { backend } = await ready(withProposals(proposal()));
+    const safe = () => article('Describe 4 measures').getByRole('checkbox');
+    fireEvent.click(safe());
+    expect(safe()).not.toBeChecked();
+    backend.state.proposals = backend.state.proposals.map((entry) => ({ ...entry, stale: true }));
+    click('Reload the model');
+    await screen.findByText('The live model has the 2 changes you exported.');
+    click('Propose again', article('Describe 4 measures'));
+    expect(await screen.findByText('A proposal for "Describe 4 measures" is ready below.')).toBeVisible();
+    expect(article('Describe measures for i16').getByRole('checkbox')).toBeChecked();
+    expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+  });
+
+  it('keeps what was ticked on a proposal that did not change, through everything else the page does', async () => {
+    const { backend } = await ready(withProposals(proposal(), reviewProposal()));
+    fireEvent.click(consent());
+    backend.reloadAnswer = { matched: 'unchanged', message: 'The model in Fabric is the same as the one that was reviewed. There is nothing to reload.' };
+    click('Reload the model');
+    await screen.findByText('The model in Fabric is the same as the one that was reviewed. There is nothing to reload.');
+    click('Create a backup now');
+    await screen.findByText('A backup of the live model was saved.');
+    click('Propose: AI instructions are set');
+    expect(await screen.findByText('A proposal for "AI instructions are set" is ready below.')).toBeVisible();
+    expect(consent()).toBeChecked();
+    expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
+  });
+});
+
+describe('what was typed in step 1 and not saved', () => {
+  /** The text of step 1; a form that is folded away is hidden from the accessibility tree, and so is asked for with `hidden`. */
+  const business = (hidden = false) => screen.getByRole('textbox', { name: /What is the model for/, hidden });
+  const SAVED = { consumption: 'reports', stability: 'stable', business: 'Retail sales.' } as const;
+  /** The page is opened again for the same review, as when the person goes to another tab and comes back. */
+  async function comeBack(props: Setup['props'], run: PageProps['run'] = RUN) {
+    const view = render(<ImprovePage {...props} run={run} />);
+    await screen.findByRole('heading', { name: 'Plan' });
+    return view;
+  }
+
+  it('comes back when the page is left and opened again, with the form open so that it is seen, and can still be saved', async () => {
+    const first = await ready({ context: { ...SAVED } });
+    fireEvent.click(screen.getByRole('button', { name: /Edit answers/ }));
+    fireEvent.change(business(), { target: { value: 'Retail sales and margin for the finance team.' } });
+    fireEvent.click(screen.getByRole('radio', { name: /Still changing/ }));
+    first.view.unmount();
+    expect(screen.queryByRole('textbox', { name: /What is the model for/ })).toBeNull();
+    await comeBack(first.props);
+    expect(screen.getByRole('button', { name: /Edit answers/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(business()).toHaveValue('Retail sales and margin for the finance team.');
+    expect(business()).toBeVisible();
+    expect(screen.getByRole('radio', { name: /Still changing/ })).toBeChecked();
+    expect(screen.getByRole('radio', { name: /In reports and dashboards/ })).toBeChecked();
+    expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
+    click('Save answers');
+    expect(await screen.findByText('Your answers were saved. The agent uses them for the next proposals.')).toBeVisible();
+    expect(JSON.parse(first.backend.functions.improveSaveContext.invoke.mock.calls[0][0].context)).toEqual({ consumption: 'reports', stability: 'changing', business: 'Retail sales and margin for the finance team.' });
+  });
+
+  it('comes back as many times as the page is left, until it is saved', async () => {
+    const first = await ready();
+    fireEvent.change(business(), { target: { value: 'Retail.' } });
+    first.view.unmount();
+    const second = await comeBack(first.props);
+    expect(business()).toHaveValue('Retail.');
+    fireEvent.change(business(), { target: { value: 'Retail sales.' } });
+    second.unmount();
+    await comeBack(first.props);
+    expect(business()).toHaveValue('Retail sales.');
+    expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
+  });
+
+  it('is let go of when it is saved: the page that comes back shows what was saved, folded', async () => {
+    const first = await ready();
+    fireEvent.change(business(), { target: { value: 'Retail sales.' } });
+    click('Save answers');
+    await screen.findByText('Your answers were saved. The agent uses them for the next proposals.');
+    first.view.unmount();
+    await comeBack(first.props);
+    expect(screen.getByRole('button', { name: /Edit answers/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(business(true)).toHaveValue('Retail sales.');
+    expect(screen.queryByText('You have changes that are not saved yet.')).toBeNull();
+  });
+
+  it('is let go of when it is typed back to what was saved, as there is nothing left to keep', async () => {
+    const first = await ready({ context: { ...SAVED } });
+    fireEvent.click(screen.getByRole('button', { name: /Edit answers/ }));
+    fireEvent.change(business(), { target: { value: 'Something else.' } });
+    fireEvent.change(business(), { target: { value: 'Retail sales.' } });
+    first.view.unmount();
+    await comeBack(first.props);
+    expect(screen.getByRole('button', { name: /Edit answers/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(business(true)).toHaveValue('Retail sales.');
+    expect(screen.queryByText('You have changes that are not saved yet.')).toBeNull();
+  });
+
+  it('is kept when saving failed, so that nothing typed is lost by a failure and a visit to another tab', async () => {
+    const first = await ready({}, {}, (made) => { made.before = (name) => { if (name === 'improveSaveContext') throw new Error('Your answers could not be saved.'); }; });
+    fireEvent.change(business(), { target: { value: 'Retail.' } });
+    click('Save answers');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your answers could not be saved.');
+    first.view.unmount();
+    await comeBack(first.props);
+    expect(business()).toHaveValue('Retail.');
+    expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('belongs to its review: another review never shows it, and opening another review lets it go', async () => {
+    const first = await ready();
+    fireEvent.change(business(), { target: { value: 'Retail.' } });
+    first.view.unmount();
+    const other = await comeBack(first.props, { ...RUN, id: 'run-2', displayName: 'Budget model' });
+    expect(business()).toHaveValue('');
+    expect(screen.queryByText('You have changes that are not saved yet.')).toBeNull();
+    other.unmount();
+    await comeBack(first.props);
+    expect(business()).toHaveValue('');
+    expect(screen.queryByText('You have changes that are not saved yet.')).toBeNull();
+  });
+
+  it('is kept when another part of the page works, and the form is not reset by what the agent does', async () => {
+    await ready();
+    fireEvent.change(business(), { target: { value: 'Retail.' } });
+    fireEvent.click(screen.getByRole('radio', { name: /Both/ }));
+    click('Propose: Measures have descriptions');
+    await screen.findByText('A proposal for "Measures have descriptions" is ready below.');
+    expect(business()).toHaveValue('Retail.');
+    expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
+  });
+});
+
+describe('coming back to a proposal that was being prepared when the page was left', () => {
+  const BUSY = 'A proposal is being prepared.';
+  const REMAINING = 'The remaining findings were not proposed: choose Propose all quick wins again.';
+  const looking = (title = 'Measures have descriptions') => `A proposal for “${title}” was being prepared when you left. Looking for its result…`;
+  const inFlight = (overrides: Partial<InFlight> = {}): InFlight => ({ itemId: 'i16', title: 'Measures have descriptions', queued: 0, startedAt: Date.now(), ...overrides });
+
+  /**
+   * The person leaves while the agent works on a proposal: the call goes on, on the server, and nobody is there to read what it makes.
+   * `held` is the call of the agent that does not finish until the gate is released ("Propose all quick wins" makes four calls, one after the other).
+   */
+  async function leaveMidProposal({ initial = {}, overrides = {}, button = 'Propose: Measures have descriptions', held = 1 }: {
+    initial?: Partial<StatePayload>; overrides?: Partial<PageProps>; button?: string; held?: number;
+  } = {}) {
+    const gate = hold();
+    let asked = 0;
+    const { backend, props, view } = setup(initial, overrides, (made) => {
+      made.before = async (name) => { if (name === 'improvePropose' && ++asked === held) await gate.promise; };
+    });
+    await screen.findByRole('heading', { name: 'Plan' });
+    click(button);
+    await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(held));
+    view.unmount();
+    return { backend, props, gate };
+  }
+  /** The page is opened again for the same review (or for another one), as when the person goes to another tab and comes back. */
+  async function comeBack(props: Setup['props'], run: PageProps['run'] = RUN) {
+    const view = render(<ImprovePage {...props} run={run} />);
+    await screen.findByRole('heading', { name: 'Plan' });
+    return view;
+  }
+  /** How many times the state was asked for, once the page has had time to ask again if it was going to. */
+  const asked = (backend: Backend) => backend.named('improveState').length;
+  const stopsAsking = async (backend: Backend) => {
+    const before = asked(backend);
+    await settled(30);
+    expect(asked(backend)).toBe(before);
+  };
+
+  describe('when the proposal arrives', () => {
+    it('says what it is looking for, asks again and again, and says in the notes that the proposal arrived, without moving the focus', async () => {
+      const setBusy = vi.fn();
+      const { backend, props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      await eventually(setBusy, [BUSY, null]);
+      expect(asked(backend)).toBe(1);
+      await comeBack(props);
+      expect(screen.getByText(looking())).toBeVisible();
+      expect(screen.getByText(looking()).closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
+      await eventually(setBusy, [BUSY, null, BUSY]);
+      expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reload the model' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Create a backup now' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Save answers' })).toBeDisabled();
+      await waitFor(() => expect(asked(backend)).toBeGreaterThanOrEqual(5));
+      expect(screen.getByText('No proposals yet. Choose Propose on an item above to ask the agent for one.')).toBeVisible();
+      expect(screen.queryByText('The proposal arrived.')).toBeNull();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+      expect(article('Describe measures for i16').getByText('Safe')).toBeVisible();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      await eventually(setBusy, [BUSY, null, BUSY, null]);
+      expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Reload the model' })).toBeEnabled();
+      expect(document.body).toHaveFocus();
+      await stopsAsking(backend);
+    });
+
+    it('shows the proposal in the plan too, as one that is ready to view', async () => {
+      const { props, gate } = await leaveMidProposal();
+      await comeBack(props);
+      await act(async () => gate.release());
+      await screen.findByText('The proposal arrived.');
+      expect(screen.getByRole('button', { name: 'View the proposal for Measures have descriptions' })).toBeEnabled();
+      expect(screen.queryByText('Working...')).toBeNull();
+    });
+
+    it('shows the item as being worked on while it looks, so that the person sees which finding it is about', async () => {
+      const { props } = await leaveMidProposal();
+      await comeBack(props);
+      const row = within(screen.getByRole('button', { name: 'Propose: Measures have descriptions' }).closest('li') as HTMLElement);
+      expect(row.getByText('Working...')).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Propose: Measures have descriptions' })).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    it('says at once that the proposal arrived when it is already in the plan, and does not wait or hold the person back', async () => {
+      const setBusy = vi.fn();
+      const { backend, props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      await act(async () => gate.release());
+      await waitFor(() => expect(backend.state.proposals).toHaveLength(1));
+      await comeBack(props);
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(article('Describe measures for i16').getByText('Safe')).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Reload the model' })).toBeEnabled();
+      await settled();
+      expect(asked(backend)).toBe(2);
+      expect(calls(setBusy)).toEqual([BUSY, null]);
+    });
+
+    it('tells the new proposal of an item from the out-of-date one it replaces, which keeps its id', async () => {
+      const { backend, props, gate } = await leaveMidProposal({ initial: withProposals(proposal({ stale: true })), button: 'Propose again: Measures have descriptions' });
+      await comeBack(props);
+      expect(screen.getByText(looking())).toBeVisible();
+      expect(screen.getAllByText('Proposal is out of date').length).toBeGreaterThan(0);
+      await waitFor(() => expect(asked(backend)).toBeGreaterThanOrEqual(5));
+      expect(screen.queryByText('The proposal arrived.')).toBeNull();
+      expect(screen.getByText('Describe 4 measures')).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+      expect(screen.queryByText('Describe 4 measures')).toBeNull();
+      expect(article('Describe measures for i16').queryByText('Out of date', { selector: 'span' })).toBeNull();
+      expect(screen.queryAllByText('Proposal is out of date')).toHaveLength(0);
+    });
+
+    it('asks again when a look is not answered, without saying anything about it', async () => {
+      const { backend, props, gate } = await leaveMidProposal();
+      let looks = 0;
+      backend.before = (name) => { if (name === 'improveState' && ++looks >= 2 && looks <= 4) throw timedOut(); };
+      await comeBack(props);
+      await waitFor(() => expect(looks).toBeGreaterThanOrEqual(6));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByText(looking())).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+    });
+
+    it('stops at a session that ended, remembers the review, and offers to reconnect', async () => {
+      const setBusy = vi.fn();
+      const { backend, props } = await leaveMidProposal({ overrides: { setBusy } });
+      let looks = 0;
+      backend.before = (name) => { if (name === 'improveState' && ++looks === 3) throw unauthorized(); };
+      await comeBack(props);
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(SESSION_ENDED);
+      expect(alert).not.toHaveTextContent('HTTP Error 401');
+      expect(peekInterruptedReview()).toBe('run-1');
+      click('Reconnect', within(alert));
+      expect(reloadApp).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      await eventually(setBusy, [BUSY, null, BUSY, null]);
+      await stopsAsking(backend);
+    });
+  });
+
+  describe('when it does not arrive', () => {
+    it('stops four minutes after the proposal was asked for, and says that it did not arrive and can be asked for again', async () => {
+      const setBusy = vi.fn();
+      startedProposal('run-1', inFlight({ startedAt: Date.now() - PROPOSAL_WAIT_MS + 150 }));
+      const { backend, props, view } = await ready({}, { setBusy });
+      expect(screen.getByText(looking())).toBeVisible();
+      const alert = await screen.findByRole('alert', {}, { timeout: 5_000 });
+      expect(alert).toHaveTextContent('A proposal for “Measures have descriptions” was being prepared when you left. It did not arrive. You can ask for it again.');
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(screen.getByRole('button', { name: 'Propose: Measures have descriptions' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeEnabled();
+      await eventually(setBusy, [BUSY, null]);
+      await stopsAsking(backend);
+      const before = asked(backend);
+      view.unmount();
+      await comeBack(props);
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(asked(backend)).toBe(before + 1);
+    });
+
+    it('lets the person ask again, and the proposal that is made then is shown the usual way', async () => {
+      startedProposal('run-1', inFlight({ startedAt: Date.now() - PROPOSAL_WAIT_MS + 100 }));
+      await ready();
+      await screen.findByRole('alert', {}, { timeout: 5_000 });
+      click('Propose: Measures have descriptions');
+      expect(await screen.findByText('A proposal for "Measures have descriptions" is ready below.')).toBeVisible();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(article('Describe measures for i16').getByText('Safe')).toBeVisible();
+    });
+
+    it('does not look for a proposal that was asked for more than four minutes ago', async () => {
+      const setBusy = vi.fn();
+      startedProposal('run-1', inFlight({ startedAt: Date.now() - PROPOSAL_WAIT_MS - 1_000 }));
+      const { backend } = await ready({}, { setBusy });
+      await settled();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(asked(backend)).toBe(1);
+      expect(setBusy).not.toHaveBeenCalled();
+    });
+
+    it('says in the same words that the findings that were waiting were not proposed when "Propose all quick wins" was left', async () => {
+      startedProposal('run-1', inFlight({ itemId: 'i17', title: 'Columns have clear names', queued: 2, startedAt: Date.now() - PROPOSAL_WAIT_MS + 100 }));
+      await ready();
+      expect(screen.getByText(`${looking('Columns have clear names')} ${REMAINING}`)).toBeVisible();
+      const alert = await screen.findByRole('alert', {}, { timeout: 5_000 });
+      expect(alert).toHaveTextContent(`A proposal for “Columns have clear names” was being prepared when you left. It did not arrive. You can ask for it again. ${REMAINING}`);
+    });
+  });
+
+  describe('when the page is left again, or another review is opened', () => {
+    it('stops looking when the page is left again, and looks again when it is opened once more', async () => {
+      const setBusy = vi.fn();
+      const { backend, props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      const second = await comeBack(props);
+      await waitFor(() => expect(asked(backend)).toBeGreaterThanOrEqual(4));
+      second.unmount();
+      await stopsAsking(backend);
+      expect(setBusy).toHaveBeenLastCalledWith(null);
+      expect(calls(setBusy)).toEqual([BUSY, null, BUSY, null]);
+      await comeBack(props);
+      expect(screen.getByText(looking())).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+    });
+
+    it('lets nothing happen on the page that was left: no look goes on, and nothing is reported afterwards', async () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const setBusy = vi.fn();
+      const { backend, props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      const second = await comeBack(props);
+      await waitFor(() => expect(asked(backend)).toBeGreaterThanOrEqual(3));
+      second.unmount();
+      await act(async () => gate.release());
+      await stopsAsking(backend);
+      expect(calls(setBusy)).toEqual([BUSY, null, BUSY, null]);
+      expect(errors).not.toHaveBeenCalled();
+    });
+
+    it('does not look for a proposal of another review, and does not disturb the one that is still waiting for its own', async () => {
+      const setBusy = vi.fn();
+      const { backend, props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      const other = await comeBack(props, { ...RUN, id: 'run-2', displayName: 'Budget model' });
+      await settled();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(backend.named('improveState').map((call) => call.input.runId)).toEqual(['run-1', 'run-2']);
+      expect(calls(setBusy)).toEqual([BUSY, null]);
+      expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeEnabled();
+      click('Propose: Columns have clear names');
+      await screen.findByText(/A proposal for "Columns have clear names" is ready below\./);
+      other.unmount();
+      await comeBack(props);
+      expect(screen.getByText(looking())).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+    });
+
+    it('leaves nothing to look for when the proposal came back, or failed, while the page was open', async () => {
+      const { backend, props, view } = await ready({}, {}, (made) => { made.before = (name, input) => { if (name === 'improvePropose' && input.itemId === 'i17') throw new Error('The agent did not finish in time.'); }; });
+      click('Propose: Measures have descriptions');
+      await screen.findByText('A proposal for "Measures have descriptions" is ready below.');
+      click('Propose: Columns have clear names');
+      await screen.findByRole('alert');
+      view.unmount();
+      await comeBack(props);
+      await settled();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(asked(backend)).toBe(2);
+    });
+
+    it('leaves nothing to look for when the server did not answer a call and the page said so: the person was told to look in the list', async () => {
+      const { backend, props, view } = await ready({}, {}, (made) => { made.before = (name) => { if (name === 'improvePropose') throw timedOut(); }; });
+      click('Propose: Measures have descriptions');
+      expect(await screen.findByRole('alert')).toHaveTextContent('The server did not answer in time. The agent may still have finished');
+      view.unmount();
+      await comeBack(props);
+      await settled();
+      expect(screen.queryByText(/Looking for its result/)).toBeNull();
+      expect(asked(backend)).toBe(3);
+    });
+
+    it('looks once under React strict mode, which runs every effect twice', async () => {
+      const setBusy = vi.fn();
+      const { props, gate } = await leaveMidProposal({ overrides: { setBusy } });
+      render(<StrictMode><ImprovePage {...props} /></StrictMode>);
+      await screen.findByRole('heading', { name: 'Plan' });
+      expect(screen.getByText(looking())).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+      await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(null));
+      expect(calls(setBusy).filter((reason) => reason !== null)).toEqual([BUSY, BUSY]);
+    });
+  });
+
+  describe('when the page was left during "Propose all quick wins"', () => {
+    it('recovers the proposal that was being prepared, and says that the findings that were still waiting were not proposed', async () => {
+      const { backend, props, gate } = await leaveMidProposal({ button: 'Propose all quick wins', held: 2 });
+      await comeBack(props);
+      expect(screen.getByText(`${looking('Columns have clear names')} ${REMAINING}`)).toBeVisible();
+      expect(article('Describe measures for i16').getByText('Safe')).toBeVisible();
+      await act(async () => gate.release());
+      expect(await screen.findByText(`The proposal arrived. ${REMAINING}`)).toBeVisible();
+      await settled();
+      expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i16', 'i17']);
+      expect(article('Rename 2 columns').getByText('Needs review')).toBeVisible();
+      expect(screen.getByText(/The agent can work through 2 items one after another/)).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Propose: AI instructions are set' })).toBeEnabled();
+    });
+
+    it('says nothing about the findings that were waiting when the one that was being prepared was the last', async () => {
+      const { props, gate } = await leaveMidProposal({ button: 'Propose all quick wins', held: 4 });
+      await comeBack(props);
+      expect(screen.getByText(looking('The Data Agent has instructions'))).toBeVisible();
+      expect(screen.queryByText(new RegExp(REMAINING))).toBeNull();
+      await act(async () => gate.release());
+      expect(await screen.findByText('The proposal arrived.')).toBeVisible();
+    });
+
+    it('goes on as usual once the person chooses it again: the findings that have no proposal yet are proposed', async () => {
+      const { backend, props, gate } = await leaveMidProposal({ button: 'Propose all quick wins', held: 2 });
+      await comeBack(props);
+      await act(async () => gate.release());
+      await screen.findByText(`The proposal arrived. ${REMAINING}`);
+      click('Propose all quick wins');
+      expect(await screen.findByText('2 proposals are ready below.')).toBeVisible();
+      expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i16', 'i17', 'i30', 'i40']);
+    });
+  });
+});
+
+describe('telling the shell that the evaluation may be out of date', () => {
+  /** The user chooses to apply, types the name of the model and confirms. */
+  const confirmApply = () => {
+    fireEvent.click(bar().getByRole('button', { name: /^Back up and apply/ }));
+    typeName('Sales model');
+    click(/^Back up and apply/, within(screen.getByRole('dialog')));
+  };
+  const confirmRestore = () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Restore this backup: Original model' }));
+    typeName('Sales model');
+    click('Restore this backup', within(screen.getByRole('dialog')));
+  };
+  /** Holds the third answer of an operation, so that a test can look at what happens before and after its end. */
+  const holdThird = (third: ReturnType<typeof hold>) => (made: Backend) => {
+    made.before = async (name) => { if (name === 'improveAdvance' && made.named('improveAdvance').length === 3) await third.promise; };
+  };
+  /** Whether the call came after the review was handed over: the shell drops a read that was started before a reply that replaced the approval. */
+  const cameAfter = (later: ReturnType<typeof vi.fn>, earlier: ReturnType<typeof vi.fn>) => expect(later.mock.invocationCallOrder[0]).toBeGreaterThan(earlier.mock.invocationCallOrder[0]);
+
+  describe('after an apply or a restore', () => {
+    it('asks once the apply was checked, and not before, after the refreshed review was handed over', async () => {
+      const refreshGate = vi.fn();
+      const third = hold();
+      const { backend, props } = await ready(withProposals(proposal()), { refreshGate }, holdThird(third));
+      confirmApply();
+      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(3));
+      await settled();
+      expect(refreshGate).not.toHaveBeenCalled();
+      await act(async () => third.release());
+      expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+      expect(props.applyReviewState).toHaveBeenCalledTimes(1);
+      cameAfter(refreshGate, props.applyReviewState);
+      await settled();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks once an apply ended in a rollback: the model was changed and put back, and the shell reads what the server says', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready(withProposals(proposal()), { refreshGate });
+      backend.script = [...SCRIPTS.rolledBack];
+      confirmApply();
+      expect(await bar().findByText(/rolled back to the backup/)).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks once an apply ended with a model that has to be looked at: it may be half way through a change', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready(withProposals(proposal()), { refreshGate });
+      backend.script = [...SCRIPTS.needsAttention];
+      confirmApply();
+      expect(await bar().findByText('Needs your attention.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks also when an apply ended without having written anything: reading again costs nothing, and the shell shows what the server has', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready(withProposals(proposal()), { refreshGate });
+      backend.script = [...SCRIPTS.untouched];
+      confirmApply();
+      expect(await bar().findByText('Not completed.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks once a restore was checked', async () => {
+      const refreshGate = vi.fn();
+      const { props } = await ready({}, { refreshGate });
+      confirmRestore();
+      expect(await (await barOnceStarted()).findByText('The backup was restored and checked.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+      cameAfter(refreshGate, props.applyReviewState);
+    });
+
+    it('asks once an operation that was left unfinished is carried on and is done', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready({ ...withProposals(proposal()), operation: operation({ state: 'updating', message: 'Writing the changes to the model...' }) }, { refreshGate });
+      await settled();
+      expect(refreshGate).not.toHaveBeenCalled();
+      backend.script = [SCRIPTS.success[3]];
+      click('Continue', bar());
+      expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks all the same when the page was left while the last step was being answered: the model has changed', async () => {
+      const refreshGate = vi.fn();
+      const third = hold();
+      const { backend, view } = await ready(withProposals(proposal()), { refreshGate }, holdThird(third));
+      confirmApply();
+      await waitFor(() => expect(backend.named('improveAdvance')).toHaveLength(3));
+      view.unmount();
+      expect(refreshGate).not.toHaveBeenCalled();
+      third.release();
+      await waitFor(() => expect(refreshGate).toHaveBeenCalledTimes(1));
+      await settled();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not ask while the operation is not finished, when it could not start, or when the connection was lost on the way', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready(withProposals(proposal()), { refreshGate });
+      backend.before = (name) => { if (name === 'improveApply') throw new Error('You need Read and Write permission on the model.'); };
+      confirmApply();
+      await within(screen.getByRole('dialog')).findByRole('alert');
+      backend.before = (name) => { if (name === 'improveAdvance') throw unauthorized(); };
+      click('Cancel', within(screen.getByRole('dialog')));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      confirmApply();
+      expect(await bar().findByText(/This apply is not finished, and nothing is carrying it on right now/)).toBeVisible();
+      await settled();
+      expect(refreshGate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('after a reload of the live model', () => {
+    it.each(['expected', 'different'] as const)('asks when the model in Fabric is not the one that was reviewed (%s), after the refreshed review was handed over', async (matched) => {
+      const refreshGate = vi.fn();
+      const { backend, props } = await ready(withProposals(proposal()), { refreshGate });
+      backend.reloadAnswer = { matched, message: 'The live model is not the one that was reviewed.' };
+      click('Reload the model');
+      expect(await screen.findByText('The live model is not the one that was reviewed.')).toBeVisible();
+      expect(refreshGate).toHaveBeenCalledTimes(1);
+      expect(props.applyReviewState).toHaveBeenCalledTimes(1);
+      cameAfter(refreshGate, props.applyReviewState);
+    });
+
+    it('does not ask when the model in Fabric is the one that was reviewed: nothing changed', async () => {
+      const refreshGate = vi.fn();
+      const { backend } = await ready(withProposals(proposal()), { refreshGate });
+      backend.reloadAnswer = { matched: 'unchanged', message: 'The model in Fabric is the same as the one that was reviewed. There is nothing to reload.' };
+      click('Reload the model');
+      expect(await screen.findByText('The model in Fabric is the same as the one that was reviewed. There is nothing to reload.')).toBeVisible();
+      await settled();
+      expect(refreshGate).not.toHaveBeenCalled();
+    });
+
+    it('does not ask when the reload failed', async () => {
+      const refreshGate = vi.fn();
+      await ready(withProposals(proposal()), { refreshGate }, (made) => { made.before = (name) => { if (name === 'improveReload') throw new Error('The live model could not be read.'); }; });
+      click('Reload the model');
+      expect(await screen.findByRole('alert')).toHaveTextContent('The live model could not be read.');
+      expect(refreshGate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('after what does not change the model', () => {
+    it('does not ask for an export, a backup, saving the answers, a proposal or discarding one', async () => {
+      const refreshGate = vi.fn();
+      await ready(withProposals(proposal()), { refreshGate });
+      click('Export for CI/CD', bar());
+      await bar().findByText(/Your export was downloaded/);
+      click('Create a backup now');
+      await screen.findByText('A backup of the live model was saved.');
+      fireEvent.change(screen.getByRole('textbox', { name: /What is the model for/ }), { target: { value: 'Retail.' } });
+      click('Save answers');
+      await screen.findByText('Your answers were saved. The agent uses them for the next proposals.');
+      click('Propose: Columns have clear names');
+      await screen.findByText('A proposal for "Columns have clear names" is ready below.');
+      click('Discard the proposal: Describe 4 measures');
+      click('Yes, discard');
+      await screen.findByText('The proposal was discarded.');
+      await settled();
+      expect(refreshGate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('when the shell does not offer it', () => {
+    it('works the same through an apply, a restore and a reload, with no refreshGate', async () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const { backend, props } = await ready(withProposals(proposal()));
+      expect(props.refreshGate).toBeUndefined();
+      confirmApply();
+      expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
+      click('Reload the model');
+      expect(await screen.findByText('The live model has the 2 changes you exported.')).toBeVisible();
+      backend.script = [...SCRIPTS.success];
+      confirmRestore();
+      expect(await (await barOnceStarted()).findByText('The backup was restored and checked.')).toBeVisible();
       expect(errors).not.toHaveBeenCalled();
     });
   });

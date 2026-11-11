@@ -1214,6 +1214,288 @@ describe('the proposals that wait for review, on the Improve tab', () => {
   });
 });
 
+describe('the evaluation gate, read again', () => {
+  const OK = 'Latest evaluation: 86 %, high confidence.';
+  const NOT_RUN = 'No evaluation has been run on this model yet.';
+  const OUT_OF_DATE = 'The latest evaluation scored 86 %, but the model changed since.';
+  const approvalPanel = () => within(screen.getByRole('region', { name: 'Final approval – Copilot readiness', hidden: true }));
+  const acceptButton = () => approvalPanel().queryByRole('button', { name: 'I accept this evaluation result', hidden: true });
+  const settingButtons = () => approvalPanel().getAllByRole('button', { name: /^(I enabled this setting|Apply automatically)/, hidden: true });
+  const pending = () => new Promise<unknown>(() => undefined);
+  const ask = (page: PageProps) => {
+    const read = page.refreshGate;
+    if (!read) throw new Error('The shell gave the page no refreshGate.');
+    act(() => read());
+  };
+  /** A review that can go ahead to the approval: its only check passed. */
+  async function openFine(gateState: ReturnType<typeof evaluation> = evaluation('ok')) {
+    store.saved.results = [finding('i01', 'pass')];
+    store.saved.evaluation = gateState;
+    await openSavedReview();
+  }
+  /** What the server says from now on: the evaluation data was deleted, or a change made the evaluation old. */
+  const serverSays = (gateState: ReturnType<typeof evaluation>) => { store.saved = { ...store.saved, evaluation: gateState }; };
+  /** Gives the tab and the approval time to change, when they are not meant to. */
+  const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  it('gives both pages refreshGate, the same function for as long as the review is the same', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    const first = improvePage().refreshGate;
+    expect(first).toBeTypeOf('function');
+    setBusy(improvePage(), 'Working.');
+    setBusy(improvePage(), null);
+    expect(improvePage().refreshGate).toBe(first);
+    await showPage('Evaluate');
+    expect(evaluatePage().refreshGate).toBe(first);
+  });
+
+  it('returns at once, so that a page has nothing to wait for', async () => {
+    await openSavedReview();
+    await showPage('Improve');
+    expect(improvePage().refreshGate?.()).toBeUndefined();
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows the evaluation the server has now, in the tab and in the final approval, when a page asks for it to be read again', async () => {
+    await openFine(evaluation('ok'));
+    expect(tab('Evaluate')).toHaveAccessibleDescription(OK);
+    expect(approvalPanel().getByText('86 % (high) on the current model')).toBeInTheDocument();
+    expect(acceptButton()).toBeNull();
+    for (const action of settingButtons()) expect(action).toBeEnabled();
+    await showPage('Evaluate');
+    serverSays(evaluation('none'));
+    ask(evaluatePage());
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+    expect(approvalPanel().getByText('Not evaluated')).toBeInTheDocument();
+    expect(acceptButton()).toBeEnabled();
+    for (const action of settingButtons()) expect(action).toBeDisabled();
+    expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
+  });
+
+  it('shows that the evaluation is out of date once a change was made to the model, and then asks for it to be accepted', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Improve');
+    serverSays(evaluation('stale'));
+    ask(improvePage());
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(OUT_OF_DATE));
+    expect(approvalPanel().getByText('The model changed since the last evaluation')).toBeInTheDocument();
+    fireEvent.click(tab('Review'));
+    const accept = within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' })).getByRole('button', { name: 'I accept this evaluation result' });
+    expect(accept).toBeEnabled();
+  });
+
+  it('reads an approval that comes wrapped as { approval }, as the other replies are read', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Evaluate');
+    serverSays(evaluation('none'));
+    api.approvalState.invoke.mockImplementationOnce(async () => ({ approval: gate(store.saved) }));
+    ask(evaluatePage());
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+  });
+
+  it('keeps the evaluation it knows when the reply does not mention one', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Evaluate');
+    const withoutIt = Object.fromEntries(Object.entries(gate(store.saved)).filter(([key]) => key !== 'evaluation'));
+    api.approvalState.invoke.mockResolvedValueOnce(withoutIt);
+    ask(evaluatePage());
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledTimes(1));
+    await settled();
+    expect(tab('Evaluate')).toHaveAccessibleDescription(OK);
+    expect(approvalPanel().getByText('86 % (high) on the current model')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an error', () => Promise.reject(new Error('Data service unavailable'))],
+    ['a session that ended', () => Promise.reject(Object.assign(new Error('HTTP Error 401'), { status: 401 }))],
+    ['a reply that is not an approval', () => Promise.resolve({ ready: true })],
+    ['a reply that is not even JSON', () => Promise.resolve('Service unavailable')],
+  ])('keeps the gate it has, and says nothing, when reading it fails with %s', async (_what, answer) => {
+    await openFine(evaluation('ok'));
+    await showPage('Evaluate');
+    serverSays(evaluation('none'));
+    api.approvalState.invoke.mockImplementationOnce(answer);
+    ask(evaluatePage());
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledTimes(1));
+    await settled();
+    expect(tab('Evaluate')).toHaveAccessibleDescription(OK);
+    expect(approvalPanel().getByText('86 % (high) on the current model')).toBeInTheDocument();
+    expect(acceptButton()).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(evaluatePage().shellBusy).toBe(false);
+    ask(evaluatePage());
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+    expect(acceptButton()).toBeEnabled();
+  });
+
+  it('shows nothing while it reads, and the person can go on', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Improve');
+    api.approvalState.invoke.mockImplementationOnce(pending);
+    ask(improvePage());
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledTimes(1));
+    expect(improvePage().shellBusy).toBe(false);
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.click(tab('Evaluate'));
+    expect(await screen.findByRole('region', { name: 'Evaluate page' })).toBeVisible();
+    expect(evaluatePage().shellBusy).toBe(false);
+  });
+
+  it('drops the answer when another review took over while it was on its way', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Improve');
+    let answer!: (value: unknown) => void;
+    api.approvalState.invoke.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    serverSays(evaluation('low'));
+    ask(improvePage());
+    act(() => improvePage().applyReviewState(reviewJson({ ...anotherReview(), evaluation: evaluation('none') })));
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+    await act(async () => { answer(gate(store.saved)); });
+    expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN);
+    expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a read that a page of a review that is gone asks for late', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Improve');
+    const stale = improvePage().refreshGate;
+    const gateOfTheFirst = gate(store.saved);
+    act(() => improvePage().applyReviewState(reviewJson({ ...anotherReview(), evaluation: evaluation('none') })));
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+    api.approvalState.invoke.mockImplementationOnce(async () => gateOfTheFirst);
+    act(() => stale?.());
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 }));
+    await settled();
+    expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN);
+  });
+
+  it('lets a newer read win over an older one that is answered late', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Evaluate');
+    let late!: (value: unknown) => void;
+    api.approvalState.invoke.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+    const older = gate(store.saved);
+    ask(evaluatePage());
+    serverSays(evaluation('none'));
+    ask(evaluatePage());
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+    await act(async () => { late(older); });
+    expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN);
+    expect(acceptButton()).toBeEnabled();
+  });
+
+  it('does not let a read that is answered late replace a reply that came before it', async () => {
+    await openFine(evaluation('ok'));
+    await showPage('Improve');
+    let late!: (value: unknown) => void;
+    api.approvalState.invoke.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+    const older = gate(store.saved);
+    ask(improvePage());
+    serverSays(evaluation('stale'));
+    act(() => improvePage().applyReviewState(reviewJson(store.saved)));
+    await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(OUT_OF_DATE));
+    await act(async () => { late(older); });
+    expect(tab('Evaluate')).toHaveAccessibleDescription(OUT_OF_DATE);
+  });
+
+  it('does not let the read that starts on the way back to Review undo a sign-off made right after', async () => {
+    store.saved.results = [finding('i01', 'warn')];
+    await openSavedReview();
+    await showPage('Improve');
+    let late!: (value: unknown) => void;
+    api.approvalState.invoke.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+    const older = gate(store.saved);
+    fireEvent.click(tab('Review'));
+    await waitFor(() => expect(api.approvalState.invoke).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    expect(await screen.findByText('Remediation: 1 of 1 actionable items marked done')).toBeVisible();
+    await act(async () => { late(older); });
+    expect(screen.getByText('Remediation: 1 of 1 actionable items marked done')).toBeVisible();
+  });
+
+  describe('when the person comes back to the Review page', () => {
+    it('reads the gate again by itself, so that a change the page did not report shows', async () => {
+      await openFine(evaluation('ok'));
+      await showPage('Evaluate');
+      serverSays(evaluation('none'));
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+      fireEvent.click(tab('Review'));
+      await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+      expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
+      const panel = within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
+      expect(panel.getByRole('button', { name: 'I accept this evaluation result' })).toBeEnabled();
+      for (const action of settingButtons()) expect(action).toBeDisabled();
+    });
+
+    it('does so when a page sends the person back, too', async () => {
+      await openFine(evaluation('ok'));
+      await showPage('Improve');
+      serverSays(evaluation('stale'));
+      fireEvent.click(screen.getByRole('button', { name: 'Improve: back to Review' }));
+      await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(OUT_OF_DATE));
+      expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
+    });
+
+    it('does so when the person left a page that was busy, once they agreed to leave it', async () => {
+      await openFine(evaluation('ok'));
+      await showPage('Improve');
+      setBusy(improvePage(), 'A change is being applied to the model.');
+      serverSays(evaluation('stale'));
+      fireEvent.click(tab('Review'));
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Leave this page' }));
+      await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(OUT_OF_DATE));
+      expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not read it when the person goes from one of the other pages to the other', async () => {
+      await openFine(evaluation('ok'));
+      await showPage('Improve');
+      await showPage('Evaluate');
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+    });
+
+    it('does not read it when the review is loaded, nor when the tab of the page that is open is chosen', async () => {
+      await openFine(evaluation('ok'));
+      fireEvent.click(tab('Review'));
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+    });
+
+    it('does not read it for a review that replaced the one the person was on', async () => {
+      await openFine(evaluation('ok'));
+      await showPage('Improve');
+      act(() => improvePage().applyReviewState(reviewJson(anotherReview())));
+      await waitFor(() => expect(tab('Review')).toHaveAttribute('aria-selected', 'true'));
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+    });
+
+    it('does not read it by itself while nobody is signed in, but still reads it when a page asks', async () => {
+      store.user = undefined;
+      store.saved.results = [finding('i01', 'pass')];
+      store.saved.evaluation = evaluation('ok');
+      render(<App />);
+      await resumeLastReview();
+      await screen.findByRole('tablist', { name: 'Pages' });
+      await showPage('Improve');
+      fireEvent.click(tab('Review'));
+      await settled();
+      expect(api.approvalState.invoke).not.toHaveBeenCalled();
+      await showPage('Evaluate');
+      serverSays(evaluation('none'));
+      ask(evaluatePage());
+      await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
+      expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
 describe('the next steps once every check has a result', () => {
   const NEXT = 'Improve the model, then test it with questions';
 

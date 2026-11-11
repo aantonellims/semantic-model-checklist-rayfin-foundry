@@ -1,4 +1,5 @@
-import type { RunStatus, Route, SetSource, Verdict } from '@/eval-data';
+import { latestRunOf, plural, whyNotContinue, type EvalState, type RunStatus, type Route, type SetSource, type Verdict } from '@/eval-data';
+import { progressed, type StepKind } from '@/evaluate/flights';
 
 /** The words the page uses for what the server reports, in one place. */
 
@@ -48,3 +49,37 @@ export const backendLabel = (backend: string) => (backend === 'simulated' ? 'Sim
 export const ASSISTANT_STATUS_LABEL: Record<string, string> = {
   answered: 'Gave an answer', needs_clarification: 'Asked what was meant', cannot_answer: 'Said it cannot answer', none: 'Gave no answer',
 };
+
+/** The names of the two buttons that carry on a step that was not finished: the notices that point to them use the same words. */
+export const GENERATE_REST_LABEL = 'Generate the remaining questions';
+export const CONTINUE_LABEL = 'Continue the evaluation';
+
+/** What the page says while it waits for a step that was running when the page was left. */
+export const LOOKING_TEXT = 'The step you left was still running. Looking for its result…';
+export const LOOKING_REASON: Record<StepKind, string> = {
+  write: 'The assistant is still writing a batch of test questions.',
+  run: 'The assistant is still answering test questions.',
+  save: 'The server is still saving your changes to the questions.',
+};
+export const BLOCKED_WHILE_LOOKING = 'Wait until the step you left has finished, or choose Stop waiting.';
+export const STOPPED_LOOKING = 'You stopped waiting. The step you left may still be running on the server: what it saves shows up when you open this page again.';
+const EXPIRED_LOOKING = 'The step you left is taking longer than expected, so the page stopped waiting. What the server holds now is shown, and the rest shows up when you open this page again.';
+
+/** What the page tells a person who came back to a step that was left running, once it has looked for what that step did. */
+export function leftStepNotice(kind: StepKind, before: EvalState | undefined, after: EvalState, looked: 'finished' | 'expired'): string {
+  if (looked === 'expired') return EXPIRED_LOOKING;
+  if (!progressed(before, after)) return 'Nothing new was saved by the step you left. You can try it again.';
+  if (kind === 'save') return 'The change you left has been saved.';
+  if (kind === 'write') {
+    const written = after.set.batchesDone.length;
+    const count = plural(after.questions.length, 'question');
+    if (written >= after.limits.batches) return `All ${after.limits.batches} batches are written: the set holds ${count}. Review them in step 2.`;
+    return written > 0 ? `The batch you left has finished: the set holds ${count}. Choose “${GENERATE_REST_LABEL}” to write the rest.` : `The step you left has finished: the set holds ${count}.`;
+  }
+  const latest = latestRunOf(after);
+  if (!latest) return 'The step you left has finished.';
+  if (latest.status === 'complete') return 'The evaluation finished while you were away. The results are in step 4.';
+  const have = `${latest.answered} of ${latest.questionCount} questions have an answer`;
+  const carryOn = (latest.status === 'running' || latest.status === 'stopped') && !whyNotContinue(after, latest);
+  return carryOn ? `The step you left has finished: ${have}. Choose “${CONTINUE_LABEL}” to answer the rest.` : `The step you left has finished: ${have}.`;
+}

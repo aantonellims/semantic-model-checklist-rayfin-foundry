@@ -4,6 +4,7 @@ import { latestRunOf, plural, validQuestions, whyNotContinue, type EvalState } f
 import { Chip, VerdictBadge } from '@/evaluate/chips';
 import { formatWhen, minutesFor } from '@/evaluate/format';
 import { Alert, StepCard } from '@/evaluate/Frame';
+import { CONTINUE_LABEL } from '@/evaluate/labels';
 import { isAnswered, type Problem, type QuestionState, type RunView } from '@/evaluate/use-evaluation';
 import { button, callout, primary, stop } from '@/ui';
 
@@ -100,7 +101,7 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
       {notice && !runView && <p role="status" className={callout.warn}>{notice}</p>}
       {runView ? <Progress state={state} view={runView} onStop={onStop} /> : (
         <div className="flex flex-wrap items-center gap-2.5">
-          {canContinue && <button type="button" className={primary} disabled={!!blocked} onClick={onContinue}><Play className="size-4" aria-hidden />Continue the evaluation</button>}
+          {canContinue && <button type="button" className={primary} disabled={!!blocked} onClick={onContinue}><Play className="size-4" aria-hidden />{CONTINUE_LABEL}</button>}
           <button type="button" className={canContinue ? button : primary} disabled={!!blocked} onClick={onRun}>
             {!canContinue && <Play className="size-4" aria-hidden />}
             {canContinue ? 'Start a new run instead' : hasRuns ? 'Run the evaluation again' : 'Run evaluation'}

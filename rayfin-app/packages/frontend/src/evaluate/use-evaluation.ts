@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  beyondRoutine, exportOutputFrom, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom, serializeQuestions,
-  startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
+  beyondRoutine, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
+  serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
   type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalState, type GenerateOutput, type Verdict,
 } from '@/eval-data';
 import { downloadFile } from '@/evaluate/dom';
+import { endedCount, flightOf, forgetFlight, kindOf, leaveFlight, lookForResult, STOPPED, stillWaiting, trackStep, type Looked, type StepKind } from '@/evaluate/flights';
+import { leftStepNotice, STOPPED_LOOKING } from '@/evaluate/labels';
 import { waitForSaved } from '@/evaluate/recovery';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
@@ -33,12 +35,29 @@ export interface SavedQuestion { invalid?: EvalQuestion }
 
 export const isAnswered = (state: QuestionState): state is { verdict: Verdict } => typeof state === 'object';
 
+/** Where the failure of a step that was left running is shown: the step that asked for it. */
+const STEP_OF: Record<StepKind, StepKey> = { write: 'write', run: 'run', save: 'review' };
+const sessionEndedProblem = (step: StepKey): Problem => ({ step, sessionEnded: true, text: `${SESSION_ENDED} Everything saved so far is kept. Choose Reconnect, then open the Evaluate tab to carry on.` });
+const loadState = async (client: PageProps['client'], runId: string) => stateEnvelopeFrom(await client.functions.evalState.invoke({ runId }, { timeoutMs: QUICK_TIMEOUT_MS }));
+
+/**
+ * The shell shows the evaluation gate (the Evaluate tab, the Final approval) and reads it again only when asked. When the state the page shows has a
+ * different gate than the one before it (a run finished, the data was deleted, the model changed since the latest evaluation), or the first state
+ * already says that the model changed since, the shell is asked to read it.
+ */
+function announceGate(refresh: (() => void) | undefined, previous: EvalState | undefined, next: EvalState) {
+  if (refresh && (previous ? gateSignature(previous) !== gateSignature(next) : next.gate.state === 'stale')) refresh();
+}
+
 /**
  * Everything the Evaluate page does with the server: it loads the state, writes questions batch by batch, saves edits, and runs the evaluation
  * one question per call with a few at a time. The page drives all of it, one unit per call, and recovers like the Review page does: a step
  * that never answered is looked for on the server before it is repeated, and a session that ended is reported with a way back.
+ *
+ * A step that is still running when the page is left carries on on the server. The page that comes back waits for it (the status line says so,
+ * and nothing else is started meanwhile) and then shows what it did.
  */
-export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'client' | 'run' | 'withToken'>) {
+export function useEvaluation({ client, run, withToken, refreshGate }: Pick<PageProps, 'client' | 'run' | 'withToken' | 'refreshGate'>) {
   const runId = run.id;
   const [state, setState] = useState<EvalState>();
   const [loadError, setLoadError] = useState('');
@@ -52,31 +71,109 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
   const [runView, setRunView] = useState<RunView>();
   const [runNotice, setRunNotice] = useState('');
   const [finishedTick, setFinishedTick] = useState(0);
+  /** What the page waits for, while it waits for a step that was left running when the page was left. */
+  const [looking, setLooking] = useState<StepKind>();
+  /** What that step did, once the page knows. */
+  const [caughtUp, setCaughtUp] = useState('');
   const alive = useRef(true);
   const lock = useRef(false);
   const wantStopWriting = useRef(false);
   const wantStopRunning = useRef(false);
+  /** What the page showed last, for the page that comes back to compare with. */
+  const shown = useRef<EvalState>(undefined);
+  const waiting = useRef<AbortController>(undefined);
+  /** The shell's way to read the gate again: the latest one, so that a shell that hands over another function does not restart the load. */
+  const refresh = useRef(refreshGate);
+  useEffect(() => { refresh.current = refreshGate; });
 
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
+    return () => {
+      alive.current = false;
+      // A step that is still running carries on on the server: the page that comes back waits for it.
+      leaveFlight(runId, alive, shown.current);
+    };
+  }, [runId]);
 
   useEffect(() => {
-    let active = true;
+    const stop = new AbortController();
+    waiting.current = stop;
+    let held = false;
     void (async () => {
+      const left = flightOf(runId);
+      const ended = left ? endedCount(left) : 0;
+      let first: EvalState;
       try {
-        const loaded = stateEnvelopeFrom(await client.functions.evalState.invoke({ runId }, { timeoutMs: QUICK_TIMEOUT_MS }));
-        if (active) setState(loaded);
+        first = await loadState(client, runId);
       } catch (failure) {
-        if (active) setLoadError(message(failure));
+        if (!stop.signal.aborted) setLoadError(message(failure));
+        return;
       }
+      if (stop.signal.aborted) return;
+      announceGate(refresh.current, left?.before, first);
+      shown.current = first;
+      // The page is shown waiting from the first moment it shows anything, with nothing else able to start.
+      const kind = left && stillWaiting(left, first, ended) ? kindOf(left) : undefined;
+      if (kind) {
+        held = true;
+        lock.current = true;
+      }
+      setLooking(kind);
+      setState(first);
+      if (!left) return;
+      let latest = first;
+      let looked: Looked = 'finished';
+      const release = () => {
+        if (held) {
+          held = false;
+          lock.current = false;
+        }
+        setLooking(undefined);
+      };
+      if (kind) {
+        try {
+          looked = await lookForResult({
+            flight: left, first: { state: first, ended }, signal: stop.signal, load: () => loadState(client, runId),
+            onState: (next) => {
+              announceGate(refresh.current, shown.current, next);
+              latest = next;
+              shown.current = next;
+              setState(next);
+            },
+          });
+        } catch {
+          // A session that ended while the page waited: the wait is over, and the person is told how to come back.
+          if (stop.signal.aborted) return;
+          rememberInterruptedReview(runId);
+          setProblem(sessionEndedProblem(STEP_OF[kind]));
+          release();
+          return;
+        }
+      }
+      if (looked === 'gone') return;
+      release();
+      if (looked === 'stopped') {
+        setCaughtUp(STOPPED_LOOKING);
+        return;
+      }
+      forgetFlight(left);
+      setCaughtUp(leftStepNotice(kindOf(left), left.before, latest, looked));
     })();
-    return () => { active = false; };
+    return () => {
+      stop.abort();
+      if (held) lock.current = false;
+    };
   }, [client, runId, attempt]);
 
-  const read = async () => stateEnvelopeFrom(await client.functions.evalState.invoke({ runId }, { timeoutMs: QUICK_TIMEOUT_MS }));
-  const apply = (next: EvalState) => { if (alive.current) setState(next); };
+  const stopLooking = () => waiting.current?.abort(STOPPED);
+
+  const read = () => loadState(client, runId);
+  const apply = (next: EvalState) => {
+    if (!alive.current) return;
+    announceGate(refresh.current, shown.current, next);
+    shown.current = next;
+    setState(next);
+  };
   /** After a failure the server may have saved part of what was asked, so the page shows what it really holds. */
   async function resync() {
     try {
@@ -87,7 +184,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
   }
   const endSession = (step: StepKey) => {
     rememberInterruptedReview(runId);
-    if (alive.current) setProblem({ step, sessionEnded: true, text: `${SESSION_ENDED} Everything saved so far is kept. Choose Reconnect, then open the Evaluate tab to carry on.` });
+    if (alive.current) setProblem(sessionEndedProblem(step));
   };
 
   /** One action at a time. A failure is returned for the caller to show where it belongs; a lost session is reported on the page. */
@@ -95,6 +192,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
     if (lock.current || !alive.current) return { kind: 'busy' };
     lock.current = true;
     setProblem(undefined);
+    setCaughtUp('');
     setWorking(label);
     try {
       return { kind: 'done', value: await work() };
@@ -114,6 +212,8 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
     const result = await outcome(step, label, work);
     if (result.kind === 'failed' && alive.current) setProblem({ step, text: result.error, sessionEnded: false });
   }
+  /** A step that the page that comes back can wait for, should this page be left while it runs. */
+  const track = <T>(kind: StepKind, work: () => Promise<T>) => trackStep(runId, alive, kind, work);
 
   // ---- Step 1: write the questions -----------------------------------------------------------------------------------------------------
 
@@ -172,7 +272,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
       for (const [position, batch] of plan.entries()) {
         if (wantStopWriting.current || !alive.current) break;
         setGeneration({ batch, position, total: plan.length, added, stopping: false, waiting: '' });
-        const output = await generateBatch(batch, context, latest, announce);
+        const output = await track('write', () => generateBatch(batch, context, latest, announce));
         latest = output.state;
         apply(latest);
         added += output.added;
@@ -196,13 +296,13 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
 
   // ---- Step 2: review and change the questions -----------------------------------------------------------------------------------------
 
-  const saveList = async (list: EditableQuestion[]) => {
+  const saveList = (list: EditableQuestion[]) => track('save', async () => {
     await renewSessionBeforeLongCall(client.auth);
     const output = saveOutputFrom(await withToken({}, (userToken) => client.functions.evalSaveQuestions.invoke({ runId, questions: serializeQuestions(list), userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
     apply(output.state);
     setReviewNotice(output.notice);
     return output;
-  };
+  });
 
   /** Adds a question, or replaces the one with the same id. The server runs its reference query and says whether it could use it. */
   const saveQuestion = (edited: EditableQuestion): Promise<Outcome<SavedQuestion>> => outcome('review', 'Saving the question...', async () => {
@@ -273,7 +373,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
     return undefined;
   }
 
-  const finishRun = async (evalRunId: string) => stateEnvelopeFrom(await client.functions.evalFinishRun.invoke({ runId, evalRunId }, { timeoutMs: LONG_TIMEOUT_MS }));
+  const finishRun = (evalRunId: string) => track('run', async () => stateEnvelopeFrom(await client.functions.evalFinishRun.invoke({ runId, evalRunId }, { timeoutMs: LONG_TIMEOUT_MS })));
 
   /** Starts a run (`new`), carries on with the questions that have no answer yet (`continue`), or asks the ones that ended in an error again (`retry`). */
   const drive = (mode: RunMode) => exclusive('run', 'Running the evaluation...', async () => {
@@ -292,8 +392,10 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
       let known: EvalResult[] = [];
       const statuses: Record<string, QuestionState> = {};
       if (mode === 'new') {
-        await renewSessionBeforeLongCall(client.auth);
-        const started = startOutputFrom(await withToken({}, (userToken) => client.functions.evalStartRun.invoke({ runId, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
+        const started = await track('run', async () => {
+          await renewSessionBeforeLongCall(client.auth);
+          return startOutputFrom(await withToken({}, (userToken) => client.functions.evalStartRun.invoke({ runId, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
+        });
         current = started.state;
         apply(current);
         evalRunId = started.evalRunId;
@@ -326,7 +428,7 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
           const id = todo[next++];
           mark(id, 'running');
           try {
-            const answer = await answerQuestion(evalRunId, id, known.find((entry) => entry.questionId === id), announce);
+            const answer = await track('run', () => answerQuestion(evalRunId, id, known.find((entry) => entry.questionId === id), announce));
             if (answer) {
               mark(id, { verdict: answer.verdict });
             } else {
@@ -395,8 +497,8 @@ export function useEvaluation({ client, run, withToken }: Pick<PageProps, 'clien
   };
 
   return {
-    state, loadError, retryLoad, working, problem, generation, writeReport, importReport, reviewNotice, runView, runNotice, finishedTick,
-    generate, stopWriting: requestStopWriting, saveQuestion, deleteQuestion, recheck, importFile, drive, stopRunning: requestStopRunning,
+    state, loadError, retryLoad, working, problem, generation, writeReport, importReport, reviewNotice, runView, runNotice, finishedTick, looking, caughtUp,
+    generate, stopWriting: requestStopWriting, saveQuestion, deleteQuestion, recheck, importFile, drive, stopRunning: requestStopRunning, stopLooking,
     exportFile, deleteAll, reconnect,
   };
 }

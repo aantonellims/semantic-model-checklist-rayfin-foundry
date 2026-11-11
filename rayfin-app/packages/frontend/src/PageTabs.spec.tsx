@@ -159,6 +159,18 @@ describe('the page tabs', () => {
     expect(tab('Evaluate')).toHaveAccessibleDescription(note);
   });
 
+  it('follows the evaluation it is given when that changes, as when the shell reads the approval again', () => {
+    const { rerender } = render(<Tabs evaluation={gate()} />);
+    expect(tab('Evaluate')).toHaveAccessibleDescription('Latest evaluation: 86 %, high confidence.');
+    rerender(<Tabs evaluation={gate({ state: 'none', score: null, ackRequired: true })} />);
+    expect(tab('Evaluate')).toHaveAccessibleDescription('No evaluation has been run on this model yet.');
+    expect(within(tab('Evaluate')).getByText('Not run')).toBeVisible();
+    rerender(<Tabs evaluation={gate({ state: 'stale', ackRequired: true })} />);
+    expect(tab('Evaluate')).toHaveAccessibleDescription('The latest evaluation scored 86 %, but the model changed since.');
+    rerender(<Tabs />);
+    expect(tab('Evaluate')).not.toHaveAccessibleDescription();
+  });
+
   it('keeps the names of the tabs to their words, whatever the chips say', () => {
     render(<Tabs evaluation={gate()} improveCount={3} />);
     expect(tabs().map((entry) => entry.getAttribute('aria-describedby') !== null)).toEqual([true, true, true]);

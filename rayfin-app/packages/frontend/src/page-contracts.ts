@@ -40,4 +40,11 @@ export interface PageProps {
    * the Improve tab, also while another page is shown (hidden for null and for 0).
    */
   reportCount?: (count: number | null) => void;
+  /**
+   * A page calls this after it changed what the evaluation of the model says: a run finished, its data was deleted, or a change was applied
+   * to or restored on the model (which makes every evaluation out of date). The shell then reads the approval again, so that the Evaluate tab
+   * and the Final approval panel show the evaluation as the server has it. It returns at once and shows nothing while it works; when the read
+   * fails, the evaluation the shell already has stays. The shell also reads it by itself when the person comes back to the Review page.
+   */
+  refreshGate?: () => void;
 }
