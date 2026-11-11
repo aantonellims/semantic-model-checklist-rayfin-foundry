@@ -137,7 +137,7 @@ function Evaluation(props: PageProps) {
           </p>
         )}
       </div>
-      {ev.caughtUp && <p ref={caughtUpNote} tabIndex={-1} role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{ev.caughtUp}</p>}
+      {ev.caughtUp && <p ref={caughtUpNote} tabIndex={-1} role="status" className={`${callout.info} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{ev.caughtUp}</p>}
       {!signedIn && (
         <div className={`${callout.warn} flex-wrap items-center`}>
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />

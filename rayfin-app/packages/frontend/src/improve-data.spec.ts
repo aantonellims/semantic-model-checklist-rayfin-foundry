@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
-  isSelected, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
+  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
+  isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
 import { MODEL_ID, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
@@ -161,6 +161,18 @@ describe('reading the answers of the other improve functions', () => {
     expect(answer.bundle).toEqual({ filename: 'x.zip', zip: 'UEs=', summary: 'Two changes.', baseFingerprint: 'abc', included: ['p1'], skipped: [{ proposalId: 'p2', reason: 'Out of date' }], files: 3 });
   });
 
+  it('reads a proposal of an export by its id, also when the answer names it the way the page asked for it, with the moment it was made', () => {
+    const answer = exportFrom({
+      state, export: {
+        filename: 'x.zip', zip: 'UEs=', summary: '', baseFingerprint: '', included: ['p1@2026-11-11T09:30:00.000Z', 'p3'], files: 1,
+        skipped: [{ proposalId: 'p2@2026-11-11T09:31:00.000Z', reason: 'It was made again after you looked at it. Look at the new proposal and choose it again.' }, { proposalId: 'p4', reason: 'It proposes no change.' }],
+      },
+    });
+    expect(answer.bundle.included).toEqual(['p1', 'p3']);
+    expect(answer.bundle.skipped.map((entry) => entry.proposalId)).toEqual(['p2', 'p4']);
+    expect(answer.bundle.skipped[0].reason).toBe('It was made again after you looked at it. Look at the new proposal and choose it again.');
+  });
+
   it('refuses an export without a file, or one whose shape is wrong', () => {
     const base = { filename: 'x.zip', zip: 'UEs=', summary: '', baseFingerprint: '', included: [], skipped: [], files: 0 };
     expect(() => exportFrom({ state, export: { ...base, zip: '' } })).toThrow('invalid download');
@@ -259,6 +271,30 @@ describe('the rules the page applies', () => {
     for (const entry of [blocked, stale, draft, nothing, empty]) {
       expect(isSelectable(entry), entry.id).toBe(false);
       expect(isSelected(entry, { [choiceKey(entry)]: true }), entry.id).toBe(false);
+    }
+  });
+
+  it('names a proposal for the server by its id and the moment it was made, exactly as the page received it', () => {
+    expect(chosenEntry(parsed())).toBe('p-i16@2026-11-11T09:30:00.000Z');
+    expect(chosenEntry({ id: 'p-i17', createdAt: '2026-11-11T09:31:12.345678Z' })).toBe('p-i17@2026-11-11T09:31:12.345678Z');
+    expect(chosenEntry(parsed({ id: 'p-i17', createdAt: '2026-11-11T09:45:00.000Z' }))).not.toBe(chosenEntry(parsed({ id: 'p-i17' })));
+  });
+
+  it('reads the id of such an entry, and of a bare id, as the server does: up to the first @', () => {
+    expect(proposalIdOf('p-i16@2026-11-11T09:30:00.000Z')).toBe('p-i16');
+    expect(proposalIdOf('p-i16')).toBe('p-i16');
+    expect(proposalIdOf('p-i16@2026-11-11T09:30:00.000Z@x')).toBe('p-i16');
+    expect(proposalIdOf(chosenEntry(parsed()))).toBe(parsed().id);
+    expect(proposalIdOf('')).toBe('');
+  });
+
+  it('recognises the refusal of the server for a proposal that was made again, as apply and export word it, and nothing else', () => {
+    const reason = 'It was made again after you looked at it. Look at the new proposal and choose it again.';
+    expect(isMadeAgainError(`${reason} Reload the page and choose again.`)).toBe(true);
+    expect(isMadeAgainError(`None of the selected proposals can be exported. ${reason}`)).toBe(true);
+    expect(isMadeAgainError('IT WAS MADE AGAIN AFTER YOU LOOKED AT IT.')).toBe(true);
+    for (const other of ['', 'It was made for an older version of the model. Propose it again.', 'The proposal no longer exists.', 'None of the selected proposals can be exported. It proposes no change.', 'The model changed since the proposal was made.']) {
+      expect(isMadeAgainError(other), other).toBe(false);
     }
   });
 

@@ -231,10 +231,10 @@ export function exportFrom(value: unknown): { state: ImproveState; bundle: Expor
     state,
     bundle: {
       filename: text(bundle.filename, 200), zip, summary: optionalText(bundle.summary, 2000), baseFingerprint: optionalText(bundle.baseFingerprint, 128),
-      included: lines(bundle.included, LIMITS.proposals, 200), files: whole(bundle.files),
+      included: lines(bundle.included, LIMITS.proposals, 200).map(proposalIdOf), files: whole(bundle.files),
       skipped: entries(bundle.skipped, LIMITS.proposals, (entry) => {
         const skipped = object(entry);
-        return { proposalId: text(skipped.proposalId, 200), reason: text(skipped.reason, 600) };
+        return { proposalId: proposalIdOf(text(skipped.proposalId, 200)), reason: text(skipped.reason, 600) };
       }, 'cut'),
     },
   };
@@ -330,6 +330,24 @@ export function keptChoices(choices: Choices, proposals: readonly Proposal[]): C
 }
 export function selectedProposals(proposals: readonly Proposal[], choices: Choices): Proposal[] {
   return proposals.filter((proposal) => isSelected(proposal, choices));
+}
+
+/**
+ * How the page names a proposal when it asks the server to export or apply it: its id and the moment it was made, as the page received it. The server
+ * keeps the id of an item's proposal when the proposal is made again, so the id alone could stand for edits the person never looked at; a proposal that
+ * was made again since is refused.
+ */
+export const chosenEntry = (proposal: Pick<Proposal, 'id' | 'createdAt'>): string => `${proposal.id}@${proposal.createdAt}`;
+
+/** The proposal id of such an entry. The server answers about a proposal by its id alone; this reads either form. */
+export function proposalIdOf(entry: string): string {
+  const at = entry.indexOf('@');
+  return at < 0 ? entry : entry.slice(0, at);
+}
+
+/** The refusal of the server for a proposal that was made again after the person looked at it. */
+export function isMadeAgainError(text: string): boolean {
+  return /made again after you looked at it/i.test(text);
 }
 
 /** How many proposals wait for the user: the ones made on the model as it is now, so not the ones that have to be proposed again. */

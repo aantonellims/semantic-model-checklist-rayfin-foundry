@@ -8,7 +8,7 @@ import { improveTiming } from '@/improve/timing';
 import { useImprove } from '@/improve/use-improve';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import {
-  RUN, SCRIPTS, WORKSPACE_ID, MODEL_ID, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
+  RUN, SCRIPTS, WORKSPACE_ID, MODEL_ID, MADE_AGAIN, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
 } from '@/test/fixtures-improve';
 import type { PageProps } from '@/page-contracts';
 
@@ -763,7 +763,7 @@ describe('step 4: exporting and applying', () => {
     const { backend, props } = await ready(withProposals(proposal()));
     click('Export for CI/CD', bar());
     expect(await bar().findByText('Your export was downloaded: sales-model-changes.zip')).toBeVisible();
-    expect(backend.functions.improveExport.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16'], userToken: token }, { timeoutMs: 245_000 });
+    expect(backend.functions.improveExport.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@2026-11-11T09:30:00.000Z'], userToken: token }, { timeoutMs: 245_000 });
     expect(props.withToken).toHaveBeenCalledWith({}, expect.any(Function));
     expect(downloads).toHaveLength(1);
     expect(downloads[0].name).toBe('sales-model-changes.zip');
@@ -782,7 +782,7 @@ describe('step 4: exporting and applying', () => {
     fireEvent.click(article('Rename 2 columns').getByRole('checkbox'));
     click('Export for CI/CD', bar());
     await bar().findByText(/Your export was downloaded/);
-    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16', 'p-i17']);
+    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@2026-11-11T09:30:00.000Z', 'p-i17@2026-11-11T09:30:00.000Z']);
   });
 
   it('lists what the server left out of the export, by the title of the proposal and the reason', async () => {
@@ -816,7 +816,7 @@ describe('step 4: exporting and applying', () => {
     expect(within(alert).getByText('What to do')).toBeVisible();
     expect(within(alert).getByText(/Each proposal is made on its own, from the same version of the model, so two that change the same lines cannot go in together\./)).toBeVisible();
     expect(within(alert).getByText(/Apply or export one of them first, without the others\. When that change has gone through, the model is a new version and the other proposals are out of date: propose them again/)).toBeVisible();
-    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16', 'p-i17']);
+    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@2026-11-11T09:30:00.000Z', 'p-i17@2026-11-11T09:30:00.000Z']);
     expect(downloads).toHaveLength(0);
     expect(bar().getByRole('button', { name: 'Export for CI/CD' })).toBeEnabled();
     expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
@@ -1051,7 +1051,7 @@ describe('applying the changes', () => {
     const { backend, props } = await applying();
     const result = await bar().findByText('The changes were applied and checked.');
     expect(result).toBeVisible();
-    expect(backend.functions.improveApply.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16'], confirm: 'Sales model', userToken: token }, { timeoutMs: 120_000 });
+    expect(backend.functions.improveApply.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@2026-11-11T09:30:00.000Z'], confirm: 'Sales model', userToken: token }, { timeoutMs: 120_000 });
     expect(backend.functions.improveAdvance.invoke).toHaveBeenCalledWith({ runId: 'run-1', operationId: 'op-1', userToken: token }, { timeoutMs: 245_000 });
     expect(backend.named('improveAdvance')).toHaveLength(4);
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -2679,6 +2679,174 @@ describe('telling the shell that the evaluation may be out of date', () => {
       confirmRestore();
       expect(await (await barOnceStarted()).findByText('The backup was restored and checked.')).toBeVisible();
       expect(errors).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('a proposal that was made again after the user looked at it', () => {
+  const FIRST = 'p-i16@2026-11-11T09:30:00.000Z';
+  const SECOND = 'p-i17@2026-11-11T09:31:12.345Z';
+  const REFUSED_APPLY = `${MADE_AGAIN} Reload the page and choose again.`;
+  const NEW_SUMMARY = 'Gives the quantity column a business name.';
+  /** The safe proposal, and the one that needs review, which the user ticks: made at different moments, so that each entry can be told from the other. */
+  const two = () => withProposals(proposal(), reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' }));
+  const tickRename = () => fireEvent.click(article('Rename 2 columns').getByRole('checkbox'));
+  /** The agent makes a proposal again behind the page's back, as a call can that finishes after the page gave up on it: the same id, other edits, another moment. */
+  const madeAgain = (backend: Backend) => {
+    backend.state.proposals = backend.state.proposals.map((entry) => (entry.id === 'p-i17' ? { ...entry, createdAt: '2026-11-11T09:45:00.000Z', summary: NEW_SUMMARY } : entry));
+  };
+  const askToApply = (name: string) => {
+    fireEvent.click(bar().getByRole('button', { name }));
+    typeName('Sales model');
+    return screen.getByRole('dialog');
+  };
+
+  describe('what the page sends', () => {
+    it('names each proposal of an apply by its id and the moment it was made, each by its own', async () => {
+      const { backend } = await ready(two());
+      tickRename();
+      click('Back up and apply 2 changes', within(askToApply('Back up and apply 2 changes')));
+      expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
+      expect(backend.named('improveApply')).toHaveLength(1);
+      expect(backend.named('improveApply')[0].input.proposalIds).toEqual([FIRST, SECOND]);
+    });
+
+    it('names each proposal of an export the same way', async () => {
+      const { backend } = await ready(two());
+      tickRename();
+      click('Export for CI/CD', bar());
+      await bar().findByText(/Your export was downloaded/);
+      expect(backend.named('improveExport')[0].input.proposalIds).toEqual([FIRST, SECOND]);
+      expect(bar().getByText('2 changes in 1 file. Descriptions for the measures of Sales.')).toBeVisible();
+    });
+
+    it('sends only what is selected: a proposal that needs review and was not ticked is not named', async () => {
+      const { backend } = await ready(two());
+      click('Export for CI/CD', bar());
+      await bar().findByText(/Your export was downloaded/);
+      expect(backend.named('improveExport')[0].input.proposalIds).toEqual([FIRST]);
+    });
+  });
+
+  describe('when an apply is refused', () => {
+    it('shows the text of the server in the dialog, starts nothing, and puts the new proposal on the page to look at', async () => {
+      const { backend } = await ready(two());
+      tickRename();
+      const dialog = askToApply('Back up and apply 2 changes');
+      madeAgain(backend);
+      click('Back up and apply 2 changes', within(dialog));
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(REFUSED_APPLY);
+      expect(backend.named('improveApply')).toHaveLength(1);
+      expect(backend.named('improveApply')[0].input.proposalIds).toEqual([FIRST, SECOND]);
+      expect(backend.named('improveAdvance')).toHaveLength(0);
+      expect(backend.state.operation).toBeUndefined();
+      expect(bar().queryByText('Applying your changes to the model.')).toBeNull();
+      expect(screen.getByRole('dialog')).toBeVisible();
+      expect(within(dialog).getByRole('button', { name: 'Back up and apply 2 changes' })).toBeEnabled();
+      expect(backend.named('improveState')).toHaveLength(2);
+      expect(article('Rename 2 columns').getByText(NEW_SUMMARY)).toBeVisible();
+      expect(article('Rename 2 columns').getByRole('checkbox')).not.toBeChecked();
+    });
+
+    it('lets the user close the dialog, look at the new proposal, choose it again, and apply it as the new proposal', async () => {
+      const { backend } = await ready(two());
+      tickRename();
+      const dialog = askToApply('Back up and apply 2 changes');
+      madeAgain(backend);
+      click('Back up and apply 2 changes', within(dialog));
+      await within(dialog).findByRole('alert');
+      click('Cancel', within(dialog));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+      expect(bar().getByRole('button', { name: 'Back up and apply 1 change' })).toHaveFocus();
+      expect(screen.getByRole('button', { name: 'Create a backup now' })).toBeEnabled();
+      tickRename();
+      expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
+      click('Back up and apply 2 changes', within(askToApply('Back up and apply 2 changes')));
+      expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
+      expect(backend.named('improveApply')).toHaveLength(2);
+      expect(backend.named('improveApply')[1].input.proposalIds).toEqual([FIRST, 'p-i17@2026-11-11T09:45:00.000Z']);
+      expect(backend.named('improveAdvance').length).toBeGreaterThan(0);
+    });
+
+    it('moves the focus to the proposals when nothing is selected any more, because the button that opened the dialog is gone', async () => {
+      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+      tickRename();
+      const dialog = askToApply('Back up and apply 1 change');
+      madeAgain(backend);
+      click('Back up and apply 1 change', within(dialog));
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(REFUSED_APPLY);
+      click('Cancel', within(dialog));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Apply' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Review the proposals' })).toHaveFocus();
+      expect(article('Rename 2 columns').getByRole('checkbox')).not.toBeChecked();
+      expect(screen.getByText('Select the changes you want to export or apply, and the Apply bar appears.')).toBeVisible();
+    });
+
+    it('does not read the list again for a refusal about something else', async () => {
+      const { backend } = await ready(two());
+      const dialog = askToApply('Back up and apply 1 change');
+      backend.before = (name) => { if (name === 'improveApply') throw new Error('It was made for an older version of the model. Propose it again. Reload the page and choose again.'); };
+      click('Back up and apply 1 change', within(dialog));
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent('It was made for an older version of the model. Propose it again.');
+      expect(backend.named('improveState')).toHaveLength(1);
+    });
+  });
+
+  describe('when an export is refused or leaves one out', () => {
+    it('shows the text of the server in the Apply bar when it is the only proposal selected, downloads nothing, and puts the new proposal on the page', async () => {
+      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+      tickRename();
+      madeAgain(backend);
+      click('Export for CI/CD', bar());
+      expect(await bar().findByRole('alert')).toHaveTextContent(`None of the selected proposals can be exported. ${MADE_AGAIN}`);
+      expect(backend.named('improveExport')[0].input.proposalIds).toEqual([SECOND]);
+      expect(downloads).toHaveLength(0);
+      expect(backend.named('improveState')).toHaveLength(2);
+      expect(article('Rename 2 columns').getByText(NEW_SUMMARY)).toBeVisible();
+      expect(article('Rename 2 columns').getByRole('checkbox')).not.toBeChecked();
+      expect(bar().getByText('Nothing is selected.')).toBeVisible();
+      expect(bar().getByRole('button', { name: 'Export for CI/CD' })).toBeDisabled();
+    });
+
+    it('exports the new proposal once the user chose it again, under its new moment, and the message goes away', async () => {
+      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+      tickRename();
+      madeAgain(backend);
+      click('Export for CI/CD', bar());
+      await bar().findByRole('alert');
+      tickRename();
+      click('Export for CI/CD', bar());
+      await bar().findByText(/Your export was downloaded/);
+      expect(backend.named('improveExport')[1].input.proposalIds).toEqual(['p-i17@2026-11-11T09:45:00.000Z']);
+      expect(bar().queryByRole('alert')).toBeNull();
+      expect(downloads).toHaveLength(1);
+    });
+
+    it('exports the proposals that were not made again, and lists the one that was by its title with the reason of the server', async () => {
+      const { backend } = await ready(two());
+      tickRename();
+      madeAgain(backend);
+      click('Export for CI/CD', bar());
+      expect(await bar().findByText('Left out:')).toBeVisible();
+      expect(bar().getByText(`Rename 2 columns: ${MADE_AGAIN}`)).toBeVisible();
+      expect(bar().getByText('1 change in 1 file. Descriptions for the measures of Sales.')).toBeVisible();
+      expect(bar().queryByRole('alert')).toBeNull();
+      expect(downloads).toHaveLength(1);
+      expect(backend.named('improveExport')[0].input.proposalIds).toEqual([FIRST, SECOND]);
+      expect(backend.named('improveState')).toHaveLength(1);
+      expect(article('Rename 2 columns').getByText(NEW_SUMMARY)).toBeVisible();
+      expect(article('Rename 2 columns').getByRole('checkbox')).not.toBeChecked();
+      expect(bar().getByText('1 change selected: 1 safe.')).toBeVisible();
+    });
+
+    it('does not read the list again for a refusal about something else', async () => {
+      const { backend } = await ready(two());
+      backend.before = (name) => { if (name === 'improveExport') throw new Error('None of the selected proposals can be exported. It proposes no change.'); };
+      click('Export for CI/CD', bar());
+      expect(await bar().findByRole('alert')).toHaveTextContent('None of the selected proposals can be exported. It proposes no change.');
+      expect(backend.named('improveState')).toHaveLength(1);
     });
   });
 });

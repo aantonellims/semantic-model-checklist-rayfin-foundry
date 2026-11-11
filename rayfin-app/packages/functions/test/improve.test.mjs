@@ -236,6 +236,26 @@ test('a model with an incremental refresh policy is never changed from here: the
   assert.ok(exported.export.files > 0, 'the pipeline route is open');
 });
 
+test('a proposal that was made again after the person looked at it is not the one that was chosen', async () => {
+  const { ctx, runId } = await reviewed();
+  hooks.now = () => Date.parse('2026-11-11T10:00:00Z');
+  const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const shown = first.state.proposals.find((entry) => entry.id === first.proposalId).createdAt;
+  // The same finding is proposed again, with other edits: the id is the same, what the person reviewed is gone.
+  hooks.now = () => Date.parse('2026-11-11T10:05:00Z');
+  const again = await proposeEdit(ctx, runId, 'i13', [describe(), finish('Only the description')]);
+  assert.equal(again.proposalId, first.proposalId);
+  await assert.rejects(improveExport(ctx, runId, [`${first.proposalId}@${shown}`], token), /It was made again after you looked at it/);
+  await assert.rejects(improveApply(ctx, runId, [`${first.proposalId}@${shown}`], 'Test model', token), /It was made again after you looked at it/);
+  assert.equal(model.updates.length, 0);
+  const nowShown = again.state.proposals.find((entry) => entry.id === again.proposalId).createdAt;
+  assert.notEqual(nowShown, shown);
+  const exported = JSON.parse(await improveExport(ctx, runId, [`${again.proposalId}@${nowShown}`], token));
+  assert.ok(exported.export.files > 0, 'the proposal as it is shown now is accepted');
+  const plain = JSON.parse(await improveExport(ctx, runId, [again.proposalId], token));
+  assert.ok(plain.export.files > 0, 'a bare id still works');
+});
+
 test('a proposal made for an older version of the model is marked stale, and discarding removes it', async () => {
   const { ctx, runId, rows } = await reviewed();
   const { proposalId } = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);

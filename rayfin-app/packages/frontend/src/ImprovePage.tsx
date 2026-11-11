@@ -88,7 +88,10 @@ function ImproveContent(props: PageProps) {
 
   function closeDialog(returnFocus: boolean) {
     setDialog(undefined);
-    if (returnFocus && opener.current?.isConnected) opener.current.focus();
+    if (!returnFocus) return;
+    // The button that opened the dialog can be gone by then (a refused apply read the list again, and nothing is selected any more): the focus goes to the proposals.
+    if (opener.current?.isConnected) opener.current.focus();
+    else document.getElementById(proposalsId)?.focus();
   }
   function ask(request: DialogRequest, trigger: HTMLElement) {
     opener.current = trigger;
@@ -138,7 +141,7 @@ function ImproveContent(props: PageProps) {
           <ApplyBar headingId={barId} total={selected.length} safe={safe} review={selected.length - safe} writes={state.writes} operation={operation} driving={improve.driving}
             finished={improve.finished} exported={improve.exported} titleOf={titleOf} canExport={canUseIdentity} canApply={canApply} blockReason={blockReason}
             error={improve.errors.apply} note={improve.notes.apply} runId={run.id}
-            onExport={() => void improve.exportChanges(selected.map((proposal) => proposal.id))} onApply={(trigger) => ask({ kind: 'apply', proposals: selected }, trigger)}
+            onExport={() => void improve.exportChanges(selected)} onApply={(trigger) => ask({ kind: 'apply', proposals: selected }, trigger)}
             onContinue={improve.continueOperation} onDismiss={improve.dismissResult} onRerun={props.rerunItems} onGoTo={props.goTo} />
         )}
       </StepCard>
@@ -161,7 +164,7 @@ function ImproveContent(props: PageProps) {
             ? 'Some of these can change numbers or break reports that use these names. You agreed to this when you selected them. A backup holds the definition only, not the data, permissions, role members or refresh schedules.'
             : 'A backup holds the definition of the model only, not the data, permissions, role members or refresh schedules.'}
           confirmLabel={`Back up and apply ${plural(dialog.proposals.length, 'change')}`}
-          onConfirm={async () => { await improve.beginApply(dialog.proposals.map((proposal) => proposal.id), dialogItems, run.displayName); closeDialog(false); setFocusBar((tick) => tick + 1); }}
+          onConfirm={async () => { await improve.beginApply(dialog.proposals, dialogItems, run.displayName); closeDialog(false); setFocusBar((tick) => tick + 1); }}
           onCancel={() => closeDialog(true)} />
       )}
       {dialog?.kind === 'restore' && (

@@ -240,15 +240,25 @@ export async function improveDiscard(ctx: StoreContext, runId: string, proposalI
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }
 
-/** The proposals a person chose, each checked against the model as it is reviewed now. */
+/**
+ * The proposals a person chose, each checked against the model as it is reviewed now. An entry is a proposal id, optionally followed by `@` and the
+ * time the proposal was made, as the page showed it: a proposal that was made again since is not the one that was looked at, and is not used.
+ */
 async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, current: string) {
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new Error('Choose the proposals to use.');
   const known = await listProposals(ctx, runId);
   const chosen: StoredProposal[] = [];
   const skipped: { proposalId: string; reason: string }[] = [];
-  for (const id of new Set(ids as string[])) {
+  const seen = new Set<string>();
+  for (const entry of ids as string[]) {
+    const at = entry.indexOf('@');
+    const id = at < 0 ? entry : entry.slice(0, at);
+    const shown = at < 0 ? undefined : entry.slice(at + 1);
+    if (seen.has(id)) continue;
+    seen.add(id);
     const proposal = known.find((candidate) => candidate.id === id);
     if (!proposal) skipped.push({ proposalId: id, reason: 'The proposal no longer exists.' });
+    else if (shown !== undefined && shown !== proposal.createdAt) skipped.push({ proposalId: id, reason: 'It was made again after you looked at it. Look at the new proposal and choose it again.' });
     else if (proposal.baseFingerprint !== current) skipped.push({ proposalId: id, reason: 'It was made for an older version of the model. Propose it again.' });
     else if (proposal.draft) skipped.push({ proposalId: id, reason: 'It is a draft for you to paste in Power BI, not a change to the model.' });
     else if (proposal.noChange || !proposal.edits.length) skipped.push({ proposalId: id, reason: 'It proposes no change.' });

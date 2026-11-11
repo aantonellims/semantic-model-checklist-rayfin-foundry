@@ -118,6 +118,9 @@ export const SCRIPTS = {
 /** The review the server hands back after a change; the page passes it on without reading it. */
 export const REVIEW_AFTER = { run: RUN, sections: [], results: [], signoffs: {}, questionsReady: false };
 
+/** What the server says about a proposal that was made again after the person looked at it. */
+export const MADE_AGAIN = 'It was made again after you looked at it. Look at the new proposal and choose it again.';
+
 type Call = { name: string; input: Record<string, unknown> };
 type Hook = (name: string, input: Record<string, unknown>) => void | Promise<void>;
 export type Answer = { state: StatePayload } & Record<string, unknown>;
@@ -154,6 +157,29 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   };
   const answer = (extra: Record<string, unknown> = {}) => ({ state: structuredClone(backend.state), ...extra });
 
+  /**
+   * Like the server: the proposals a person chose, by entry. An entry is a proposal id, optionally followed by `@` and the moment the proposal was made as the
+   * page showed it; a proposal that was made again since (the same id, another moment) is not the one that was looked at, and is left out with its reason.
+   */
+  const choose = (entries: unknown) => {
+    if (!Array.isArray(entries) || !entries.every((entry) => typeof entry === 'string')) throw new Error('Choose the proposals to use.');
+    const chosen: ProposalPayload[] = [];
+    const skipped: { proposalId: string; reason: string }[] = [];
+    const seen = new Set<string>();
+    for (const entry of entries as string[]) {
+      const at = entry.indexOf('@');
+      const id = at < 0 ? entry : entry.slice(0, at);
+      const shown = at < 0 ? undefined : entry.slice(at + 1);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const found = backend.state.proposals.find((candidate) => candidate.id === id);
+      if (!found) skipped.push({ proposalId: id, reason: 'The proposal no longer exists.' });
+      else if (shown !== undefined && shown !== found.createdAt) skipped.push({ proposalId: id, reason: MADE_AGAIN });
+      else chosen.push(found);
+    }
+    return { chosen, skipped };
+  };
+
   const define = (name: string, handler: (input: Record<string, unknown>) => unknown) => {
     backend.functions[name] = {
       invoke: vi.fn(async (input: Record<string, unknown> = {}) => {
@@ -188,9 +214,11 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     return answer();
   });
   define('improveExport', (input) => {
-    const ids = input.proposalIds as string[];
+    const { chosen, skipped } = choose(input.proposalIds);
+    if (!chosen.length) throw new Error(`None of the selected proposals can be exported.${skipped.length ? ` ${skipped[0].reason}` : ''}`);
+    const ids = chosen.map((entry) => entry.id);
     log('export', `Exported ${ids.length} change${ids.length === 1 ? '' : 's'}`);
-    return answer({ export: { filename: 'sales-model-changes.zip', zip: zip(), summary: 'Descriptions for the measures of Sales.', baseFingerprint: 'abcdef0123456789abcdef0123456789', included: ids, skipped: [], files: 1 } });
+    return answer({ export: { filename: 'sales-model-changes.zip', zip: zip(), summary: 'Descriptions for the measures of Sales.', baseFingerprint: 'abcdef0123456789abcdef0123456789', included: ids, skipped, files: 1 } });
   });
   define('improveBackup', () => {
     const made = backup({ id: `b${++sequence}`, label: `Backup ${sequence}`, reason: 'manual', pristine: false, createdAt: new Date(Date.UTC(2026, 10, 11, 10, sequence)).toISOString() });
@@ -204,6 +232,11 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   });
   const start = (kind: 'apply' | 'restore') => (input: Record<string, unknown>) => {
     if (input.confirm !== RUN.displayName) throw new Error('The name you typed does not match the model.');
+    if (kind === 'apply') {
+      const { chosen, skipped } = choose(input.proposalIds);
+      if (skipped.length) throw new Error(`${skipped[0].reason} Reload the page and choose again.`);
+      if (!chosen.length) throw new Error('Choose at least one proposal to apply.');
+    }
     backend.state.operation = operation({ kind });
     return answer();
   };

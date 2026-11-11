@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  advanceFrom, backupMadeFrom, backupZipFrom, exportFrom, improveEnvelopeFrom, proposedFrom, readyProposals, reloadFrom,
-  type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Verification,
+  advanceFrom, backupMadeFrom, backupZipFrom, chosenEntry, exportFrom, improveEnvelopeFrom, isMadeAgainError, proposedFrom, readyProposals, reloadFrom,
+  type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Proposal, type Verification,
 } from '@/improve-data';
 import { downloadBase64 } from '@/improve/download';
 import {
@@ -281,12 +281,25 @@ export function useImprove(props: PageProps) {
     });
   }
 
-  function exportChanges(proposalIds: string[]) {
+  /** A proposal that was made again since the person looked at it is refused with a message that sends them to the new one: the list is read again, so that it is there to look at. */
+  async function showNewProposals(failure: unknown) {
+    if (isMadeAgainError(message(failure))) await syncState();
+  }
+
+  function exportChanges(proposals: readonly Pick<Proposal, 'id' | 'createdAt'>[]) {
     return act('apply', 'Building the export...', async () => {
       await renewSessionBeforeLongCall(latest.current.client.auth);
       setExported(undefined);
       setFinished(undefined);
-      const answer = exportFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveExport.invoke({ runId, proposalIds, userToken }, { timeoutMs: 245_000 })));
+      const proposalIds = proposals.map(chosenEntry);
+      let reply: unknown;
+      try {
+        reply = await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveExport.invoke({ runId, proposalIds, userToken }, { timeoutMs: 245_000 }));
+      } catch (failure) {
+        await showNewProposals(failure);
+        throw failure;
+      }
+      const answer = exportFrom(reply);
       adopt(answer.state);
       downloadBase64(answer.bundle.zip, answer.bundle.filename, 'application/zip', 'model-changes.zip');
       if (alive.current) setExported({ filename: answer.bundle.filename, summary: answer.bundle.summary, baseFingerprint: answer.bundle.baseFingerprint, included: answer.bundle.included, skipped: answer.bundle.skipped, files: answer.bundle.files });
@@ -405,6 +418,7 @@ export function useImprove(props: PageProps) {
       rememberIfLost(failure);
       // A start that nobody answered may have started anyway: the state is read again, so that an operation that is waiting shows up and is not started twice.
       if (isStepLost(failure)) await syncState();
+      else await showNewProposals(failure);
       idle.current = true;
       if (alive.current) {
         setBusy('');
@@ -435,7 +449,8 @@ export function useImprove(props: PageProps) {
     });
   }
 
-  function beginApply(proposalIds: string[], itemIds: string[], confirm: string) {
+  function beginApply(proposals: readonly Pick<Proposal, 'id' | 'createdAt'>[], itemIds: string[], confirm: string) {
+    const proposalIds = proposals.map(chosenEntry);
     return beginOperation('apply', 'Applying the changes to the model...', itemIds, (userToken) => latest.current.client.functions.improveApply.invoke({ runId, proposalIds, confirm, userToken }, { timeoutMs: 120_000 }));
   }
 

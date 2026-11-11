@@ -1896,7 +1896,7 @@ describe('coming back to a step that was left running', () => {
   function holdCall(fake: FakeEval, name: 'evalStartRun' | 'evalFinishRun' | 'evalSaveQuestions') {
     const gate = latch();
     const invoke = fake.functions[name].invoke as unknown as ReturnType<typeof vi.fn>;
-    const original = invoke.getMockImplementation()!;
+    const original = invoke.getMockImplementation()! as (...args: unknown[]) => unknown;
     invoke.mockImplementation(async (...args: unknown[]) => {
       await gate.opened;
       return original(...args);
