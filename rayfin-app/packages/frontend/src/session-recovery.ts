@@ -1,3 +1,5 @@
+import { CapacityLimitError } from '@/capacity';
+
 /**
  * When the Rayfin session ends in the middle of a review, everything already checked is saved on the server, but the page can no
  * longer call the backend. The app remembers which review was running so that, once the session is back (a reload re-establishes
@@ -23,7 +25,7 @@ export function isSessionLost(error: unknown): boolean {
  */
 export function isStepLost(error: unknown): boolean {
   // The page's own explanations quote the reason of an earlier failure, which can read like a lost step; they are final.
-  if (!(error instanceof Error) || error instanceof LostStepError || error instanceof UnsavedVerdictsError || isSessionLost(error)) return false;
+  if (!(error instanceof Error) || error instanceof LostStepError || error instanceof UnsavedVerdictsError || error instanceof CapacityLimitError || isSessionLost(error)) return false;
   const text = error.message.replace(/^UserThrown:\s*/, '').trim();
   return /\btimed out after \d+\s*ms\b/i.test(text)
     || /^The step did not finish in time\b/.test(text)

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import { CapacityLimitError } from '@/capacity';
 import { isSessionLost, isStepLost, LostStepError, peekInterruptedReview, rememberInterruptedReview, reloadApp, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { api, finding, resetHarness, resumeLastReview, run, seed, store } from '@/test/harness';
 
@@ -59,6 +60,7 @@ describe('recognising a step that never answered', () => {
   it('does not treat the page\'s own explanations as a lost step, even when they quote one', () => {
     expect(isStepLost(new LostStepError('Request timed out after 245000ms. The server did not answer for i01, even when it ran on its own.'))).toBe(false);
     expect(isStepLost(new UnsavedVerdictsError('i01 finished, but the results could not be saved (Request timed out after 60000ms).'))).toBe(false);
+    expect(isStepLost(new CapacityLimitError('The server did not answer for i01, and Fabric says why. Request timed out after 245000ms'))).toBe(false);
   });
 
   it('does not mistake a lost session, or an answer the app itself gave, for one', () => {

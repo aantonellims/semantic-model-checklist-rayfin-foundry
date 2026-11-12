@@ -12,6 +12,7 @@ configure({ asyncUtilTimeout: 5_000 });
 export const api = {
   getHostedState: { invoke: vi.fn() },
   foundryStatus: { invoke: vi.fn() },
+  capacityCheck: { invoke: vi.fn() },
   listWorkspaces: { invoke: vi.fn() },
   listSemanticModels: { invoke: vi.fn() },
   listDataAgents: { invoke: vi.fn() },
@@ -188,6 +189,8 @@ export function resetHarness() {
 
   api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
   api.foundryStatus.invoke.mockResolvedValue(health);
+  // The capacity answers at once unless a test says otherwise.
+  api.capacityCheck.invoke.mockResolvedValue({ state: 'ok', ms: 400 });
   api.listWorkspaces.invoke.mockImplementation(async () => ({ items: workspaces, truncated: false }));
   api.listSemanticModels.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: models[workspaceId] ?? [], truncated: false }));
   api.listDataAgents.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: agents[workspaceId] ?? [], truncated: false }));

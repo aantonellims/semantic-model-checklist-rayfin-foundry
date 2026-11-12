@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { describeReportScan, describeVisualScan, parseReportDefinition, scanReportMeasures } from '../dist/reports.js';
-import { getItemDefinition } from '../dist/fabricItems.js';
+import { getItemDefinition, definitionPolling } from '../dist/fabricItems.js';
+import { CAPACITY_LIMIT_TEXT, CapacityLimitError } from '../dist/core/capacity.js';
+import { publicError } from '../dist/errors.js';
 import { reviewSection } from '../dist/engine.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
 import { resourceDir } from '../dist/resources.js';
@@ -90,6 +92,29 @@ test('the scan stops at its limits and says so, and a failed listing is an error
   assert.equal(failed.inspected, 0);
 });
 
+test('a capacity that refuses the export of a report stops the scan: the other reports are not asked, and no report is called unreadable for it', async () => {
+  const names = Array.from({ length: 8 }, (_, index) => `Report ${index}`);
+  const asked = [];
+  const refusing = async (_token, _workspace, id) => { asked.push(id); throw new CapacityLimitError(); };
+  const stopped = await scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed(...names), read: refusing, concurrency: 2 });
+  assert.equal(stopped.capacityLimited, true);
+  assert.equal(asked.length, 2, 'only the reports that were already being read');
+  assert.deepEqual([stopped.inspected, stopped.unreadable, stopped.reports], [0, 0, []], 'a report that was refused is not one that cannot be read');
+  // Fabric's own words are enough, from an error that is not the app's.
+  const words = await scanReportMeasures({
+    workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('a', 'b', 'c'), concurrency: 1,
+    read: async () => { throw new Error('getDefinition failed: {"errorCode":"PFE_FABRIC_THROTTLED","message":"The request was rejected."}'); },
+  });
+  assert.equal(words.capacityLimited, true);
+  // Any other failure is a report that cannot be read, and the scan goes on, as before.
+  const other = await scanReportMeasures({
+    workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('a', 'b', 'c'),
+    read: async () => { throw new Error('no permission to read its definition (Read and Write are needed)'); },
+  });
+  assert.equal(other.capacityLimited, undefined);
+  assert.deepEqual([other.inspected, other.unreadable], [3, 3]);
+});
+
 test('the digest lists each report-level measure as data, and says plainly when nothing could be checked', async () => {
   const scan = await scanReportMeasures({
     workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Plant dashboard', 'Locked'),
@@ -145,6 +170,70 @@ test('an operation location on another host is never followed with the token, an
   await assert.rejects(getItemDefinition('token', 'not-a-guid', MODEL, AbortSignal.timeout(5000)), /not a valid identifier/);
 });
 
+const REFUSAL = "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+const OPERATION = 'https://wabi-west-us3-a-primary-redirect.analysis.windows.net/v1/operations/op-1';
+const SECRET = 'secret-token-value';
+/** Fabric accepts the export as an operation; `poll` is what the operation (or its result) answers when the reader looks. */
+function exportAnswers(t, poll) {
+  definitionPolling.pauseMs = 1;
+  t.after(() => { definitionPolling.pauseMs = 1000; });
+  globalThis.fetch = async (url) => (String(url).includes('/getDefinition') ? new Response('', { status: 202, headers: { location: OPERATION } }) : poll(String(url)));
+}
+/** The error of an export, whichever way it fails. */
+const exportFails = async () => await getItemDefinition(SECRET, WORKSPACE, MODEL, AbortSignal.timeout(5000)).then(() => assert.fail('the export did not fail'), (error) => error);
+
+test('an export that Fabric ends as failed because its capacity is over its limits is told as that, by its words or by its code alone', async (t) => {
+  for (const error of [
+    // As the export of `ManufacturingOps` answered on 2026-11-12, while every query of its capacity was refused.
+    { errorCode: 'PFE_FABRIC_THROTTLED', message: `Dataset Workload failed to export the dataset with dataset id ${MODEL}. ${REFUSAL} See https://go.microsoft.com/fwlink/?linkid=2247526 to learn more.\r\n`, isRetriable: false },
+    { errorCode: 'PFE_FABRIC_THROTTLED', message: 'The request was rejected.' },
+    { errorCode: 'Throttled', message: REFUSAL },
+  ]) {
+    exportAnswers(t, () => new Response(json({ status: 'Failed', error })));
+    const failure = await exportFails();
+    assert.equal(failure.name, 'CapacityLimitError', json(error));
+    assert.equal(failure.message, CAPACITY_LIMIT_TEXT);
+    assert.equal(publicError(failure), CAPACITY_LIMIT_TEXT);
+  }
+});
+
+test('an export that Fabric ends as failed for another reason keeps that reason in one line, never with the token, and says no more than before when Fabric gave none', async (t) => {
+  exportAnswers(t, () => new Response(json({ status: 'Failed', error: { errorCode: 'ItemNotFound', message: `The item was removed while ${SECRET} was in use.\r\nTry again later.\n` } })));
+  const failure = await exportFails();
+  assert.equal(failure.name, 'DefinitionError');
+  assert.equal(failure.message, 'Fabric could not produce its definition: ItemNotFound: The item was removed while [redacted] was in use. Try again later');
+  assert.ok(!failure.message.includes(SECRET));
+  exportAnswers(t, () => new Response(json({ status: 'Failed' })));
+  assert.equal((await exportFails()).message, 'Fabric could not produce its definition');
+  exportAnswers(t, () => new Response(json({ status: 'Failed', error: { errorCode: 'Bad code!', message: 'x'.repeat(500) } })));
+  assert.equal((await exportFails()).message, `Fabric could not produce its definition: Badcode: ${'x'.repeat(240)}`);
+});
+
+test('a call that Fabric answers with an error is told as a capacity refusal when the body says so, whatever its status, and keeps the words it had when it does not', async (t) => {
+  // The export refused at the door.
+  for (const status of [400, 429, 430, 500, 503]) {
+    globalThis.fetch = async () => new Response(json({ errorCode: 'CapacityLimitExceeded', message: REFUSAL }), { status });
+    assert.equal((await exportFails()).name, 'CapacityLimitError', String(status));
+  }
+  // The operation refused when it is followed, and its result refused when it is fetched.
+  exportAnswers(t, () => new Response(json({ error: { code: 'DatasetExecuteQueriesError', message: REFUSAL } }), { status: 400 }));
+  assert.equal((await exportFails()).name, 'CapacityLimitError');
+  exportAnswers(t, (url) => (url.endsWith('/result') ? new Response(REFUSAL, { status: 400 }) : new Response(json({ status: 'Succeeded' }))));
+  assert.equal((await exportFails()).name, 'CapacityLimitError');
+  // Any other body keeps the words of its status, and so does a body that cannot be read.
+  for (const [status, body, words] of [
+    [429, '{}', /^Fabric is throttling requests$/], [500, 'Internal error', /^Fabric could not return its definition \(HTTP 500\)$/], [503, '', /^Fabric could not return its definition \(HTTP 503\)$/],
+    [403, REFUSAL.replace('exceeded its limits', 'was fine'), /^no permission to read its definition/], [401, '', /^Sign in again/],
+  ]) {
+    globalThis.fetch = async () => new Response(body, { status });
+    const failure = await exportFails();
+    assert.notEqual(failure.name, 'CapacityLimitError', `${status} ${body}`);
+    assert.match(failure.message, words, `${status} ${body}`);
+  }
+  globalThis.fetch = async () => ({ ok: false, status: 502, headers: new Headers(), text: async () => { throw new Error('socket closed'); } });
+  assert.match((await exportFails()).message, /^Fabric could not return its definition \(HTTP 502\)$/);
+});
+
 test('the report snapshot reaches the agent for the report-measure check only, and the check is its own step', async () => {
   assert.match(foundryGuidance('i14').how, /snapshot of the report-level measures/);
   const requests = [];
@@ -167,6 +256,33 @@ test('the report snapshot reaches the agent for the report-measure check only, a
   assert.doesNotMatch(requests[1], /Report-level measures/);
   const { checklist } = await import('../dist/runs.js');
   assert.equal(checklist().flatMap((entry) => entry.items).find((item) => item.id === 'i14').heavy, true);
+});
+
+test('a scan that the capacity refused ends the step before the agent is asked: the checks that need the reports are execution errors, not warnings that rest on nothing', async () => {
+  let asked = 0;
+  globalThis.fetch = async () => { asked += 1; return new Response('{}'); };
+  let loaded = 0;
+  const model = { workspaceId: WORKSPACE, modelId: MODEL, loadDefinition: async () => { loaded += 1; return new Map(); }, executeDax: async () => ({ rowCount: 0, rows: [] }) };
+  const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 't', runtime: 'copilot' };
+  const section = { id: 's1', title: 'Semantic Model Optimization', scope: 'model', notes: [], items: [{ id: 'i14', text: 'Move report-scoped measures', critical: false }, { id: 'i13', text: 'Summarization', critical: false }] };
+  const base = { model, info: { id: MODEL, displayName: 'Plant ops' }, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000 };
+  const refused = await scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Plant dashboard'), read: async () => { throw new CapacityLimitError(); } });
+  const events = [];
+  const result = await reviewSection(client, { ...base, section, itemIds: ['i14'], reportScan: refused, onProgress: (event, unusual) => events.push([event, unusual]) });
+  assert.equal(result.capacityLimited, true);
+  assert.equal(result.findings.size, 0);
+  assert.deepEqual([...result.failures], [['i14', CAPACITY_LIMIT_TEXT]]);
+  assert.deepEqual([asked, loaded], [0, 0], 'neither Foundry nor the stored model was asked for');
+  assert.ok(events.some(([event, unusual]) => unusual === true && /refused to export a report because the capacity is over its limits/.test(event)));
+  // Only the checks of the step are failed, and a scan that was not refused changes nothing.
+  assert.deepEqual([...(await reviewSection(client, { ...base, section, itemIds: ['i13', 'i14'], reportScan: refused })).failures.keys()], ['i14', 'i13']);
+  const fine = await scanReportMeasures({ workspaceId: WORKSPACE, modelId: MODEL, token: 't', list: listed('Plant dashboard'), read: async () => report(MODEL, extended) });
+  assert.equal(fine.capacityLimited, undefined);
+  globalThis.fetch = async (url, init) => (String(url).includes('/conversations?') ? new Response(json({ id: 'conversation' })) : new Response(json({
+    id: 'r', status: 'completed', output: [{ type: 'function_call', name: 'record_item_result', call_id: 'a', arguments: json({ item_id: 'i14', status: 'pass', headline: 'Checked', evidence: '- **Rule:** ok', recommendation: '', fixable: false }) }],
+  })));
+  const ran = await reviewSection(client, { ...base, section, itemIds: ['i14'], reportScan: fine });
+  assert.deepEqual([ran.capacityLimited, [...ran.findings.keys()]], [false, ['i14']]);
 });
 
 // ---- The visuals of a report: the Data Agent grounds its DAX in their titles, fields and filters, hidden pages and visuals included. ----

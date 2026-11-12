@@ -7,6 +7,8 @@ import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
 import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
+import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
+import { definitionPolling } from '../dist/fabricItems.js';
 import { setItemSignoff } from '../dist/remediation.js';
 import { checklist } from '../dist/runs.js';
 
@@ -23,15 +25,31 @@ const cases = Array.from({ length: 8 }, (_, index) => ({ id: `q${index + 1}`, qu
 let output;
 let requests;
 let modelAccess;
+/** What the Power BI query service answers to every query; a service that is not told to refuse answers nothing the tests need. */
+let queryRefusal;
 const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
+/** The Power BI MCP of the query service, as far as the app uses it: it connects to the model and refuses every query with `queryRefusal`. */
+function queryService(init) {
+  const reply = (result, id) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'Content-Type': 'application/json' } });
+  if (init.method === 'GET') return new Response(null, { status: 405 });
+  const body = JSON.parse(init.body);
+  if (String(body.method).startsWith('notifications/')) return new Response(null, { status: 202 });
+  if (body.method === 'initialize') return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }, body.id);
+  const { name } = body.params;
+  const failed = name === 'dax_query_operations';
+  const data = name === 'connection_operations' ? { connectionName: 'pinned' } : name === 'database_operations' ? [{ id: url.split('/').at(-1), name: 'Test model' }] : {};
+  return reply({ content: [{ type: 'text', text: JSON.stringify({ message: failed ? queryRefusal : 'OK', data }) }], isError: failed }, body.id);
+}
 beforeEach(() => {
   output = [];
   requests = [];
   modelAccess = 200;
+  queryRefusal = 'DAX query execution failed: Query (1, 2) The syntax is incorrect.';
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
     if (String(target).includes('api.powerbi.com')) return new Response(modelAccess === 200 ? '{}' : null, { status: modelAccess });
+    if (String(target).includes('/mcp/powerbi/authoring')) return queryService(init);
     if (String(target).includes('login.microsoftonline.com')) return json({ access_token: 'test-token', expires_in: 3600 });
     if (String(target).includes('/conversations?')) return json({ id: `conversation-${requests.length}` });
     if (String(target).includes('/responses?')) {
@@ -412,6 +430,46 @@ test('verdicts the database refuses after the agent finished travel back sealed,
   assert.equal(rows.ReviewFinding.length, 1, 'saving the same verdicts again only replaces them');
 });
 
+const FABRIC_REFUSAL = "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+test('a step whose queries Fabric refuses because its capacity is over its limits answers with that, and the checks it could not do are errors to run again', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  queryRefusal = FABRIC_REFUSAL;
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' })];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i01', 'error']]);
+  assert.equal(answer.errors.i01, CAPACITY_LIMIT_TEXT);
+  assert.ok(answer.results[0].evidence.includes(CAPACITY_LIMIT_TEXT), 'the verdict itself says why, so that the page can tell the person when it reads it back');
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /Fabric refused a query because the capacity is over its limits: the step stops/);
+  assert.match(events, /the checks without a verdict are execution errors/);
+  assert.equal(requests.filter(({ target }) => target.includes('/responses?')).length, 1, 'the agent was not asked again');
+});
+
+test('a query that fails for another reason does not mark the step as refused by the capacity', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }), verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal('capacityLimited' in answer, false);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i01', 'warn']]);
+});
+
+test('verdicts that the database refuses are handed back with the news that the capacity refused the queries, so the page stops the run', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  failing(ctx, { onFindingSelect: () => refuses('HTTP Error 401')() });
+  queryRefusal = FABRIC_REFUSAL;
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' })];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.match(answer.unsaved.seal, /^[0-9a-f]{64}$/);
+  assert.equal(answer.errors.i01, CAPACITY_LIMIT_TEXT);
+  assert.deepEqual(JSON.parse(answer.unsaved.payload).verdicts.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:error']);
+});
+
 test('verdicts that come back are saved only when this server sealed them for this run and this user, and only for checks of the review', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -790,6 +848,50 @@ test('the report-level measures of the connected reports are collected before th
   output = [verdict('i13', 'warn')];
   await runReviewItems(ctx, run.id, ['i13'], token);
   assert.ok(!lastPrompt().includes('Report Only Margin'), 'only the check that needs the scan carries it');
+});
+
+test('a step whose report exports Fabric refuses because its capacity is over its limits ends before the agent is asked, with execution errors and the news for the page', async (t) => {
+  definitionPolling.pauseMs = 1;
+  t.after(() => { definitionPolling.pauseMs = 1000; });
+  const { ctx } = testStore();
+  const reportId = '00000000-0000-0000-0000-0000000000aa';
+  const operation = 'https://wabi-west-us3-a-primary-redirect.analysis.windows.net/v1/operations/op-9';
+  const base = globalThis.fetch;
+  globalThis.fetch = async (target, init = {}) => {
+    const text = String(target);
+    if (text.includes('/items?type=Report')) return new Response(JSON.stringify({ value: [{ id: reportId, displayName: 'Plant dashboard' }] }));
+    if (text.endsWith(`/items/${reportId}/getDefinition`)) return new Response('', { status: 202, headers: { location: operation } });
+    if (text === operation) return new Response(JSON.stringify({ status: 'Failed', error: { errorCode: 'PFE_FABRIC_THROTTLED', message: FABRIC_REFUSAL } }));
+    return base(target, init);
+  };
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const before = requests.length;
+  // What the agent would record when it cannot read the reports, as its guidance tells it to.
+  output = [verdict('i14', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i14'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i14', 'error']], 'a warning that rests on nothing is not saved');
+  assert.equal(answer.errors.i14, CAPACITY_LIMIT_TEXT);
+  assert.equal(requests.slice(before).filter(({ target }) => target.includes('/responses?') || target.includes('/conversations?')).length, 0, 'the agent was not asked');
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /Fabric refused to export a report because the capacity is over its limits: the step stops/);
+  assert.match(events, /Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors/);
+});
+
+test('a Data Agent whose export Fabric refuses because its capacity is over its limits is told as that, not as a permission problem', async () => {
+  const { ctx } = testStore();
+  const agentId = '00000000-0000-0000-0000-0000000000dd';
+  const agentUrl = `https://app.fabric.microsoft.com/groups/00000000-0000-0000-0000-000000000001/aiskills/${agentId}`;
+  const base = globalThis.fetch;
+  const answers = (status, body) => { globalThis.fetch = async (target, init = {}) => (String(target).endsWith(`/items/${agentId}/getDefinition`) ? new Response(body, { status }) : base(target, init)); };
+  for (const status of [400, 429, 503]) {
+    answers(status, JSON.stringify({ errorCode: 'CapacityLimitExceeded', message: FABRIC_REFUSAL }));
+    await assert.rejects(prepareReview(ctx, url, agentUrl, token), { message: CAPACITY_LIMIT_TEXT }, String(status));
+  }
+  answers(403, '{}');
+  await assert.rejects(prepareReview(ctx, url, agentUrl, token), /Data Agent definition not readable \(403\)\. The signed-in user needs Read\+Write on the Data Agent\./);
+  answers(500, 'Internal error');
+  await assert.rejects(prepareReview(ctx, url, agentUrl, token), /Data Agent definition not readable \(500\)\./);
 });
 
 test('the Git connection and the findings recorded so far are collected for the Data Agent checks that need them', async () => {

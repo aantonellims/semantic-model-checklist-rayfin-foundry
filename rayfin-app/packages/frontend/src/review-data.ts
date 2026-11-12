@@ -1,4 +1,5 @@
 import type { AuthSettings } from '@/auth';
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from '@/capacity';
 import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
 
 /** Where the change a finding asks for has to be made, which decides who can make it. */
@@ -91,10 +92,13 @@ function count(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error('The server returned an invalid count.');
   return value;
 }
-// The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it.
-export const message = (error: unknown) => isSessionLost(error)
-  ? SESSION_ENDED
-  : error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
+// The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it. Fabric's own words for a capacity
+// that is over its limits are replaced by the app's, which say what to do about it (a text that already has them is left as it is).
+export function message(error: unknown): string {
+  if (isSessionLost(error)) return SESSION_ENDED;
+  const text = error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
+  return isCapacityLimit(text) && !text.includes(CAPACITY_LIMIT_TEXT) ? CAPACITY_LIMIT_TEXT : text;
+}
 
 export function sectionsFrom(value: unknown): Section[] {
   return array(value).map((entry) => {

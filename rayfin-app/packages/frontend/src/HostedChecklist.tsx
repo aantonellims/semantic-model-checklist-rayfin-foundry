@@ -2,6 +2,7 @@ import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History,
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_PROBE_TIMEOUT_MS, CapacityLimitError, capacityProbeFrom, isCapacityLimit, type CapacityProbe } from '@/capacity';
 import { CheckSection } from '@/CheckSection';
 import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
@@ -17,7 +18,7 @@ import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
-import { readWithRetry, saveHandedBack, type SaveOutcome } from '@/save-handed-back';
+import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
   ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
@@ -91,6 +92,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
+  // What Fabric's capacity said when the last run began, when it was slow to answer: it belongs to the review it was said about.
+  const [capacityNote, setCapacityNote] = useState<{ runId: string; text: string }>();
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
   // Results that finished but that the database did not accept are kept in this tab (see pending-saves.ts); each change to them asks for a new render.
   const [, setPendingVersion] = useState(0);
@@ -451,6 +454,19 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
+  /**
+   * Asks the server whether the capacity of the model takes a query that reads nothing. Fabric says so in its own words when it does not, which is the only
+   * certain sign that the capacity is what is wrong. It never throws: a probe that cannot be made says nothing about the capacity.
+   */
+  async function probeCapacity(): Promise<CapacityProbe | undefined> {
+    if (!client || !run) return undefined;
+    try {
+      return capacityProbeFrom(await withToken({}, (userToken) => client.functions.capacityCheck.invoke({ modelUrl: run.modelUrl, userToken }, { timeoutMs: CAPACITY_PROBE_TIMEOUT_MS })));
+    } catch {
+      return undefined;
+    }
+  }
+
   async function runItems(ids: string[], options: { retrying?: boolean } = {}) {
     if (!client || !run || !foundryReady || busy || staleInputs || operation.current || !ids.length || !account) return;
     operation.current = true;
@@ -459,6 +475,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     carryOn.current = undefined;
     setError('');
     setNotice('');
+    setCapacityNote(undefined);
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
@@ -479,6 +496,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       let prepared = questionsReady;
       // Checks the recovery of a lost step has already repeated on their own in this run.
       const repeated = new Set<string>();
+      // A capacity that refuses requests fails every step that follows, after minutes of work: it is asked first, and the run does not start when it says no.
+      // The probe does not use the database, so it answers when the database is what the capacity refuses.
+      setBusy('Asking Fabric whether its capacity takes requests...');
+      const capacity = await probeCapacity();
+      if (capacity?.state === 'limited') throw new CapacityLimitError(`${CAPACITY_LIMIT_TEXT} Nothing was started. When it has recovered, run the checks again.`);
+      if (capacity?.state === 'slow') {
+        setCapacityNote({ runId: run.id, text: `The Fabric capacity is slow to answer (${seconds(capacity.ms)} for a query that reads nothing), probably because it is close to its limits (or because the model had to be loaded first). The checks go on, but they may take longer than usual, and some may not finish: if so, wait a while and use Retry failed checks.` });
+      }
       // Results that an earlier step finished and the database did not accept are saved before anything runs: running those checks again would only repeat work that is done.
       if (pendingSavesFor(run.id).length) {
         const flushed = await savePending(run.id, setBusy);
@@ -541,13 +566,18 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         latest = validateResults(response.results, sections);
         prepared = response.questionsReady === true;
         applyReview(response);
+        // Fabric refused the queries of the step because its capacity is over its limits: what the step could not check is an error to run again, and every step that
+        // follows would be refused the same way, so the run ends here.
+        if (answer.capacityLimited === true) {
+          throw new CapacityLimitError(`Fabric refused the queries of ${batch.map((item) => item.id).join(', ')}, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept: when it has recovered, choose Resume remaining checks.`);
+        }
       };
       // A step that never answered says nothing about its checks: the server may have saved some of them, or may still be running them (a platform
       // failure ends the request, not the step). Ask it what it kept, wait for the step to finish if it can still be running, then repeat
       // only what is missing, one check per step, and once. A second silence ends the run with a message that says how to carry on.
       // `before` holds the stamp of each check's saved verdict when the step was sent: a verdict the step saved has another one, whatever it said
       // before (a check that is run again already has a verdict, and so may one that failed earlier).
-      const recoverLostStep = async (batch: Item[], title: string, lost: unknown, startedAt: number, before: Map<string, string | undefined>) => {
+      const recoverLostStep = async (batch: Item[], title: string, startedAt: number, before: Map<string, string | undefined>) => {
         const names = batch.map((item) => item.id).join(', ');
         const rowOf = (item: Item) => latest.find((result) => result.itemId === item.id);
         // Without stamps (a server that sends none) a verdict counts as saved by the step once it is not an execution error.
@@ -569,31 +599,40 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         };
         setBusy(`The server did not answer for ${names}. Checking what it saved...`);
         await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
+        // The page could not read what a step that never answered saved. Fabric can say why, for certain, when its capacity is the reason: the probe answers without the database.
+        const silence = async (failure: unknown): Promise<Error> => {
+          if (isSessionLost(failure)) return failure instanceof Error ? failure : new Error(SESSION_ENDED);
+          setBusy(`The server did not answer for ${names}. Asking Fabric whether its capacity is over its limits...`);
+          if (isCapacityLimit(failure) || (await probeCapacity())?.state === 'limited') {
+            return new CapacityLimitError(`The server did not answer for ${names}, and Fabric says why. ${CAPACITY_LIMIT_TEXT} Everything checked before is saved, and the step may have saved some of its own checks too. When the capacity has recovered, reload the app and choose Resume last review: it shows what was saved.`);
+          }
+          return new LostStepError(`The server did not answer for ${names}, and the page could not read what it had saved. The database behind this app is probably slow because the Fabric capacity is busy. Everything checked before is saved: wait a minute or two, then reload the app and choose Resume last review to carry on.`);
+        };
         try {
           await readSaved();
-        } catch {
-          throw lost;
+        } catch (failure) {
+          throw await silence(failure);
         }
-        let lastReadFailed = false;
+        let lastReadFailed: unknown;
         while (stillRunning().length && elapsed() < recoveryTiming.stepCeilingMs) {
           setBusy(`The server did not answer for ${names}. Waiting for the step to finish on the server...`);
           await new Promise((resolve) => setTimeout(resolve, Math.min(recoveryTiming.pollMs, recoveryTiming.stepCeilingMs - elapsed())));
           if (stopped()) return;
           try {
             await readSaved(Math.min(60_000, Math.max(5_000, recoveryTiming.stepCeilingMs - elapsed())));
-            lastReadFailed = false;
+            lastReadFailed = undefined;
           } catch (failure) {
             // A session that ended says so now, not after the wait; any other failure is tried again at the next look.
             if (isSessionLost(failure)) throw failure;
-            lastReadFailed = true;
+            lastReadFailed = failure;
           }
         }
         // Nothing is repeated on what was read before a read that failed: the step may have saved its verdicts since.
-        if (lastReadFailed) {
+        if (lastReadFailed !== undefined) {
           try {
             await readSaved();
-          } catch {
-            throw lost;
+          } catch (failure) {
+            throw await silence(failure);
           }
         }
         for (const item of toRepeat()) {
@@ -605,7 +644,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             await callStep([item]);
           } catch (again) {
             if (!isStepLost(again)) throw again;
-            throw new LostStepError(`${message(again)}. The server did not answer for ${item.id}, even when it ran on its own. Everything checked so far is saved. Run the remaining checks again with Resume remaining checks (or Run full checklist if nothing has been assessed yet).`);
+            const why = (await probeCapacity())?.state === 'limited' ? ` ${CAPACITY_LIMIT_TEXT}` : '';
+            throw new LostStepError(`${message(again).replace(/[.\s]*$/, '')}. The server did not answer for ${item.id}, even when it ran on its own.${why} Everything checked so far is saved. Run the remaining checks again with Resume remaining checks (or Run full checklist if nothing has been assessed yet).`);
           }
         }
       };
@@ -617,7 +657,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           await callStep(batch);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
-          await recoverLostStep(batch, title, failure, startedAt, before);
+          await recoverLostStep(batch, title, startedAt, before);
         }
       };
       for (const section of sections) {
@@ -646,19 +686,28 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
       applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
-      if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      if (latest.some((result) => result.status === 'error')) {
+        // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
+        setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
+          ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
+          : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      }
     } catch (failure) {
       const reason = message(failure);
       if (isSessionLost(failure)) {
         // Everything already checked is saved. Remember the review, so that once the session is back it is restored and carries on.
         rememberInterruptedReview(run.id);
         setError(`${reason} Completed findings have been saved. Choose Reconnect and resume to carry on where it stopped.`);
-      } else if (failure instanceof LostStepError || failure instanceof UnsavedVerdictsError) {
+      } else if (failure instanceof LostStepError || failure instanceof UnsavedVerdictsError || failure instanceof CapacityLimitError) {
         setError(reason);
+      } else if (isCapacityLimit(failure)) {
+        // Fabric's own words for it, from somewhere the page did not expect them: the review is read again by reloading, as after any call that did not answer.
+        setError(`${reason} Everything checked before is saved. When the capacity has recovered, reload the app and choose Resume last review.`);
       } else {
         // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
         const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';
-        setError(`${reason}${advice}`);
+        const stated = advice && !/[.!?]\s*$/.test(reason) ? `${reason.trimEnd()}.` : reason;
+        setError(`${stated}${advice}`);
       }
     } finally {
       operation.current = false;
@@ -955,6 +1004,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           </div>
         )}
         {reconnected && !error && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Your Fabric session was reconnected and this review was restored where it stopped.</p>}
+        {capacityNote && capacityNote.runId === run?.id && <p className={callout.warn}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden /><span>{capacityNote.text}</span></p>}
         <section aria-label="Run the checks" className={`${card} rise space-y-4 p-5 sm:p-6`}>
           <div className="flex flex-wrap items-center gap-2.5">
             <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>

@@ -176,7 +176,7 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
 /** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
 interface StepState { startedAt: number; deadlineMs: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean }
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
-interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[] }
+interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean }
 
 /** The platform ends an invocation at 250 s and the page stops waiting at 245 s: a step answers before either, so one that is stuck can still say where. */
 const STEP_DEADLINE_MS = 230_000;
@@ -251,6 +251,7 @@ function unsavedAnswer(ctx: StoreContext, id: string, step: StepState, pending: 
   const saveError = publicError(error).slice(0, 300);
   return JSON.stringify({
     unsaved: sealVerdicts(ctx, id, pending.verdicts, { ...step.trace?.describe(), saveError }), saveError, errors: pending.errors, tools: pending.tools,
+    ...(pending.capacityLimited ? { capacityLimited: true } : {}),
   });
 }
 
@@ -335,6 +336,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     }
   })();
   note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
+  if (result.capacityLimited) note('Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors', true);
   const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
@@ -352,7 +354,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
   // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
-  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) };
+  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited };
   step.pending = pending;
   let kept: string[] = [];
   try {
@@ -386,7 +388,11 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     note(`the review could not be read back: ${publicError(error)}`);
   }), undefined);
   if (!readBack.state && !readBack.failed) note('the review was not read back in time; the page asks for it');
-  return JSON.stringify({ ...(readBack.state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), kept, tools: result.toolCalls.slice(0, 40) });
+  return JSON.stringify({
+    ...(readBack.state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), kept, tools: result.toolCalls.slice(0, 40),
+    // Said so that the page stops the run: every other step would be refused as well, and each would only keep the capacity busy longer.
+    ...(result.capacityLimited ? { capacityLimited: true } : {}),
+  });
 }
 
 /** What writing the verdicts of a step did to the review. */

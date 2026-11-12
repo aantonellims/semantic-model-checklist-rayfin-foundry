@@ -1,3 +1,4 @@
+import { CAPACITY_TAG } from '@/capacity';
 import { latestRunOf, plural, whyNotContinue, type EvalState, type RunStatus, type Route, type SetSource, type Verdict } from '@/eval-data';
 import { progressed, type StepKind } from '@/evaluate/flights';
 
@@ -24,6 +25,7 @@ export const TAG_INFO: Record<string, { label: string; help: string }> = {
   'missing-columns': { label: 'Missing columns', help: 'Some expected columns are not in the answer.' },
   'value-mismatch': { label: 'Different values', help: 'The numbers or text do not match the expected values.' },
   'unit-mismatch': { label: 'Different units', help: 'Every number is off by a factor of 100, for example a percentage against a ratio.' },
+  [CAPACITY_TAG]: { label: 'Capacity limit', help: 'Fabric refused the queries because its capacity is over its limits. The question was not asked.' },
 };
 export const tagLabel = (tag: string) => TAG_INFO[tag]?.label ?? tag;
 

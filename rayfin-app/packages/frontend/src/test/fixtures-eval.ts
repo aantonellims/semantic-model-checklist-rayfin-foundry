@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '@/capacity';
 import type {
   ContextSuggestion, CoverageArea, EditableQuestion, EvalCoverage, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
 } from '@/eval-data';
@@ -113,6 +114,8 @@ export class FakeEval {
   maxInFlight = 0;
   /** The verdict the fake assistant earns for each question; everything else passes. */
   verdicts = new Map<string, Verdict>();
+  /** Questions whose queries Fabric refuses because its capacity is over its limits: the server shows the refusal and saves nothing. */
+  refused = new Set<string>();
   /** Called with the question id before the fake assistant answers; the call stays in flight until it settles. */
   beforeAnswer?: (questionId: string) => Promise<void> | void;
   /** Questions the next `evalGenerate` adds, by batch; default five per batch. */
@@ -216,9 +219,13 @@ export class FakeEval {
         } finally {
           this.inFlight--;
         }
+        const total = this.state.questions.filter((item) => item.status === 'ok').length;
+        if (this.refused.has(input.questionId)) {
+          const refusal = result(input.questionId, input.evalRunId, 'error', { tags: [CAPACITY_TAG], hint: CAPACITY_LIMIT_TEXT });
+          return { result: clone(refusal), progress: { done: this.state.results.length, total } };
+        }
         const answer = result(input.questionId, input.evalRunId, this.verdicts.get(input.questionId) ?? 'pass');
         this.state.results = [...this.state.results.filter((item) => item.questionId !== input.questionId), answer];
-        const total = this.state.questions.filter((item) => item.status === 'ok').length;
         const summary = this.state.runs.find((item) => item.id === input.evalRunId);
         if (summary) summary.answered = this.state.results.length;
         return { result: clone(answer), progress: { done: this.state.results.length, total } };

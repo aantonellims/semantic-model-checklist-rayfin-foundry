@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import { RERUN_FAILED_MARK, type Finding, type Section } from '@/review-data';
 import { peekInterruptedReview, recoveryTiming } from '@/session-recovery';
 import { pendingSavesFor, rememberPendingSave } from '@/pending-saves';
@@ -192,7 +193,8 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(requested()).toEqual([['i01', 'i02'], ['i02']]);
     expect(tokens().every((token) => /^test-token-\d+$/.test(token))).toBe(true);
     expect(new Set(tokens()).size).toBe(2);
-    expect(tokensBeyondLists()).toBe(2);
+    // One for the question to the capacity before the checks, and a fresh one for each step.
+    expect(tokensBeyondLists()).toBe(3);
     const withAgent = userAuth.getToken.mock.calls.filter(([scopes]) => scopes.includes(authSettings.dataAgentScopes[0]));
     expect(withAgent).toHaveLength(2);
     for (const [scopes] of withAgent) expect(scopes).toEqual([...authSettings.scopes, ...authSettings.dataAgentScopes]);
@@ -209,6 +211,14 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app and choose Resume last review to continue.');
     expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
     expect(screen.getByText('2 / 3 checks assessed')).toBeVisible();
+  });
+
+  it('ends the sentence of an error that has no full stop before it gives its advice', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    answerWith(() => { throw new Error('Foundry is busy'); });
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Foundry is busy. Completed findings have been saved. Reload the app and choose Resume last review to continue.');
   });
 });
 
@@ -516,15 +526,19 @@ describe('a step that never answers', () => {
     expect(await screen.findByRole('button', { name: 'Resume remaining checks' })).toBeEnabled();
   });
 
-  it('reports the original problem when the saved state cannot be read either', async () => {
+  it('says that the page could not read what the step saved, and what to do next, when the saved state cannot be read either', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02'])];
     answerWith(() => { throw lost(); });
     await openSavedReview();
     api.reviewState.invoke.mockRejectedValue(new Error('Failed to fetch'));
     press('Run full checklist');
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Request timed out after 245000ms Completed findings have been saved. Reload the app and choose Resume last review to continue.');
+    expect(alert).toHaveTextContent('The server did not answer for i01, i02, and the page could not read what it had saved.');
+    expect(alert).toHaveTextContent('Everything checked before is saved: wait a minute or two, then reload the app and choose Resume last review to carry on.');
+    expect(alert).not.toHaveTextContent('The Fabric capacity is over its limits');
     expect(requested()).toEqual([['i01', 'i02']]);
+    // Once before the run, and once to find out why the step is silent.
+    expect(api.capacityCheck.invoke).toHaveBeenCalledTimes(2);
   });
 
   it('does not repeat a check after an answer from the server, even a failing one', async () => {
@@ -775,8 +789,147 @@ describe('a step that the platform gave up on while the server went on with it',
     beforeEachLook(() => clock.passes(20));
     press('Run full checklist');
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent("The request for workload 'FuncSet'");
-    expect(alert).toHaveTextContent('Completed findings have been saved. Reload the app and choose Resume last review to continue.');
+    expect(alert).toHaveTextContent('The server did not answer for i01, i02, and the page could not read what it had saved.');
+    expect(alert).toHaveTextContent('reload the app and choose Resume last review to carry on.');
+    expect(requested()).toEqual([['i01', 'i02']]);
+  });
+});
+
+describe('a Fabric capacity that is over its limits', () => {
+  const lost = () => new Error('Request timed out after 245000ms');
+  const capacityText = 'The Fabric capacity is over its limits, so Fabric is refusing requests for now.';
+  const probeSays = (state: string, ms = 4_200) => api.capacityCheck.invoke.mockResolvedValue({ state, ms });
+  /** The capacity takes the question that is asked before the run, and refuses the one that is asked once a step has been lost. */
+  const refusesLater = () => api.capacityCheck.invoke.mockResolvedValueOnce({ state: 'ok', ms: 400 }).mockResolvedValue({ state: 'limited', ms: 4_000 });
+
+  it('starts nothing, and says so, when Fabric tells before the run that its capacity is over its limits', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => []);
+    probeSays('limited');
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(capacityText);
+    expect(alert).toHaveTextContent('Nothing was started. When it has recovered, run the checks again.');
+    expect(requested()).toEqual([]);
+    expect(api.capacityCheck.invoke).toHaveBeenCalledWith({ modelUrl: run.modelUrl, userToken: tokenPattern }, { timeoutMs: 40_000 });
+    expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled();
+    // Once it has recovered, the same button runs the checks.
+    probeSays('ok');
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('runs the checks and warns when the capacity is only slow to answer', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    answerWith(() => []);
+    probeSays('slow', 21_000);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(screen.getByText(/The Fabric capacity is slow to answer \(21 s for a query that reads nothing\)/)).toBeVisible();
+    expect(requested()).toEqual([['i01']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    // The warning is about that run: the next one asks again.
+    probeSays('ok');
+    press('Run full checklist');
+    await waitFor(() => expect(requested()).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText(/The Fabric capacity is slow to answer/)).toBeNull());
+  });
+
+  it.each([
+    ['cannot be asked', () => api.capacityCheck.invoke.mockRejectedValue(new Error('Request timed out after 40000ms'))],
+    ['does not answer in words the page knows', () => api.capacityCheck.invoke.mockResolvedValue('<html>Bad gateway</html>')],
+    ['says only that it does not know', () => api.capacityCheck.invoke.mockResolvedValue({ state: 'unknown', ms: 900 })],
+  ])('runs the checks when the capacity %s', async (_name, arrange) => {
+    store.saved.sections = [sectionOf(['i01'])];
+    answerWith(() => []);
+    arrange();
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/The Fabric capacity is slow to answer/)).toBeNull();
+  });
+
+  it('stops the run at the step that Fabric refused, keeps what is saved and says what to do next', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'], 's1', 'First section'), sectionOf(['i03'], 's2', 'Second section')];
+    answerWith((ids) => ids.filter((id) => id === 'i02'), (response) => ({ ...response, capacityLimited: true }));
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Fabric refused the queries of i01, i02, so the run stopped there.');
+    expect(alert).toHaveTextContent(capacityText);
+    expect(alert).toHaveTextContent('Everything saved so far is kept: when it has recovered, choose Resume remaining checks.');
+    // Neither the check on its own again nor the next section is started: Fabric would refuse them too.
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(screen.getByText('1 / 3 checks assessed')).toBeVisible();
+    expect(screen.getByText('error: 1')).toBeVisible();
+    expect(await screen.findByRole('button', { name: 'Resume remaining checks' })).toBeEnabled();
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+  });
+
+  it('says that the capacity is why a step did not answer when Fabric says so, and what to do next', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => { throw lost(); });
+    await openSavedReview();
+    api.reviewState.invoke.mockRejectedValue(new Error('Failed to fetch'));
+    refusesLater();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The server did not answer for i01, i02, and Fabric says why.');
+    expect(alert).toHaveTextContent(capacityText);
+    expect(alert).toHaveTextContent('When the capacity has recovered, reload the app and choose Resume last review: it shows what was saved.');
+    expect(alert).not.toHaveTextContent('Request timed out');
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(api.capacityCheck.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('adds the capacity to the explanation of a check that did not answer even on its own', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    store.saved.results = [finding('i04', 'pass')];
+    answerWith((_ids, call) => {
+      if (call <= 2) throw lost();
+      return [];
+    });
+    await openSavedReview();
+    refusesLater();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Request timed out after 245000ms. The server did not answer for i01, even when it ran on its own. The Fabric capacity is over its limits');
+    expect(alert).toHaveTextContent('Run the remaining checks again with Resume remaining checks');
+    expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i01']]);
+  });
+
+  it('explains the checks that could not finish by the capacity when their evidence says so', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => {
+      const updated = new Map(store.saved.results.map((result) => [result.itemId, result]));
+      for (const id of itemIds) updated.set(id, id === 'i01' ? { ...failedFinding(id), evidence: `- **Reason:** ${CAPACITY_LIMIT_TEXT}` } : finding(id, 'pass'));
+      store.saved = { ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: [...updated.values()] };
+      return reviewJson(store.saved);
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(capacityText);
+    expect(alert).toHaveTextContent('Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.');
+    expect(requested()).toEqual([['i01', 'i02'], ['i01']]);
+    expect(screen.getByText('1 / 2 checks assessed')).toBeVisible();
+  });
+
+  it("puts the app's words on a refusal that arrives in Fabric's own", async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    answerWith(() => { throw new Error("Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later."); });
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(capacityText);
+    expect(alert).toHaveTextContent('Everything checked before is saved. When the capacity has recovered, reload the app and choose Resume last review.');
+    expect(alert).not.toHaveTextContent('Unable to complete the action');
     expect(requested()).toEqual([['i01', 'i02']]);
   });
 });

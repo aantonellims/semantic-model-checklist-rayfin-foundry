@@ -117,6 +117,18 @@ test('the page recognises a result kept after a re-run that did not finish by th
   assert.equal(mark('rayfin-app/packages/frontend/src/review-data.ts'), server, 'the page looks for the very text the server writes');
 });
 
+test('the page words a capacity that is over its limits as the server does, and recognises it by the same pattern and tag', () => {
+  const server = `${functions}/src/core/capacity.js`;
+  const page = 'rayfin-app/packages/frontend/src/capacity.ts';
+  const text = (file) => /export const CAPACITY_LIMIT_TEXT = '([^']+)';/.exec(read(file))?.[1];
+  const pattern = (file) => /export const CAPACITY_LIMIT = (\/.+\/i);/.exec(read(file))?.[1];
+  const tag = (file) => /export const CAPACITY_TAG = '([^']+)';/.exec(read(file))?.[1];
+  assert.ok(text(server) && pattern(server) && tag(server), 'the server defines the text, the pattern and the tag');
+  assert.equal(text(page), text(server), 'the page says what the server says');
+  assert.equal(pattern(page), pattern(server), 'the page knows Fabric\'s words by the pattern that the server uses');
+  assert.equal(tag(page), tag(server), 'the page recognises the result of a question that the capacity refused by the tag the server gives it');
+});
+
 // The counts that the guides state in words, so that a guide cannot keep saying "five agents" when the manifest lists more, or "six secrets" when the app declares seven.
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
 function statedCounts(markdown, noun) {

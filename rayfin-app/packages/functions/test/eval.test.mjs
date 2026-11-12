@@ -7,6 +7,8 @@ import { loadSnapshot } from '../dist/review.js';
 import { saveRunIdentity } from '../dist/remediation.js';
 import { readArtifact, writeArtifact } from '../dist/store.js';
 import { AGENT_NAMES } from '../dist/foundry.js';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '../dist/core/capacity.js';
+import { definitionPolling } from '../dist/fabricItems.js';
 import { fingerprintFiles } from '../src/core/fingerprint.js';
 import { mdCode, mdText, safeFileName } from '../src/core/evalReport.js';
 
@@ -59,7 +61,7 @@ const SET = [
 /** The files with settings that are not text, as if reading the Prep for AI settings had gone wrong. */
 const brokenSettings = (files) => new Map([...files, ['Copilot/Instructions/instructions.md', 5]]);
 
-async function setup({ snapshot = FILES, live = FILES, limits } = {}) {
+async function setup({ snapshot = FILES, live = FILES, limits, realExport = false } = {}) {
   const { ctx, rows } = testStore();
   rows.ReviewRun.push({
     id: RUN, owner_id: 'test-owner', modelUrl: `https://app.powerbi.com/groups/${WORKSPACE}/modeling/${MODEL}`, dataAgentUrl: '', agentModel: 'test',
@@ -110,11 +112,14 @@ async function setup({ snapshot = FILES, live = FILES, limits } = {}) {
       const loaded = await loadSnapshot(store, runId);
       return env.poisoned ? { ...loaded, files: brokenSettings(loaded.files) } : loaded;
     },
-    liveDefinition: async () => {
-      env.log.liveReads += 1;
-      if (env.liveError) throw new Error(env.liveError);
-      return new Map(env.live);
-    },
+    // With `realExport` the app's own reader of the live definition is used, and the network under it is the test's.
+    ...(realExport ? {} : {
+      liveDefinition: async () => {
+        env.log.liveReads += 1;
+        if (env.liveError) throw new Error(env.liveError);
+        return new Map(env.live);
+      },
+    }),
   });
   env.state = async () => (await json(env.h.evalState(ctx, RUN))).state;
   env.save = (list) => json(env.h.evalSaveQuestions(ctx, RUN, JSON.stringify(list), token));
@@ -1112,6 +1117,72 @@ test('a run whose live definition cannot be read does not start, says why, and l
   assert.match(await env.start(), /^[0-9a-f-]{36}$/, 'it works once Fabric answers');
 });
 
+/**
+ * Fabric's side of the export of a model definition, under the reader that the app really uses: the call is accepted as an operation, which answers `state`
+ * (a definition, or an error) when the reader looks. `definitionPolling` is shortened so that no test waits a second for it.
+ */
+function fabricExport(t, state) {
+  definitionPolling.pauseMs = 1;
+  t.after(() => { definitionPolling.pauseMs = 1000; });
+  globalThis.fetch = async (url) => (String(url).includes('/getDefinition')
+    ? new Response('', { status: 202, headers: { location: 'https://wabi-west-us3-a-primary-redirect.analysis.windows.net/v1/operations/op-1' } })
+    : new Response(JSON.stringify(typeof state === 'function' ? state() : state)));
+}
+const exported = (files) => ({ definition: { parts: [...files].map(([path, text]) => ({ path, payload: Buffer.from(text).toString('base64'), payloadType: 'InlineBase64' })) } });
+/** What the export of `ManufacturingOps` answered on 2026-11-12 while every query of its capacity was refused. */
+const EXPORT_REFUSED = {
+  status: 'Failed',
+  error: {
+    errorCode: 'PFE_FABRIC_THROTTLED', isRetriable: false,
+    message: `Dataset Workload failed to export the dataset with dataset id ${MODEL}. Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later. See https://go.microsoft.com/fwlink/?linkid=2247526 to learn more.\r\n`,
+  },
+};
+
+test('a run whose model Fabric refuses to export is told as a capacity refusal, by the reader the app really uses, and nothing is left behind', async (t) => {
+  const env = await setup({ realExport: true });
+  await env.save(SET);
+  const network = globalThis.fetch;
+  t.after(() => { globalThis.fetch = network; });
+  fabricExport(t, EXPORT_REFUSED);
+  await assert.rejects(env.h.evalStartRun(env.ctx, RUN, token), { message: `The current definition of the model could not be read, so the evaluation did not start: ${CAPACITY_LIMIT_TEXT}` });
+  assert.deepEqual(env.rows.EvalRun, []);
+  assert.ok(!env.rows.AgentArtifact.some((row) => row.name.startsWith('eval-definition-') || row.name.startsWith('eval-run-')));
+  fabricExport(t, () => exported(FILES));
+  assert.match(await env.start(), /^[0-9a-f-]{36}$/, 'it works once Fabric answers');
+});
+
+test('a question with a supplied expected answer is not scored when Fabric refuses the export that checks the definition: it is shown as a refusal, saved as nothing, and asked again later', async (t) => {
+  const env = await setup({ realExport: true });
+  await env.save([question({ referenceDax: '', expectedAnswer: '1500', approveExpected: true })]);
+  const network = globalThis.fetch;
+  t.after(() => { globalThis.fetch = network; });
+  fabricExport(t, () => exported(FILES));
+  const id = await env.start();
+  env.agent = submits(Q.total);
+  fabricExport(t, EXPORT_REFUSED);
+  const { result, progress } = await env.run(id, 'q01');
+  assert.deepEqual([result.verdict, result.tags, result.hint, result.fix], ['error', [CAPACITY_TAG], CAPACITY_LIMIT_TEXT, []]);
+  assert.deepEqual(progress, { done: 0, total: 1 });
+  assert.equal(env.log.agents.length, 0, 'the assistant was not asked');
+  assert.equal((await env.state()).results.length, 0, 'a refusal is no verdict, so nothing was saved');
+  fabricExport(t, () => exported(FILES));
+  assert.equal((await env.run(id, 'q01')).result.verdict, 'pass');
+});
+
+test('what Fabric says about a failed export is not taken for a failure of the query service, whatever words it uses', async (t) => {
+  const env = await setup({ realExport: true });
+  await env.save(SET);
+  const network = globalThis.fetch;
+  t.after(() => { globalThis.fetch = network; });
+  fabricExport(t, { status: 'Failed', error: { errorCode: 'RequestTimeout', message: 'Request timed out while exporting the model. Connection closed by the workload.' } });
+  await assert.rejects(env.h.evalStartRun(env.ctx, RUN, token), {
+    message: 'The current definition of the model could not be read, so the evaluation did not start: Fabric could not produce its definition: RequestTimeout: Request timed out while exporting the model. Connection closed by the workload',
+  });
+  // A connection that fails on the way to Fabric is still what it was.
+  globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+  await assert.rejects(env.h.evalStartRun(env.ctx, RUN, token), { message: 'The current definition of the model could not be read, so the evaluation did not start: The Power BI query service did not answer. Try again in a moment.' });
+});
+
 test('starting a run closes one that was left open, and only the ten newest runs are kept', async () => {
   const env = await setup();
   await env.save(SET);
@@ -1513,6 +1584,118 @@ test('an alternative reading that no longer runs is simply not used', async () =
   env.answers.set(Q.net, new Error('Power BI MCP: gone'));
   env.agent = submits(Q.total);
   assert.equal((await env.run(evalRunId, 'q01')).result.verdict, 'pass');
+});
+
+// ---- A capacity that is over its limits ----
+
+const REFUSED = "Power BI MCP: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+test('a question that Fabric refuses because its capacity is over its limits is shown as that, is not saved as a result, and is asked again once the capacity has recovered', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.total, new Error(REFUSED));
+  env.agent = submits(Q.total);
+  const { result, progress } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.tags, result.hint, result.fix], ['error', [CAPACITY_TAG], CAPACITY_LIMIT_TEXT, []], 'not a question to fix or delete');
+  assert.deepEqual(progress, { done: 0, total: 3 });
+  assert.equal(env.log.agents.length, 0, 'the assistant was not even asked');
+  assert.equal(env.log.queries.filter((query) => query === Q.total).length, 1, 'the refused query was not sent again');
+  assert.deepEqual(env.log.sleeps, [], 'and nothing was waited for');
+  assert.equal((await env.state()).results.length, 0, 'a refusal is no verdict, so nothing was saved');
+  env.answers.set(Q.total, [{ '[Total]': 1500 }]);
+  env.agent = submits(Q.total);
+  assert.equal((await env.run(evalRunId, 'q01')).result.verdict, 'pass');
+});
+
+test('a query of the assistant that Fabric refuses ends the question there: the assistant is told to stop, and nothing it says afterwards is scored', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.net, new Error(REFUSED));
+  let stopped;
+  env.agent = async (options) => {
+    await options.tools.get_ai_context({});
+    await assert.rejects(options.tools.run_dax({ query: Q.net }, AbortSignal.timeout(10_000)), /Fabric capacity is over its limits/);
+    stopped = options.stopWhen();
+    await options.tools.submit_answer({ status: 'cannot_answer', dax: '', answer: 'I could not.', assumptions: '' });
+  };
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.equal(stopped, true);
+  assert.deepEqual([result.verdict, result.tags, result.evaluatorStatus], ['error', [CAPACITY_TAG], 'none'], 'a "cannot answer" that follows a refusal is not held against the model');
+  assert.equal(env.log.queries.filter((query) => query === Q.net).length, 1, 'the refused query was not sent again');
+  assert.equal((await env.state()).results.length, 0);
+});
+
+test('a final query of the assistant that Fabric refuses is not a query that did not run', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.net, new Error(REFUSED));
+  env.agent = submits(Q.net);
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.tags, result.hint], ['error', [CAPACITY_TAG], CAPACITY_LIMIT_TEXT]);
+  assert.ok(!result.tags.includes('dax-error'));
+});
+
+test('an error of the query service that is not about the capacity keeps its own reason, and is saved as before', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.total, new Error('Power BI MCP: DAX query execution failed: The column was removed.'));
+  env.agent = submits(Q.total);
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual(result.tags, []);
+  assert.match(result.hint, /^The reference query did not run: DAX query execution failed: The column was removed\./);
+  assert.equal((await env.state()).results.length, 1);
+});
+
+test('a batch whose queries Fabric refuses fails as a whole, saves nothing and leaves the batch to write again', async () => {
+  const env = await setup();
+  env.answers.set(Q.total, new Error(REFUSED));
+  let stopped;
+  env.agent = async ({ tools, stopWhen }) => {
+    await assert.rejects(tools.run_dax({ query: Q.total }, AbortSignal.timeout(10_000)), /Fabric capacity is over its limits/);
+    stopped = stopWhen();
+    await tools.record_eval_questions({ cases: [written()] });
+  };
+  await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), { message: CAPACITY_LIMIT_TEXT });
+  assert.equal(stopped, true, 'the writer is told to stop');
+  const state = await env.state();
+  assert.deepEqual([state.questions.length, state.set.batchesDone], [0, []], 'what the writer recorded could not be checked, so none of it was kept');
+  assert.equal(env.log.closed, 1, 'the connection was closed');
+  env.answers.set(Q.total, [{ '[Total]': 1500 }]);
+  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  const again = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
+  assert.deepEqual([again.added, again.dropped], [1, []]);
+});
+
+test('questions that cannot be checked because Fabric refuses their queries are not dropped as bad ones: the batch fails and nothing is saved', async () => {
+  const env = await setup();
+  env.answers.set(Q.count, new Error(REFUSED));
+  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written(), written({ text: 'How many orders were placed?', category: 'count', reference_dax: Q.count })] });
+  await assert.rejects(env.h.evalGenerate(env.ctx, RUN, 0, '', token), { message: CAPACITY_LIMIT_TEXT });
+  const state = await env.state();
+  assert.deepEqual([state.questions.length, state.set.batchesDone], [0, []]);
+});
+
+test('questions that a person saves while Fabric refuses their queries are kept as not checked yet, the others are not asked, and checking again works once the capacity has recovered', async () => {
+  const env = await setup();
+  for (const query of [Q.total, Q.count, Q.byRegion, Q.net]) env.answers.set(query, new Error(REFUSED));
+  const list = [
+    question(), question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
+    question({ text: 'Sales by region?', category: 'group-by', referenceDax: Q.byRegion }), question({ text: 'What were net sales?', referenceDax: Q.net }),
+  ];
+  const saved = await env.save(list);
+  assert.deepEqual(saved.state.questions.map((entry) => [entry.text, entry.status]), list.map((entry) => [entry.text, 'invalid']), 'the changes of the person are kept');
+  for (const entry of saved.state.questions) assert.equal(entry.invalidReason, 'Not checked yet: the Fabric capacity is over its limits. Choose "Check again" when it has recovered.');
+  assert.match(saved.notice, /4 questions cannot be run yet/);
+  assert.ok(env.log.queries.length <= 2, `once the capacity refused, the others were not asked (${env.log.queries.length} queries)`);
+  for (const query of [Q.total, Q.count, Q.byRegion, Q.net]) env.answers.set(query, ANSWERS().get(query));
+  const checked = await env.save(result_ids(list, saved.state));
+  assert.deepEqual(checked.state.questions.map((entry) => entry.status), ['ok', 'ok', 'ok', 'ok']);
+});
+
+test('saving a question for which the reference result is refreshed on purpose fails while Fabric refuses, instead of keeping a result that was not refreshed', async () => {
+  const env = await setup();
+  await env.save([question()]);
+  env.answers.set(Q.total, new Error(REFUSED));
+  const state = await env.state();
+  await assert.rejects(env.save(state.questions.map((entry) => ({ ...entry, refreshReference: true }))), { message: CAPACITY_LIMIT_TEXT });
+  const after = await env.state();
+  assert.deepEqual(after.questions.map((entry) => [entry.status, entry.ground?.rowCount]), [['ok', 1]], 'the result that was frozen before is untouched');
 });
 
 test('a result is saved once and an existing one is returned as it is, while an error is run again', async () => {

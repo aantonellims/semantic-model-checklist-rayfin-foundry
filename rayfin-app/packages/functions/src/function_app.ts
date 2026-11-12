@@ -2,6 +2,7 @@ import { UserDataFunctions, UserThrownError, type RayfinContext } from '@microso
 import type { UniversalAppSchema } from '@rayfin-app/shared';
 import { publicError } from './errors.js';
 import { dataAgentChoices, semanticModelChoices, workspaceChoices } from './pickers.js';
+import { capacityCheck } from './capacity.js';
 import {
   foundryStatus, hostedState, itemDetails, prepareReview, previewReviewFix, reviewReport, reviewState,
   runReviewItems, saveReviewFindings, summarizeReview,
@@ -31,6 +32,7 @@ async function guard(work: () => Promise<string>): Promise<string> {
 
 udf.func('getHostedState', async (ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => hostedState(ctx)), []);
 udf.func('foundryStatus', async (ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => foundryStatus(ctx)), []);
+udf.func('capacityCheck', async (modelUrl: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => capacityCheck(ctx, modelUrl, userToken)), []);
 udf.func('listWorkspaces', async (userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => workspaceChoices(ctx, userToken)), []);
 udf.func('listSemanticModels', async (workspaceId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => semanticModelChoices(ctx, workspaceId, userToken)), []);
 udf.func('listDataAgents', async (workspaceId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => dataAgentChoices(ctx, workspaceId, userToken)), []);

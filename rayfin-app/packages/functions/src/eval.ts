@@ -8,7 +8,7 @@ import { loadRun } from './runs.js';
 import { requireRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
 import { requiredUserAuth, validateUserToken } from './userAuth.js';
-import { getItemDefinition, requireGuid } from './fabricItems.js';
+import { getItemDefinition, DefinitionError, requireGuid } from './fabricItems.js';
 import { parseModelUrl } from './core/fabric.js';
 import { clip, modelTools, type ModelAccess } from './engine.js';
 import { PowerBiQueries, readOnlyDax } from './powerbi.js';
@@ -27,6 +27,7 @@ import {
 } from './core/comparator.js';
 import { questionsToMarkdown, runToCsv, runToMarkdown, safeFileName } from './core/evalReport.js';
 import { publicError } from './errors.js';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG, CapacityLimitError, isCapacityLimit } from './core/capacity.js';
 import { withinDeadline } from './deadline.js';
 import { pool, withRetry } from './resilience.js';
 import { boundWorkspaceName } from './workspaceName.js';
@@ -353,33 +354,45 @@ const isTransportFailure = (error: unknown) => !messageOf(error).startsWith('Pow
 
 /** Why a query failed, in a sentence the user can read: the engine's own words without its technical details, or what went wrong on the way to it. */
 function reasonOf(error: unknown): string {
-  if (isTransportFailure(error)) return SERVICE_DOWN;
-  if (!messageOf(error).startsWith('Power BI MCP:') && SERVICE_TIMEOUT.test(messageOf(error))) return SERVICE_SLOW;
+  // Whole: it is longer than the reason of a query may be, and it is the one sentence that says what to do.
+  if (isCapacityLimit(error)) return CAPACITY_LIMIT_TEXT;
+  // What Fabric says about the export of a definition is no failure of the query service, whatever words it uses.
+  if (!(error instanceof DefinitionError)) {
+    if (isTransportFailure(error)) return SERVICE_DOWN;
+    if (!messageOf(error).startsWith('Power BI MCP:') && SERVICE_TIMEOUT.test(messageOf(error))) return SERVICE_SLOW;
+  }
   return oneLine(publicError(error).replace(/^Power BI MCP:\s*/, '').replace(/\s*Technical Details:[\s\S]*$/i, ''), MAX_REASON);
 }
 
-/** Runs a query, and once more after a short pause when the query service did not answer: one failed request should not cost a question. */
+/**
+ * Runs a query, and once more after a short pause when the query service did not answer: one failed request should not cost a question. A capacity that is
+ * over its limits is not asked again: it refuses the next request too, and asking keeps it busy. It is raised as what it is, never as a bad query.
+ */
 async function executeWithRetry(queries: EvalQueries, dax: string, maxRows: number, signal: AbortSignal, deps: EvalDeps): Promise<unknown> {
   try {
     return await queries.execute(dax, maxRows, signal);
   } catch (error) {
     signal.throwIfAborted();
+    if (isCapacityLimit(error)) throw new CapacityLimitError();
     if (!isTransportFailure(error)) throw error;
     await deps.sleep(RETRY_PAUSE_MS, signal);
     try {
       return await queries.execute(dax, maxRows, signal);
     } catch (again) {
       signal.throwIfAborted();
+      if (isCapacityLimit(again)) throw new CapacityLimitError();
       throw isTransportFailure(again) ? new Error(SERVICE_DOWN) : again;
     }
   }
 }
 
+/** Runs a query and says why it did not run. A capacity that is over its limits is raised: it says nothing about the query. */
 async function runQuery(queries: EvalQueries, dax: string, maxRows: number, signal: AbortSignal, deps: EvalDeps): Promise<{ ok: true; result: Normalized } | { ok: false; reason: string }> {
   try {
     return { ok: true, result: normalizeResult(await executeWithRetry(queries, readOnlyDax(dax), maxRows, signal, deps)) };
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof CapacityLimitError) throw error;
     return { ok: false, reason: reasonOf(error) };
   }
 }
@@ -436,6 +449,8 @@ async function freeze(queries: EvalQueries, dax: string, label: string, deps: Ev
 type Grounded = { ok: true; ground: Frozen; variants: Frozen[]; variantDax: string[]; crosscheck: string; ignored: boolean; ordered: boolean } | { ok: false; reason: string };
 
 const UNDEFINED_ORDER = 'The order of the rows matters for this question, but its reference query has no ORDER BY, so the order of its rows is not defined. Add an ORDER BY, or turn "order matters" off.';
+/** Why a saved question has no expected result yet when the capacity refused the check of its queries (this is no verdict on the queries). */
+const CAPACITY_NOT_CHECKED = 'Not checked yet: the Fabric capacity is over its limits. Choose "Check again" when it has recovered.';
 
 /** Whether the order of the rows can be part of the answer: it can only when the query sorts them, or has no more than one row to sort. */
 const orderIsDefined = (dax: string, rows: number) => rows < 2 || hasOrderBy(dax);
@@ -996,10 +1011,18 @@ async function generate(ctx: StoreContext, runId: string, batch: number, rawCont
     let working = 0;
     /** Whether the writer has asked to record questions, taken or not: one that was refused has to write others. */
     let offered = false;
+    /** Set when the capacity refuses a query: the writer stops at once, because every query after it is refused too. */
+    let capacityLimited = false;
     const access: ModelAccess = {
       workspaceId: target.workspaceId, modelId: target.modelId, loadDefinition: async () => files,
       executeDax: async (query, maxRows, signalIn) => {
-        const result = await executeWithRetry(queries, query, maxRows ?? MAX_GROUND_ROWS, signalIn ?? signal, deps) as { rowCount: number; rows: unknown[] };
+        let result: { rowCount: number; rows: unknown[] };
+        try {
+          result = await executeWithRetry(queries, query, maxRows ?? MAX_GROUND_ROWS, signalIn ?? signal, deps) as { rowCount: number; rows: unknown[] };
+        } catch (error) {
+          if (error instanceof CapacityLimitError) capacityLimited = true;
+          throw error;
+        }
         if (result.rowCount > 0 && !METADATA_QUERY.test(query)) working += 1;
         return result;
       },
@@ -1048,15 +1071,18 @@ async function generate(ctx: StoreContext, runId: string, batch: number, rawCont
     };
     try {
       await deps.runAgent(deps.foundry(ctx), {
-        agent: AGENT_NAMES.questions, input: prompt, tools, timeoutMs, stopWhen: complete, maxRestarts: 2,
+        agent: AGENT_NAMES.questions, input: prompt, tools, timeoutMs, stopWhen: () => complete() || capacityLimited, maxRestarts: 2,
         restartInput: () => recorded.length
           ? `${prompt}\n\nThe previous attempt was interrupted after it recorded ${plural(recorded.length, 'question')}, which are kept. Record only the ${wanted - recorded.length} that are still missing, on other topics.`
           : `${prompt}\n\nThe previous attempt was interrupted before it recorded anything: start again and record the batch.`,
       });
     } catch (error) {
+      if (capacityLimited) throw new CapacityLimitError();
       if (!recorded.length) throw ranOutOfTime(error) ? new Error('The assistant ran out of time before it had written a question for this batch. Try the batch again.') : error;
       agentProblem = publicError(error);
     }
+    // Without the capacity there is no ground truth to check the questions against, so none is kept: the batch is still to write.
+    if (capacityLimited) throw new CapacityLimitError();
     const outcome = await verifyCases(queries, recorded, batch, before, deps, signal, started);
     const added = await mutate(ctx, runId, deps, (set) => {
       const keys = new Set(set.questions.map((question) => questionKey(question.text)));
@@ -1130,6 +1156,8 @@ async function saveQuestions(ctx: StoreContext, runId: string, text: string, use
   const queries = await deps.openQueries(ctx, runId, userToken);
   const signal = stepSignal(deps, started);
   const refreshed: string[] = [];
+  /** Set when the capacity refuses a query: the questions that follow are not asked, since the capacity would refuse them too. */
+  let capacityRefused = false;
   let questions: StoredQuestion[];
   try {
     questions = await pool(normalized.questions, VERIFY_CONCURRENCY, async (question): Promise<StoredQuestion> => {
@@ -1174,6 +1202,9 @@ async function saveQuestions(ctx: StoreContext, runId: string, text: string, use
       if (question.kind === 'unanswerable') return { ...base, status: 'ok', invalidReason: '' };
       const notChecked: StoredQuestion = { ...base, status: 'invalid', invalidReason: 'Not checked yet: the time for this step ran out. Save again to check the rest.' };
       if (deps.now() - started > stepMargin(deps) || signal.aborted) return notChecked;
+      // The user's changes are kept even when the capacity refuses the check of their queries; "Check again" asks it again once the capacity has recovered.
+      const refused: StoredQuestion = { ...base, status: 'invalid', invalidReason: CAPACITY_NOT_CHECKED };
+      if (capacityRefused) return refused;
       try {
         const grounded = await groundQuestion(queries, question, false, deps, signal);
         return grounded.ok
@@ -1181,6 +1212,10 @@ async function saveQuestions(ctx: StoreContext, runId: string, text: string, use
           : { ...base, status: 'invalid', invalidReason: oneLine(grounded.reason, MAX_REASON) };
       } catch (error) {
         if (signal.aborted) return notChecked;
+        if (error instanceof CapacityLimitError) {
+          capacityRefused = true;
+          return refused;
+        }
         throw error;
       }
     });
@@ -1306,13 +1341,20 @@ async function askEvaluator(
 ) {
   const submitted: { value?: Submission } = {};
   let attempts = 0;
+  /** Set when the capacity refuses a query: the question is not asked further, since a refused question says nothing about the model. */
+  let capacityLimited = false;
   const timeoutMs = Math.min(QUESTION_AGENT_MS, agentBudget(started, deps.now()));
   const tools: Record<string, ToolHandler> = {
     get_ai_context: async () => aiText,
     run_dax: async ({ query }, signal) => {
       const dax = guardEvaluatorDax(query, hidden);
       if (++attempts > MAX_EVALUATOR_QUERIES) throw new Error('You have used all your queries. Call submit_answer now with what you have.');
-      return clip(JSON.stringify(await executeWithRetry(queries, dax, MAX_GROUND_ROWS, signal, deps)));
+      try {
+        return clip(JSON.stringify(await executeWithRetry(queries, dax, MAX_GROUND_ROWS, signal, deps)));
+      } catch (error) {
+        if (error instanceof CapacityLimitError) capacityLimited = true;
+        throw error;
+      }
     },
     submit_answer: async (args) => {
       if (submitted.value) return 'Your answer is already recorded.';
@@ -1337,15 +1379,17 @@ async function askEvaluator(
   let timedOut = false;
   try {
     await deps.runAgent(deps.foundry(ctx), {
-      agent: AGENT_NAMES.evaluate, input: prompt, tools, timeoutMs, stopWhen: () => submitted.value !== undefined, maxRestarts: 2,
+      agent: AGENT_NAMES.evaluate, input: prompt, tools, timeoutMs, stopWhen: () => submitted.value !== undefined || capacityLimited, maxRestarts: 2,
       restartInput: () => `${prompt}\n\nThe previous attempt was interrupted: start again.`,
     });
   } catch (error) {
+    if (capacityLimited) throw new CapacityLimitError();
     if (!submitted.value) {
       timedOut = ranOutOfTime(error);
       problem = timedOut ? '' : `The assistant did not finish: ${oneLine(publicError(error), 160)}`;
     }
   }
+  if (capacityLimited) throw new CapacityLimitError();
   return { submission: submitted.value, timedOut, problem: submitted.value || timedOut ? '' : problem || 'The assistant ended without giving an answer.' };
 }
 
@@ -1365,6 +1409,11 @@ function failedResult(question: RunQuestion, evalRunId: string, hint: string, de
     durationMs: Math.max(0, deps.now() - started), at: iso(deps), signature: question.signature,
   };
 }
+
+/** A question that was not asked because the capacity refused its queries. It says nothing about the model, so it is shown but never saved: the run asks it again. */
+const capacityResult = (question: RunQuestion, evalRunId: string, deps: EvalDeps, started: number): StoredResult => ({
+  ...failedResult(question, evalRunId, CAPACITY_LIMIT_TEXT, deps, started), tags: [CAPACITY_TAG],
+});
 
 async function evaluateQuestion(
   ctx: StoreContext, runId: string, row: RunRow, question: RunQuestion, userToken: string, displayName: string, started: number, deps: EvalDeps, signal: AbortSignal,
@@ -1455,6 +1504,10 @@ async function runQuestion(ctx: StoreContext, runId: string, evalRunId: string, 
     );
   } catch (error) {
     if (error instanceof Error && error.message === UNREADABLE) throw error;
+    if (isCapacityLimit(error)) {
+      const counted = await progress().catch(() => ({ done: 0, total: manifest.questions.length }));
+      return JSON.stringify({ result: publicResult(capacityResult(question, row.id, deps, started)), progress: counted });
+    }
     result = failedResult(question, row.id, `The question could not be evaluated: ${reasonOf(error)} Run it again.`, deps, started);
   }
   await writeArtifact(ctx, runId, resultName(row.id, questionId), JSON.stringify(result));

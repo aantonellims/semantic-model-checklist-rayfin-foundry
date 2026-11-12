@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '@/capacity';
 import {
   beyondRoutine, contextSuggestionFrom, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
   serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
@@ -7,7 +8,7 @@ import {
 import { improveEnvelopeFrom } from '@/improve-data';
 import { downloadFile } from '@/evaluate/dom';
 import { endedCount, flightOf, forgetFlight, kindOf, leaveFlight, lookForResult, STOPPED, stillWaiting, trackStep, type Looked, type StepKind } from '@/evaluate/flights';
-import { leftStepNotice, STOPPED_LOOKING } from '@/evaluate/labels';
+import { CONTINUE_LABEL, leftStepNotice, STOPPED_LOOKING } from '@/evaluate/labels';
 import { waitForSaved } from '@/evaluate/recovery';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
@@ -450,6 +451,8 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
 
       const concurrency = Math.min(MAX_CONCURRENCY, Math.max(1, current.limits.concurrency));
       const unanswered: string[] = [];
+      /** Set when Fabric refused the queries of a question because its capacity is over its limits: the rest of the run would be refused too. */
+      let refused = false;
       let next = 0;
       let fatal: unknown;
       const worker = async () => {
@@ -458,7 +461,12 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
           mark(id, 'running');
           try {
             const answer = await track('run', () => answerQuestion(evalRunId, id, known.find((entry) => entry.questionId === id), announce));
-            if (answer) {
+            if (answer?.tags.includes(CAPACITY_TAG)) {
+              // The question was not asked, and the server did not save it as a result: it is still to answer when the capacity has recovered.
+              refused = true;
+              mark(id, 'unanswered');
+              wantStopRunning.current = true;
+            } else if (answer) {
               mark(id, { verdict: answer.verdict });
             } else {
               unanswered.push(id);
@@ -485,10 +493,17 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
         throw fatal;
       }
       announce('Scoring the answers...');
-      const finished = await finishRun(evalRunId);
-      apply(finished);
-      if (unanswered.length) setRunNotice(`The server did not answer for ${unanswered.join(', ')}, even when it was asked twice. Choose Continue to try again.`);
-      if (finished.runs.find((entry) => entry.id === evalRunId)?.status === 'complete') setFinishedTick((tick) => tick + 1);
+      let finished: Awaited<ReturnType<typeof finishRun>> | undefined;
+      try {
+        finished = await finishRun(evalRunId);
+      } catch (failure) {
+        // A capacity that refuses requests may refuse the closing of the run too: what was answered is saved, and Continue closes the run.
+        if (!refused) throw failure;
+      }
+      if (finished) apply(finished);
+      if (refused) setRunNotice(`${CAPACITY_LIMIT_TEXT} The run stopped here and what was answered is kept. Choose “${CONTINUE_LABEL}” when it has recovered.`);
+      else if (unanswered.length) setRunNotice(`The server did not answer for ${unanswered.join(', ')}, even when it was asked twice. Choose Continue to try again.`);
+      if (finished?.runs.find((entry) => entry.id === evalRunId)?.status === 'complete') setFinishedTick((tick) => tick + 1);
     } finally {
       if (alive.current) setRunView(undefined);
     }

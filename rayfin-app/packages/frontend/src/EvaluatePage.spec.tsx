@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EvaluatePage from '@/EvaluatePage';
+import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import type { EvalState } from '@/eval-data';
 import { forgetContext } from '@/evaluate/draft';
 import { forgetAllFlights, endedCount, flightOf, lookingTiming } from '@/evaluate/flights';
@@ -1434,6 +1435,48 @@ describe('running the evaluation', () => {
     expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('alert')).toBeNull();
     expect(within(step('Step 3: Run the evaluation')).getByText(/did not finish: 1 of 5 questions have an answer\./)).toBeVisible();
+  });
+
+  it('stops the run when Fabric refuses the queries of a question, says why, and leaves that question for a Continue', async () => {
+    const { fake } = await open(ready(5, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    fake.refused.add('q03');
+    press('Run evaluation');
+    expect(await screen.findByText(`${CAPACITY_LIMIT_TEXT} The run stopped here and what was answered is kept. Choose “Continue the evaluation” when it has recovered.`)).toBeVisible();
+    // The refusal is no verdict, and the questions after it are not asked: Fabric would refuse them too.
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q03']);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fake.functions.evalFinishRun.invoke).toHaveBeenCalledTimes(1);
+    expect(within(step('Step 3: Run the evaluation')).getByText(/did not finish: 2 of 5 questions have an answer\./)).toBeVisible();
+    // Once the capacity has recovered, Continue asks the three questions that have no answer, the refused one included.
+    fake.refused.clear();
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q03', 'q03', 'q04', 'q05']);
+    expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(5);
+  });
+
+  it('says that the capacity refused the queries even when the server cannot close the run, which it keeps for a Continue', async () => {
+    const { fake } = await open(ready(3, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    fake.refused.add('q02');
+    fake.functions.evalFinishRun.invoke.mockRejectedValue(new Error('The database behind this app is slow to answer.'));
+    press('Run evaluation');
+    expect(await screen.findByText(/The Fabric capacity is over its limits.*Choose “Continue the evaluation” when it has recovered\./)).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fake.asked()).toEqual(['q01', 'q02']);
+  });
+
+  it('reports Fabric\'s own refusal of a question in the app\'s words, and ends the run', async () => {
+    const { fake } = await open(ready(4, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const original = fake.functions.evalRunQuestion.invoke.getMockImplementation()!;
+    fake.functions.evalRunQuestion.invoke.mockImplementation(async (input) => {
+      if (input.questionId === 'q02') throw new Error("Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.");
+      return original(input);
+    });
+    press('Run evaluation');
+    const alert = await within(step('Step 3: Run the evaluation')).findByRole('alert');
+    expect(alert).toHaveTextContent(CAPACITY_LIMIT_TEXT);
+    expect(alert).not.toHaveTextContent('Unable to complete the action');
+    expect(fake.asked()).toEqual(['q01', 'q02']);
   });
 
   it('reports a lost session without finishing the run, so that it can be continued after the reconnect', async () => {

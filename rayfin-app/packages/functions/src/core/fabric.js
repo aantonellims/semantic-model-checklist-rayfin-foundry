@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from './capacity.js';
 
 const FABRIC_API = 'https://api.fabric.microsoft.com/v1';
 const PBI_API = 'https://api.powerbi.com/v1.0/myorg';
@@ -73,6 +74,13 @@ export function parseDataAgentUrl(url) {
   return { workspaceId: m[1], itemId: m[2], url: u.toString() };
 }
 
+// An answer that is an error. A capacity that is over its limits says so in the body, whatever the status, and then the permissions of the user are not the
+// problem: it is told as that (the words of the app, which say what to do), and any other answer keeps the message it was given.
+async function refusedOr(res, message) {
+  const body = await res.text().catch(() => '');
+  return new Error(isCapacityLimit(body.slice(0, 4000)) ? CAPACITY_LIMIT_TEXT : message);
+}
+
 // Downloads any Fabric item definition (long-running operation) and returns decoded text parts.
 export async function fetchItemDefinition({ workspaceId, itemId, getToken, signal = AbortSignal.timeout(180_000) }) {
   const token = await getToken('https://api.fabric.microsoft.com');
@@ -91,10 +99,10 @@ export async function fetchItemDefinition({ workspaceId, itemId, getToken, signa
         }
         if (state.status === 'Failed') throw new Error(`getDefinition failed: ${JSON.stringify(state.error)}`);
       }
-      if (res.status >= 400) throw new Error(`getDefinition poll failed (${res.status})`);
+      if (res.status >= 400) throw await refusedOr(res, `getDefinition poll failed (${res.status})`);
     }
   }
-  if (!res.ok) throw new Error(`Data Agent definition not readable (${res.status}). The signed-in user needs Read+Write on the Data Agent.`);
+  if (!res.ok) throw await refusedOr(res, `Data Agent definition not readable (${res.status}). The signed-in user needs Read+Write on the Data Agent.`);
   const body = await res.json();
   const parts = (body.definition?.parts ?? []).filter((p) => p.payloadType === 'InlineBase64');
   if (!parts.length) throw new Error('The Data Agent definition is empty.');

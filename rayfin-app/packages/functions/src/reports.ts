@@ -1,3 +1,4 @@
+import { isCapacityLimit } from './core/capacity.js';
 import { getItemDefinition, listReports } from './fabricItems.js';
 import { fieldsOf, pick } from './prepForAi.js';
 
@@ -36,6 +37,11 @@ export interface ReportScan {
   reports: ScannedReport[];
   /** Why the scan could not run at all. */
   error?: string;
+  /**
+   * Fabric refused to export a report because its capacity is over its limits. The scan stopped there and says nothing about the reports (a report that
+   * was refused is not "unreadable"), so the checks that need it cannot be assessed: the step ends without asking the agent.
+   */
+  capacityLimited?: boolean;
 }
 export interface ParsedReport { modelId?: string; modelName?: string; measures: ReportMeasure[]; visuals: ReportVisuals }
 
@@ -235,12 +241,18 @@ export async function scanReportMeasures(options: ScanOptions): Promise<ReportSc
   const started = Date.now();
   const worker = async () => {
     for (let report = queue.shift(); report; report = queue.shift()) {
+      // A capacity that refused one export refuses the next: the other reports are not asked.
+      if (scan.capacityLimited) return;
       if (Date.now() - started > deadlineMs) { scan.timedOut = true; scan.truncated = true; return; }
       try {
         const parsed = parseReportDefinition(await read(token, workspaceId, report.id, AbortSignal.timeout(perReportMs)));
         const connected = parsed.modelId === modelId.toLowerCase();
         scan.reports.push({ id: report.id, name: report.name, connected, measures: connected ? parsed.measures : [], visuals: connected ? parsed.visuals : undefined });
       } catch (error) {
+        if (isCapacityLimit(error)) {
+          scan.capacityLimited = true;
+          return;
+        }
         scan.reports.push({ id: report.id, name: report.name, connected: false, measures: [], unreadable: error instanceof Error ? error.message.slice(0, 120) : 'could not be read' });
       }
     }

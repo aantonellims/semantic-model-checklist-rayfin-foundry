@@ -10,6 +10,7 @@ import { describeFixable } from '../dist/core/fixContracts.js';
 import { loadChecklist } from '../dist/core/checklist.js';
 import { resourceDir } from '../dist/resources.js';
 import { readOnlyDax } from '../dist/powerbi.js';
+import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 
 const originalFetch = globalThis.fetch;
 const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 'test-token' };
@@ -105,6 +106,71 @@ test('run_dax gives the agent the hint along with the engine error, and still re
   await reviewSection(client, { section, itemIds: ['i01'], model: failing, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
   assert.match(outputs[0], /^Tool error: Power BI MCP: DAX query execution failed: .*Column 'Table' cannot be found.* Hint: INFO functions expose a fixed set of columns/);
   assert.equal(outputs[1], 'Tool error: Power BI MCP: The query timed out.');
+});
+
+test('a query that fails for another reason does not stop the step, and the verdict that follows is kept', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  let calls = 0;
+  globalThis.fetch = async () => respond(++calls === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', finding)]);
+  const failing = { ...model, executeDax: async () => { throw new Error('Power BI MCP: The query timed out.'); } };
+  const result = await reviewSection(client, { section, itemIds: ['i01'], model: failing, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  assert.equal(result.capacityLimited, false);
+  assert.deepEqual([...result.findings.keys()], ['i01']);
+  assert.equal(result.failures.size, 0);
+});
+
+const REFUSED = "Power BI MCP: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+test('a query that Fabric refuses because its capacity is over its limits ends the step at once: what was recorded before is kept, and the checks without a verdict say why', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const two = { ...section, items: [...section.items, { id: 'i02', text: 'Check types', critical: false }] };
+  const events = [];
+  let responses = 0;
+  let executed = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    responses++;
+    return respond([tool('record_item_result', finding, 'first'), tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')]);
+  };
+  const refusing = { ...model, executeDax: async () => { executed++; throw new Error(REFUSED); } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, {
+    section: two, itemIds: ['i01', 'i02'], model: refusing, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000, onProgress: (event, unusual) => events.push([event, unusual]),
+  });
+  assert.equal(result.capacityLimited, true);
+  assert.deepEqual([...result.findings.keys()], ['i01'], 'a verdict recorded before the refusal rests on evidence that was gathered');
+  assert.equal(result.failures.get('i02'), CAPACITY_LIMIT_TEXT);
+  assert.equal(result.failures.has('i01'), false);
+  assert.deepEqual([responses, executed], [1, 1], 'the agent was not asked again, and nothing else was queried');
+  assert.ok(events.some(([event, unusual]) => /Fabric refused a query because the capacity is over its limits/.test(event) && unusual === true), 'the trace says so');
+});
+
+test('once Fabric has refused a query, the other agents of the step are stopped: they query nothing more and record no verdict', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const two = { ...section, items: [...section.items, { id: 'i02', text: 'Check types', critical: false }] };
+  let refusedAt;
+  const refusedFirst = new Promise((resolve) => { refusedAt = resolve; });
+  const agentOf = new Map();
+  let responses = 0;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const agent = typeof body.input === 'string' ? (body.input.includes('- i01 ') ? 'i01' : 'i02') : agentOf.get(body.previous_response_id);
+    const id = `response-${++responses}`;
+    agentOf.set(id, agent);
+    const reply = (output) => new Response(JSON.stringify({ id, status: 'completed', output }));
+    if (agent === 'i01') return reply(body.previous_response_id ? [] : [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')]);
+    if (body.previous_response_id) return reply([]);
+    // The second agent works until the first has been refused, then queries, reads a file and records a verdict.
+    await refusedFirst;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return reply([tool('run_dax', { query: 'EVALUATE ROW("b", 2)' }, 'dax'), tool('read_model_file', { path: 'definition/tables/A.tmdl' }, 'read'), tool('record_item_result', { ...finding, item_id: 'i02' }, 'record')]);
+  };
+  let executed = 0;
+  const refusing = { ...model, executeDax: async () => { executed++; refusedAt(); throw new Error(REFUSED); } };
+  const result = await reviewSection(client, { section: two, itemIds: ['i01', 'i02'], model: refusing, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  assert.equal(result.capacityLimited, true);
+  assert.equal(executed, 1, 'the second agent was not let to ask Fabric again');
+  assert.equal(result.findings.size, 0, 'a verdict recorded after the refusal would rest on evidence that could not be gathered');
+  assert.deepEqual([...result.failures], [['i01', CAPACITY_LIMIT_TEXT], ['i02', CAPACITY_LIMIT_TEXT]]);
 });
 
 test('every check that runs live queries is marked heavy, and the app receives the flag with the checklist', () => {

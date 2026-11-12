@@ -7,6 +7,7 @@ import { describeReportScan, describeVisualScan, type ReportScan } from './repor
 import { describeDataAgent } from './dataAgent.js';
 import { describeFindings, describeGit, type FindingRow, type GitState } from './evidence.js';
 import { ModelCopy } from './core/fixes.js';
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from './core/capacity.js';
 import { classifyChange } from './core/changeSet.js';
 import { contractOf, describeContract, feedbackOf, judgeChanges, plainTitle, trimNote, trimToContract } from './core/fixContracts.js';
 import { AGENT_NAMES, runAgent, type AgentKey, type FoundryClient, type ToolHandler } from './foundry.js';
@@ -46,6 +47,12 @@ const PROPOSAL_WRAP_UP_SECONDS = 95;
 const PROPOSAL_FINAL_SECONDS = 55;
 /** A verdict recorded when every attempt to gather evidence was refused for lack of time says nothing about the model, so the check is reported as not finished. */
 const NO_TIME_FOR_EVIDENCE = 'The step ran out of time before the agent could gather any evidence for this check. Run it again on its own.';
+/**
+ * What the agent is told once Fabric has refused a query because the capacity is over its limits: every other query would be refused as well, and a verdict
+ * built on queries that could not run is not an assessment, so nothing more is gathered or recorded in this step (the checks without a verdict are execution
+ * errors that the person runs again, once the capacity has recovered).
+ */
+const CAPACITY_STOP = 'Stop: Fabric refuses every query because the capacity is over its limits, so this step ends now. Call no more tools and record no result; the checks without a verdict are run again later.';
 /** Marks a verdict recorded after the wrap-up message, keeping the saved text within the evidence limit. */
 const withTimeLimitNote = (evidence: string) => `${evidence.length + TIME_LIMIT_NOTE.length > EVIDENCE_LIMIT ? `${evidence.slice(0, EVIDENCE_LIMIT - TIME_LIMIT_NOTE.length - 1)}…` : evidence}${TIME_LIMIT_NOTE}`;
 export const clip = (text: string, limit = MAX_TOOL_CHARS) => text.length > limit ? `${text.slice(0, limit)}\n...[truncated ${text.length - limit} chars]` : text;
@@ -224,14 +231,25 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
   skillsDir: string; timeoutMs: number; dataAgent?: { url: string; files: Map<string, string> }; questions?: QuestionCase[];
   /** Told what the agent loop is doing, for the step trace. */
   onProgress?: (event: string, unusual?: boolean) => void;
-}): Promise<{ findings: Map<string, Finding>; failures: Map<string, string>; toolCalls: string[]; text: string; questions?: QuestionCase[]; conversations: Record<string, string> }> {
+}): Promise<{ findings: Map<string, Finding>; failures: Map<string, string>; toolCalls: string[]; text: string; questions?: QuestionCase[]; conversations: Record<string, string>; capacityLimited: boolean }> {
   const { section, model, info } = options;
+  // The capacity refused the export of a report before the agent started: the checks of this step that need the reports would rest on nothing (the guidance
+  // says to record `warn` when they cannot be read), and the others would be refused as well when they query. The step ends here, without asking the agent.
+  if (options.reportScan?.capacityLimited) {
+    options.onProgress?.('Fabric refused to export a report because the capacity is over its limits: the step stops', true);
+    return {
+      findings: new Map(), failures: new Map(section.items.filter((item) => options.itemIds.includes(item.id)).map((item): [string, string] => [item.id, CAPACITY_LIMIT_TEXT])),
+      toolCalls: [], text: '', conversations: {}, capacityLimited: true,
+    };
+  }
   const files = await model.loadDefinition();
   const workspaceName = (await model.getWorkspaceName?.()) ?? model.workspaceId;
   const dataAgentFiles = options.dataAgent?.files;
   const fileIndex = [...files].map(([path, content]) => `${path} (${content.length})`).join('\n');
   const findings = new Map<string, Finding>();
   const hollow = new Set<string>();
+  // Set by the first query that Fabric refuses because the capacity is over its limits; shared by every agent of the step.
+  let capacityLimited = false;
   let questions: QuestionCase[] | undefined;
   // Summarising the Copilot/ parts reads the whole definition, so it happens once however many steps need it.
   let prepForAi: string | undefined;
@@ -261,6 +279,8 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
         return 'Question set recorded. Now call record_item_result for i70.';
       },
       record_item_result: async (args) => {
+        // A verdict recorded after Fabric refused a query would rest on evidence that could not be gathered.
+        if (capacityLimited) return CAPACITY_STOP;
         const itemId = str(args.item_id, 32);
         const status = str(args.status, 32) as Status;
         if (!valid.has(itemId)) return `Unknown item_id "${itemId}". Use exactly: ${[...valid].join(', ')}`;
@@ -305,9 +325,19 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
       const gather = tools[name];
       if (!gather) continue;
       tools[name] = async (args, signal) => {
+        if (capacityLimited) return CAPACITY_STOP;
         const pending = pendingIds();
         if (!pending.length || secondsLeft() > FINAL_CALL_SECONDS) {
-          const answer = await gather(args, signal);
+          let answer: string;
+          try {
+            answer = await gather(args, signal);
+          } catch (error) {
+            if (!isCapacityLimit(error)) throw error;
+            // The queries of the other checks of this step are refused as well: the step stops here rather than spending its time on them.
+            capacityLimited = true;
+            options.onProgress?.('Fabric refused a query because the capacity is over its limits: the step stops', true);
+            throw error;
+          }
           gathered++;
           return answer;
         }
@@ -330,7 +360,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
     };
     return await runAgent(client, {
       agent: AGENT_NAMES[agentForSection(section.id)], input: buildPrompt(items), tools, timeoutMs: options.timeoutMs,
-      stopWhen: () => items.every((item) => findings.has(item.id)),
+      stopWhen: () => capacityLimited || items.every((item) => findings.has(item.id)),
       // The preview harness occasionally never finishes a response; start over for the items that still lack a verdict.
       maxRestarts: 3, restartInput: () => buildPrompt(items.filter((item) => !findings.has(item.id))),
       statusLine, onProgress: options.onProgress,
@@ -346,7 +376,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
   runs.forEach((run, index) => {
     for (const item of groups[index]) {
       if (!findings.has(item.id)) {
-        failures.set(item.id, run.status === 'rejected' ? publicError(run.reason) : hollow.has(item.id) ? NO_TIME_FOR_EVIDENCE : 'The agent ended without recording a verdict.');
+        failures.set(item.id, capacityLimited ? CAPACITY_LIMIT_TEXT : run.status === 'rejected' ? publicError(run.reason) : hollow.has(item.id) ? NO_TIME_FOR_EVIDENCE : 'The agent ended without recording a verdict.');
       }
     }
   });
@@ -358,7 +388,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
     if (conversationId) for (const item of groups[index]) conversations[item.id] = conversationId;
   });
   return {
-    findings, failures, questions, conversations, toolCalls: fulfilled.flatMap((run) => run.toolCalls), text: fulfilled.map((run) => run.text).join('\n'),
+    findings, failures, questions, conversations, capacityLimited, toolCalls: fulfilled.flatMap((run) => run.toolCalls), text: fulfilled.map((run) => run.text).join('\n'),
   };
 }
 

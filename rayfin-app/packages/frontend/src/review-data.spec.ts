@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
   approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
   isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
@@ -97,6 +98,14 @@ describe('server data decoding', () => {
     expect(message(new Error('HTTP Error 401'))).toBe('Your Fabric session ended, so the app could not continue.');
     expect(message(Object.assign(new Error('Authentication required'), { status: 401 }))).toBe('Your Fabric session ended, so the app could not continue.');
     expect(message(new Error('HTTP Error 500'))).toBe('HTTP Error 500');
+  });
+
+  it("puts the app's words on Fabric's own report that its capacity is over its limits, and leaves a text that already has them as it is", () => {
+    expect(message(new Error("UserThrown: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later."))).toBe(CAPACITY_LIMIT_TEXT);
+    expect(message(new Error('The workload failed: CapacityLimitExceeded'))).toBe(CAPACITY_LIMIT_TEXT);
+    expect(message(new Error(`Fabric refused the queries of i01, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept.`)))
+      .toBe(`Fabric refused the queries of i01, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept.`);
+    expect(message(new Error('The Fabric capacity that hosts this model is paused.'))).toBe('The Fabric capacity that hosts this model is paused.');
   });
 
   it('keeps the heavy flag of a check only when the server set it', () => {

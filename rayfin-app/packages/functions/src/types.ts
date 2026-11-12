@@ -25,6 +25,10 @@ export type AppFunctionsSchema = {
     input: Record<string, never>;
     output: string;
   };
+  capacityCheck: {
+    input: { modelUrl: string; userToken: string };
+    output: string;
+  };
   listWorkspaces: {
     input: { userToken: string };
     output: string;
