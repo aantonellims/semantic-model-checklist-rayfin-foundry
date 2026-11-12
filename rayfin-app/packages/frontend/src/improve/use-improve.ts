@@ -12,7 +12,9 @@ import { improveTiming } from '@/improve/timing';
 import { useShellReports } from '@/improve/use-shell-reports';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
-import { isSessionLost, isStepLost, rememberInterruptedReview, renewSessionBeforeLongCall } from '@/session-recovery';
+import { readWithRetry, seconds } from '@/save-handed-back';
+import { isSessionLost, isStepLost, READ_TIMEOUT_MS, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_TIMEOUT_MS } from '@/session-recovery';
+import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 
 /** Where a failure or a confirmation is shown: next to the part of the page it belongs to. */
 export type Area = 'load' | 'context' | 'suggest' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload';
@@ -51,6 +53,11 @@ const describe = (failure: unknown) => {
   const text = message(failure);
   return text.length > 800 ? `${text.slice(0, 799)}…` : text;
 };
+
+/** What the page says while the plan is slow to load: a page that only shows a spinner looks frozen. */
+const SLOW_LOADING = 'This is taking longer than usual. The database behind the app is slow to answer, usually because the Fabric capacity is busy. The page keeps waiting.';
+/** A plan that could not be loaded because the server did not answer says why, and that nothing was lost; a lost session and a refused request keep their own words. */
+const loadFailure = (failure: unknown): unknown => (didNotAnswer(failure) ? new Error(`${describe(failure)} ${SLOW_DATABASE}`) : failure);
 function without(record: ByArea, area: Area): ByArea {
   const copy = { ...record };
   delete copy[area];
@@ -121,15 +128,27 @@ export function useImprove(props: PageProps) {
     };
     void (async () => {
       let first: ImproveState | undefined;
+      // A page that only shows a spinner looks frozen: after a while it says that the server is slow (an answer of the retries below replaces this).
+      const slow = setTimeout(() => { if (active) say('load', SLOW_LOADING); }, improveTiming.slowLoadMs);
       try {
-        first = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state;
-        if (active) show(first);
+        // The plan is read again, with waits, when the server does not answer: it only reads, and the database is usually just busy.
+        const reply = await readWithRetry((timeoutMs) => client.functions.improveState.invoke({ runId }, { timeoutMs }), undefined, {
+          shouldRetry: didNotAnswer,
+          onWait: ({ attempt, tries, pauseMs }) => { if (active) say('load', `The server is slow to answer. Trying again in ${seconds(pauseMs)} (try ${attempt + 1} of ${tries})...`); },
+        });
+        first = improveEnvelopeFrom(reply).state;
+        if (active) {
+          setNotes((previous) => without(previous, 'load'));
+          show(first);
+        }
       } catch (failure) {
         if (active) {
           rememberIfLost(failure);
-          report('load', failure);
+          setNotes((previous) => without(previous, 'load'));
+          report('load', loadFailure(failure));
         }
       } finally {
+        clearTimeout(slow);
         if (active) setLoading(false);
       }
       // A proposal that was being prepared when this review's page was left carried on, on the server, without anyone to ask for its result.
@@ -146,7 +165,7 @@ export function useImprove(props: PageProps) {
       try {
         const outcome = await lookForProposal({
           entry, active: () => active,
-          load: async () => improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state,
+          load: async () => improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: READ_TIMEOUT_MS })).state,
           onState: (next) => { if (active) show(next); },
         });
         if (outcome === 'gone') return;
@@ -205,7 +224,7 @@ export function useImprove(props: PageProps) {
   /** After a step that never answered the server may still have saved its result: the list is read again before anything is repeated. */
   async function syncState() {
     try {
-      adopt(improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: 60_000 })).state);
+      adopt(improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: READ_TIMEOUT_MS })).state);
     } catch {
       // The list stays as it was; the message already tells the user to look again.
     }
@@ -276,7 +295,7 @@ export function useImprove(props: PageProps) {
 
   function saveContext(context: ImproveContext) {
     return act('context', 'Saving your answers...', async () => {
-      adopt(improveEnvelopeFrom(await client.functions.improveSaveContext.invoke({ runId, contextJson: JSON.stringify(context) }, { timeoutMs: 60_000 })).state);
+      adopt(improveEnvelopeFrom(await client.functions.improveSaveContext.invoke({ runId, contextJson: JSON.stringify(context) }, { timeoutMs: SAVE_TIMEOUT_MS })).state);
       say('context', 'Your answers were saved. The agent uses them for the next proposals.');
     });
   }
@@ -307,7 +326,7 @@ export function useImprove(props: PageProps) {
 
   function discard(proposalId: string) {
     return act('proposals', 'Discarding the proposal...', async () => {
-      adopt(improveEnvelopeFrom(await client.functions.improveDiscard.invoke({ runId, proposalId }, { timeoutMs: 60_000 })).state);
+      adopt(improveEnvelopeFrom(await client.functions.improveDiscard.invoke({ runId, proposalId }, { timeoutMs: SAVE_TIMEOUT_MS })).state);
       say('proposals', 'The proposal was discarded.');
     });
   }

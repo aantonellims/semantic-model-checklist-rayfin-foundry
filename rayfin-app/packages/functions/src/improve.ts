@@ -135,11 +135,13 @@ function operationView(record: OperationRecord) {
 }
 
 async function buildState(ctx: StoreContext, runId: string, options: { finishedOperation?: boolean } = {}) {
+  // None of these reads depends on another, so they are all asked for at once: a database that answers slowly (a throttled capacity delays every
+  // request by 20 s) then costs two waits however much there is to read, the second for the proposals that the index names, instead of one wait each.
+  const reads = Promise.all([findings(ctx, runId), listProposals(ctx, runId), listBackups(ctx, runId), listChanges(ctx, runId), loadOperation(ctx, runId), readContext(ctx, runId)]);
+  reads.catch(() => undefined);
   const { run, files } = await loadSnapshot(ctx, runId);
   const current = fingerprintFiles(files);
-  const [rows, proposals, backups, changes, record, context] = await Promise.all([
-    findings(ctx, runId), listProposals(ctx, runId), listBackups(ctx, runId), listChanges(ctx, runId), loadOperation(ctx, runId), readContext(ctx, runId),
-  ]);
+  const [rows, proposals, backups, changes, record, context] = await reads;
   const proposalOf = new Map(proposals.map((proposal) => [proposal.itemId, proposal]));
   const byItem = new Map(rows.map((row) => [row.itemId, withRoute(row)]));
   // A model that an update could harm is never changed from here: the page says why instead of offering it.
@@ -193,13 +195,13 @@ function proposalError(error: unknown): string {
 
 export async function improvePropose(ctx: StoreContext, runId: string, itemId: string): Promise<string> {
   const startedAt = Date.now();
-  const { run, files, info } = await loadSnapshot(ctx, runId);
+  // The three reads do not depend on each other: asked one after another, a database that answers slowly would use up the time of the agent before it starts.
+  const [{ run, files, info }, rows, context] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId)]);
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-  const stored = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  const stored = rows.find((candidate) => candidate.itemId === itemId);
   const finding = stored && withRoute(stored);
   if (!item || !finding?.route) throw new Error('Run this check and wait for a warning or a failure before asking for a proposal.');
   if (!isProposable(finding.route, finding.fixable)) throw new Error(`The app cannot propose a change for this finding (${ROUTE_LABELS[finding.route]}).`);
-  const context = await readContext(ctx, runId);
   const baseFingerprint = fingerprintFiles(files);
   const sourceFingerprint = findingFingerprint(finding);
   let result: Awaited<ReturnType<typeof proposeFix>>;
@@ -237,23 +239,25 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
 
 /** A Review preview and the Improve plan use the same stored proposal and exact edit journal. */
 export async function previewSharedProposal(ctx: StoreContext, runId: string, itemId: string): Promise<string> {
-  let { run, files } = await loadSnapshot(ctx, runId);
+  const [snapshot, firstRows, firstContext, firstProposals] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId), listProposals(ctx, runId)]);
+  let { run, files } = snapshot;
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-  let row = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  let row = firstRows.find((candidate) => candidate.itemId === itemId);
   let finding = row && withRoute(row);
-  let context = await readContext(ctx, runId);
+  let context = firstContext;
   if (!item || !finding?.route || !isProposable(finding.route, finding.fixable)) {
     throw new Error('This finding does not support a model-definition fix preview.');
   }
-  let proposal = (await listProposals(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  let proposal = firstProposals.find((candidate) => candidate.itemId === itemId);
   const reused = !!proposal && proposalIsCurrent(proposal, fingerprintFiles(files), finding, context);
   if (!reused) {
     await improvePropose(ctx, runId, itemId);
-    ({ run, files } = await loadSnapshot(ctx, runId));
-    row = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+    const [again, rows, latestContext, proposals] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId), listProposals(ctx, runId)]);
+    ({ run, files } = again);
+    row = rows.find((candidate) => candidate.itemId === itemId);
     finding = row && withRoute(row);
-    context = await readContext(ctx, runId);
-    proposal = (await listProposals(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+    context = latestContext;
+    proposal = proposals.find((candidate) => candidate.itemId === itemId);
   }
   if (!proposal || !proposalIsCurrent(proposal, fingerprintFiles(files), finding, context)) {
     throw new Error('The model, finding, or business context changed before the proposal could be shown. Review it and try again.');

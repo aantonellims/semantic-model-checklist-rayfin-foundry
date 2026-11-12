@@ -55,6 +55,7 @@ function ImproveContent(props: PageProps) {
         <ImproveHeader />
         <div role="status" className="space-y-4">
           <p className="flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 animate-spin text-primary" aria-hidden />Loading the improvement plan...</p>
+          {!!improve.notes.load && <p className="text-sm text-slate-600">{improve.notes.load}</p>}
           {[0, 1, 2].map((row) => <div key={row} aria-hidden className={`${card} skeleton h-28`} />)}
         </div>
       </div>

@@ -5,7 +5,7 @@ import { isSessionLost, READ_PAUSES_MS, READ_TIMEOUT_MS, SAVE_PAUSES_MS, SAVE_TI
 const REFUSED = /do not come from this review|out-of-scope/i;
 
 const wait = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
-const seconds = (ms: number) => (ms < 1_000 ? 'a moment' : `${Math.round(ms / 1_000)} s`);
+export const seconds = (ms: number) => (ms < 1_000 ? 'a moment' : `${Math.round(ms / 1_000)} s`);
 
 /**
  * The gateway refused the Rayfin session itself, which the library had already tried to renew: the session ended. A function that reports a refused
@@ -49,13 +49,21 @@ export async function saveHandedBack(
   }
 }
 
-/** Asks for something the database holds, again after a short wait when the call fails (never when the session ended): a read is safe to repeat. */
-export async function readWithRetry<T>(read: (timeoutMs: number) => Promise<T>, pauses: readonly number[] = READ_PAUSES_MS): Promise<T> {
+/**
+ * Asks for something the database holds, again after a short wait when the call fails (never when the session ended): a read is safe to repeat.
+ * `shouldRetry` can tell a failure that waiting will not change from one that it may. `onWait` hears of each wait before it starts, so that the
+ * page can say that it is waiting.
+ */
+export async function readWithRetry<T>(
+  read: (timeoutMs: number) => Promise<T>, pauses: readonly number[] = READ_PAUSES_MS,
+  options: { shouldRetry?: (failure: unknown) => boolean; onWait?: (wait: { attempt: number; tries: number; pauseMs: number; failure: unknown }) => void } = {},
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await read(READ_TIMEOUT_MS);
     } catch (failure) {
-      if (sessionEnded(failure) || attempt >= pauses.length) throw failure;
+      if (sessionEnded(failure) || attempt >= pauses.length || options.shouldRetry?.(failure) === false) throw failure;
+      options.onWait?.({ attempt: attempt + 1, tries: pauses.length + 1, pauseMs: pauses[attempt], failure });
       await wait(pauses[attempt]);
     }
   }

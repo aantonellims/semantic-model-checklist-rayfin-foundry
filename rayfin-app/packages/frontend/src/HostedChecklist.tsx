@@ -24,7 +24,8 @@ import {
   NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
 import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -246,7 +247,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       try {
         const api = await getRayfinClient();
         const [hosted, checked] = await Promise.allSettled([
-          api.functions.getHostedState.invoke(undefined, { timeoutMs: 60_000 }),
+          api.functions.getHostedState.invoke(undefined, { timeoutMs: READ_TIMEOUT_MS }),
           api.functions.foundryStatus.invoke(undefined, { timeoutMs: 75_000 }),
         ]);
         if (!active) return;
@@ -318,7 +319,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setReport(undefined);
     setBusy('Restoring your last review...');
     try {
-      applyReview(await client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs: 60_000 }));
+      // The review is read again, with waits, when the server does not answer: it only reads, and the database is usually just busy.
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs }), undefined, {
+        shouldRetry: didNotAnswer,
+        onWait: ({ attempt, tries }) => setBusy(`Restoring your last review... The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
+      }));
       // A resumed review was not loaded through the pickers in this visit, so changing it starts from an empty choice.
       setResumable(undefined);
       setLoaded(undefined);
@@ -332,7 +337,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     } catch (failure) {
       // The session is still not back: keep the marker, so the next reconnect restores this review too.
       if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(resumable.id);
-      setError(message(failure));
+      setError(didNotAnswer(failure) ? `${message(failure)} ${SLOW_DATABASE}` : message(failure));
     } finally {
       operation.current = false;
       setBusy('');
@@ -680,7 +685,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setSelected(new Set());
     try {
       await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
-      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
+      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: READ_TIMEOUT_MS }));
     } catch (failure) {
       setError(message(failure));
     } finally {

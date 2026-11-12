@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { unzipSync, strFromU8 } from 'fflate';
-import { testStore, userToken, USER_OID } from './helpers/store.mjs';
+import { testStore, slowDatabase, userToken, USER_OID } from './helpers/store.mjs';
 import { resourceDir } from '../dist/resources.js';
 import { deterministicId, readArtifact } from '../dist/store.js';
 import { prepareReview, reviewState } from '../dist/review.js';
@@ -771,4 +771,50 @@ test('what the page receives never contains definition content or tokens', async
   for (const request of requests) assert.ok(!String(request.url).includes(token));
   const stored = await readArtifact(ctx, runId, 'improve-operation');
   assert.ok(!stored.includes('targetParts') && !stored.includes('payload'), 'the saved operation record holds no parts');
+});
+
+test('the improvement plan is read in two rounds of database calls however many proposals there are, so that a slow database costs two waits and not one for each read', async () => {
+  const { ctx, runId } = await reviewed();
+  await proposeEdit(ctx, runId, 'i09', [describe(), finish()]);
+  await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)]);
+  const { slow, asked, answerRound } = slowDatabase(ctx);
+
+  const state = improveState(slow, runId);
+  // Round one: the review, the stored model, the findings, the list of proposals, the backups, the change log, the operation and the answers of the user.
+  await answerRound(8);
+  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-index', 'AgentArtifact:improve-operation', 'AgentArtifact:model-definition']);
+  // Round two: the three proposals the list names, all at once.
+  await answerRound(3);
+  const body = JSON.parse(await state).state;
+  assert.equal(body.proposals.length, 3);
+  assert.deepEqual(body.plan.map((item) => item.itemId).sort(), ['i04', 'i09', 'i13', 'i30', 'i78']);
+  assert.equal(asked.length, 11, 'no read is made twice');
+});
+
+test('the stored model and the review are read together, and an unusable review is reported before anything about the stored model', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const { slow, answerRound } = slowDatabase(ctx);
+  const loading = loadSnapshot(slow, runId);
+  await answerRound(2);
+  assert.equal((await loading).info.displayName, 'Test model');
+
+  rows.ReviewRun[0].status = 'error';
+  rows.AgentArtifact.splice(0, rows.AgentArtifact.length);
+  await assert.rejects(loadSnapshot(ctx, runId), /Load the semantic model successfully before running checks\./);
+});
+
+test('the review is read in one round of database calls when no question set has to be looked for, and an unusable review is reported plainly', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const { slow, asked, answerRound } = slowDatabase(ctx);
+  const loading = reviewState(slow, runId);
+  // The review, its findings, the sign-offs, the approvals, and for the evaluation gate the runs and the acknowledgments.
+  await answerRound(6);
+  const body = JSON.parse(await loading);
+  assert.equal(body.results.length, 6);
+  assert.equal(body.approval.evaluation.state, 'none');
+  assert.deepEqual(asked.slice().sort(), ['EvalRun', 'ReviewApproval', 'ReviewApproval', 'ReviewFinding', 'ReviewRun', 'ReviewSignoff']);
+
+  rows.ReviewRun[0].status = 'error';
+  await assert.rejects(reviewState(ctx, runId), /Load the semantic model successfully before running checks\./);
 });

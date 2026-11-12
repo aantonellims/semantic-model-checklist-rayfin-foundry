@@ -52,10 +52,14 @@ export function signoffMap(rows: { itemId: string; done: boolean; updatedAt: Dat
   return Object.fromEntries(rows.map((row) => [row.itemId, { done: row.done, updatedAt: new Date(row.updatedAt).toISOString() }]));
 }
 
-export async function approvalSummary(ctx: StoreContext, runId: string) {
-  const run = await loadRun(ctx, runId);
-  const [results, signoffs, approvals, evaluation] = await Promise.all([
-    findings(ctx, runId), signoffRows(ctx, runId),
+export async function approvalSummary(
+  ctx: StoreContext, runId: string,
+  known: { run?: Promise<Awaited<ReturnType<typeof loadRun>>>; results?: Promise<Awaited<ReturnType<typeof findings>>> } = {},
+) {
+  // None of these reads depends on another, so they are asked for together: a throttled capacity delays every round of requests by 20 s. A caller that
+  // is reading the review and its findings itself hands them over, so that they are read once.
+  const [run, results, signoffs, approvals, evaluation] = await Promise.all([
+    known.run ?? loadRun(ctx, runId), known.results ?? findings(ctx, runId), signoffRows(ctx, runId),
     withRetry('read the approvals', () => ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
       .where({ runId: { eq: runId } }).first(200).execute()),
     evaluationGate(ctx, runId),
@@ -70,8 +74,8 @@ export async function approvalSummary(ctx: StoreContext, runId: string) {
   };
 }
 
-export async function remediationState(ctx: StoreContext, runId: string) {
-  const { signoffs, ...approval } = await approvalSummary(ctx, runId);
+export async function remediationState(ctx: StoreContext, runId: string, known?: Parameters<typeof approvalSummary>[2]) {
+  const { signoffs, ...approval } = await approvalSummary(ctx, runId, known);
   return { signoffs, approval };
 }
 

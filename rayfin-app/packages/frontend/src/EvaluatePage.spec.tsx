@@ -8,7 +8,7 @@ import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, recoveryTiming, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
 
-vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, reloadApp: vi.fn() }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, READ_PAUSES_MS: [0, 0], reloadApp: vi.fn() }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 type Gate = ReturnType<typeof latch<void>>;
@@ -127,6 +127,35 @@ describe('opening the page', () => {
     press('Try again');
     await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('asks for the evaluation again by itself when the server does not answer, and shows the page as soon as one try is answered', async () => {
+    const fake = new FakeEval();
+    fake.functions.evalState.invoke.mockRejectedValueOnce(new Error('Request timed out after 90000ms')).mockRejectedValueOnce(new Error('HTTP Error 503'));
+    render(<EvaluatePage {...pageProps(fake)} />);
+    await screen.findByRole('heading', { name: 'Step 1: Write the test questions' });
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledTimes(3);
+    expect(fake.functions.evalState.invoke).toHaveBeenLastCalledWith({ runId: run.id }, { timeoutMs: 90_000 });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says that the database is slow, and that nothing was lost, when the server never answers; a request it refused is shown at once', async () => {
+    const fake = new FakeEval();
+    fake.functions.evalState.invoke.mockRejectedValue(new Error('Request timed out after 90000ms'));
+    const view = render(<EvaluatePage {...pageProps(fake)} />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load the evaluation: Request timed out after 90000ms');
+    expect(alert).toHaveTextContent('slow to answer, usually because the Fabric capacity is busy. Nothing was lost');
+    expect(fake.functions.evalState.invoke).toHaveBeenCalledTimes(3);
+    view.unmount();
+
+    const refused = new FakeEval();
+    refused.functions.evalState.invoke.mockRejectedValue(new Error('Load the semantic model successfully before running checks.'));
+    render(<EvaluatePage {...pageProps(refused)} />);
+    const refusal = await screen.findByRole('alert');
+    expect(refusal).toHaveTextContent('Could not load the evaluation: Load the semantic model successfully before running checks.');
+    expect(refusal).not.toHaveTextContent('Fabric capacity');
+    expect(refused.functions.evalState.invoke).toHaveBeenCalledTimes(1);
   });
 
   it('refuses an answer that does not have the expected shape, with the project\'s plain error', async () => {

@@ -11,9 +11,11 @@ import { leftStepNotice, STOPPED_LOOKING } from '@/evaluate/labels';
 import { waitForSaved } from '@/evaluate/recovery';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
+import { readWithRetry } from '@/save-handed-back';
 import {
-  isSessionLost, isStepLost, LostStepError, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED,
+  isSessionLost, isStepLost, LostStepError, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED,
 } from '@/session-recovery';
+import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 
 /** A step that writes questions or answers one must finish inside the 250 s the platform allows a call. */
 const STEP_TIMEOUT_MS = 245_000;
@@ -39,7 +41,11 @@ export const isAnswered = (state: QuestionState): state is { verdict: Verdict } 
 /** Where the failure of a step that was left running is shown: the step that asked for it. */
 const STEP_OF: Record<StepKind, StepKey> = { write: 'write', run: 'run', save: 'review' };
 const sessionEndedProblem = (step: StepKey): Problem => ({ step, sessionEnded: true, text: `${SESSION_ENDED} Everything saved so far is kept. Choose Reconnect, then open the Evaluate tab to carry on.` });
-const loadState = async (client: PageProps['client'], runId: string) => stateEnvelopeFrom(await client.functions.evalState.invoke({ runId }, { timeoutMs: QUICK_TIMEOUT_MS }));
+const loadState = async (client: PageProps['client'], runId: string, timeoutMs = READ_TIMEOUT_MS) => stateEnvelopeFrom(await client.functions.evalState.invoke({ runId }, { timeoutMs }));
+/** The first read of the page: asked for again, with waits, when the server did not answer. It only reads, and the database is usually just busy. */
+const firstState = (client: PageProps['client'], runId: string) => readWithRetry((timeoutMs) => loadState(client, runId, timeoutMs), undefined, { shouldRetry: didNotAnswer });
+/** A load that failed because the server did not answer says why, and that nothing was lost. */
+const loadProblem = (failure: unknown) => (didNotAnswer(failure) ? `${message(failure)} ${SLOW_DATABASE}` : message(failure));
 
 /**
  * The shell shows the evaluation gate (the Evaluate tab, the Final approval) and reads it again only when asked. When the state the page shows has a
@@ -107,9 +113,9 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
       const ended = left ? endedCount(left) : 0;
       let first: EvalState;
       try {
-        first = await loadState(client, runId);
+        first = await firstState(client, runId);
       } catch (failure) {
-        if (!stop.signal.aborted) setLoadError(message(failure));
+        if (!stop.signal.aborted) setLoadError(loadProblem(failure));
         return;
       }
       if (stop.signal.aborted) return;

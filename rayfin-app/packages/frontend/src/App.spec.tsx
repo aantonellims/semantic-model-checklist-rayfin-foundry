@@ -13,7 +13,7 @@ vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
 vi.mock('@/ImprovePage', async () => ({ default: (await import('@/test/harness')).ImprovePageDouble }));
 vi.mock('@/EvaluatePage', async () => ({ default: (await import('@/test/harness')).EvaluatePageDouble }));
-vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn() }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), READ_PAUSES_MS: [0, 0], reloadApp: vi.fn() }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 
@@ -277,7 +277,7 @@ describe('Foundry-backed Fabric checklist', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Resume last review' }));
     expect(await screen.findByText('Finding for i01')).toBeVisible();
-    expect(api.reviewState.invoke).toHaveBeenCalledWith({ runId: run.id }, { timeoutMs: 60_000 });
+    expect(api.reviewState.invoke).toHaveBeenCalledWith({ runId: run.id }, { timeoutMs: 90_000 });
     expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Change model' })).toBeVisible();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
@@ -319,6 +319,26 @@ describe('Foundry-backed Fabric checklist', () => {
     await resumeLastReview();
     expect(await screen.findByRole('button', { name: 'Change model' })).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('asks for the last review again by itself when the server does not answer, and restores it when one try is answered', async () => {
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('Request timed out after 90000ms')).mockRejectedValueOnce(new Error('HTTP Error 503'));
+    render(<App />);
+    await resumeLastReview();
+    expect(await screen.findByRole('button', { name: 'Change model' })).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says that the database is slow, and that nothing was lost, when the last review never answers, and keeps offering it', async () => {
+    api.reviewState.invoke.mockRejectedValue(new Error('Request timed out after 90000ms'));
+    render(<App />);
+    await resumeLastReview();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Request timed out after 90000ms');
+    expect(alert).toHaveTextContent('slow to answer, usually because the Fabric capacity is busy. Nothing was lost');
+    expect(api.reviewState.invoke).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole('button', { name: 'Resume last review' })).toBeEnabled();
   });
 
   it('keeps the loaded review when the app is reloaded, rather than offering it again', async () => {

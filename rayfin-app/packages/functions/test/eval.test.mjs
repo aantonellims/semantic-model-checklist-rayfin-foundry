@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
-import { TENANT, USER_OID, testStore, userToken } from './helpers/store.mjs';
+import { TENANT, USER_OID, slowDatabase, testStore, userToken } from './helpers/store.mjs';
 import { createEvalHandlers, evaluationGate, guardEvaluatorDax } from '../dist/eval.js';
 import { loadSnapshot } from '../dist/review.js';
 import { saveRunIdentity } from '../dist/remediation.js';
@@ -163,6 +163,24 @@ test('the state of a review that cannot be read is refused plainly', async () =>
   env.rows.ReviewRun[0].status = 'error';
   await assert.rejects(env.h.evalState(env.ctx, RUN), /Load the semantic model successfully/);
   await assert.rejects(env.h.evalState(env.ctx, 'missing'), /Load the semantic model successfully/);
+});
+
+test('the state of an evaluated review is read in three rounds of database calls, so that a slow database costs three waits and not one for each read', async () => {
+  const env = await setup();
+  await evaluated(env, SET, { [SET[0].text]: Q.total, [SET[1].text]: Q.count, [SET[2].text]: Q.byRegion });
+  const { slow, asked, answerRound } = slowDatabase(env.ctx);
+  const loading = json(env.h.evalState(slow, RUN));
+  // Round one: the review, the question set, the shared context twice (as an answer and as an artifact), the runs, and the acknowledgments for the gate.
+  await answerRound(6);
+  // Round two: whether the model changed since, the summary of the run and the questions it was graded against.
+  await answerRound(3);
+  // Round three: the answer to each question of that run.
+  await answerRound(3);
+  const { state } = await loading;
+  assert.equal(state.results.length, 3);
+  assert.equal(state.runs.length, 1);
+  assert.equal(state.gate.state, 'ok');
+  assert.equal(asked.length, 12, 'no read is made twice');
 });
 
 test('damaged saved data is reported with a way out, never as a crash or as an empty set', async () => {

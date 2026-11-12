@@ -122,8 +122,11 @@ type Snapshot = { files: Map<string, string>; info: { id: string; displayName: s
 
 /** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. */
 export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>) {
+  // The run and the stored copy do not depend on each other, so they are asked for together: a database that answers slowly costs one wait, not two.
+  const stored = readArtifact(ctx, id, 'model-definition');
+  stored.catch(() => undefined);
   const run = known ?? await loadRun(ctx, id);
-  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'model-definition'), 'base64'))));
+  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(await stored, 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
     throw new Error('Stored model definition is invalid.');
   }
@@ -154,12 +157,18 @@ export async function loadModel(ctx: StoreContext, id: string, userToken: string
 }
 
 export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
-  const run = await loadRun(ctx, id);
-  const results = await findings(ctx, id);
+  // The review, its findings and what the approval panel needs do not depend on each other, so they are asked for together; only the look for the
+  // question set waits for the findings. A throttled capacity delays every round of requests by 20 s, so the rounds are what a page waits for.
+  const runRead = loadRun(ctx, id);
+  const resultsRead = findings(ctx, id);
+  const remediation = remediationState(ctx, id, { run: runRead, results: resultsRead });
+  for (const pending of [runRead, resultsRead, remediation]) pending.catch(() => undefined);
+  const run = await runRead;
+  const results = await resultsRead;
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediation) });
 }
 
 /** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { pool, withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import type { DraftText, ProposedOp } from './engine.js';
 import type { Route } from './routes.js';
@@ -177,18 +178,23 @@ async function readIndex(ctx: StoreContext, runId: string): Promise<{ id: string
 const writeIndex = async (ctx: StoreContext, runId: string, index: { id: string; itemId: string }[]) =>
   await writeArtifact(ctx, runId, 'improve-index', JSON.stringify(index));
 
+/** How many proposals are read at once: enough that a database that answers slowly costs one wait for all of them, not one each, and few enough not to crowd it. */
+const READ_LANES = 8;
+
 export async function listProposals(ctx: StoreContext, runId: string): Promise<StoredProposal[]> {
+  const index = await readIndex(ctx, runId);
+  const stored = await pool(index, READ_LANES, ({ id }) => readOptional(ctx, runId, proposalArtifact(id)));
   const found: StoredProposal[] = [];
-  for (const { id } of await readIndex(ctx, runId)) {
-    const raw = await readOptional(ctx, runId, proposalArtifact(id));
-    if (raw === undefined) continue;
+  index.forEach(({ id }, position) => {
+    const raw = stored[position];
+    if (raw === undefined) return;
     try {
       const proposal = parseStoredProposal(JSON.parse(raw));
       if (proposal && proposal.id === id) found.push(proposal);
     } catch {
       // A proposal that cannot be read is left out; proposing again replaces it.
     }
-  }
+  });
   return found.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.itemId.localeCompare(b.itemId));
 }
 
@@ -219,7 +225,7 @@ const backupInfo = (row: { id: string; label: string; reason: string; fingerprin
 const BACKUP_FIELDS = ['id', 'label', 'reason', 'fingerprint', 'partCount', 'bytes', 'createdAt', 'pristine'] as const;
 
 export async function listBackups(ctx: StoreContext, runId: string): Promise<BackupInfo[]> {
-  const rows = await ctx.getDataClient().ModelBackup.select([...BACKUP_FIELDS]).where({ runId: { eq: runId } }).first(200).execute();
+  const rows = await withRetry('read the backups', () => ctx.getDataClient().ModelBackup.select([...BACKUP_FIELDS]).where({ runId: { eq: runId } }).first(200).execute());
   return rows.map(backupInfo).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -278,7 +284,7 @@ export async function addChange(ctx: StoreContext, runId: string, entry: {
 }
 
 export async function listChangeRecords(ctx: StoreContext, runId: string): Promise<ChangeRecord[]> {
-  const rows = await ctx.getDataClient().ModelChange.select([...CHANGE_FIELDS]).where({ runId: { eq: runId } }).first(200).execute();
+  const rows = await withRetry('read the change log', () => ctx.getDataClient().ModelChange.select([...CHANGE_FIELDS]).where({ runId: { eq: runId } }).first(200).execute());
   return rows.map((row) => ({
     id: row.id, at: new Date(row.createdAt).toISOString(), actor: row.actor, kind: oneOf(row.kind, CHANGE_KINDS) ?? 'backup',
     outcome: oneOf(row.outcome, OUTCOMES) ?? 'info', summary: row.summary, detail: row.detail,

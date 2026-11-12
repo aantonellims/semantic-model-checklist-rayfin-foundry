@@ -12,7 +12,8 @@ import {
 } from '@/test/fixtures-improve';
 import type { PageProps } from '@/page-contracts';
 
-vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn() }));
+// The page asks for the plan again with waits of seconds when the server does not answer: here the waits are nothing, so that a spec does not sleep.
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn(), READ_PAUSES_MS: [0, 0] }));
 
 const unauthorized = () => Object.assign(new Error('HTTP Error 401'), { status: 401 });
 const timedOut = () => new Error('Request timed out after 245000ms');
@@ -68,7 +69,7 @@ const typeName = (value: string) => fireEvent.change(within(screen.getByRole('di
 
 const downloads: { blob: Blob; name: string }[] = [];
 const readBlob = (blob: Blob) => new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(blob); });
-const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs };
+const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs, slowLoadMs: improveTiming.slowLoadMs };
 
 beforeEach(() => {
   improveTiming.pollMs = 1;
@@ -91,6 +92,7 @@ afterEach(() => {
   improveTiming.pollMs = original.pollMs;
   improveTiming.retryMs = original.retryMs;
   improveTiming.recoverMs = original.recoverMs;
+  improveTiming.slowLoadMs = original.slowLoadMs;
   forgetAllProposals();
   forgetAllDrafts();
   vi.restoreAllMocks();
@@ -102,7 +104,7 @@ describe('opening the page', () => {
     expect(screen.getByText('Loading the improvement plan...')).toBeVisible();
     expect(screen.queryByRole('heading', { name: 'Plan' })).toBeNull();
     await screen.findByRole('heading', { name: 'Plan' });
-    expect(backend.functions.improveState.invoke).toHaveBeenCalledWith({ runId: 'run-1' }, { timeoutMs: 60_000 });
+    expect(backend.functions.improveState.invoke).toHaveBeenCalledWith({ runId: 'run-1' }, { timeoutMs: 90_000 });
     for (const name of ['Improve the model', 'Tell the agent about your model', 'Plan', 'Review the proposals', 'Apply', 'Backups', 'After your pipeline has run', 'Change log']) {
       if (name === 'Apply') expect(screen.queryByRole('region', { name })).toBeNull();
       else expect(screen.getByRole('heading', { name }), name).toBeVisible();
@@ -148,18 +150,72 @@ describe('opening the page', () => {
     expect(screen.getByText('Right now this is turned off.')).toBeVisible();
   });
 
-  it('shows a plain error with a way to try again when the state cannot be loaded', async () => {
+  it('shows a plain error with a way to try again when the state cannot be loaded, after asking for it again by itself', async () => {
     const { backend } = setup({}, {}, (made) => {
       let attempts = 0;
-      made.before = (name) => { if (name === 'improveState' && ++attempts === 1) throw new Error('The database is busy.'); };
+      made.before = (name) => { if (name === 'improveState' && ++attempts <= 3) throw new Error('The database is busy.'); };
     });
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('The improvement plan could not be loaded. The database is busy.');
     expect(screen.getByRole('heading', { name: 'Improve the model' })).toBeVisible();
+    expect(backend.named('improveState')).toHaveLength(3);
     click('Try again');
     expect(await screen.findByRole('heading', { name: 'Plan' })).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(backend.named('improveState')).toHaveLength(4);
+  });
+
+  it('asks for the plan again by itself when the server does not answer, says so while it waits, and shows the plan with no error once a try works', async () => {
+    const gate = hold();
+    const { backend } = setup({}, {}, (made) => {
+      let attempts = 0;
+      made.before = async (name) => {
+        if (name !== 'improveState') return;
+        if (++attempts === 1) throw timedOut();
+        if (attempts === 2) await gate.promise;
+      };
+    });
+    expect(await screen.findByText('The server is slow to answer. Trying again in a moment (try 2 of 3)...')).toBeVisible();
+    expect(screen.getByText('Loading the improvement plan...')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await act(async () => gate.release());
+    expect(await screen.findByRole('heading', { name: 'Plan' })).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/The server is slow to answer/)).toBeNull();
     expect(backend.named('improveState')).toHaveLength(2);
+  });
+
+  it('says, when no try worked, that the database is slow and usually the capacity busy, and that nothing was lost', async () => {
+    const { backend } = setup({}, {}, (made) => { made.before = (name) => { if (name === 'improveState') throw new Error('Request timed out after 90000ms'); }; });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The improvement plan could not be loaded. Request timed out after 90000ms');
+    expect(alert).toHaveTextContent('The database behind this app is slow to answer, usually because the Fabric capacity is busy. Nothing was lost: wait a minute or two and try again.');
+    expect(backend.named('improveState')).toHaveLength(3);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
+  });
+
+  it('asks again by itself only when the server did not answer: a lost session is reported at once, and a request the server refused is not blamed on the database', async () => {
+    const lost = setup({}, {}, (made) => { made.before = (name) => { if (name === 'improveState') throw unauthorized(); }; });
+    expect(await screen.findByRole('alert')).toHaveTextContent(SESSION_ENDED);
+    expect(lost.backend.named('improveState')).toHaveLength(1);
+    expect(screen.getByRole('alert')).not.toHaveTextContent('slow to answer');
+    cleanup();
+
+    const refused = setup({}, {}, (made) => { made.before = (name) => { if (name === 'improveState') throw new Error('Load the semantic model successfully before running checks.'); }; });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The improvement plan could not be loaded. Load the semantic model successfully before running checks.');
+    expect(screen.getByRole('alert')).not.toHaveTextContent('slow to answer');
+    expect(refused.backend.named('improveState')).toHaveLength(1);
+  });
+
+  it('says that the plan is slow to load once it has taken a while, keeps waiting, and says nothing more when it arrives', async () => {
+    improveTiming.slowLoadMs = 5;
+    const gate = hold();
+    setup({}, {}, (made) => { made.before = async (name) => { if (name === 'improveState') await gate.promise; }; });
+    expect(await screen.findByText(/This is taking longer than usual\. The database behind the app is slow to answer, usually because the Fabric capacity is busy\. The page keeps waiting\./)).toBeVisible();
+    expect(screen.getByText('Loading the improvement plan...')).toBeVisible();
+    await act(async () => gate.release());
+    expect(await screen.findByRole('heading', { name: 'Plan' })).toBeVisible();
+    expect(screen.queryByText(/This is taking longer than usual/)).toBeNull();
   });
 
   it('shows a lost session when the plan is loaded, remembers the review, and offers to reconnect', async () => {
@@ -235,7 +291,7 @@ describe('step 1: telling the agent about the model', () => {
     const [call] = backend.functions.improveSaveContext.invoke.mock.calls;
     expect(call[0].runId).toBe('run-1');
     expect(JSON.parse(call[0].contextJson)).toEqual({ consumption: 'reports', stability: 'stable', business: 'Retail sales for the finance team.' });
-    expect(call[1]).toEqual({ timeoutMs: 60_000 });
+    expect(call[1]).toEqual({ timeoutMs: 100_000 });
     expect(screen.getByRole('textbox', { name: /What is the model for/ })).toHaveValue('Retail sales for the finance team.');
     expect(screen.getByRole('button', { name: 'Save answers' })).toBeDisabled();
   });
@@ -954,7 +1010,7 @@ describe('step 3: reviewing the proposals', () => {
     click('Discard the proposal: Describe 4 measures');
     click('Yes, discard');
     expect(await screen.findByText('The proposal was discarded.')).toBeVisible();
-    expect(backend.functions.improveDiscard.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalId: 'p-i16' }, { timeoutMs: 60_000 });
+    expect(backend.functions.improveDiscard.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalId: 'p-i16' }, { timeoutMs: 100_000 });
     expect(screen.queryByRole('article', { name: 'Describe 4 measures' })).toBeNull();
     expect(screen.getByRole('article', { name: 'Rename 2 columns' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Propose: Measures have descriptions' })).toBeEnabled();
@@ -2007,7 +2063,7 @@ describe('structure and accessibility', () => {
     expect(screen.getByText('Loading the improvement plan...')).toBeVisible();
     await screen.findByRole('heading', { name: 'Plan' });
     expect(screen.queryByRole('region', { name: 'Apply' })).toBeNull();
-    expect(backend.functions.improveState.invoke).toHaveBeenLastCalledWith({ runId: 'run-2' }, { timeoutMs: 60_000 });
+    expect(backend.functions.improveState.invoke).toHaveBeenLastCalledWith({ runId: 'run-2' }, { timeoutMs: 90_000 });
   });
 });
 
@@ -2023,7 +2079,7 @@ describe('telling the shell what the page is doing', () => {
       const reportCount = vi.fn();
       setup(withProposals(proposal()), { reportCount }, (made) => {
         let attempts = 0;
-        made.before = (name) => { if (name === 'improveState' && ++attempts === 1) throw new Error('The database is busy.'); };
+        made.before = (name) => { if (name === 'improveState' && ++attempts <= 3) throw new Error('The database is busy.'); };
       });
       await screen.findByRole('alert');
       await settled();

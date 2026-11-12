@@ -25,7 +25,7 @@ import {
 import { questionsToMarkdown, runToCsv, runToMarkdown, safeFileName } from './core/evalReport.js';
 import { publicError } from './errors.js';
 import { withinDeadline } from './deadline.js';
-import { pool } from './resilience.js';
+import { pool, withRetry } from './resilience.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { readContext } from './improveStore.js';
 
@@ -470,9 +470,9 @@ async function groundQuestion(queries: EvalQueries, question: CleanQuestion, len
 // ---- Runs ----
 
 async function listRuns(ctx: StoreContext, runId: string, limit = 100) {
-  return await ctx.getDataClient().EvalRun.select([
+  return await withRetry('read the evaluation runs', () => ctx.getDataClient().EvalRun.select([
     'id', 'runId', 'backend', 'status', 'fingerprint', 'questionCount', 'passedCount', 'confidencePermille', 'createdAt', 'finishedAt',
-  ]).where({ runId: { eq: runId } }).orderBy({ createdAt: 'desc' }).first(limit).execute();
+  ]).where({ runId: { eq: runId } }).orderBy({ createdAt: 'desc' }).first(limit).execute());
 }
 type RunRow = Awaited<ReturnType<typeof listRuns>>[number];
 
@@ -571,8 +571,8 @@ const fingerprintMemo = new Map<string, { probe: string; fingerprint: string }>(
 
 /** The canonical fingerprint of the definition the review works on, remembered for as long as the stored snapshot has not been replaced. */
 async function currentFingerprint(ctx: StoreContext, runId: string, deps: EvalDeps): Promise<string> {
-  const [first] = await ctx.getDataClient().AgentArtifact.select(['id', 'part']).where({ referenceId: { eq: runId }, name: { eq: 'model-definition' } })
-    .orderBy({ part: 'asc' }).first(1).execute();
+  const [first] = await withRetry('look at the stored model', () => ctx.getDataClient().AgentArtifact.select(['id', 'part']).where({ referenceId: { eq: runId }, name: { eq: 'model-definition' } })
+    .orderBy({ part: 'asc' }).first(1).execute());
   const probe = first?.id ?? '';
   const known = probe ? fingerprintMemo.get(runId) : undefined;
   if (known && known.probe === probe) return known.fingerprint;
@@ -586,7 +586,7 @@ async function currentFingerprint(ctx: StoreContext, runId: string, deps: EvalDe
 }
 
 async function ackRows(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewApproval.select(['id', 'message', 'modelFingerprint', 'createdAt']).where({ runId: { eq: runId }, setting: { eq: ACK_SETTING } }).first(200).execute();
+  return await withRetry('read the acknowledgments', () => ctx.getDataClient().ReviewApproval.select(['id', 'message', 'modelFingerprint', 'createdAt']).where({ runId: { eq: runId }, setting: { eq: ACK_SETTING } }).first(200).execute());
 }
 
 /**
@@ -604,7 +604,10 @@ function wasAcknowledged(rows: { message: string; modelFingerprint?: string | nu
   });
 }
 
-async function computeGate(ctx: StoreContext, runId: string, rows: RunRow[], fingerprint: () => Promise<string | undefined>): Promise<EvaluationGate> {
+/** `acks` is the read of the acknowledgments, when the caller has already started it: it is only waited for when the gate needs it. */
+async function computeGate(
+  ctx: StoreContext, runId: string, rows: RunRow[], fingerprint: () => Promise<string | undefined>, acks?: ReturnType<typeof ackRows>,
+): Promise<EvaluationGate> {
   const latest = rows.find((row) => row.status === 'complete' && row.confidencePermille >= 0);
   let state: GateState = 'none';
   let score: number | undefined;
@@ -616,7 +619,7 @@ async function computeGate(ctx: StoreContext, runId: string, rows: RunRow[], fin
   }
   return {
     state, ...(score === undefined ? {} : { score }), threshold: GATE_THRESHOLD, ...(latest ? { runId: latest.id, finishedAt: dateText(latest.finishedAt) } : {}),
-    ackRequired: state !== 'ok', acknowledged: state !== 'ok' && wasAcknowledged(await ackRows(ctx, runId), latest?.id ?? '', state, model),
+    ackRequired: state !== 'ok', acknowledged: state !== 'ok' && wasAcknowledged(await (acks ?? ackRows(ctx, runId)), latest?.id ?? '', state, model),
   };
 }
 
@@ -630,7 +633,10 @@ export async function evaluationGate(ctx: StoreContext, runId: string): Promise<
 
 async function gateFor(ctx: StoreContext, runId: string, deps: EvalDeps): Promise<EvaluationGate> {
   try {
-    return await computeGate(ctx, runId, await listRuns(ctx, runId), () => currentFingerprint(ctx, runId, deps).catch(() => undefined));
+    // The acknowledgments and the runs do not depend on each other: they are asked for together.
+    const acks = ackRows(ctx, runId);
+    acks.catch(() => undefined);
+    return await computeGate(ctx, runId, await listRuns(ctx, runId), () => currentFingerprint(ctx, runId, deps).catch(() => undefined), acks);
   } catch {
     console.error('The evaluation gate could not be read.');
     return { state: 'none', threshold: GATE_THRESHOLD, ackRequired: true, acknowledged: false };
@@ -640,31 +646,38 @@ async function gateFor(ctx: StoreContext, runId: string, deps: EvalDeps): Promis
 // ---- The state of the page ----
 
 async function assembleState(ctx: StoreContext, runId: string, deps: EvalDeps): Promise<EvalState> {
+  // What does not depend on anything else is asked for together, then what waits only for the list of runs, then the results of the latest run: a throttled
+  // capacity delays every round of requests by 20 s, so it is the rounds that a page waits for, not the reads.
+  const acks = ackRows(ctx, runId);
+  const first = Promise.all([loadSet(ctx, runId), readContext(ctx, runId), readOptional(ctx, runId, 'improve-context'), listRuns(ctx, runId)]);
+  acks.catch(() => undefined);
+  first.catch(() => undefined);
   await loadRun(ctx, runId);
-  const [set, sharedContext, contextArtifact] = await Promise.all([loadSet(ctx, runId), readContext(ctx, runId), readOptional(ctx, runId, 'improve-context')]);
-  const rows = await listRuns(ctx, runId);
+  const [set, sharedContext, contextArtifact, rows] = await first;
   const shown = rows.slice(0, MAX_RUNS_SHOWN);
-  const needsFingerprint = rows.length || set.questions.some((question) => question.expectedAnswer || question.referenceReviewedFingerprint);
-  const fingerprint = needsFingerprint ? await currentFingerprint(ctx, runId, deps).catch(() => undefined) : undefined;
-  const summaries = await pool(shown, 5, (row) => readSummary(ctx, runId, row.id));
   const [latest] = shown;
+  const needsFingerprint = rows.length || set.questions.some((question) => question.expectedAnswer || question.referenceReviewedFingerprint);
+  const [fingerprint, summaries, manifest] = await Promise.all([
+    needsFingerprint ? currentFingerprint(ctx, runId, deps).catch(() => undefined) : Promise.resolve(undefined),
+    pool(shown, 5, (row) => readSummary(ctx, runId, row.id)),
+    latest
+      ? readManifest(ctx, runId, latest.id).catch((error: unknown) => {
+        console.error('The evaluation run manifest could not be read.', publicError(error));
+        return undefined;
+      })
+      : Promise.resolve(undefined),
+  ]);
   let results: StoredResult[] = [];
   let latestOracle: EvalState['latestOracle'];
-  if (latest) {
-    const manifest = await readManifest(ctx, runId, latest.id).catch((error: unknown) => {
-      console.error('The evaluation run manifest could not be read.', publicError(error));
-      return undefined;
-    });
-    if (manifest) {
-      results = await readResults(ctx, runId, latest.id, manifest);
-      if (manifest.questions.length === latest.questionCount) {
-        latestOracle = {
-          supplied: manifest.questions.filter((question) => !!question.expectedAnswer && question.expectedApprovedFingerprint === latest.fingerprint).length,
-          reviewedDax: manifest.questions.filter((question) => !!question.referenceDax && question.referenceReviewedFingerprint === latest.fingerprint).length,
-          unreviewedDax: manifest.questions.filter((question) => !!question.referenceDax && question.referenceReviewedFingerprint !== latest.fingerprint).length,
-          unanswerable: manifest.questions.filter((question) => question.kind === 'unanswerable').length,
-        };
-      }
+  if (latest && manifest) {
+    results = await readResults(ctx, runId, latest.id, manifest);
+    if (manifest.questions.length === latest.questionCount) {
+      latestOracle = {
+        supplied: manifest.questions.filter((question) => !!question.expectedAnswer && question.expectedApprovedFingerprint === latest.fingerprint).length,
+        reviewedDax: manifest.questions.filter((question) => !!question.referenceDax && question.referenceReviewedFingerprint === latest.fingerprint).length,
+        unreviewedDax: manifest.questions.filter((question) => !!question.referenceDax && question.referenceReviewedFingerprint !== latest.fingerprint).length,
+        unanswerable: manifest.questions.filter((question) => question.kind === 'unanswerable').length,
+      };
     }
   }
   const current = new Map(set.questions.map((question) => [question.id, questionSignature(question)]));
@@ -685,7 +698,7 @@ async function assembleState(ctx: StoreContext, runId: string, deps: EvalDeps): 
     set: { approved: set.approved, source: sourceOf(set), ...(set.updatedAt ? { updatedAt: set.updatedAt } : {}), context: set.context, targetCount: TARGET_COUNT, batchesDone: set.batchesDone },
     runs, ...(latest ? { latestRunId: latest.id } : {}), ...(latestOracle ? { latestOracle } : {}),
     results: results.filter((result) => current.get(result.questionId) === result.signature).map(publicResult),
-    gate: await computeGate(ctx, runId, rows, async () => fingerprint),
+    gate: await computeGate(ctx, runId, rows, async () => fingerprint, acks),
     limits: { maxQuestions: MAX_QUESTIONS, concurrency: CONCURRENCY, batches: BATCH_PLAN.length },
     backend: { id: 'simulated', label: 'Simulated assistant', note: BACKEND_NOTE },
   };

@@ -41,7 +41,7 @@ test('withRetry repeats a call that failed for a moment, gives up after the trie
   assert.equal(calls, 1);
 });
 
-test('withRetry abandons an attempt that is slower than its limit and tries again, and says what it had to do to the step that is running', async () => {
+test('withRetry asks a slow read again and says what it had to do to the step that is running; a write is waited for', async () => {
   const told = [];
   const observer = { slow: (label, ms) => told.push(`slow ${label} ${ms >= 0}`), retry: (label, attempt) => told.push(`retry ${label} ${attempt}`) };
   let calls = 0;
@@ -67,7 +67,7 @@ test('withRetry abandons an attempt that is slower than its limit and tries agai
   await observeData(observer, () => withRetry('quiet', async () => 'fast', { quiet: true }));
   assert.deepEqual(told, [], 'a quiet call reports nothing');
 
-  // A write is waited for, never abandoned: an abandoned write may still go through, and two attempts of a write must not overlap.
+  // A write is waited for, never asked again while it runs: a second attempt of a write must not overlap the first.
   const readAttemptMs = retryPolicy.readAttemptMs;
   retryPolicy.readAttemptMs = 20;
   try {
@@ -81,6 +81,81 @@ test('withRetry abandons an attempt that is slower than its limit and tries agai
   } finally {
     retryPolicy.readAttemptMs = readAttemptMs;
   }
+});
+
+test('a read that is only slow still answers: the first request is kept when another one is asked for, and the first answer wins', async () => {
+  // Fabric delays every interactive request of a throttled capacity by 20 s: an answer after 20 or 40 s is a slow one, and giving up on it at 15 s fails every read.
+  const slowMs = retryPolicy.slowMs;
+  retryPolicy.slowMs = 0;
+  const told = [];
+  const observer = { slow: (label) => told.push(`slow ${label}`), retry: (label, attempt) => told.push(`retry ${label} ${attempt}`) };
+  try {
+    let calls = 0;
+    const value = await observeData(observer, () => withRetry('throttled', () => {
+      calls++;
+      return calls === 1 ? new Promise((resolve) => setTimeout(() => resolve('slow answer'), 50)) : new Promise(() => undefined);
+    }, { attemptMs: 30 }));
+    assert.equal(value, 'slow answer', 'the answer of the first request is taken although it came after the limit');
+    assert.ok(calls >= 2, 'another request was asked for at the limit');
+    assert.deepEqual(told.slice(0, 1), ['retry throttled 1']);
+    assert.ok(told.includes('slow throttled'), 'the slowness is counted from the first request, not from the one that answered');
+  } finally {
+    retryPolicy.slowMs = slowMs;
+  }
+});
+
+test('a read that nothing answers is given up after every try has had its limit, and what answers after that is ignored', async () => {
+  const unhandled = [];
+  const watch = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', watch);
+  try {
+    let calls = 0;
+    const started = Date.now();
+    await assert.rejects(withRetry('lost', () => { calls++; return new Promise(() => undefined); }, { attemptMs: 15 }), /The database did not answer within 1 s\./);
+    assert.equal(calls, retryPolicy.tries);
+    assert.ok(Date.now() - started < 1_000, 'it does not wait for requests that never answer');
+
+    // A request that fails after the call has ended, and one that answers after another one did, change nothing and are never unhandled.
+    calls = 0;
+    const value = await withRetry('late failure', () => {
+      calls++;
+      if (calls === 1) return new Promise((_, reject) => setTimeout(() => reject(new Error('HTTP Error 503')), 60));
+      return new Promise((resolve) => setTimeout(() => resolve('second'), 10));
+    }, { attemptMs: 20 });
+    assert.equal(value, 'second');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', watch);
+  }
+});
+
+test('a request that fails for a moment while another one is still running does not end the call, and the last failure ends it when nothing else answers', async () => {
+  let calls = 0;
+  const value = await withRetry('mixed', () => {
+    calls++;
+    if (calls === 1) return new Promise(() => undefined);
+    if (calls === 2) return Promise.reject(new Error('HTTP Error 503'));
+    return Promise.resolve('third time');
+  }, { attemptMs: 20 });
+  assert.equal(value, 'third time');
+  assert.equal(calls, 3);
+
+  calls = 0;
+  const started = Date.now();
+  await assert.rejects(withRetry('failing', () => {
+    calls++;
+    return calls === 1 ? new Promise(() => undefined) : Promise.reject(new Error('HTTP Error 503'));
+  }, { attemptMs: 20, tries: 2 }), /HTTP Error 503/);
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - started < 1_000, 'the request that never answers does not keep the call waiting');
+
+  calls = 0;
+  await assert.rejects(withRetry('refused', () => {
+    calls++;
+    return calls === 1 ? new Promise(() => undefined) : Promise.reject(new Error('Duplicate id'));
+  }, { attemptMs: 20 }), /Duplicate id/);
+  assert.equal(calls, 2, 'a request the service rejected ends the call at once, whatever else is running');
 });
 
 test('withRetry does not start another attempt when the step has no time left for one', async () => {
