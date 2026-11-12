@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { contextSuggestionFrom, type ContextSuggestion } from '@/eval-data';
 import {
   advanceFrom, backupMadeFrom, backupZipFrom, chosenEntry, exportFrom, improveEnvelopeFrom, isMadeAgainError, proposedFrom, readyProposals, reloadFrom,
   type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Proposal, type Verification,
@@ -14,7 +15,7 @@ import { message } from '@/review-data';
 import { isSessionLost, isStepLost, rememberInterruptedReview, renewSessionBeforeLongCall } from '@/session-recovery';
 
 /** Where a failure or a confirmation is shown: next to the part of the page it belongs to. */
-export type Area = 'load' | 'context' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload';
+export type Area = 'load' | 'context' | 'suggest' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload';
 export type Finished = {
   kind: OperationKind; ok: boolean; message: string; itemIds: string[]; verification?: Verification; backupId?: string; rolledBack: boolean;
   /** The model could not be checked or put back by itself, so a person has to look at it. */
@@ -40,6 +41,11 @@ const NOT_REPORTED = 'The server did not report how the operation is going. Look
 const LOST_START = 'The server did not answer in time, so it is not clear whether this started. Close this window and look at the Apply bar: if an operation is waiting there, choose Continue. Otherwise try again.';
 const STILL_RUNNING = 'Something else is still running. Try again when it finishes.';
 const REVIEW_NOT_READ = 'The model changed, but this page could not read the refreshed review. Reload the app to see it.';
+/** What the page says while the agent reads the model to suggest business context; it also tells the page that this is the action that is running. */
+const SUGGESTING = 'Reading the model to suggest business context...';
+const SUGGESTED = 'A suggestion for the business context is ready below. Review it before you use it.';
+/** Like the other steps of the agent, it must finish inside the 250 s the platform allows a call. */
+const SUGGEST_TIMEOUT_MS = 245_000;
 
 const describe = (failure: unknown) => {
   const text = message(failure);
@@ -87,6 +93,7 @@ export function useImprove(props: PageProps) {
   const [exported, setExported] = useState<Exported>();
   const [finished, setFinished] = useState<Finished>();
   const [reloaded, setReloaded] = useState<Reloaded>();
+  const [contextSuggestion, setContextSuggestion] = useState<ContextSuggestion>();
 
   useEffect(() => {
     alive.current = true;
@@ -273,6 +280,30 @@ export function useImprove(props: PageProps) {
       say('context', 'Your answers were saved. The agent uses them for the next proposals.');
     });
   }
+
+  /**
+   * Asks the agent to read the model and suggest what it is for, the way the Evaluate page does. Nothing is saved: the suggestion is only offered, and goes
+   * into the text of the form when the person chooses it. It needs the sign-in, which is passed on and never kept, and the Foundry agents.
+   */
+  function suggestContext() {
+    const { signedIn, foundryReady } = latest.current;
+    if (!signedIn || !foundryReady) return Promise.resolve(false);
+    return act('suggest', SUGGESTING, async () => {
+      setContextSuggestion(undefined);
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      const reply = await latest.current.withToken({}, (userToken) => latest.current.client.functions.evalSuggestContext.invoke({ runId, userToken }, { timeoutMs: SUGGEST_TIMEOUT_MS }));
+      const suggestion = contextSuggestionFrom(reply);
+      if (!alive.current) return;
+      setContextSuggestion(suggestion);
+      say('suggest', SUGGESTED);
+    });
+  }
+
+  /** The suggestion was used, or is not wanted any more: it goes away, and so does what was said about it. */
+  const clearSuggestion = useCallback(() => {
+    setContextSuggestion(undefined);
+    clear('suggest');
+  }, [clear]);
 
   function discard(proposalId: string) {
     return act('proposals', 'Discarding the proposal...', async () => {
@@ -496,8 +527,9 @@ export function useImprove(props: PageProps) {
   useShellReports(props, doing ? BUSY_REASON[doing] : null, state ? readyProposals(state.proposals) : null);
 
   return {
-    state, loading, busy, recovering, driving, working, progress, stopping, errors, notes, exported, finished, reloaded,
-    retryLoad, propose, proposeAll, stopProposing, saveContext, discard, exportChanges, createBackup, downloadBackup, reloadModel,
+    state, loading, busy, recovering, driving, working, progress, stopping, errors, notes, exported, finished, reloaded, contextSuggestion,
+    suggesting: busy === SUGGESTING,
+    retryLoad, propose, proposeAll, stopProposing, saveContext, suggestContext, clearSuggestion, discard, exportChanges, createBackup, downloadBackup, reloadModel,
     beginApply, beginRestore, continueOperation, dismissResult,
   };
 }

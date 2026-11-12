@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, groupPlan, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
+  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, isQuickWin, isSelectable,
   isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, safeFilename, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
-import { MODEL_ID, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
+import { MODEL_ID, SECTIONS, WORKSPACE_ID, backup, change, draftProposal, operation, planItem, proposal, reviewProposal, statePayload } from '@/test/fixtures-improve';
 
 const parsed = (overrides: Partial<Proposal> = {}): Proposal => proposalFrom({ ...proposal(), ...overrides });
 
@@ -124,6 +124,17 @@ describe('reading the state of the Improve page', () => {
     expect(parsed({ noChange: '' }).noChange).toBeUndefined();
   });
 
+  it('reads how a proposal answers the check, cut to 600 characters, and shows a proposal without it when it cannot be read instead of failing', () => {
+    const grounding = { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: 'Hiding a column does not remove it.' };
+    expect(parsed({ grounding }).grounding).toEqual(grounding);
+    expect(parsed({ grounding: { fixes: grounding.fixes, limit: '' } }).grounding).toEqual({ fixes: grounding.fixes, limit: '' });
+    expect(parsed({ grounding: { fixes: 'f'.repeat(900), limit: 'l'.repeat(900) } }).grounding).toEqual({ fixes: `${'f'.repeat(599)}…`, limit: `${'l'.repeat(599)}…` });
+    expect(parsed()).not.toHaveProperty('grounding');
+    expect(parsed({ grounding: 'text' as unknown as Proposal['grounding'] })).not.toHaveProperty('grounding');
+    expect(parsed({ grounding: { fixes: 5 } as unknown as Proposal['grounding'] })).toMatchObject({ id: 'p-i16', title: 'Describe 4 measures' });
+    expect(parsed({ grounding: { fixes: 5 } as unknown as Proposal['grounding'] })).not.toHaveProperty('grounding');
+  });
+
   it('reads the verification of an operation and refuses a malformed one', () => {
     const done = operationFrom(operation({ state: 'done', done: true, ok: true, backupId: 'b9', verification: { ok: true, problems: [], changedPaths: ['a', 'b'], unchangedChecked: 7 } }));
     expect(done.verification).toEqual({ ok: true, problems: [], changedPaths: ['a', 'b'], unchangedChecked: 7 });
@@ -198,13 +209,44 @@ describe('reading the answers of the other improve functions', () => {
 });
 
 describe('the rules the page applies', () => {
-  it('groups the plan by who can act, in a fixed order, leaving out routes with nothing in them', () => {
-    const groups = groupPlan(improveStateFrom(statePayload()).plan);
-    expect(groups.map((group) => [group.route, group.items.map((item) => item.itemId)])).toEqual([
-      ['agent-editable', ['i16', 'i17']], ['user-config', ['i30']], ['data-agent', ['i40']], ['service-only', ['i50']], ['process', ['i60']],
+  const grouped = (groups: { section: { title: string }; items: { itemId: string }[] }[]) => groups.map((group) => [group.section.title, group.items.map((item) => item.itemId)]);
+
+  it('groups the plan by the sections of the checklist, in their order, and each section\'s findings in the order of its checks', () => {
+    const plan = improveStateFrom(statePayload()).plan;
+    const expected = [
+      ['Semantic Model Optimization', ['i16', 'i17']], ['AI Readiness', ['i50', 'i60']], ['AI Instructions (Prep for AI > Add AI instructions)', ['i30']], ['Data Agent Configuration', ['i40']],
+    ];
+    expect(grouped(groupPlanBySection(plan, SECTIONS))).toEqual(expected);
+    expect(grouped(groupPlanBySection([...plan].reverse(), SECTIONS))).toEqual(expected);
+    expect(groupPlanBySection(plan, SECTIONS)[1].section).toBe(SECTIONS[3]);
+  });
+
+  it('leaves out the sections with no finding, and puts the findings of no section last, in a group of their own, in the order they came', () => {
+    const plan = improveStateFrom(statePayload()).plan;
+    const strays = [planItemFrom(planItem({ itemId: 'i98' })), planItemFrom(planItem({ itemId: 'i99' }))];
+    const groups = groupPlanBySection([strays[1], ...plan, strays[0]], SECTIONS);
+    expect(groups.map((group) => group.section.title)).toEqual([
+      'Semantic Model Optimization', 'AI Readiness', 'AI Instructions (Prep for AI > Add AI instructions)', 'Data Agent Configuration', 'Other checks',
     ]);
-    expect(groupPlan([planItem({ route: 'process' })]).map((group) => group.route)).toEqual(['process']);
-    expect(groupPlan([])).toEqual([]);
+    expect(groups[4].items).toEqual([strays[1], strays[0]]);
+    expect(grouped(groupPlanBySection(plan.slice(0, 2), []))).toEqual([['Other checks', ['i16', 'i17']]]);
+    expect(groupPlanBySection([], SECTIONS)).toEqual([]);
+  });
+
+  it('puts a finding in one group only, even when the checklist lists its check twice', () => {
+    const [first, ...rest] = SECTIONS;
+    const repeated = [{ ...first, items: [...first.items, first.items[0]] }, ...rest.map((section) => (section.id === 's4' ? { ...section, items: [first.items[0], ...section.items] } : section))];
+    expect(grouped(groupPlanBySection(improveStateFrom(statePayload()).plan, repeated))).toEqual([
+      ['Semantic Model Optimization', ['i16', 'i17']], ['AI Readiness', ['i50', 'i60']], ['AI Instructions (Prep for AI > Add AI instructions)', ['i30']], ['Data Agent Configuration', ['i40']],
+    ]);
+  });
+
+  it('puts the proposals in the order of the checklist, the way it groups the plan, with the proposals of no section last', () => {
+    const [first, second, third, fourth] = [parsed(draftProposal()), parsed(reviewProposal()), parsed(), parsed({ id: 'p-x', itemId: 'i99' })];
+    expect(grouped(groupProposalsBySection([first, fourth, second, third], SECTIONS))).toEqual([
+      ['Semantic Model Optimization', ['i16', 'i17']], ['AI Instructions (Prep for AI > Add AI instructions)', ['i30']], ['Other checks', ['i99']],
+    ]);
+    expect(groupProposalsBySection([], SECTIONS)).toEqual([]);
   });
 
   it('finds the proposal of a plan item by its link first and by its finding second', () => {

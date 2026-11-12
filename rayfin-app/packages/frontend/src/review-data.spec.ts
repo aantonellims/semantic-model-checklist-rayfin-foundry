@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, httpsLink,
+  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
   isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
 } from '@/review-data';
 
@@ -261,6 +261,33 @@ describe('drafts and fix previews', () => {
   it('refuses a fix preview whose draft cannot be read', () => {
     expect(() => fixFrom(rawFix({ draft: { target: 'AI instructions' } }))).toThrow(/invalid text field/);
     expect(() => fixFrom(rawFix({ draft: 'paste this' }))).toThrow(/invalid response/);
+  });
+
+  const GROUNDING = { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: 'Hiding a column does not remove it.' };
+
+  it('reads how a proposal answers the check: why it is a fix and what it does not do, which may be nothing', () => {
+    expect(groundingFrom(GROUNDING)).toEqual(GROUNDING);
+    expect(groundingFrom({ fixes: GROUNDING.fixes, limit: '' })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: GROUNDING.fixes })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: GROUNDING.fixes, limit: null })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: '', limit: GROUNDING.limit })).toEqual({ fixes: '', limit: GROUNDING.limit });
+  });
+
+  it('cuts each text of it to 600 characters, and leaves out what it cannot trust, never failing for it', () => {
+    const cut = groundingFrom({ fixes: 'f'.repeat(900), limit: 'l'.repeat(900) })!;
+    expect([cut.fixes.length, cut.limit.length]).toEqual([600, 600]);
+    expect(cut.fixes.endsWith('…')).toBe(true);
+    expect(groundingFrom({ fixes: 'f'.repeat(600), limit: 'l'.repeat(600) })).toEqual({ fixes: 'f'.repeat(600), limit: 'l'.repeat(600) });
+    for (const malformed of [undefined, null, 'text', 7, true, [], [GROUNDING], {}, { limit: 'x' }, { fixes: 5, limit: 'x' }, { fixes: 'x', limit: 5 }, { fixes: '', limit: '' }, { fixes: ' \n', limit: ' ' }]) {
+      expect(groundingFrom(malformed), JSON.stringify(malformed)).toBeUndefined();
+    }
+  });
+
+  it('keeps the grounding of a fix preview, and a malformed one does not fail the preview', () => {
+    expect(fixFrom(rawFix({ grounding: GROUNDING }))).toEqual(rawFix({ grounding: GROUNDING }));
+    expect(fixFrom(rawFix())).not.toHaveProperty('grounding');
+    expect(fixFrom(rawFix({ grounding: 'text' }))).toEqual(rawFix());
+    expect(fixFrom(rawFix({ grounding: { fixes: 5 } }))).toEqual(rawFix());
   });
 });
 

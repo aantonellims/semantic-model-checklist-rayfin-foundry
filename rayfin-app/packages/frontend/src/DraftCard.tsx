@@ -49,12 +49,17 @@ type Props = {
   settingsUrl: string;
   /** The Data Agent of the review, for a draft of the agent's own instructions. */
   dataAgentUrl?: string;
+  /** The level of the draft's title (and the one below it, for the steps) in the page that shows it: 3 under a page heading, 5 inside a card that has a title of its own. */
+  headingLevel?: 3 | 5;
 };
 
+const HEADINGS = { 3: ['h3', 'h4'], 5: ['h5', 'h6'] } as const;
+
 /** Paste-ready text for a setting the user configures. It has no diff and nothing to download: the app never changes these settings. */
-export function DraftCard({ draft, settingsUrl, dataAgentUrl = '' }: Props) {
+export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel = 3 }: Props) {
   const headingId = useId();
   const textId = useId();
+  const [Title, Steps] = HEADINGS[headingLevel];
   const [outcome, setOutcome] = useState<Outcome>('idle');
   const area = useRef<HTMLTextAreaElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -73,7 +78,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '' }: Props) {
       <div className="flex flex-wrap items-start gap-3">
         <span className={iconTile}><FileText className="size-[18px]" aria-hidden /></span>
         <div className="min-w-0 flex-1">
-          <h3 id={headingId} className="font-semibold text-slate-900">{draft.title}</h3>
+          <Title id={headingId} className="font-semibold text-slate-900">{draft.title}</Title>
           <p className="mt-0.5 text-sm text-slate-600">A draft for you to paste. The app does not change the model or any setting.</p>
         </div>
         <span className="inline-flex items-center rounded-full bg-white px-2.5 py-1 text-xs font-medium text-violet-900 ring-1 ring-inset ring-violet-200">
@@ -93,7 +98,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '' }: Props) {
         </div>
       </div>
       <div className="space-y-1.5">
-        <h4 className="text-sm font-semibold text-slate-900">Steps</h4>
+        <Steps className="text-sm font-semibold text-slate-900">Steps</Steps>
         <ol className="list-decimal space-y-1 pl-5 text-sm leading-relaxed text-slate-700">
           {draft.steps.map((step, index) => <li key={`${index}:${step}`}>{step}</li>)}
         </ol>

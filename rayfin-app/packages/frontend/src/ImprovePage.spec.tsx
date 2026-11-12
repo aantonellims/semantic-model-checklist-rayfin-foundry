@@ -8,7 +8,7 @@ import { improveTiming } from '@/improve/timing';
 import { useImprove } from '@/improve/use-improve';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import {
-  RUN, SCRIPTS, WORKSPACE_ID, MODEL_ID, MADE_AGAIN, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
+  RUN, SCRIPTS, SUGGESTION, WORKSPACE_ID, MODEL_ID, MADE_AGAIN, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
 } from '@/test/fixtures-improve';
 import type { PageProps } from '@/page-contracts';
 
@@ -263,21 +263,306 @@ describe('step 1: telling the agent about the model', () => {
   });
 });
 
+describe('step 1: suggesting the business context from the model', () => {
+  const SUGGEST = 'Suggest context from model';
+  const REGION = { name: 'Suggested business context' };
+  const READING = 'Reading the model to suggest business context...';
+  const business = (hidden = false) => screen.getByRole('textbox', { name: /What is the model for/, hidden });
+  const holding = (gate: ReturnType<typeof hold>) => (made: Backend) => { made.before = async (name) => { if (name === 'evalSuggestContext') await gate.promise; }; };
+  const savedBusiness = (backend: Backend) => JSON.parse(backend.named('improveSaveContext')[0].input.contextJson as string) as { consumption: string; stability: string; business: string };
+
+  it('reads the model with the user\'s token while it says so and keeps every other action off, then shows what it found, with the evidence and what is not known', async () => {
+    const gate = hold();
+    const { backend, props } = await ready({}, {}, holding(gate));
+    fireEvent.change(business(), { target: { value: 'Retail.' } });
+    expect(screen.getByRole('button', { name: 'Save answers' })).toBeEnabled();
+    click(SUGGEST);
+    expect(await screen.findByText(READING)).toBeVisible();
+    for (const control of [
+      screen.getByRole('button', { name: SUGGEST }), screen.getByRole('button', { name: 'Save answers' }), screen.getByRole('button', { name: 'Propose: Measures have descriptions' }),
+      screen.getByRole('button', { name: 'Propose all quick wins' }), screen.getByRole('button', { name: 'Create a backup now' }), screen.getByRole('button', { name: 'Reload the model' }),
+    ]) expect(control).toBeDisabled();
+    expect(screen.queryByRole('region', REGION)).toBeNull();
+    await act(async () => gate.release());
+    const card = await screen.findByRole('region', REGION);
+    expect(screen.queryByText(READING)).toBeNull();
+    expect(within(card).getByRole('heading', { name: 'Suggested context — review before using' })).toBeVisible();
+    expect(card).toHaveTextContent(SUGGESTION.context);
+    expect(within(card).getByText('Model evidence')).toBeVisible();
+    expect(within(card).getByText('definition/tables/Store.tmdl')).toBeVisible();
+    expect(within(card).getByText('table Store')).toBeVisible();
+    expect(within(card).getByText('Unknowns to confirm')).toBeVisible();
+    expect(within(card).getByText('Is revenue shown with or without VAT?')).toBeVisible();
+    expect(screen.getByText('A suggestion for the business context is ready below. Review it before you use it.')).toBeVisible();
+    expect(screen.getByRole('button', { name: SUGGEST })).toBeEnabled();
+    expect(props.withToken).toHaveBeenCalledExactlyOnceWith({}, expect.any(Function));
+    expect(backend.functions.evalSuggestContext.invoke).toHaveBeenCalledExactlyOnceWith({ runId: 'run-1', userToken: expect.stringMatching(/^test-token-\d+$/) }, { timeoutMs: 245_000 });
+    expect(document.body.innerHTML).not.toContain('test-token');
+    // It is only offered: the text of the form stays as the user wrote it, and nothing is saved.
+    expect(business()).toHaveValue('Retail.');
+    expect(backend.named('improveSaveContext')).toHaveLength(0);
+  });
+
+  it('puts the suggestion into the draft of an empty form, which is then unsaved, and saves it only when the user saves the answers', async () => {
+    const { backend } = await ready();
+    click(SUGGEST);
+    click('Use suggestion as draft', within(await screen.findByRole('region', REGION)));
+    expect(business()).toHaveValue(SUGGESTION.context);
+    expect(business()).toHaveFocus();
+    expect(screen.getByText('You have changes that are not saved yet.')).toBeVisible();
+    expect(screen.queryByRole('region', REGION)).toBeNull();
+    expect(screen.queryByText(/A suggestion for the business context is ready/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save answers' })).toBeEnabled();
+    expect(backend.named('improveSaveContext')).toHaveLength(0);
+    click('Save answers');
+    expect(await screen.findByText('Your answers were saved. The agent uses them for the next proposals.')).toBeVisible();
+    expect(savedBusiness(backend)).toEqual({ consumption: 'both', stability: 'unknown', business: SUGGESTION.context });
+    expect(backend.state.context.business).toBe(SUGGESTION.context);
+    expect(screen.getByRole('button', { name: 'Save answers' })).toBeDisabled();
+  });
+
+  it('adds it after what the user wrote, with a blank line between, and keeps the other answers of the form', async () => {
+    const { backend } = await ready();
+    fireEvent.click(screen.getByRole('radio', { name: /In reports and dashboards/ }));
+    fireEvent.change(business(), { target: { value: '  Our finance team uses this.  ' } });
+    click(SUGGEST);
+    const card = within(await screen.findByRole('region', REGION));
+    expect(card.queryByRole('button', { name: 'Use suggestion as draft' })).toBeNull();
+    click('Add suggestion to my context', card);
+    expect(business()).toHaveValue(`Our finance team uses this.\n\n${SUGGESTION.context}`);
+    expect(screen.getByRole('radio', { name: /In reports and dashboards/ })).toBeChecked();
+    click('Save answers');
+    await screen.findByText('Your answers were saved. The agent uses them for the next proposals.');
+    expect(savedBusiness(backend)).toEqual({ consumption: 'reports', stability: 'unknown', business: `Our finance team uses this.\n\n${SUGGESTION.context}` });
+  });
+
+  it('offers a suggestion only while it fits in the 2,000 characters of the text, and says so when it would not', async () => {
+    await ready({}, {}, (made) => { made.suggestion = { ...SUGGESTION, context: 'S'.repeat(300) }; });
+    fireEvent.change(business(), { target: { value: 'T'.repeat(1_699) } });
+    click(SUGGEST);
+    const card = within(await screen.findByRole('region', REGION));
+    const add = card.getByRole('button', { name: 'Add suggestion to my context' });
+    expect(add).toBeDisabled();
+    expect(card.getByText('The suggestion will not fit alongside your text. Edit the context first.')).toBeVisible();
+    fireEvent.change(business(), { target: { value: 'T'.repeat(1_698) } });
+    expect(add).toBeEnabled();
+    expect(card.queryByText(/will not fit/)).toBeNull();
+    fireEvent.click(add);
+    expect(business()).toHaveValue(`${'T'.repeat(1_698)}\n\n${'S'.repeat(300)}`);
+    expect(screen.getByText('2000 / 2,000')).toBeVisible();
+  });
+
+  it('shows the plain error next to the form when the agent fails, keeps what the user wrote and frees the other actions', async () => {
+    await ready({}, {}, (made) => { made.before = (name) => { if (name === 'evalSuggestContext') throw new Error('The model could not be read.'); }; });
+    fireEvent.change(business(), { target: { value: 'My own context.' } });
+    click(SUGGEST);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The model could not be read.');
+    expect(within(screen.getByRole('region', { name: 'Tell the agent about your model' })).getByRole('alert')).toBe(alert);
+    expect(business()).toHaveValue('My own context.');
+    expect(screen.queryByRole('region', REGION)).toBeNull();
+    expect(screen.queryByText(READING)).toBeNull();
+    expect(screen.getByRole('button', { name: SUGGEST })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeEnabled();
+  });
+
+  it('takes a lost sign-in session like the other calls of the page: it says so, remembers the review and offers to reconnect', async () => {
+    await ready({}, {}, (made) => { made.before = (name) => { if (name === 'evalSuggestContext') throw unauthorized(); }; });
+    click(SUGGEST);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(alert).not.toHaveTextContent('HTTP Error 401');
+    expect(peekInterruptedReview()).toBe('run-1');
+    click('Reconnect', within(alert));
+    expect(reloadApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces an earlier suggestion with the new one, and shows none while it reads the model again', async () => {
+    const gate = hold();
+    const { backend } = await ready();
+    click(SUGGEST);
+    expect(within(await screen.findByRole('region', REGION)).getByText(SUGGESTION.context)).toBeVisible();
+    holding(gate)(backend);
+    backend.suggestion = { ...SUGGESTION, context: 'The model describes manufacturing output.' };
+    click(SUGGEST);
+    await screen.findByText(READING);
+    expect(screen.queryByRole('region', REGION)).toBeNull();
+    await act(async () => gate.release());
+    expect(within(await screen.findByRole('region', REGION)).getByText('The model describes manufacturing output.')).toBeVisible();
+  });
+
+  it('is off, and says why, until the user is signed in; and while the Foundry agents are not ready', async () => {
+    const { backend } = await ready({}, { signedIn: false });
+    const button = screen.getByRole('button', { name: SUGGEST });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription('Finish the Microsoft sign-in above to ask the agent to suggest context.');
+    fireEvent.click(button);
+    expect(backend.named('evalSuggestContext')).toHaveLength(0);
+    cleanup();
+    await ready({}, { foundryReady: false });
+    expect(screen.getByRole('button', { name: SUGGEST })).toBeDisabled();
+    expect(screen.getByRole('button', { name: SUGGEST })).toHaveAccessibleDescription('The Foundry agents are not ready yet, so the agent cannot suggest context. The status at the top of the page says why.');
+  });
+
+  it('does not ask for a suggestion when it is called without the sign-in or without the agents', async () => {
+    for (const off of [{ signedIn: false }, { foundryReady: false }]) {
+      const backend = createBackend();
+      const props = pageProps(backend, off);
+      const { result, unmount } = renderHook(() => useImprove(props));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      let asked: boolean | undefined;
+      await act(async () => { asked = await result.current.suggestContext(); });
+      expect(asked).toBe(false);
+      expect(backend.named('evalSuggestContext')).toHaveLength(0);
+      expect(props.withToken).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  it('keeps the token out of what the page holds, and the suggestion only until it is cleared', async () => {
+    const backend = createBackend();
+    const props = pageProps(backend);
+    const { result } = renderHook(() => useImprove(props));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { await result.current.suggestContext(); });
+    expect(result.current.contextSuggestion).toEqual(SUGGESTION);
+    expect(JSON.stringify(result.current)).not.toContain('test-token');
+    act(() => result.current.clearSuggestion());
+    expect(result.current.contextSuggestion).toBeUndefined();
+    expect(result.current.notes.suggest).toBeUndefined();
+  });
+
+  it('is gone when another model is opened', async () => {
+    const backend = createBackend();
+    const props = pageProps(backend);
+    const { rerender } = render(<ImprovePage {...props} />);
+    await screen.findByRole('heading', { name: 'Plan' });
+    click(SUGGEST);
+    await screen.findByRole('region', REGION);
+    rerender(<ImprovePage {...props} run={{ ...RUN, id: 'run-2', displayName: 'Budget model' }} />);
+    await screen.findByRole('heading', { name: 'Plan' });
+    expect(screen.queryByRole('region', REGION)).toBeNull();
+    expect(screen.queryByText(/A suggestion for the business context is ready/)).toBeNull();
+  });
+
+  it('does not open the form by itself, when the user folded it away while the agent read the model', async () => {
+    const gate = hold();
+    await ready({}, {}, holding(gate));
+    click(SUGGEST);
+    await screen.findByText(READING);
+    const toggle = screen.getByRole('button', { name: /Edit answers/ });
+    fireEvent.click(toggle);
+    await act(async () => gate.release());
+    await waitFor(() => expect(screen.queryByText(READING)).toBeNull());
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('region', { ...REGION, hidden: true })).not.toBeVisible();
+    fireEvent.click(toggle);
+    expect(screen.getByRole('region', REGION)).toBeVisible();
+  });
+
+  it('gives the focus back to the button when the agent is done, if the focus was lost while the button was off', async () => {
+    const gate = hold();
+    await ready({}, {}, holding(gate));
+    const button = screen.getByRole('button', { name: SUGGEST });
+    button.focus();
+    fireEvent.click(button);
+    await screen.findByText(READING);
+    expect(button).toBeDisabled();
+    act(() => button.blur());
+    await act(async () => gate.release());
+    await screen.findByRole('region', REGION);
+    expect(button).toHaveFocus();
+  });
+
+  it('leaves the focus where the user has put it while the agent read the model', async () => {
+    const gate = hold();
+    await ready({}, {}, holding(gate));
+    fireEvent.click(screen.getByRole('button', { name: SUGGEST }));
+    await screen.findByText(READING);
+    business().focus();
+    await act(async () => gate.release());
+    await screen.findByRole('region', REGION);
+    expect(business()).toHaveFocus();
+  });
+});
+
 describe('step 2: the plan', () => {
-  it('groups the findings that need action by who can act, each with its heading and a one-line explanation', async () => {
+  const plan = () => within(screen.getByRole('region', { name: 'Plan' }));
+  /** The rows of the findings, group by group, as the page lists them; the legend of the chips has list items too, which are not rows. */
+  const rows = () => plan().getAllByRole('region').flatMap((group) => within(group).getAllByRole('listitem'));
+  const rowOf = (title: string) => rows().find((row) => within(row).queryByText(title))!;
+  const GROUP_TITLES = ['Semantic Model Optimization · 2', 'AI Readiness · 2', 'AI Instructions (Prep for AI > Add AI instructions) · 1', 'Data Agent Configuration · 1'];
+
+  it('groups the findings that need action by the section of the checklist they belong to, in the order of the Review page, each with its full title and its count', async () => {
     await ready();
-    const headings = screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent);
-    expect(headings).toEqual([
-      'The app can fix · 2', 'You configure in Prep data for AI (drafts) · 1', 'Data Agent settings (drafts) · 1', 'Only in the Power BI service or in reports · 1', 'Process · 1',
-    ]);
-    expect(screen.getByText(/Changes to the model definition, such as descriptions, visibility and formats/)).toBeVisible();
-    expect(screen.getByText('These cannot be changed from here. Open the finding to see the steps.')).toBeVisible();
-    expect(screen.getByText('These need a decision or an owner, not a change to the model.')).toBeVisible();
+    expect(plan().getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(GROUP_TITLES);
+    const titles = ['Measures have descriptions', 'Columns have clear names', 'Sensitivity labels are set', 'An owner is documented', 'AI instructions are set', 'The Data Agent has instructions'];
+    expect(rows().map((row) => titles.find((title) => within(row).queryByText(title)))).toEqual(titles);
+    expect(within(plan().getByRole('region', { name: 'AI Readiness · 2' })).getAllByRole('listitem')).toHaveLength(2);
+    expect(plan().getByRole('region', { name: 'Data Agent Configuration · 1' })).not.toHaveTextContent('Measures have descriptions');
+  });
+
+  it('no longer groups them by who can act, and says nothing about the routes in the headings', async () => {
+    await ready();
+    expect(plan().queryByRole('heading', { name: /The app can fix|Process|Data Agent settings|Only in the Power BI service/ })).toBeNull();
+    for (const group of plan().getAllByRole('region')) expect(group).not.toHaveTextContent(/The agent proposes them and you review each one|Open the finding to see the steps/);
+  });
+
+  it('puts the findings of a check that is in no section of the checklist last, under Other checks', async () => {
+    await ready({}, {}, (made) => { made.state.plan.unshift(planItem({ itemId: 'i99', title: 'A check the checklist does not list', route: 'process', proposable: false })); });
+    expect(plan().getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual([...GROUP_TITLES, 'Other checks · 1']);
+    expect(within(plan().getByRole('region', { name: 'Other checks · 1' })).getByText('A check the checklist does not list')).toBeVisible();
+  });
+
+  it('keeps the order of the checks of a section inside its group, whatever order the server lists the findings in', async () => {
+    await ready({}, {}, (made) => { made.state.plan.reverse(); });
+    expect(plan().getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(GROUP_TITLES);
+    const [first, second] = within(plan().getByRole('region', { name: GROUP_TITLES[0] })).getAllByRole('listitem');
+    expect(first).toHaveTextContent('Measures have descriptions');
+    expect(second).toHaveTextContent('Columns have clear names');
+  });
+
+  it('says on every row who can act on the finding, with a chip next to the verdict', async () => {
+    await ready();
+    const chips = {
+      'Measures have descriptions': 'App can fix', 'Columns have clear names': 'App can fix', 'AI instructions are set': 'You configure in Prep data for AI',
+      'The Data Agent has instructions': 'Data Agent setting', 'Sensitivity labels are set': 'Power BI service only', 'An owner is documented': 'Process',
+    };
+    for (const [title, chip] of Object.entries(chips)) expect(within(rowOf(title)).getByText(chip), title).toBeVisible();
+    expect(within(rowOf('Sensitivity labels are set')).getByText('manual').parentElement).toHaveTextContent('Power BI service only');
+  });
+
+  it('says "No automatic fix" in place of "App can fix" on a row whose proposal has no change, and keeps the route chip of every other row', async () => {
+    const none = proposal({ id: 'p-i16', itemId: 'i16', title: 'Describe measures', risk: 'none', ops: [], files: [], diffHtml: '', noChange: 'Only Power Query can change this.' });
+    const outOfDate = proposal({ id: 'p-i17', itemId: 'i17', title: 'Rename columns', risk: 'none', ops: [], files: [], diffHtml: '', noChange: 'Only Power Query can change this.', stale: true });
+    await ready(withProposals(none, outOfDate));
+    const first = within(rowOf('Measures have descriptions'));
+    expect(first.getByText('No automatic fix')).toBeVisible();
+    expect(first.queryByText('App can fix')).toBeNull();
+    // A result from before the model changed says nothing about the model as it is now.
+    expect(within(rowOf('Columns have clear names')).getByText('App can fix')).toBeVisible();
+    expect(within(rowOf('AI instructions are set')).getByText('You configure in Prep data for AI')).toBeVisible();
+  });
+
+  it('explains who can act on each finding in a disclosure that starts closed, with a chip and a sentence for each of the five routes', async () => {
+    await ready();
+    const summary = plan().getByText('Who can act on each finding');
+    const legend = summary.closest('details')!;
+    expect(legend).not.toHaveAttribute('open');
+    expect(within(legend).getByText(/Changes to the model definition, such as descriptions, visibility and formats/)).not.toBeVisible();
+    const entries = within(legend).getAllByRole('listitem');
+    expect(entries).toHaveLength(5);
+    ['App can fix', 'You configure in Prep data for AI', 'Data Agent setting', 'Power BI service only', 'Process'].forEach((chip, index) => expect(entries[index], chip).toHaveTextContent(new RegExp(`^${chip}`)));
+    fireEvent.click(summary);
+    expect(legend).toHaveAttribute('open');
+    expect(within(legend).getByText(/Changes to the model definition, such as descriptions, visibility and formats/)).toBeVisible();
+    expect(within(legend).getByText('These cannot be changed from here. Open the finding to see the steps.')).toBeVisible();
+    expect(within(legend).getByText('These need a decision or an owner, not a change to the model.')).toBeVisible();
   });
 
   it('shows for each item its verdict, its title, a critical badge when it is critical, and what was found', async () => {
     await ready();
-    const group = within(screen.getByRole('region', { name: /^The app can fix/ }));
+    const group = within(plan().getByRole('region', { name: GROUP_TITLES[0] }));
     const [first, second] = group.getAllByRole('listitem');
     expect(within(first).getByText('warn')).toBeVisible();
     expect(within(first).getByText('Critical')).toBeVisible();
@@ -313,7 +598,7 @@ describe('step 2: the plan', () => {
     click('Propose: Measures have descriptions');
     expect(await screen.findByText('Working...')).toBeVisible();
     expect(screen.getByText('The agent is working on "Measures have descriptions". This can take a few minutes...')).toBeVisible();
-    for (const button of [screen.getByRole('button', { name: 'Propose: Columns have clear names' }), screen.getByRole('button', { name: 'Propose all quick wins' }), screen.getByRole('button', { name: 'Create a backup now' })]) expect(button).toBeDisabled();
+    for (const button of [screen.getByRole('button', { name: 'Propose: Columns have clear names' }), screen.getByRole('button', { name: 'Propose all quick wins' }), screen.getByRole('button', { name: 'Create a backup now' }), screen.getByRole('button', { name: 'Suggest context from model' })]) expect(button).toBeDisabled();
     await act(async () => gate.release());
     expect(await screen.findByText('A proposal for "Measures have descriptions" is ready below.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeEnabled();
@@ -376,6 +661,7 @@ describe('step 2: the plan', () => {
     expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Create a backup now' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Reload the model' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Suggest context from model' })).toBeDisabled();
   });
 
   it('says so, and offers the Review page, when no check has a result yet', async () => {
@@ -384,6 +670,7 @@ describe('step 2: the plan', () => {
     click('Open the Review page');
     expect(props.goTo).toHaveBeenCalledWith('review');
     expect(screen.queryByRole('button', { name: 'Propose all quick wins' })).toBeNull();
+    expect(screen.queryByText('Who can act on each finding')).toBeNull();
   });
 
   it('says that nothing needs action when the checks ran and found nothing to do', async () => {
@@ -468,6 +755,29 @@ describe('step 3: reviewing the proposals', () => {
     expect(screen.getByText('No proposals yet. Choose Propose on an item above to ask the agent for one.')).toBeVisible();
   });
 
+  it('groups the proposals under the sections of their checks, in the order of the checklist whatever order they were made in, and titles each card with a level 4 heading', async () => {
+    const stray = proposal({ id: 'p-stray', itemId: 'i99', title: 'Describe a table that the checklist does not list' });
+    await ready(withProposals(stray, draftProposal(), reviewProposal(), proposal()));
+    const review = within(screen.getByRole('region', { name: 'Review the proposals' }));
+    const AI_INSTRUCTIONS = 'AI Instructions (Prep for AI > Add AI instructions) · 1';
+    expect(review.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(['Semantic Model Optimization · 2', AI_INSTRUCTIONS, 'Other checks · 1']);
+    const [measures, columns] = within(review.getByRole('region', { name: 'Semantic Model Optimization · 2' })).getAllByRole('article');
+    expect(measures).toHaveAccessibleName('Describe 4 measures');
+    expect(columns).toHaveAccessibleName('Rename 2 columns');
+    expect(within(review.getByRole('region', { name: AI_INSTRUCTIONS })).getByRole('article')).toHaveAccessibleName('Draft the AI instructions');
+    expect(within(review.getByRole('region', { name: 'Other checks · 1' })).getByRole('article')).toHaveAccessibleName('Describe a table that the checklist does not list');
+    expect(review.getAllByRole('heading', { level: 4 }).map((heading) => heading.textContent)).toEqual([
+      'Describe 4 measures', 'Rename 2 columns', 'Draft the AI instructions', 'Describe a table that the checklist does not list',
+    ]);
+  });
+
+  it('keeps the headings of a draft below the title of its card', async () => {
+    await ready(withProposals(draftProposal()));
+    const card = article('Draft the AI instructions');
+    expect(card.getByRole('heading', { name: 'AI instructions' })).toHaveProperty('tagName', 'H5');
+    expect(card.getByRole('heading', { name: 'Steps' })).toHaveProperty('tagName', 'H6');
+  });
+
   it('shows a card per proposal with its risk, its route, its summary, its warnings and each change in words', async () => {
     await ready(withProposals(proposal(), reviewProposal()));
     const safe = article('Describe 4 measures');
@@ -536,12 +846,42 @@ describe('step 3: reviewing the proposals', () => {
     await waitFor(() => expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i19']));
   });
 
-  it('shows a proposal that has nothing to change with the agent\'s note, and no checkbox', async () => {
-    await ready(withProposals(proposal({ id: 'p-none', itemId: 'i22', title: 'Check the fiscal calendar', risk: 'none', ops: [], files: [], diffHtml: '', noChange: 'The calendar already has a description.' })));
+  it('shows a proposal that has no change as "No automatic fix", says that no change was proposed, and offers to open the finding', async () => {
+    const reason = 'No change to the model definition resolves this check: it is about how the reports are used, not about the model.';
+    const { props } = await ready(withProposals(proposal({ id: 'p-none', itemId: 'i22', title: 'Check the fiscal calendar', risk: 'none', ops: [], files: [], diffHtml: '', noChange: reason })));
     const card = article('Check the fiscal calendar');
-    expect(card.getByText('No change needed')).toBeVisible();
-    expect(card.getByText('The agent found nothing to change here. The calendar already has a description.')).toBeVisible();
+    expect(card.getByText('No automatic fix')).toBeVisible();
+    expect(card.queryByText('App can fix')).toBeNull();
+    expect(card.queryByText('No change needed')).toBeNull();
+    expect(card.getByText(`No change to the model was proposed. ${reason}`)).toBeVisible();
+    expect(card.queryByText(/found nothing to change/)).toBeNull();
     expect(card.queryByRole('checkbox')).toBeNull();
+    click('Open the finding', card);
+    expect(props.openFinding).toHaveBeenCalledExactlyOnceWith('i22');
+  });
+
+  it('offers to open the finding only where there is no change to look at', async () => {
+    await ready(withProposals(proposal(), draftProposal()));
+    expect(article('Describe 4 measures').queryByRole('button', { name: 'Open the finding' })).toBeNull();
+    expect(article('Draft the AI instructions').queryByRole('button', { name: 'Open the finding' })).toBeNull();
+  });
+
+  it('says under the summary how the proposal answers the check and what it does not do, only for a proposal that has it', async () => {
+    const grounding = { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: 'Hiding a column does not remove it.' };
+    await ready(withProposals(proposal({ grounding }), reviewProposal()));
+    const card = article('Describe 4 measures');
+    const block = card.getByRole('region', { name: 'How this answers the check' });
+    expect(within(block).getByText(grounding.fixes)).toBeVisible();
+    expect(within(block).getByText(grounding.limit)).toBeVisible();
+    expect(card.getByText('Adds a short description to the measures that have none.').compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(block.compareDocumentPosition(card.getByRole('list', { name: 'Changes' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(article('Rename 2 columns').queryByText('How this answers the check')).toBeNull();
+  });
+
+  it('leaves out the limit when the server says there is none', async () => {
+    await ready(withProposals(proposal({ grounding: { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: '' } })));
+    const block = within(article('Describe 4 measures').getByRole('region', { name: 'How this answers the check' }));
+    expect(block.getAllByText(/\S/).map((entry) => entry.textContent)).toEqual(['How this answers the check', 'This check asks for descriptions. The proposal adds or changes 4 of them.']);
   });
 
   it('shows the exact changes closed for a safe proposal and open for one that needs review, inside a box that can be scrolled with the keyboard', async () => {
@@ -633,6 +973,12 @@ describe('step 3: reviewing the proposals', () => {
     expect(scrolled).toHaveBeenLastCalledWith({ block: 'start', behavior: 'auto' });
     delete (window as unknown as Record<string, unknown>).matchMedia;
     delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
+  });
+
+  it('puts the focus on the title of a draft too, and not on a heading of the draft inside the card', async () => {
+    await ready(withProposals(draftProposal()));
+    click('View the proposal for AI instructions are set');
+    expect(screen.getByRole('heading', { name: 'Draft the AI instructions' })).toHaveFocus();
   });
 });
 
@@ -1841,7 +2187,7 @@ describe('telling the shell what the page is doing', () => {
       await eventually(setBusy, ['A backup is being restored.']);
     });
 
-    it('does not count the short actions: an export, a backup, a reload or saving the answers', async () => {
+    it('does not count the short actions: an export, a backup, a reload, saving the answers or asking for a suggestion for them', async () => {
       const setBusy = vi.fn();
       await ready(withProposals(proposal()), { setBusy });
       click('Export for CI/CD', bar());
@@ -1850,6 +2196,8 @@ describe('telling the shell what the page is doing', () => {
       await screen.findByText('A backup of the live model was saved.');
       click('Reload the model');
       await screen.findByText('The live model has the 2 changes you exported.');
+      click('Suggest context from model');
+      await screen.findByRole('region', { name: 'Suggested business context' });
       await settled();
       expect(setBusy).not.toHaveBeenCalled();
     });

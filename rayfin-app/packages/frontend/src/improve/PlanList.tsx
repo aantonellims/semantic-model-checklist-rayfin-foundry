@@ -1,14 +1,16 @@
 import { ListChecks, LoaderCircle, Sparkles, Square } from 'lucide-react';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
-import { groupPlan, isQuickWin, proposalFor, QUICK_ROUTES, ROUTE_TEXT, type PlanItem, type Proposal, type Route } from '@/improve-data';
-import { CriticalBadge, ErrorCallout, NoteLine, StepCard } from '@/improve/parts';
+import { useEffect, useId, useRef } from 'react';
+import { groupPlanBySection, hasNoFix, isQuickWin, proposalFor, QUICK_ROUTES, ROUTE_TEXT, ROUTES, type PlanItem, type Proposal } from '@/improve-data';
+import { CheckGroup, CriticalBadge, ErrorCallout, NoFixChip, NoteLine, RouteChip, StepCard } from '@/improve/parts';
 import type { Progress } from '@/improve/use-improve';
-import { checkTitle } from '@/review-data';
+import { checkTitle, type Section } from '@/review-data';
 import { StatusBadge } from '@/status';
 import { button, callout, compact, primary, quiet, stop } from '@/ui';
 
 type Props = {
   plan: PlanItem[]; proposals: Proposal[];
+  /** The checklist as the Review page shows it: the findings are grouped by its sections, in its order. */
+  sections: readonly Section[];
   /** Whether any check of the review has a result: it tells "nothing to do" from "nothing has been checked". */
   checked: boolean;
   /** How many checks have to be run again because a change from this page made their result out of date: an empty plan is not "nothing to do" then. */
@@ -37,6 +39,7 @@ function Row({ item, proposal, working, disabled, canPropose, onPropose, onView,
       <div className="min-w-[12rem] flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge status={item.status} />
+          {hasNoFix(item, proposal) ? <NoFixChip /> : <RouteChip route={item.route} />}
           {item.critical && <CriticalBadge />}
           {proposal?.stale && <span className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 ring-1 ring-inset ring-amber-300">Proposal is out of date</span>}
         </div>
@@ -57,10 +60,27 @@ function Row({ item, proposal, working, disabled, canPropose, onPropose, onView,
   );
 }
 
-/** Step 2: the findings that need action, by who can act on them, and the way to ask the agent about one of them or about all the quick ones. */
-export function PlanList({ plan, proposals, checked, rerun, working, progress, stopping, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
+/** What each chip on a row says, for the person who wants to know who can act on a finding. Closed until asked for: the chips are mostly self-explanatory. */
+function RouteLegend() {
+  return (
+    <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-sm">
+      <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Who can act on each finding</summary>
+      <ul className="mt-3 space-y-2">
+        {ROUTES.map((route) => (
+          <li key={route} className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+            <RouteChip route={route} />
+            <span className="min-w-0 flex-1 text-xs leading-relaxed text-slate-600">{ROUTE_TEXT[route].note}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+/** Step 2: the findings that need action, by the checklist section they belong to and with who can act on each, and the way to ask the agent about one of them or about all the quick ones. */
+export function PlanList({ plan, proposals, sections, checked, rerun, working, progress, stopping, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
   const headingId = useId();
-  const groups = groupPlan(plan);
+  const groups = groupPlanBySection(plan, sections);
   const quick = plan.filter((item) => isQuickWin(item, proposals));
   const workable = plan.some((item) => item.proposable && QUICK_ROUTES.includes(item.route));
   const proposing = !!progress;
@@ -111,29 +131,19 @@ export function PlanList({ plan, proposals, checked, rerun, working, progress, s
             : <button ref={allButton} type="button" className={primary} disabled={disabled || !canPropose || !quick.length} onClick={() => onProposeAll(quick)}><Sparkles className="size-4" aria-hidden />Propose all quick wins</button>}
         </div>
       )}
-      {groups.map(({ route, items }) => (
-        <PlanGroup key={route} route={route} items={items}>
-          {items.map((item) => (
-            <Row key={item.itemId} item={item} proposal={proposalFor(item, proposals)} working={working === item.itemId} disabled={disabled} canPropose={canPropose}
-              onPropose={() => onPropose(item)} onView={() => { const proposal = proposalFor(item, proposals); if (proposal) onView(proposal); }} onOpenFinding={() => onOpenFinding(item.itemId)} />
-          ))}
-        </PlanGroup>
+      {!!plan.length && <RouteLegend />}
+      {groups.map(({ section, items }) => (
+        <CheckGroup key={section.id} title={section.title} count={items.length}>
+          <ul className="divide-y divide-slate-100">
+            {items.map((item) => (
+              <Row key={item.itemId} item={item} proposal={proposalFor(item, proposals)} working={working === item.itemId} disabled={disabled} canPropose={canPropose}
+                onPropose={() => onPropose(item)} onView={() => { const proposal = proposalFor(item, proposals); if (proposal) onView(proposal); }} onOpenFinding={() => onOpenFinding(item.itemId)} />
+            ))}
+          </ul>
+        </CheckGroup>
       ))}
       <NoteLine note={note} />
       <ErrorCallout error={error} runId={runId} />
     </StepCard>
-  );
-}
-
-function PlanGroup({ route, items, children }: { route: Route; items: PlanItem[]; children: ReactNode }) {
-  const id = useId();
-  return (
-    <section aria-labelledby={id} className="space-y-1">
-      <div>
-        <h3 id={id} className="text-sm font-semibold text-slate-900">{ROUTE_TEXT[route].group} <span className="font-normal text-slate-500">· {items.length}</span></h3>
-        <p className="text-xs leading-relaxed text-slate-600">{ROUTE_TEXT[route].note}</p>
-      </div>
-      <ul className="divide-y divide-slate-100">{children}</ul>
-    </section>
   );
 }

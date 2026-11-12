@@ -6,6 +6,7 @@ import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questi
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
+import { describeFixable } from '../dist/core/fixContracts.js';
 import { loadChecklist } from '../dist/core/checklist.js';
 import { resourceDir } from '../dist/resources.js';
 import { readOnlyDax } from '../dist/powerbi.js';
@@ -15,6 +16,8 @@ const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test
 const files = new Map([['definition/tables/A.tmdl', 'table A\n\tcolumn ID\n\t\tsummarizeBy: sum\n']]);
 const model = { workspaceId: 'workspace', modelId: 'model', loadDefinition: async () => files, executeDax: async () => ({ rowCount: 1, rows: [{ value: 1 }] }) };
 const section = { id: 's1', title: 'Model', scope: 'model', notes: [], items: [{ id: 'i01', text: 'Check schema', critical: true }] };
+/** The check whose fix is a change of default summarization, which is what these definitions let the agent change. */
+const summarizeItem = { id: 'i13', text: 'Set correct default summarization on numeric columns', critical: false };
 const info = { id: 'model', displayName: 'Test model' };
 const finding = { item_id: 'i01', status: 'warn', headline: 'Review ID summarization', evidence: '- **Column:** A[ID]', recommendation: '- Set summarization to none.', fixable: true };
 const tool = (name, args, call_id = name) => ({ type: 'function_call', name, arguments: JSON.stringify(args), call_id });
@@ -60,7 +63,7 @@ test('every checklist item is restated for this runtime: queries use run_dax, no
       assert.ok(foundryGuidance(id).how.includes(to), `${id}: rewrite not applied`);
     }
   }
-  assert.equal(foundryGuidance('i13').how, guidanceFor('i13').how, 'items without a conflict are used unchanged');
+  assert.equal(foundryGuidance('i13').how, `${guidanceFor('i13').how}${describeFixable('i13')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
   assert.match(foundryGuidance('i74').how, /twice with run_dax/);
   // The prompt the agent actually receives uses the restated guidance, not the shared local-edition text.
   const dax = { id: 's8', title: 'DAX', scope: 'model', notes: [], items: [{ id: 'i74', text: 'Query speed', critical: false }, { id: 'i04', text: 'Partitions', critical: false }] };
@@ -377,7 +380,7 @@ test('an unfinished fix cannot expose edits, and no_fix discards any draft edits
   globalThis.fetch = async () => ++count === 1
     ? respond([tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' })])
     : respond([]);
-  const options = { model, item: section.items[0], finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 };
+  const options = { model, item: summarizeItem, finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 };
   await assert.rejects(proposeFix(client, options), /did not finish/);
   count = 0;
   globalThis.fetch = async () => ++count === 1
@@ -394,7 +397,7 @@ test('a finished fix returns a diff on a copy and skips the final model round', 
     calls++;
     return respond([tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }), tool('finish_fix', { summary: 'Stops summing IDs', warnings: [] })]);
   };
-  const result = await proposeFix(client, { model, item: section.items[0], finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
+  const result = await proposeFix(client, { model, item: summarizeItem, finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
   assert.equal(calls, 1);
   assert.equal(result.changes.length, 1);
   assert.match(result.files.get('definition/tables/A.tmdl'), /summarizeBy: none/);
@@ -403,7 +406,7 @@ test('a finished fix returns a diff on a copy and skips the final model round', 
 
 test('a finished fix with no edits does not show a success-shaped summary', async () => {
   globalThis.fetch = async () => respond([tool('finish_fix', { summary: 'Claims the model is fixed', warnings: [] })]);
-  const result = await proposeFix(client, { model, item: section.items[0], finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
+  const result = await proposeFix(client, { model, item: summarizeItem, finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
   assert.equal(result.summary, '');
   assert.equal(result.changes.length, 0);
   assert.match(result.noFix, /did not produce any change/);
@@ -414,7 +417,7 @@ const draft = {
   target: 'AI instructions', title: 'Starter AI instructions', text: 'When users ask about margin, use [Standard Margin].',
   steps: ['Open the model in Power BI', 'Choose Prep data for AI', 'Paste the text under Add AI instructions'], warnings: ['Check the margin definition with finance'],
 };
-const proposal = (extra = {}) => ({ model, item: section.items[0], finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000, ...extra });
+const proposal = (extra = {}) => ({ model, item: summarizeItem, finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000, ...extra });
 const edit = { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' };
 
 test('a setting the user configures is drafted, never edited: the draft comes back, an edit attempt is refused and no file changes', async () => {
@@ -427,6 +430,7 @@ test('a setting the user configures is drafted, never edited: the draft comes ba
   const result = await proposeFix(client, proposal({ item: settingItem }));
   assert.match(sent[0], /Route: You configure in Prep data for AI \(user-config\)/);
   assert.match(sent[0], /edit no file/);
+  assert.match(sent[0], /The steps are only about pasting this draft.*goes in the warnings/);
   assert.match(sent[1], /This finding is a setting the user configures: do not edit files\. Call finish_draft/);
   assert.deepEqual(result.draft, draft);
   assert.equal(result.summary, draft.title);
@@ -534,6 +538,96 @@ test('an improver proposal that was never finished exposes no replacement', asyn
   let round = 0;
   globalThis.fetch = async () => ++round === 1 ? respond([tool('replace_in_model_file', edit)]) : respond([]);
   await assert.rejects(proposeFix(client, proposal({ variant: 'improve' })), /did not finish/);
+});
+
+const starItem = { id: 'i01', text: '⚠️Use star schema with clear fact and dimension tables', critical: true };
+const describeEdit = { path: 'definition/tables/A.tmdl', old_str: '\tcolumn ID', new_str: '\t/// Identifier of the row.\n\tcolumn ID' };
+
+test('the improver is told what counts as a fix of its check, and an ending that only changes something else is refused once, with the reason', async () => {
+  const sent = [];
+  let round = 0;
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    round += 1;
+    if (round === 1) return respond([tool('replace_in_model_file', describeEdit), tool('finish_proposal', { summary: 'Documents the key', warnings: [] })]);
+    return round === 2 ? respond([tool('finish_proposal', { summary: 'Documents the key', warnings: [] })]) : respond([]);
+  };
+  const result = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 190_000 }));
+  assert.match(sent[0], /What counts as a fix of this check: changes to relationships and key columns and, where the change needs them, showing or hiding fields\. The check is about how the facts connect to the dimensions/);
+  assert.match(sent[0], /A proposal without such a change is refused, and so is one that also changes anything else/);
+  assert.match(sent[0], /call no_change with one sentence that says why and what the model owner has to do\./);
+  assert.match(sent[1], /Not accepted\. The edits only change descriptions \(A\[ID\]\), which does not resolve \\"Use star schema with clear fact and dimension tables\\"\. Only changes to relationships and key columns count for this check\./);
+  assert.match(sent[1], /Flattening a snowflake, merging or splitting tables/);
+  assert.match(sent[1], /Make a change of an accepted kind, or call no_change with one sentence/);
+  assert.equal(round, 2, 'refused once, and accepted when the agent insists: improve.ts judges the result again whatever it says');
+  assert.equal(result.ops.length, 1);
+  assert.equal(result.summary, 'Documents the key');
+});
+
+test('the improver can end with no_change, which is what a structural check wants when nothing safe changes the structure', async () => {
+  const sent = [];
+  let round = 0;
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    return ++round === 1 ? respond([tool('replace_in_model_file', describeEdit), tool('finish_proposal', { summary: 'Documents the key', warnings: [] })])
+      : round === 2 ? respond([tool('no_change', { reason: 'The snowflake needs Power Query work.' })]) : respond([]);
+  };
+  const result = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 190_000 }));
+  assert.equal(result.noFix, 'The snowflake needs Power Query work.');
+  assert.deepEqual([result.ops, result.changes], [[], []]);
+});
+
+test('late in the step an ending that does not count is accepted instead of refused, so that the page learns why from the app and not from an error', async () => {
+  let round = 0;
+  globalThis.fetch = async () => ++round === 1
+    ? respond([tool('replace_in_model_file', describeEdit), tool('finish_proposal', { summary: 'Documents the key', warnings: [] })])
+    : respond([]);
+  const result = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 60_000 }));
+  assert.equal(round, 1, 'nothing was refused');
+  assert.equal(result.ops.length, 1);
+});
+
+test('edits that the check does not cover are left out of what the improver finished, with the reason, and the summary says what is kept', async () => {
+  let round = 0;
+  globalThis.fetch = async () => ++round === 1
+    ? respond([tool('replace_in_model_file', edit), tool('replace_in_model_file', describeEdit, 'second'), tool('finish_proposal', { summary: 'Stops summing IDs and describes them', warnings: ['Check reports that sum ID'] }, 'third')])
+    : respond([]);
+  const result = await proposeFix(client, proposal({ variant: 'improve' }));
+  assert.equal(round, 1, 'nothing was refused: the part that counts was kept');
+  assert.deepEqual(result.ops.map((op) => op.newStr), ['summarizeBy: none']);
+  assert.equal(result.summary, 'Changes default summarization on 1 object.');
+  assert.deepEqual(result.warnings, ['Left out 1 edit that this check does not cover: descriptions (A[ID]).', 'Check reports that sum ID']);
+  assert.match(result.files.get('definition/tables/A.tmdl'), /summarizeBy: none/);
+  assert.doesNotMatch(result.files.get('definition/tables/A.tmdl'), /Identifier of the row/);
+  assert.equal(result.changes.length, 1);
+});
+
+test('a change that the app never applies is left to the risk of the proposal: it is neither refused nor trimmed here', async () => {
+  let round = 0;
+  const retarget = { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: sum\n\t\tsourceColumn: Identifier' };
+  globalThis.fetch = async () => ++round === 1 ? respond([tool('replace_in_model_file', retarget), tool('finish_proposal', { summary: 'Points the column elsewhere', warnings: [] })]) : respond([]);
+  const result = await proposeFix(client, proposal({ variant: 'improve' }));
+  assert.equal(round, 1);
+  assert.equal(result.ops.length, 1);
+});
+
+test('a setting the user configures is not judged against a contract, and neither is a check without one', async () => {
+  let round = 0;
+  globalThis.fetch = async (_url, init) => {
+    round += 1;
+    if (round === 1) assert.doesNotMatch(JSON.parse(init.body).input, /What counts as a fix of this check/);
+    return round === 1 ? respond([tool('propose_draft', draft)]) : respond([]);
+  };
+  const drafted = await proposeFix(client, proposal({ item: settingItem, variant: 'improve' }));
+  assert.deepEqual(drafted.draft, draft);
+  round = 0;
+  globalThis.fetch = async (_url, init) => {
+    round += 1;
+    if (round === 1) assert.doesNotMatch(JSON.parse(init.body).input, /What counts as a fix of this check/);
+    return round === 1 ? respond([tool('replace_in_model_file', describeEdit), tool('finish_proposal', { summary: 'Describes the ID', warnings: [] })]) : respond([]);
+  };
+  const memory = await proposeFix(client, proposal({ item: { id: 'i03', text: 'Analyze model size and memory', critical: false }, variant: 'improve' }));
+  assert.equal(memory.ops.length, 1, 'a check without a contract has no edit to judge: the route keeps it from being proposed at all');
 });
 
 // A proposal is made inside one step of the platform, like a check: the agent is told how long is left, and near the end it must finish with what it has.

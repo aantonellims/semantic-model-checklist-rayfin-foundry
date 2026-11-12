@@ -1,5 +1,6 @@
 import { ArrowDown, LoaderCircle, Plus, Sparkles, Square, TriangleAlert, Upload } from 'lucide-react';
 import { useEffect, useId, useRef, type ChangeEvent } from 'react';
+import { ContextSuggestionCard } from '@/context-suggestion';
 import { MAX_CONTEXT, plural, type ContextSuggestion, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { GENERATE_REST_LABEL } from '@/evaluate/labels';
@@ -147,18 +148,7 @@ export function WriteStep({ state, context, onContext, suggestion, contextNotice
         <p className="text-xs text-slate-500">Saving shares this text with Improve. A suggestion never changes your text until you choose to add it.</p>
         {contextNotice && context === state.sharedContext && <p role="status" className="text-sm text-emerald-700">{contextNotice}</p>}
       </div>
-      {suggestion && <section aria-label="Suggested business context" className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/60 p-4 text-sm">
-        <h3 className="font-semibold text-slate-900">Suggested context — review before using</h3>
-        <p className="whitespace-pre-wrap">{suggestion.context}</p>
-        <p className="font-medium">Model evidence</p>
-        <ul className="space-y-1">{suggestion.evidence.map((entry, index) => <li key={`${entry.path}-${index}`}><code>{entry.path}</code>: <q>{entry.quote}</q></li>)}</ul>
-        {suggestion.unknowns.length > 0 && <><p className="font-medium">Unknowns to confirm</p><ul className="list-disc pl-5">{suggestion.unknowns.map((entry, index) => <li key={index}>{entry}</li>)}</ul></>}
-        <button type="button" className={button} disabled={!canEdit || (context.trim() ? `${context.trim()}\n\n${suggestion.context}` : suggestion.context).length > MAX_CONTEXT}
-          onClick={() => onContext(context.trim() ? `${context.trim()}\n\n${suggestion.context}` : suggestion.context)}>
-          {context.trim() ? 'Add suggestion to my context' : 'Use suggestion as draft'}
-        </button>
-        {context.trim() && `${context.trim()}\n\n${suggestion.context}`.length > MAX_CONTEXT && <p className="text-xs text-rose-700">The suggestion will not fit alongside your text. Edit the context first.</p>}
-      </section>}
+      {suggestion && <ContextSuggestionCard suggestion={suggestion} context={context} limit={MAX_CONTEXT} canUse={canEdit} onUse={onContext} />}
       <div className="flex flex-wrap items-center gap-2.5">
         <button type="button" className={replacing ? button : primary} disabled={!canWrite || (full && !replacing)} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
           <Sparkles className="size-4" aria-hidden />{label}

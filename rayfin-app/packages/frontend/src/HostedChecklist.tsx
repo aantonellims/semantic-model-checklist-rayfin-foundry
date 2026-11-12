@@ -5,6 +5,7 @@ import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { CheckSection } from '@/CheckSection';
 import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
+import { GroundingNote } from '@/GroundingNote';
 import { Hero } from '@/Hero';
 import ImprovePage from '@/ImprovePage';
 import { LeavePageDialog } from '@/LeavePageDialog';
@@ -44,6 +45,9 @@ const TABS_MARGIN_ABOVE = 16;
 /** What a page that says it is busy without saying with what is taken to be doing, and the most of a sentence that is kept. */
 const GENERIC_WORK = 'Work on this page is still running.';
 const MAX_REASON_LENGTH = 300;
+
+/** The heading of a preview that has no proposal, and that says why in the paragraph under it. */
+const NO_AUTOMATIC_FIX = 'No automatic fix for this check';
 
 /** What a page that asked to be left should do once the Review page is showing: open a finding's details, or run checks again. */
 type Follow = { open: string } | { rerun: string[] };
@@ -1066,7 +1070,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
               {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
               {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
-                <h3 className="font-semibold text-slate-900">{fix.summary || fix.noFix}</h3>
+                <h3 className="font-semibold text-slate-900">{fix.summary || (fix.noFix ? NO_AUTOMATIC_FIX : '')}</h3>
+                {!fix.summary && !!fix.noFix && <p className="text-sm text-slate-700">{fix.noFix}</p>}
+                {fix.grounding && <GroundingNote grounding={fix.grounding} />}
                 {fix.risk && fix.risk !== 'none' && <p className="text-sm text-slate-700">Risk: {fix.risk === 'safe' ? 'safe metadata change' : fix.risk === 'review' ? 'needs careful review' : 'blocked from automatic application'}</p>}
                 <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
                 <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>

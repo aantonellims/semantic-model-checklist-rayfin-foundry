@@ -389,7 +389,8 @@ test('a definition edit is only offered for model metadata: Prep data for AI and
   for (const id of ['i22', 'i39', 'i44', 'i55', 'i56']) assert.equal(fixableInDefinition(id, configured), false, `${id} is a Data Agent setting`);
   for (const id of ['i04', 'i07', 'i16', 'i29', 'i45', 'i54']) assert.equal(fixableInDefinition(id, configured), false, `${id} is a process step`);
   for (const id of ['i78', 'i79']) assert.equal(fixableInDefinition(id, configured), false, `${id}: the remedy is a model setting or a report, not a definition file`);
-  for (const id of ['i01', 'i05', 'i08', 'i09', 'i28', 'i57', 'i70', 'i76', 'i77']) assert.equal(fixableInDefinition(id, bare), true, `${id}: model metadata can be a definition edit`);
+  for (const id of ['i01', 'i05', 'i08', 'i09', 'i28', 'i57', 'i76', 'i77']) assert.equal(fixableInDefinition(id, bare), true, `${id}: model metadata can be a definition edit`);
+  for (const id of ['i03', 'i70', 'i71']) assert.equal(fixableInDefinition(id, bare), false, `${id}: no change of the definition resolves it`);
   const settingNote = /Set fixable to false: this is a setting the user configures in Prep data for AI, not an edit of the model definition\. The app turns your recommendation into a paste-ready draft/;
   for (const id of userConfig) assert.match(foundryGuidance(id).how, settingNote, id);
   assert.match(foundryGuidance('i22').how, /Set fixable to false: this is a setting of the Data Agent/);

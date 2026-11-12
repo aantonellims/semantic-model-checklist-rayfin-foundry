@@ -1,5 +1,6 @@
 import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { unzipSync, strFromU8 } from 'fflate';
 import { testStore, userToken, USER_OID } from './helpers/store.mjs';
@@ -35,6 +36,8 @@ const FILES = {
 const tool = (name, args, call_id = name) => ({ type: 'function_call', name, call_id, arguments: JSON.stringify(args) });
 const edit = (oldStr, newStr, path = 'definition/tables/Sales.tmdl') => tool('replace_in_model_file', { path, old_str: oldStr, new_str: newStr });
 const noSum = () => edit('column ID\n\t\tdataType: int64\n\t\tlineageTag: c1\n\t\tsummarizeBy: sum', 'column ID\n\t\tdataType: int64\n\t\tlineageTag: c1\n\t\tsummarizeBy: none');
+const noSumAmount = () => edit('column Amount\n\t\tdataType: decimal\n\t\tlineageTag: c2\n\t\tsummarizeBy: sum', 'column Amount\n\t\tdataType: decimal\n\t\tlineageTag: c2\n\t\tsummarizeBy: none');
+const retypeId = () => edit('column ID\n\t\tdataType: int64\n\t\tlineageTag: c1\n\t\tsummarizeBy: sum', 'column ID\n\t\tdataType: string\n\t\tlineageTag: c1\n\t\tsummarizeBy: none');
 const describe = () => edit("\tmeasure 'Total Sales'", "\t/// Total sales amount. Use it for revenue questions.\n\tmeasure 'Total Sales'");
 const rewriteDax = () => edit('= SUM(Sales[Amount])', '= SUMX(Sales, Sales[Amount])');
 const retarget = () => edit('sourceColumn: ID', 'sourceColumn: Identifier');
@@ -112,7 +115,7 @@ async function reviewed({ writes = 'enabled' } = {}) {
   finding('i13', 'warn', true);
   finding('i30', 'fail', false);
   finding('i78', 'warn', false);
-  return { ...store, runId: run.id };
+  return { ...store, runId: run.id, addFinding: finding };
 }
 
 const stateOf = async (ctx, runId) => JSON.parse(await improveState(ctx, runId)).state;
@@ -168,36 +171,75 @@ test('the business context is validated and kept per review', async () => {
 
 test('a proposal is an exact replay of the agent edits, classified by risk, with a diff, and replaced when proposed again', async () => {
   const { ctx, runId } = await reviewed();
-  const proposed = await proposeEdit(ctx, runId, 'i13', [noSum(), describe(), finish('Stops summing IDs and describes the measure', ['Check reports that sum ID'])]);
+  const proposed = await proposeEdit(ctx, runId, 'i13', [noSum(), noSumAmount(), finish('Stops summing IDs and amounts', ['Check reports that sum ID'])]);
   const proposal = proposed.state.proposals.find((entry) => entry.id === proposed.proposalId);
   assert.equal(proposal.itemId, 'i13');
   assert.equal(proposal.route, 'agent-editable');
   assert.equal(proposal.risk, 'safe');
   assert.equal(proposal.stale, false);
-  assert.equal(proposal.summary, 'Stops summing IDs and describes the measure');
+  assert.equal(proposal.summary, 'Stops summing IDs and amounts');
   assert.deepEqual(proposal.warnings, ['Check reports that sum ID']);
-  assert.deepEqual(proposal.ops.map((op) => [op.kind, op.risk]).sort(), [['description', 'safe'], ['summarizeBy', 'safe']]);
-  assert.deepEqual(proposal.files, [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 1 }]);
+  assert.deepEqual(proposal.ops.map((op) => [op.kind, op.risk]), [['summarizeBy', 'safe'], ['summarizeBy', 'safe']]);
+  assert.deepEqual(proposal.files, [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 2 }]);
+  assert.deepEqual(proposal.grounding, { fixes: 'This check is about the default summarization of numeric columns. The proposal changes default summarization on 2 objects.', limit: '' });
   assert.match(proposal.diffHtml, /<style>.*summarizeBy: none/s);
   assert.equal(proposal.edits, undefined, 'the replay data never reaches the page');
   assert.equal(proposal.baseFingerprint, undefined);
   assert.equal(proposed.state.plan.find((item) => item.itemId === 'i13').proposalId, proposal.id);
-  const again = await proposeEdit(ctx, runId, 'i13', [describe(), finish('Only the description')]);
+  const again = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Only the ID')]);
   assert.equal(again.proposalId, proposal.id);
   assert.equal(again.state.proposals.length, 1);
-  assert.deepEqual(again.state.proposals[0].ops.map((op) => op.kind), ['description']);
+  assert.deepEqual(again.state.proposals[0].ops.map((op) => op.kind), ['summarizeBy']);
+  assert.equal(again.state.proposals[0].grounding.fixes, 'This check is about the default summarization of numeric columns. The proposal changes default summarization on 1 object.');
   assert.equal(model.updates.length, 0, 'proposing never writes to the model');
 });
 
 test('a change of DAX needs review and a change of a source column is never applied automatically', async () => {
-  const { ctx, runId } = await reviewed();
-  const review = (await proposeEdit(ctx, runId, 'i09', [rewriteDax(), finish('Rewrites the measure')])).state.proposals[0];
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i58', 'warn', true);
+  const review = (await proposeEdit(ctx, runId, 'i58', [rewriteDax(), finish('Rewrites the measure')])).state.proposals.find((entry) => entry.itemId === 'i58');
   assert.equal(review.risk, 'review');
   assert.deepEqual(review.ops.map((op) => [op.kind, op.risk]), [['dax', 'review']]);
+  assert.match(review.grounding.fixes, /^This check is about FILTER over entire tables inside measures\. The proposal changes DAX expressions on 1 object\.$/);
   const blocked = (await proposeEdit(ctx, runId, 'i13', [retarget(), finish('Points the column elsewhere')])).state.proposals.find((entry) => entry.itemId === 'i13');
   assert.equal(blocked.risk, 'blocked');
   assert.deepEqual(blocked.ops.map((op) => op.risk), ['blocked']);
   assert.match(JSON.stringify(blocked.ops), /sourceColumn|source column/i);
+  assert.equal(blocked.grounding, undefined, 'a change that is never applied is not described as a fix');
+});
+
+test('a change that does not resolve the check is never offered as its fix, and the page is told why in words', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  Object.assign(rows.ReviewFinding.find((row) => row.itemId === 'i01'), { status: 'fail', fixable: true });
+  const comment = await proposeEdit(ctx, runId, 'i01', [describe(), finish('Documents the filter paths'), finish('Documents the filter paths')]);
+  const refused = comment.state.proposals.find((entry) => entry.itemId === 'i01');
+  assert.deepEqual([refused.risk, refused.ops, refused.files, refused.diffHtml, refused.grounding], ['none', [], [], '', undefined]);
+  assert.match(refused.noChange, /^The edits only change descriptions \(\[Total Sales\]\), which does not resolve "Use star schema with clear fact and dimension tables/);
+  assert.match(refused.noChange, /Only changes to relationships and key columns count for this check\./);
+  assert.match(refused.noChange, /Flattening a snowflake, merging or splitting tables/);
+  assert.equal(refused.noChange.length <= 700, true);
+  const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i01'));
+  assert.equal(preview.noFix, refused.noChange);
+  assert.deepEqual([preview.html, preview.patch, preview.zip], ['', '', '']);
+  assert.equal(preview.grounding, undefined);
+  assert.equal(model.updates.length, 0);
+});
+
+test('an agent that makes a change this check does not cover as well keeps the part that counts, and the page is told what was left out', async () => {
+  const { ctx, runId } = await reviewed();
+  const made = await proposeEdit(ctx, runId, 'i13', [noSum(), describe(), finish('Stops summing IDs and describes the measure', ['Check reports that sum ID'])]);
+  const proposal = made.state.proposals.find((entry) => entry.id === made.proposalId);
+  assert.equal(proposal.noChange, undefined);
+  assert.equal(proposal.summary, 'Changes default summarization on 1 object.');
+  assert.deepEqual(proposal.ops.map((op) => op.kind), ['summarizeBy']);
+  assert.deepEqual(proposal.warnings, ['Left out 1 edit that this check does not cover: descriptions ([Total Sales]).', 'Check reports that sum ID']);
+  assert.equal(proposal.grounding.fixes, 'This check is about the default summarization of numeric columns. The proposal changes default summarization on 1 object.');
+  assert.doesNotMatch(proposal.diffHtml, /Total sales amount/);
+  const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i13'));
+  assert.equal(preview.reused, true);
+  assert.deepEqual(preview.grounding, proposal.grounding);
+  assert.doesNotMatch(preview.patch, /Total sales amount/);
+  assert.match(preview.patch, /summarizeBy: none/);
 });
 
 test('Review shows blocked changes for inspection but never offers their patch or model ZIP', async () => {
@@ -255,7 +297,7 @@ test('a model with an incremental refresh policy is never changed from here: the
   const state = await stateOf(ctx, runId);
   assert.equal(state.writes.enabled, false);
   assert.match(state.writes.reason, /incremental refresh policy \(Sales\).*is not changed from here\. Export the change for your pipeline instead\.$/);
-  const proposal = await proposeEdit(ctx, runId, 'i13', [describe(), finish()]);
+  const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   await assert.rejects(improveApply(ctx, runId, [selection(proposal)], 'Test model', token), /incremental refresh policy \(Sales\)/);
   const backup = JSON.parse(await improveBackup(ctx, runId, token));
   await assert.rejects(improveRestore(ctx, runId, backup.backupId, 'Test model', token), /incremental refresh policy \(Sales\)/);
@@ -271,7 +313,7 @@ test('a proposal that was made again after the person looked at it is not the on
   const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
   const shown = first.state.proposals.find((entry) => entry.id === first.proposalId).revision;
   // The same finding is proposed again, with other edits: the id is the same, what the person reviewed is gone.
-  const again = await proposeEdit(ctx, runId, 'i13', [describe(), finish('Only the description')]);
+  const again = await proposeEdit(ctx, runId, 'i13', [noSumAmount(), finish('Only the amount')]);
   assert.equal(again.proposalId, first.proposalId);
   assert.equal(again.state.proposals[0].createdAt, first.state.proposals[0].createdAt);
   await assert.rejects(improveExport(ctx, runId, [`${first.proposalId}@${shown}`], token), /It was made again after you looked at it/);
@@ -337,6 +379,18 @@ test('a proposal made for an older version of the model is marked stale, and dis
   assert.deepEqual(after.plan.find((item) => item.itemId === 'i13').proposalId, undefined);
   await assert.rejects(improveDiscard(ctx, runId, ''), /Choose a proposal/);
   assert.equal(rows.AgentArtifact.some((row) => row.name === `improve-proposal-${proposalId}`), false);
+});
+
+test('a proposal made before the rules of what counts as a fix existed is shown as out of date, and a current one is not', async () => {
+  const { ctx, runId } = await reviewed();
+  const { proposalId } = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, false);
+  const stored = (await listProposals(ctx, runId))[0];
+  // The fingerprint of the finding as it was computed before the rules had a version.
+  stored.findingFingerprint = createHash('sha256').update(JSON.stringify(['i13', 'warn', 'Finding i13', '- evidence', '- recommendation', true, 'agent-editable'])).digest('hex');
+  const { writeArtifact } = await import('../dist/store.js');
+  await writeArtifact(ctx, runId, `improve-proposal-${proposalId}`, JSON.stringify(stored));
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, true);
 });
 
 test('a backup of the live model is verified, stored, listed and downloadable as a ZIP in the PBIP layout', async () => {
@@ -405,12 +459,13 @@ test('an export bundles the chosen proposals for a pull request, backs the live 
 });
 
 test('an export refuses what cannot be exported: nothing chosen, drift, stale proposals and edits that cannot be combined', async () => {
-  const { ctx, runId } = await reviewed();
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i05', 'warn', true);
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   await assert.rejects(improveExport(ctx, runId, [], token), /None of the selected proposals can be exported/);
   await assert.rejects(improveExport(ctx, runId, ['gone'], token), /The proposal no longer exists/);
   await assert.rejects(improveExport(ctx, runId, 'x', token), /Choose the proposals/);
-  const conflicting = await proposeEdit(ctx, runId, 'i09', [noSum(), finish()]);
+  const conflicting = await proposeEdit(ctx, runId, 'i05', [retypeId(), finish()]);
   await assert.rejects(improveExport(ctx, runId, [selection(proposal), selection(conflicting)], token), /"[^"]+" cannot be combined with the proposals chosen before it: it changes lines that they also change after "[^"]+".*Export them separately/s);
   await assert.rejects(improveApply(ctx, runId, [selection(proposal), selection(conflicting)], 'Test model', token), /cannot be combined with the proposals chosen before it.*Apply them one at a time/s);
   assert.equal(model.updates.length, 0, 'an overlap is found before anything is written');
@@ -587,12 +642,12 @@ test('a proposal with more edits than one proposal can hold exactly is refused w
   model.files.set('definition/tables/Notes.tmdl', `table Notes\n${lines(0)}\n\tcolumn Note\n\t\tdataType: string\n`);
   const { ctx, runId } = await reviewed();
   const chain = (count) => Array.from({ length: count }, (_, index) => edit(`/// v${index}`, `/// v${index + 1}`, 'definition/tables/Notes.tmdl'));
-  const refused = await proposeEdit(ctx, runId, 'i13', [...chain(501), finish('Many edits')]);
+  const refused = await proposeEdit(ctx, runId, 'i09', [...chain(501), finish('Many edits')]);
   const proposal = refused.state.proposals.find((entry) => entry.id === refused.proposalId);
   assert.match(proposal.noChange, /501 separate edits, more than the 500 that one proposal can hold exactly/);
   assert.deepEqual(proposal.ops, []);
   assert.equal(model.updates.length, 0);
-  const allowed = await proposeEdit(ctx, runId, 'i13', [...chain(500), finish('Many edits')]);
+  const allowed = await proposeEdit(ctx, runId, 'i09', [...chain(500), finish('Many edits')]);
   assert.equal(allowed.state.proposals.find((entry) => entry.id === allowed.proposalId).noChange, undefined, 'exactly 500 is kept whole');
 });
 

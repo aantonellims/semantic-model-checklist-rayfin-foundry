@@ -21,11 +21,19 @@ test('every one of the 79 checklist items has a known route, whether or not a de
 });
 
 test('model structure, naming, descriptions, summarization and DAX checks are fixed by the app only when a definition edit can do it', () => {
-  for (const id of ['i01', 'i02', 'i03', 'i05', 'i06', 'i08', 'i09', 'i11', 'i12', 'i13', 'i14', 'i15', 'i57', 'i58', 'i60', 'i69', 'i70', 'i75']) {
+  for (const id of ['i01', 'i02', 'i05', 'i06', 'i08', 'i09', 'i11', 'i12', 'i13', 'i14', 'i15', 'i57', 'i58', 'i60', 'i69', 'i75']) {
     assert.equal(routeOf(id, true), 'agent-editable', id);
     assert.equal(routeOf(id, false), 'process', id);
   }
   for (const id of ['i04', 'i07']) for (const fixable of [true, false]) assert.equal(routeOf(id, fixable), 'process', id);
+});
+
+test('a check that no edit of the definition can resolve is a process step whatever the reviewer says: the memory analysis and the steps that only gather evidence', () => {
+  for (const id of ['i03', 'i70', 'i71']) for (const fixable of [true, false]) assert.equal(routeOf(id, fixable), 'process', `${id} fixable=${fixable}`);
+  assert.deepEqual(withRoute({ itemId: 'i03', status: 'warn', fixable: true, headline: 'h', evidence: 'e', recommendation: 'r' }), {
+    itemId: 'i03', status: 'warn', fixable: false, headline: 'h', evidence: 'e', recommendation: 'r', route: 'process', draftable: false,
+  });
+  assert.equal(isProposable(routeOf('i03', true), true), false);
 });
 
 test('what Microsoft says the user configures in Prep data for AI is never a definition edit: synonyms, AI data schema, verified answers, AI instructions', () => {

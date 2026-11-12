@@ -22,7 +22,9 @@ export type FoundryHealth = { ready: boolean; model: string; agents: string[]; m
 /** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
 export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
-export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string };
+export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
+/** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
+export type Grounding = { fixes: string; limit: string };
 
 export type Signoff = { done: boolean; updatedAt: string };
 export type Signoffs = Record<string, Signoff>;
@@ -193,17 +195,35 @@ export function draftFrom(value: unknown): Draft {
   };
 }
 
+const GROUNDING_MAX = 600;
+const clippedGrounding = (text: string) => (text.length > GROUNDING_MAX ? `${text.slice(0, GROUNDING_MAX - 1)}…` : text);
+
+/**
+ * The optional `grounding` of a proposal that edits the model. It only helps to read the proposal, so the page never fails for it: a value that is not what
+ * the server promises (an object whose `fixes` and `limit` are text, `limit` being empty when there is nothing to say) is left out, and the proposal is shown without it.
+ */
+export function groundingFrom(value: unknown): Grounding | undefined {
+  if (!isObject(value)) return undefined;
+  const { fixes } = value;
+  const limit = value.limit === undefined || value.limit === null ? '' : value.limit;
+  if (typeof fixes !== 'string' || typeof limit !== 'string') return undefined;
+  const grounding = { fixes: clippedGrounding(fixes), limit: clippedGrounding(limit) };
+  return grounding.fixes.trim() || grounding.limit.trim() ? grounding : undefined;
+}
+
 /** The output of `previewReviewFix`. A draft has no diff, patch or ZIP, whatever else the server sent with it. */
 export function fixFrom(value: unknown): Fix {
   const fix = object(value);
   const draft = fix.draft === undefined || fix.draft === null ? undefined : draftFrom(fix.draft);
   const diffPart = (part: unknown) => (draft ? '' : string(part));
+  const grounding = groundingFrom(fix.grounding);
   return {
     summary: string(fix.summary), warnings: array(fix.warnings).map(string), noFix: string(fix.noFix),
     html: diffPart(fix.html), patch: diffPart(fix.patch), zip: diffPart(fix.zip),
     ...(draft ? { draft } : {}),
     ...(typeof fix.proposalId === 'string' && fix.proposalId ? { proposalId: fix.proposalId, reused: fix.reused === true } : {}),
     ...(typeof fix.risk === 'string' ? { risk: fix.risk } : {}),
+    ...(grounding ? { grounding } : {}),
   };
 }
 

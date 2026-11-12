@@ -1,4 +1,4 @@
-import { array, functionOutput, object, string, type Finding } from '@/review-data';
+import { array, functionOutput, groundingFrom, object, string, type Finding, type Grounding, type Section } from '@/review-data';
 
 /** Types and parsers for the Improve page: what the improve functions return (see the contracts of the improve* functions) and the pure rules the page applies to it. */
 
@@ -20,6 +20,8 @@ export type FileChange = { path: string; added: number; removed: number };
 export type Proposal = {
   id: string; itemId: string; title: string; summary: string; route: Route; risk: ProposalRisk; warnings: string[];
   ops: ChangeOp[]; files: FileChange[]; diffHtml: string; /** The diff was too big to send to the page. */ diffTooLarge: boolean;
+  /** How the proposal answers the check, which the server sends for a proposal that edits the model. */
+  grounding?: Grounding;
   draft?: Draft; noChange?: string; createdAt: string; revision?: string; stale: boolean;
 };
 export type PlanItem = {
@@ -120,11 +122,13 @@ export function proposalFrom(value: unknown): Proposal {
   const tooLarge = diff.length > LIMITS.diff;
   const revision = entry.revision ? ident(entry.revision) : undefined;
   const stale = flag(entry.stale);
+  const grounding = groundingFrom(entry.grounding);
   return {
     id: ident(entry.id), itemId: ident(entry.itemId), title: text(entry.title, 400), summary: text(entry.summary, 4000),
     route: pick(entry.route, ROUTES, 'route'), risk: pick(entry.risk, ['safe', 'review', 'blocked', 'none'], 'risk level'),
     warnings: lines(entry.warnings, LIMITS.listed), ops: entries(entry.ops, LIMITS.ops, opFrom), files: entries(entry.files, LIMITS.files, fileFrom),
     diffHtml: tooLarge ? '' : diff, diffTooLarge: tooLarge,
+    ...(grounding ? { grounding } : {}),
     ...(entry.draft === undefined || entry.draft === null ? {} : { draft: draftFrom(entry.draft) }),
     ...(noChange ? { noChange } : {}), createdAt: text(entry.createdAt, 64),
     ...(revision ? { revision } : {}), stale: stale || !revision,
@@ -266,29 +270,29 @@ export function reloadFrom(value: unknown): { state: ImproveState; review: unkno
   return { state, review: body.review, matched: pick(body.matched, ['expected', 'different', 'unchanged'], 'result'), message: optionalText(body.message, 2000) };
 }
 
-export const ROUTE_TEXT: Record<Route, { group: string; chip: string; note: string; whyNot: string }> = {
+export const ROUTE_TEXT: Record<Route, { chip: string; note: string; whyNot: string }> = {
   'agent-editable': {
-    group: 'The app can fix', chip: 'App can fix',
+    chip: 'App can fix',
     note: 'Changes to the model definition, such as descriptions, visibility and formats. The agent proposes them and you review each one.',
     whyNot: 'The agent has no change to propose for this check.',
   },
   'user-config': {
-    group: 'You configure in Prep data for AI (drafts)', chip: 'You configure in Prep data for AI',
+    chip: 'You configure in Prep data for AI',
     note: 'These settings live in Power BI. The agent writes a draft that you paste in yourself.',
     whyNot: 'The agent has no draft for this check.',
   },
   'data-agent': {
-    group: 'Data Agent settings (drafts)', chip: 'Data Agent setting',
+    chip: 'Data Agent setting',
     note: 'Settings of your Data Agent. The agent writes a draft that you paste in yourself.',
     whyNot: 'The agent has no draft for this check.',
   },
   'service-only': {
-    group: 'Only in the Power BI service or in reports', chip: 'Power BI service only',
+    chip: 'Power BI service only',
     note: 'These cannot be changed from here. Open the finding to see the steps.',
     whyNot: 'This can only be changed in the Power BI service or in reports.',
   },
   process: {
-    group: 'Process', chip: 'Process',
+    chip: 'Process',
     note: 'These need a decision or an owner, not a change to the model.',
     whyNot: 'This needs a decision or a follow-up by people, not a change to the model.',
   },
@@ -297,12 +301,46 @@ export const ROUTE_TEXT: Record<Route, { group: string; chip: string; note: stri
 /** Routes whose items the agent works on: it edits a copy of the model, or drafts text to paste. */
 export const QUICK_ROUTES: readonly Route[] = ['agent-editable', 'user-config', 'data-agent'];
 
-export function groupPlan(plan: readonly PlanItem[]): { route: Route; items: PlanItem[] }[] {
-  return ROUTES.map((route) => ({ route, items: plan.filter((item) => item.route === route) })).filter((group) => group.items.length > 0);
+export type SectionGroup<T> = { section: Section; items: T[] };
+
+/** Where what belongs to a check that is in no section of the checklist goes. */
+const OTHER_CHECKS: Section = { id: 'other-checks', title: 'Other checks', scope: 'model', items: [] };
+
+/**
+ * Entries that each belong to one check, grouped by the checklist section of their check, as the Review page groups the checks: the sections in the order of
+ * the checklist, and inside a section the entries in the order of its checks. A section with no entry is left out; what belongs to no section comes last.
+ */
+function groupBySection<T extends { itemId: string }>(entries: readonly T[], sections: readonly Section[]): SectionGroup<T>[] {
+  const placed = new Set<T>();
+  const groups: SectionGroup<T>[] = [];
+  for (const section of sections) {
+    const items: T[] = [];
+    for (const check of section.items) {
+      for (const entry of entries) {
+        if (entry.itemId !== check.id || placed.has(entry)) continue;
+        placed.add(entry);
+        items.push(entry);
+      }
+    }
+    if (items.length) groups.push({ section, items });
+  }
+  const rest = entries.filter((entry) => !placed.has(entry));
+  return rest.length ? [...groups, { section: OTHER_CHECKS, items: rest }] : groups;
 }
+
+/** The findings that need action, by the checklist section they belong to. */
+export const groupPlanBySection = (plan: readonly PlanItem[], sections: readonly Section[]): SectionGroup<PlanItem>[] => groupBySection(plan, sections);
+
+/** The proposals in the order of the checklist, grouped by the section of their finding. */
+export const groupProposalsBySection = (proposals: readonly Proposal[], sections: readonly Section[]): SectionGroup<Proposal>[] => groupBySection(proposals, sections);
 
 export function proposalFor(item: PlanItem, proposals: readonly Proposal[]): Proposal | undefined {
   return proposals.find((proposal) => proposal.id === item.proposalId) ?? proposals.find((proposal) => proposal.itemId === item.itemId);
+}
+
+/** Whether the agent looked at a finding whose route is "App can fix" and found nothing that fixes it: the row then says so rather than promise a fix. A result from before the model changed does not count. */
+export function hasNoFix(item: PlanItem, proposal?: Proposal): boolean {
+  return item.route === 'agent-editable' && !!proposal?.noChange && !proposal.stale;
 }
 
 /** An item the agent can still work on in bulk: it can be proposed, and has no proposal yet or only one built on an older version of the model. */

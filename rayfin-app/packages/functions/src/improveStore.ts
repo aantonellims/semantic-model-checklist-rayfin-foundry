@@ -22,6 +22,8 @@ export interface StoredProposal {
   id: string; itemId: string; title: string; summary: string; route: Route; risk: Risk | 'none';
   warnings: string[]; ops: ChangeOp[]; files: FileStat[]; diffHtml: string;
   draft?: DraftText; noChange?: string; createdAt: string;
+  /** How the edits answer the check (see core/fixContracts.js); only an edit proposal has it. */
+  grounding?: { fixes: string; limit: string };
   /** Fingerprint of the snapshot the proposal was made on: it can only be applied to a model that still has it. */
   baseFingerprint: string;
   /** Fingerprint of the finding the agent was asked to address. */
@@ -133,12 +135,18 @@ function parseDraft(value: unknown): DraftText | undefined {
   };
 }
 
+function parseGrounding(value: unknown): StoredProposal['grounding'] {
+  if (!isRecord(value) || typeof value.fixes !== 'string' || !value.fixes.trim()) return undefined;
+  return { fixes: value.fixes.slice(0, 600), limit: typeof value.limit === 'string' ? value.limit.slice(0, 600) : '' };
+}
+
 export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
   if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.itemId !== 'string' || typeof raw.baseFingerprint !== 'string') return undefined;
   const route = oneOf(raw.route, ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const);
   const risk = oneOf(raw.risk, ['none', 'safe', 'review', 'blocked'] as const);
   if (!route || !risk) return undefined;
   const draft = parseDraft(raw.draft);
+  const grounding = parseGrounding(raw.grounding);
   return {
     id: raw.id, itemId: raw.itemId, title: text(raw.title, 200), summary: text(raw.summary, 300), route, risk,
     warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((warning): warning is string => typeof warning === 'string').slice(0, 6).map((warning) => warning.slice(0, 200)) : [],
@@ -146,7 +154,8 @@ export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
     files: Array.isArray(raw.files) ? raw.files.flatMap((file): FileStat[] => isRecord(file) && typeof file.path === 'string'
       ? [{ path: file.path.slice(0, 400), added: Number(file.added) || 0, removed: Number(file.removed) || 0 }] : []).slice(0, 200) : [],
     diffHtml: text(raw.diffHtml, 400_000),
-    ...(draft ? { draft } : {}), ...(typeof raw.noChange === 'string' && raw.noChange ? { noChange: raw.noChange.slice(0, 300) } : {}),
+    ...(draft ? { draft } : {}), ...(typeof raw.noChange === 'string' && raw.noChange ? { noChange: raw.noChange.slice(0, 700) } : {}),
+    ...(grounding ? { grounding } : {}),
     createdAt: text(raw.createdAt, 40) || new Date(0).toISOString(), baseFingerprint: raw.baseFingerprint,
     ...(typeof raw.findingFingerprint === 'string' ? { findingFingerprint: raw.findingFingerprint } : {}),
     ...(typeof raw.contextFingerprint === 'string' ? { contextFingerprint: raw.contextFingerprint } : {}),

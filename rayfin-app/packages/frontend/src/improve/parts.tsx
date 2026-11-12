@@ -1,5 +1,5 @@
 import { Ban, CircleAlert, CircleCheck, FileText, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { ROUTE_TEXT, RISK_TEXT, OVERLAP_HELP, isOverlapError, type ProposalRisk, type Route } from '@/improve-data';
 import { SESSION_ENDED, reloadApp, rememberInterruptedReview } from '@/session-recovery';
 import { button, callout, card, iconTile } from '@/ui';
@@ -47,8 +47,26 @@ export function RiskBadge({ risk, label }: { risk: ProposalRisk; label?: string 
   );
 }
 
+const CHIP = 'inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-inset ring-slate-200';
+
 export function RouteChip({ route }: { route: Route }) {
-  return <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-inset ring-slate-200">{ROUTE_TEXT[route].chip}</span>;
+  return <span className={CHIP}>{ROUTE_TEXT[route].chip}</span>;
+}
+
+/** What the agent found for a finding that the app can fix in principle: it has no change to propose, so this takes the place of the chip that says "App can fix". */
+export function NoFixChip() {
+  return <span className={CHIP}>No automatic fix</span>;
+}
+
+/** The findings or proposals of one checklist section, under its full title and how many there are, as the Review page groups the checks. */
+export function CheckGroup({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+  const id = useId();
+  return (
+    <section aria-labelledby={id} className="space-y-2">
+      <h3 id={id} className="text-sm font-semibold text-slate-900">{title} <span className="font-normal text-slate-500">· {count}</span></h3>
+      {children}
+    </section>
+  );
 }
 
 export function CriticalBadge() {

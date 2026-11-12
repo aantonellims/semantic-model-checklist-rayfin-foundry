@@ -5,6 +5,7 @@ import { parseModelUrl } from './core/fabric.js';
 import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
 import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
+import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, refusalOf } from './core/fixContracts.js';
 import * as definition from './core/definition-apply.js';
 import { backupToZip } from './core/backup-zip.js';
 import { buildBundle } from './core/bundle.js';
@@ -110,7 +111,7 @@ type ProposalFinding = { itemId: string; status: string; headline: string; evide
 
 function findingFingerprint(finding: ProposalFinding): string {
   return createHash('sha256').update(JSON.stringify([
-    finding.itemId, finding.status, finding.headline, finding.evidence, finding.recommendation, finding.fixable, finding.route,
+    finding.itemId, finding.status, finding.headline, finding.evidence, finding.recommendation, finding.fixable, finding.route, FIX_RULES_VERSION,
   ])).digest('hex');
 }
 
@@ -225,9 +226,10 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   if (result.draft) {
     proposal = { ...common, summary: result.draft.title, risk: 'none', warnings: result.draft.warnings, ops: [], files: [], diffHtml: '', draft: result.draft, edits: [] };
   } else if (result.noFix) {
-    proposal = { ...common, summary: '', risk: 'none', warnings: result.warnings, ops: [], files: [], diffHtml: '', noChange: result.noFix, edits: [] };
+    const cannot = contractOf(itemId)?.cannot;
+    proposal = { ...common, summary: '', risk: 'none', warnings: result.warnings, ops: [], files: [], diffHtml: '', noChange: [result.noFix, cannot].filter(Boolean).join(' ').slice(0, 700), edits: [] };
   } else {
-    proposal = { ...common, ...editProposal(files, result) };
+    proposal = { ...common, ...editProposal(files, result, { id: itemId, title: titleOf(item.text) }) };
   }
   await saveProposal(ctx, runId, proposal);
   return JSON.stringify({ state: await buildState(ctx, runId), proposalId: id });
@@ -264,6 +266,7 @@ export async function previewSharedProposal(ctx: StoreContext, runId: string, it
   return JSON.stringify({
     proposalId: proposal.id, revision: proposal.revision, reused, risk: proposal.risk,
     summary: proposal.summary, warnings: proposal.warnings, noFix: proposal.noChange ?? '', route: proposal.route,
+    ...(proposal.grounding ? { grounding: proposal.grounding } : {}),
     ...(proposal.draft ? { draft: proposal.draft } : {}),
     html: changes.length ? proposal.diffHtml : '',
     patch: changes.length && proposal.risk !== 'blocked' ? toPatch(changes) : '', zip: changes.length && proposal.risk !== 'blocked' ? base64(toZip(replayed)) : '',
@@ -272,8 +275,14 @@ export async function previewSharedProposal(ctx: StoreContext, runId: string, it
 
 type Fix = Awaited<ReturnType<typeof proposeFix>>;
 
-function editProposal(files: Map<string, string>, result: Fix): Pick<StoredProposal, 'summary' | 'risk' | 'warnings' | 'ops' | 'files' | 'diffHtml' | 'noChange' | 'edits'> {
-  const nothing = (reason: string) => ({ summary: '', risk: 'none' as const, warnings: result.warnings, ops: [], files: [], diffHtml: '', noChange: reason, edits: [] });
+type EditProposal = Pick<StoredProposal, 'summary' | 'risk' | 'warnings' | 'ops' | 'files' | 'diffHtml' | 'noChange' | 'edits' | 'grounding'>;
+
+/**
+ * The agent's edits as a proposal, when they are a fix of the finding's check. A change that does not resolve the check (a comment on a table is
+ * no star schema) is never offered as a fix, whatever the agent says: the proposal says in words that nothing acceptable was found.
+ */
+function editProposal(files: Map<string, string>, result: Fix, item: { id: string; title: string }): EditProposal {
+  const nothing = (reason: string): EditProposal => ({ summary: '', risk: 'none' as const, warnings: result.warnings, ops: [], files: [], diffHtml: '', noChange: reason.slice(0, 700), edits: [] });
   if (result.ops.length > MAX_EDITS) return nothing(`The agent made ${result.ops.length} separate edits, more than the ${MAX_EDITS} that one proposal can hold exactly. Ask again for a smaller part of the change.`);
   let replayed: Map<string, string>;
   try {
@@ -286,12 +295,19 @@ function editProposal(files: Map<string, string>, result: Fix): Pick<StoredPropo
   }
   const classified = classifyOps(files, result.ops);
   if (!classified.problems.length && classified.risk === 'none') return nothing('The proposed edits change nothing in the model.');
+  const risk = classified.problems.length ? 'blocked' : classified.risk;
+  let grounding: StoredProposal['grounding'];
+  if (risk !== 'blocked') {
+    const judged = judgeChanges(item.id, classifyChange(files, replayed));
+    if (!judged.ok && !judged.blocked) return nothing(refusalOf(item.id, item.title, judged));
+    grounding = groundingOf(item.id, judged);
+  }
   const ops: ChangeOp[] = classified.ops.map((op) => ({ path: op.path.slice(0, 400), kind: op.kind, risk: op.risk === 'none' ? 'safe' : op.risk, object: op.object, note: op.note }));
   const html = `<style>${DIFF_CSS}</style>${renderDiffHtml(result.changes)}`;
   return {
-    summary: result.summary, risk: classified.problems.length ? 'blocked' : classified.risk, warnings: [...result.warnings, ...classified.problems].slice(0, 6), ops,
+    summary: result.summary, risk, warnings: [...result.warnings, ...classified.problems].slice(0, 6), ops,
     files: diffStats(files, replayed), diffHtml: html.length > DIFF_HTML_LIMIT ? '<p>The diff is too large to show here. Export the proposal to read the files.</p>' : html,
-    edits: result.ops,
+    edits: result.ops, ...(grounding ? { grounding } : {}),
   };
 }
 

@@ -33,7 +33,10 @@ see only the workspaces and models their own account can see, and need no local 
 - **Every finding has a route.** *The app can fix it*, *you configure it in Prep data for AI*, *it is a Data Agent setting*, *it is
   changed in the Power BI service*, or *it is a process*. The route is part of the finding, so you always see who can act on it.
 - **Improve.** The improver agent makes exact edits to a copy of the model's definition. The app replays them itself, grades every
-  change as **safe**, **needs review** or **blocked** (never applied), and shows the diff. You can **export** the change for your own
+  change as **safe**, **needs review** or **blocked** (never applied), and shows the diff. **A fix has to be a change of the kind the
+  check asks for** (descriptions for *Add descriptions*, relationships and keys for the star schema, DAX for the DAX checks): the
+  proposal says how it answers the check, edits the check does not cover are left out, and when nothing safe of that kind exists the
+  card says *No automatic fix* and why, instead of offering a change that does not address the check. You can **export** the change for your own
   pipeline (a pull request and a GitHub Actions or Azure Pipelines workflow with approval, backup, drift check and restore), or, if the
   deployment allows it, **back up and apply** it directly and **restore** any backup afterwards. Review previews and Improve share the
   same saved proposal; changes to its model, finding or business context require a new proposal.

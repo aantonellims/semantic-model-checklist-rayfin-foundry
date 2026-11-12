@@ -1,6 +1,7 @@
 import { ChevronDown, FileDiff, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DraftCard } from '@/DraftCard';
+import { GroundingNote } from '@/GroundingNote';
 import { isSelectable, kindLabel, plural, proposalAnchor, RISK_TEXT, type Proposal } from '@/improve-data';
 import { DiffView } from '@/improve/DiffView';
 import { RiskBadge, RouteChip } from '@/improve/parts';
@@ -15,6 +16,8 @@ type Props = {
   /** Where "Prep data for AI" opens for this model, and the Data Agent of the review, for a draft that goes there. */
   settingsUrl: string; dataAgentUrl: string;
   onSelect: (on: boolean) => void; onDiscard: () => void; onProposeAgain: () => void;
+  /** Opens the finding on the Review page, where it says what to do when the agent has no change to propose. */
+  onOpenFinding: () => void;
 };
 
 const SHOWN_CHANGES = 8;
@@ -24,7 +27,7 @@ const INCLUDE: Record<'safe' | 'review', string> = {
   review: 'Include this change. I understand this can change numbers or break reports that use these names.',
 };
 
-export function ProposalCard({ proposal, selected, disabled, locked, canPropose, settingsUrl, dataAgentUrl, onSelect, onDiscard, onProposeAgain }: Props) {
+export function ProposalCard({ proposal, selected, disabled, locked, canPropose, settingsUrl, dataAgentUrl, onSelect, onDiscard, onProposeAgain, onOpenFinding }: Props) {
   const titleId = useId();
   const reasonId = useId();
   const diffId = useId();
@@ -52,7 +55,8 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
   const reason = stale
     ? 'This proposal is out of date or predates the current safeguards. The model, finding, or business context may have changed. Propose it again.'
     : risk === 'blocked' ? `${RISK_TEXT.blocked.note} Make this change yourself in Power BI, or through your own review process.` : '';
-  const badge = draft ? 'Draft' : noChange ? 'No change needed' : undefined;
+  // The check still fails, so this is not "no change needed": the app just has no automatic fix for it.
+  const badge = draft ? 'Draft' : noChange ? 'No automatic fix' : undefined;
 
   return (
     <article id={proposalAnchor(proposal.id)} aria-labelledby={titleId}
@@ -60,20 +64,26 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <RiskBadge risk={risk} label={badge} />
-          <RouteChip route={proposal.route} />
+          {!(noChange && proposal.route === 'agent-editable') && <RouteChip route={proposal.route} />}
           <span className="text-xs text-slate-500">Finding {proposal.itemId}</span>
           {stale && <span className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 ring-1 ring-inset ring-amber-300">Out of date</span>}
         </div>
-        <h3 id={titleId} tabIndex={-1} className="break-words text-base font-semibold leading-snug text-slate-900 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{proposal.title}</h3>
+        <h4 id={titleId} tabIndex={-1} className="break-words text-base font-semibold leading-snug text-slate-900 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{proposal.title}</h4>
         {proposal.summary && proposal.summary !== draft?.title && <p className="break-words text-sm leading-relaxed text-slate-700">{proposal.summary}</p>}
+        {proposal.grounding && <GroundingNote grounding={proposal.grounding} />}
       </div>
       {!!proposal.warnings.length && (
         <ul aria-label="Warnings" className="list-disc space-y-1 break-words rounded-xl border border-amber-200 bg-amber-50/70 py-2.5 pl-8 pr-3.5 text-sm leading-relaxed text-amber-950">
           {proposal.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
         </ul>
       )}
-      {noChange && <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-700">The agent found nothing to change here. {noChange}</p>}
-      {draft && <DraftCard draft={draft} settingsUrl={settingsUrl} dataAgentUrl={dataAgentUrl} />}
+      {noChange && (
+        <div className="space-y-2.5">
+          <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-700">No change to the model was proposed. {noChange}</p>
+          <button type="button" className={button} onClick={onOpenFinding}>Open the finding</button>
+        </div>
+      )}
+      {draft && <DraftCard draft={draft} settingsUrl={settingsUrl} dataAgentUrl={dataAgentUrl} headingLevel={5} />}
       {!draft && !!proposal.ops.length && (
         <div className="space-y-2">
           <p className="text-sm font-medium text-slate-900">What this proposal changes</p>

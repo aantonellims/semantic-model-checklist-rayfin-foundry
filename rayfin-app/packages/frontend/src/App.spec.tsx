@@ -1754,6 +1754,57 @@ describe('previews and drafts in the finding details', () => {
     expect(await within(dialog).findByRole('region', { name: 'Proposed fix' })).toBeVisible();
     expect(within(dialog).getByRole('button', { name: 'Download .patch' })).toBeEnabled();
     expect(within(dialog).queryByRole('region', { name: 'Time periods' })).toBeNull();
+    expect(within(dialog).queryByRole('region', { name: 'How this answers the check' })).toBeNull();
+  });
+
+  it('says under the heading of a fix preview how it answers the check and what it does not do, when the server says it', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce({
+      summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=',
+      grounding: { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: 'Hiding a column does not remove it.' },
+    });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    const fix = await within(dialog).findByRole('region', { name: 'Proposed fix' });
+    const block = within(fix).getByRole('region', { name: 'How this answers the check' });
+    expect(within(block).getByText('This check asks for descriptions. The proposal adds or changes 4 of them.')).toBeVisible();
+    expect(within(block).getByText('Hiding a column does not remove it.')).toBeVisible();
+    expect(within(fix).getByRole('heading', { name: 'Proposed edit' }).compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(block.compareDocumentPosition(within(fix).getByText(/proposal on a copy/)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('leaves out the limit of a fix preview when it is empty, and shows the preview when the grounding cannot be read', async () => {
+    api.previewReviewFix.invoke
+      .mockResolvedValueOnce({ summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', grounding: { fixes: 'This check asks for descriptions.', limit: '' } })
+      .mockResolvedValueOnce({ summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', grounding: 'not an object' });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    const block = await within(dialog).findByRole('region', { name: 'How this answers the check' });
+    expect(within(block).getAllByText(/\S/).map((entry) => entry.textContent)).toEqual(['How this answers the check', 'This check asks for descriptions.']);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    await waitFor(() => expect(within(dialog).queryByRole('region', { name: 'How this answers the check' })).toBeNull());
+    expect(await within(dialog).findByRole('heading', { name: 'Proposed edit' })).toBeVisible();
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('says "No automatic fix for this check" for a preview with no proposal, and gives the reason in a paragraph under it', async () => {
+    const reason = 'No change to the model definition resolves this check: it is about how the reports are used, not about the model.';
+    api.previewReviewFix.invoke.mockResolvedValueOnce({ summary: '', warnings: [], noFix: reason, html: '', patch: '', zip: '' });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    const fix = await within(dialog).findByRole('region', { name: 'Proposed fix' });
+    const heading = within(fix).getByRole('heading', { name: 'No automatic fix for this check' });
+    expect(within(fix).queryByRole('heading', { name: reason })).toBeNull();
+    const paragraph = within(fix).getByText(reason);
+    expect(paragraph.tagName).toBe('P');
+    expect(heading.compareDocumentPosition(paragraph) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(fix).queryByRole('region', { name: 'How this answers the check' })).toBeNull();
+    expect(within(fix).queryByRole('button', { name: /Download/ })).toBeNull();
   });
 });
 

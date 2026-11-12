@@ -1,3 +1,5 @@
+import { canFixInDefinition } from './core/fixContracts.js';
+
 /** Where the change a finding asks for has to be made, which decides who can make it. */
 export type Route = 'agent-editable' | 'user-config' | 'data-agent' | 'service-only' | 'process';
 
@@ -29,20 +31,22 @@ function itemNumber(itemId: string): number {
  * The route of a checklist item. Names, descriptions, summarization and measures are TOM metadata that a definition edit can change.
  * AI instructions, the AI data schema with its synonyms, verified answers and example prompts are configured by the user in Power BI's
  * "Prep data for AI", and the Data Agent's own settings in the Data Agent: the app may only draft them.
- * A check whose fix is a definition change but which the agent judged not fixable that way is a process step.
+ * A check whose fix is a definition change but which the agent judged not fixable that way is a process step, and so is a check
+ * for which no definition change counts as a fix at all (see core/fixContracts.js): the agent's word is never enough.
  */
 export function routeOf(itemId: string, fixable: boolean): Route {
   const n = itemNumber(itemId);
   if (FIXED[n]) return FIXED[n];
-  if (n >= 1 && n <= 15) return fixable ? 'agent-editable' : 'process';
+  const edit = fixable && canFixInDefinition(itemId);
+  if (n >= 1 && n <= 15) return edit ? 'agent-editable' : 'process';
   if (n >= 17 && n <= 21) return 'user-config';
   if (n >= 23 && n <= 27) return 'user-config';
-  if (n === 28) return fixable ? 'agent-editable' : 'user-config';
+  if (n === 28) return edit ? 'agent-editable' : 'user-config';
   if (n >= 30 && n <= 38) return 'user-config';
   if (n >= 39 && n <= 44) return 'data-agent';
   if (n >= 45 && n <= 54) return 'process';
-  if (n >= 57 && n <= 75) return fixable ? 'agent-editable' : 'process';
-  if (n === 76 || n === 77) return fixable ? 'agent-editable' : 'user-config';
+  if (n >= 57 && n <= 75) return edit ? 'agent-editable' : 'process';
+  if (n === 76 || n === 77) return edit ? 'agent-editable' : 'user-config';
   return 'process';
 }
 

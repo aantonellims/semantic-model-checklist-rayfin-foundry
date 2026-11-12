@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  checksToRunAgain, choiceKey, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -9,7 +9,7 @@ import { ChangeLog } from '@/improve/ChangeLog';
 import { ConfirmDialog } from '@/improve/ConfirmDialog';
 import { ContextForm } from '@/improve/ContextForm';
 import { ImproveHeader } from '@/improve/Header';
-import { ErrorCallout, NoteLine, RiskBadge, StepCard } from '@/improve/parts';
+import { CheckGroup, ErrorCallout, NoteLine, RiskBadge, StepCard } from '@/improve/parts';
 import { PlanList } from '@/improve/PlanList';
 import { ProposalCard } from '@/improve/ProposalCard';
 import { ReloadCard } from '@/improve/ReloadCard';
@@ -22,6 +22,8 @@ import { button, card } from '@/ui';
 type DialogRequest = { kind: 'apply'; proposals: Proposal[] } | { kind: 'restore'; backup: BackupInfo };
 
 const NOT_READY = 'The Foundry agents are not ready yet, so the agent cannot propose changes. The status at the top of the page says why.';
+const NOT_READY_TO_SUGGEST = 'The Foundry agents are not ready yet, so the agent cannot suggest context. The status at the top of the page says why.';
+const SIGN_IN_TO_SUGGEST = 'Finish the Microsoft sign-in above to ask the agent to suggest context.';
 
 function reducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
@@ -85,6 +87,7 @@ function ImproveContent(props: PageProps) {
   const showBar = selected.length > 0 || pendingOperation || !!improve.finished || !!improve.exported || !!improve.errors.apply;
   const titleOf = (proposalId: string) => state.proposals.find((proposal) => proposal.id === proposalId)?.title ?? proposalId;
   const blockReason = !signedIn ? 'Finish the Microsoft sign-in above to export or apply changes.' : shellBusy && !improve.busy ? 'The Review page is busy right now. These actions are available again when it finishes.' : '';
+  const suggestBlock = !signedIn ? SIGN_IN_TO_SUGGEST : !foundryReady ? NOT_READY_TO_SUGGEST : '';
 
   function closeDialog(returnFocus: boolean) {
     setDialog(undefined);
@@ -100,10 +103,13 @@ function ImproveContent(props: PageProps) {
   function view(proposal: Proposal) {
     const element = document.getElementById(proposalAnchor(proposal.id));
     element?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
-    element?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true });
+    // The card is named by its title, so the title is what takes the focus, whatever level of heading it is.
+    const titleId = element?.getAttribute('aria-labelledby');
+    (titleId ? document.getElementById(titleId) : null)?.focus({ preventScroll: true });
   }
 
   const dialogItems = dialog?.kind === 'apply' ? [...new Set(dialog.proposals.map((proposal) => proposal.itemId))] : [];
+  const proposalGroups = groupProposalsBySection(state.proposals, props.sections);
 
   return (
     <div className="space-y-5">
@@ -112,8 +118,11 @@ function ImproveContent(props: PageProps) {
         {working && <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />}
         {improve.busy || (improve.recovering ? lookingForText(improve.recovering) : shellBusy ? 'The Review page is busy. Actions here are paused until it finishes.' : '')}
       </div>
-      <ContextForm context={state.context} disabled={working || pendingOperation} error={improve.errors.context} note={improve.notes.context} runId={run.id} onSave={improve.saveContext} />
-      <PlanList plan={state.plan} proposals={state.proposals} checked={results.length > 0} rerun={checksToRunAgain(results)} working={improve.working} progress={improve.progress} stopping={improve.stopping}
+      <ContextForm context={state.context} disabled={working || pendingOperation} error={improve.errors.context} note={improve.notes.context} runId={run.id} onSave={improve.saveContext}
+        canSuggest={signedIn && foundryReady} suggestBlock={suggestBlock} suggesting={improve.suggesting}
+        suggestion={improve.contextSuggestion} suggestError={improve.errors.suggest} suggestNote={improve.notes.suggest}
+        onSuggest={() => void improve.suggestContext()} onSuggestionUsed={improve.clearSuggestion} />
+      <PlanList plan={state.plan} proposals={state.proposals} sections={props.sections} checked={results.length > 0} rerun={checksToRunAgain(results)} working={improve.working} progress={improve.progress} stopping={improve.stopping}
         disabled={working || pendingOperation} canPropose={foundryReady} proposeBlock={foundryReady ? '' : NOT_READY} error={improve.errors.plan} note={improve.notes.plan} runId={run.id}
         onPropose={(item) => void improve.propose(item.itemId, checkTitle(item.title))}
         onProposeAll={(items) => void improve.proposeAll(items.map((item) => ({ itemId: item.itemId, title: checkTitle(item.title) })))}
@@ -126,11 +135,18 @@ function ImproveContent(props: PageProps) {
           ))}
         </ul>
         {state.proposals.length ? (
-          <div className="space-y-4">
-            {state.proposals.map((proposal) => (
-              <ProposalCard key={choiceKey(proposal)} proposal={proposal} selected={isSelected(proposal, kept)} disabled={working || pendingOperation} locked={pendingOperation || improve.driving}
-                canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} onSelect={(on) => setChoices((previous) => ({ ...previous, [choiceKey(proposal)]: on }))}
-                onDiscard={() => void improve.discard(proposal.id).then((done) => { if (done) document.getElementById(proposalsId)?.focus(); })} onProposeAgain={() => void improve.propose(proposal.itemId, proposal.title)} />
+          <div className="space-y-6">
+            {proposalGroups.map(({ section, items }) => (
+              <CheckGroup key={section.id} title={section.title} count={items.length}>
+                <div className="space-y-4">
+                  {items.map((proposal) => (
+                    <ProposalCard key={choiceKey(proposal)} proposal={proposal} selected={isSelected(proposal, kept)} disabled={working || pendingOperation} locked={pendingOperation || improve.driving}
+                      canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} onSelect={(on) => setChoices((previous) => ({ ...previous, [choiceKey(proposal)]: on }))}
+                      onDiscard={() => void improve.discard(proposal.id).then((done) => { if (done) document.getElementById(proposalsId)?.focus(); })} onProposeAgain={() => void improve.propose(proposal.itemId, proposal.title)}
+                      onOpenFinding={() => props.openFinding(proposal.itemId)} />
+                  ))}
+                </div>
+              </CheckGroup>
             ))}
           </div>
         ) : <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-8 text-center text-sm text-slate-600">No proposals yet. Choose Propose on an item above to ask the agent for one.</p>}

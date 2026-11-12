@@ -12,6 +12,7 @@ export const PAGES: readonly Page[] = ['review', 'improve', 'evaluate'];
 export interface PageProps {
   client: Client;
   run: Run;
+  /** The checklist as the Review page shows it, in its order: the Improve page groups its findings and proposals by these sections. */
   sections: Section[];
   results: Finding[];
   signedIn: boolean;

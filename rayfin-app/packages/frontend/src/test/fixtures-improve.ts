@@ -1,9 +1,10 @@
 import { vi } from 'vitest';
+import type { ContextSuggestion } from '@/eval-data';
 import type {
   BackupInfo, ChangeLogEntry, ImproveContext, ImproveOperation, ImproveState, OperationState, PlanItem, Proposal,
 } from '@/improve-data';
 import type { Client, PageProps } from '@/page-contracts';
-import type { Run } from '@/review-data';
+import type { Run, Section } from '@/review-data';
 
 /** Valid payloads of the improve functions, and a stateful fake of them, for the Improve page specs. */
 
@@ -66,6 +67,28 @@ export const operation = (overrides: Partial<ImproveOperation> = {}): ImproveOpe
 
 export const CONTEXT: ImproveContext = { consumption: 'both', stability: 'unknown', business: '' };
 
+const check = (id: string, text: string, critical = false) => ({ id, text, critical });
+/**
+ * The checklist as the Review page shows it: the sections in its order, with the checks the specs use. The ids are the specs' own, not the real ones; the
+ * sections `Question-to-DAX Validation` and `AI Data Schema` hold checks that no plan or proposal of the specs is about.
+ */
+export const SECTIONS: Section[] = [
+  {
+    id: 's1', title: 'Semantic Model Optimization', scope: 'model', items: [
+      check('i16', 'Measures have descriptions', true), check('i17', 'Columns have clear names'), check('i18', 'Tables load from their intended data source'),
+      check('i19', 'Date table has a description'), check('i22', 'The fiscal calendar is complete'), check('i23', 'The budget table has a description'),
+    ],
+  },
+  { id: 's2', title: 'DAX Best Practices', scope: 'model', items: [check('i21', 'Measures do not repeat the same logic')] },
+  { id: 's3', title: 'Question-to-DAX Validation (run by the agent)', scope: 'model', items: [check('i70', 'The validation questions are written'), check('i71', 'The agent answers them with the right measures')] },
+  { id: 's4', title: 'AI Readiness', scope: 'model', items: [check('i50', 'Sensitivity labels are set'), check('i60', 'An owner is documented')] },
+  { id: 's5', title: 'AI Data Schema (Prep for AI > Simplify data schema)', scope: 'model', items: [check('i24', 'Only relevant tables and columns are selected')] },
+  { id: 's6', title: 'Verified Answers (Prep for AI > Verified answers)', scope: 'model', items: [check('i31', 'Verified answers exist for the most common questions')] },
+  { id: 's7', title: 'AI Instructions (Prep for AI > Add AI instructions)', scope: 'model', items: [check('i30', 'AI instructions are set')] },
+  { id: 's8', title: 'Data Agent Configuration', scope: 'dataagent', items: [check('i40', 'The Data Agent has instructions')] },
+  { id: 's9', title: 'Testing and Validation', scope: 'dataagent', items: [check('i45', 'Responses are tested before instructions are added')] },
+];
+
 export const PLAN: PlanItem[] = [
   planItem({ critical: true }),
   planItem({ itemId: 'i17', title: 'Columns have clear names', status: 'fail', headline: 'Two columns use abbreviations' }),
@@ -74,6 +97,13 @@ export const PLAN: PlanItem[] = [
   planItem({ itemId: 'i50', title: 'Sensitivity labels are set', status: 'manual', headline: 'No label found', route: 'service-only', proposable: false }),
   planItem({ itemId: 'i60', title: 'An owner is documented', status: 'manual', headline: 'Nobody is named as owner', route: 'process', proposable: false }),
 ];
+
+/** What the agent reads out of the model when it is asked to suggest the business context (the answer of evalSuggestContext). */
+export const SUGGESTION: ContextSuggestion = {
+  context: 'The model describes retail sales by store and by product, for the finance team.',
+  evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'table Sales' }, { path: 'definition/tables/Store.tmdl', quote: 'table Store' }],
+  unknowns: ['Who uses the model?', 'Is revenue shown with or without VAT?'],
+};
 
 export const statePayload = (overrides: Partial<StatePayload> = {}): StatePayload => ({
   writes: { enabled: true, reason: '' }, context: { ...CONTEXT }, plan: PLAN.map((item) => ({ ...item })), proposals: [], backups: [backup()], changes: [change()], ...overrides,
@@ -148,6 +178,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     after: {} as Record<string, ((answer: Answer, input: Record<string, unknown>) => unknown) | undefined>,
     review: undefined as unknown,
     reloadAnswer: { matched: 'expected', message: 'The live model has the 2 changes you exported.' } as { matched: string; message: string },
+    /** What evalSuggestContext answers. */
+    suggestion: SUGGESTION,
     functions: {} as Record<string, { invoke: ReturnType<typeof vi.fn> }>,
     named(name: string) { return backend.calls.filter((call) => call.name === name); },
   };
@@ -259,6 +291,11 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     log('reload', 'Reloaded the live model');
     return answer({ review: backend.review ?? REVIEW_AFTER, ...backend.reloadAnswer });
   });
+  // Like the server: it reads the model with the person's own identity, so it cannot answer without the token.
+  define('evalSuggestContext', (input) => {
+    if (typeof input.userToken !== 'string' || !input.userToken) throw new Error('Sign in with Microsoft first.');
+    return { suggestion: structuredClone(backend.suggestion) };
+  });
   return backend;
 }
 
@@ -267,7 +304,7 @@ export function pageProps(backend: Backend, overrides: Partial<PageProps> = {}) 
   let tokens = 0;
   const props = {
     client: { functions: backend.functions, auth: undefined } as unknown as Client,
-    run: RUN, sections: [], results: [], signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false,
+    run: RUN, sections: SECTIONS, results: [], signedIn: true, accountName: 'Test User', foundryReady: true, shellBusy: false,
     withToken: vi.fn(async <T>(_needs: unknown, work: (userToken: string) => Promise<T>) => work(`test-token-${++tokens}`)),
     applyReviewState: vi.fn(), openFinding: vi.fn(), rerunItems: vi.fn(), goTo: vi.fn(),
     ...overrides,

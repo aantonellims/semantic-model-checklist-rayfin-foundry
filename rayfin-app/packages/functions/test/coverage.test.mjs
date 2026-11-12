@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { LIMITS, SIMULATED_ITEMS, coverageRows, evidenceSources, renderCoverage } from '../dist/coverage.js';
+import { LIMITS, SIMULATED_ITEMS, coverageRows, evidenceSources, fixOf, renderCoverage } from '../dist/coverage.js';
 import { checklist } from '../dist/runs.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS } from '../dist/prepForAi.js';
@@ -33,6 +33,21 @@ test('the coverage lists every item once, each with the evidence it gets, and no
   assert.match(text, /\| i54 \|.*\| TMDL, Data Agent digest, Git \|/);
   assert.match(text, /\| i76 \|.*\| TMDL, live DAX, Prep for AI digest, simulation \|/);
   assert.match(text, new RegExp(`Every one of the ${total} items is executed by an agent`));
+});
+
+test('each item says what the Improve page can propose for it, from the same contracts the proposals are judged by', () => {
+  const text = renderCoverage(checklist());
+  const fix = (id) => text.split('\n').find((line) => line.startsWith(`| ${id} |`)).split(' | ').at(-2);
+  assert.equal(fixOf('i01'), 'Changes to relationships and key columns (and showing or hiding fields where the change needs them)');
+  assert.equal(fix('i01'), fixOf('i01'));
+  assert.equal(fixOf('i09'), 'Changes to descriptions');
+  assert.equal(fixOf('i58'), 'Changes to DAX expressions');
+  assert.equal(fixOf('i03'), 'None: a step for people, not a change to the model');
+  assert.equal(fixOf('i10'), 'A draft to paste in Prep data for AI');
+  assert.equal(fixOf('i22'), 'A draft to paste in the Data Agent');
+  assert.equal(fixOf('i78'), 'None: only the Power BI service or a report can change it');
+  assert.equal(fixOf('i28'), 'Changes to showing or hiding fields; otherwise a draft to paste in Prep data for AI');
+  for (const row of coverageRows(checklist())) assert.ok(row.fix, `${row.id} says what can be proposed`);
 });
 
 test('the evidence of each item follows the sets the engine uses to build the task', () => {
