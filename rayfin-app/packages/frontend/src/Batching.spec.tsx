@@ -874,6 +874,35 @@ describe('a step whose results could not be saved by the server', () => {
     expect(pendingSavesFor(run.id)).toHaveLength(1);
   });
 
+  it('asks again when the function reports a refused call to its own database, which only reads like an ended session', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    handBackAlways();
+    savingPasses();
+    const saving = api.saveReviewFindings.invoke.getMockImplementation()!;
+    // The gateway accepted the session (the call reached the function): the 401 is the database's, and it is not an ended session.
+    api.saveReviewFindings.invoke.mockRejectedValueOnce(Object.assign(new Error('UserThrown: HTTP Error 401'), { status: 500 })).mockImplementation(saving);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(peekInterruptedReview()).toBeUndefined();
+    expect(pendingSavesFor(run.id)).toEqual([]);
+  });
+
+  it('keeps the results and offers to reconnect when that refusal does not go away', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    handBackAlways();
+    api.saveReviewFindings.invoke.mockRejectedValue(Object.assign(new Error('UserThrown: HTTP Error 401'), { status: 500 }));
+    await openSavedReview();
+    press('Run full checklist');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('i01 finished, but the database did not accept their results yet. Your Fabric session ended, so the app could not continue. They are kept in this tab, so the checks do not run again: choose Reconnect and resume, or Save pending results.');
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(4);
+    expect(screen.getByRole('button', { name: 'Reconnect and resume' })).toBeVisible();
+    expect(pendingSavesFor(run.id)).toHaveLength(1);
+  });
+
   it('drops results that the server refuses to save, and says that the checks have to run again', async () => {
     store.saved.sections = [sectionOf(['i01'])];
     handBackAlways();
@@ -920,6 +949,31 @@ describe('a step whose results could not be saved by the server', () => {
     expect(requested()).toEqual([['i03', 'i04']]);
     expect(waiting()).toBeNull();
     expect(screen.getByText('4 / 4 checks assessed')).toBeVisible();
+  });
+
+  it('drops kept results that the server will not take, and says that those checks have to run again', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    rememberPendingSave({ runId: run.id, itemIds: ['i01'], payload: payloadOf(['i01']), seal: sealed, at: Date.now() });
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('UserThrown: These results do not come from this review, so they were not saved. Run the checks again.'));
+    await openSavedReview();
+    press('Save pending results');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server did not accept the kept results of i01: they do not come from this review, so they were dropped. Run those checks again with Retry failed checks or Resume remaining checks.');
+    expect(pendingSavesFor(run.id)).toEqual([]);
+    expect(waiting()).toBeNull();
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the checks again when the results that were waiting for them are refused', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    rememberPendingSave({ runId: run.id, itemIds: ['i01'], payload: payloadOf(['i01']), seal: sealed, at: Date.now() });
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('UserThrown: These results do not come from this review, so they were not saved. Run the checks again.'));
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02']]);
+    expect(pendingSavesFor(run.id)).toEqual([]);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('runs nothing while the results that are waiting cannot be saved, and keeps them', async () => {

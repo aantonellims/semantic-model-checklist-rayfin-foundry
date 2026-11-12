@@ -7,6 +7,13 @@ const REFUSED = /do not come from this review|out-of-scope/i;
 const wait = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 const seconds = (ms: number) => (ms < 1_000 ? 'a moment' : `${Math.round(ms / 1_000)} s`);
 
+/**
+ * The gateway refused the Rayfin session itself, which the library had already tried to renew: the session ended. A function that reports a refused
+ * call to its own database arrives with another status and only the same words ("HTTP Error 401"): that is a database that did not accept the
+ * request, and it may accept it a moment later (on 2026-11-12 a step could not save its verdicts for that reason, and the next call went through).
+ */
+const sessionEnded = (failure: unknown) => isSessionLost(failure) && (failure as { status?: unknown }).status === 401;
+
 export type SaveOutcome =
   | { ok: true; answer: Record<string, unknown> }
   /**
@@ -30,7 +37,7 @@ export async function saveHandedBack(
     try {
       return { ok: true, answer: object(functionOutput(await save(SAVE_TIMEOUT_MS))) };
     } catch (failure) {
-      if (isSessionLost(failure)) return { ok: false, failure, why: 'session' };
+      if (sessionEnded(failure)) return { ok: false, failure, why: 'session' };
       if (REFUSED.test(message(failure))) return { ok: false, failure, why: 'refused' };
       const pause = pauses[attempt - 1];
       if (pause === undefined) return { ok: false, failure, why: 'database' };
@@ -48,7 +55,7 @@ export async function readWithRetry<T>(read: (timeoutMs: number) => Promise<T>, 
     try {
       return await read(READ_TIMEOUT_MS);
     } catch (failure) {
-      if (isSessionLost(failure) || attempt >= pauses.length) throw failure;
+      if (sessionEnded(failure) || attempt >= pauses.length) throw failure;
       await wait(pauses[attempt]);
     }
   }

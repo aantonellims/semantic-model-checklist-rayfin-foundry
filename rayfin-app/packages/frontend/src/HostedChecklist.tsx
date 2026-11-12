@@ -372,8 +372,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         : `${names} finished, but their results could not be saved. ${SESSION_ENDED} Everything checked before is saved. Choose Reconnect and resume to run the remaining checks again.`;
     }
     if (!kept.length) return `${names} finished, but their results could not be saved. ${reason}. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.`;
-    return outcome.why === 'stopped'
-      ? `Stopped while saving the results of ${names}. They are kept in this tab: choose Save pending results to save them without running the checks again.`
+    if (outcome.why === 'stopped') return `Stopped while saving the results of ${names}. They are kept in this tab: choose Save pending results to save them without running the checks again.`;
+    // A refused call of the function to its own database reads like an ended session: reconnecting is the way out when it does not go away.
+    return message(outcome.failure) === SESSION_ENDED
+      ? `${names} finished, but the database did not accept their results yet. ${SESSION_ENDED} They are kept in this tab, so the checks do not run again: choose Reconnect and resume, or Save pending results. Everything checked before is saved.`
       : `${names} finished, but the database did not accept their results yet (${reason}). They are kept in this tab, so the checks do not run again: choose Save pending results to save them. Everything checked before is saved.`;
   }
 
@@ -382,10 +384,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
    * saved. `saved` are the checks whose results the database has now, `state` is the review as the server read it back (when it could), and
    * `failure` is what stopped the rest, which stays kept.
    */
-  async function savePending(id: string, announce: (text: string) => void): Promise<{ saved: string[]; state?: Record<string, unknown>; failure?: { names: string; kept: string[]; outcome: Extract<SaveOutcome, { ok: false }> } }> {
+  async function savePending(id: string, announce: (text: string) => void): Promise<{ saved: string[]; dropped: string[]; state?: Record<string, unknown>; failure?: { names: string; kept: string[]; outcome: Extract<SaveOutcome, { ok: false }> } }> {
     const saved: string[] = [];
+    const dropped: string[] = [];
     const api = client;
-    if (!api) return { saved };
+    if (!api) return { saved, dropped };
     let state: Record<string, unknown> | undefined;
     const finish = () => setPendingVersion((version) => version + 1);
     for (const entry of pendingSavesFor(id)) {
@@ -400,13 +403,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       } else if (outcome.why === 'refused') {
         // The server will never take these results: the checks have to run again, and they are still missing from the review.
         forgetPendingSave(entry.seal);
+        dropped.push(...entry.itemIds);
       } else {
         finish();
-        return { saved, state, failure: { names, kept: entry.itemIds, outcome } };
+        return { saved, dropped, state, failure: { names, kept: entry.itemIds, outcome } };
       }
     }
     finish();
-    return { saved, state };
+    return { saved, dropped, state };
   }
 
   async function savePendingResults() {
@@ -424,6 +428,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       if (flushed.failure) {
         if (flushed.failure.outcome.why === 'session') rememberInterruptedReview(run.id);
         setError(unsavedText(flushed.failure.names, flushed.failure.kept, flushed.failure.outcome));
+      } else if (flushed.dropped.length) {
+        setError(`The server did not accept the kept results of ${flushed.dropped.join(', ')}: they do not come from this review, so they were dropped. Run those checks again with Retry failed checks or Resume remaining checks.`);
       } else {
         setNotice(flushed.saved.length ? `Saved the results of ${flushed.saved.join(', ')}.` : 'Nothing was waiting to be saved.');
       }
