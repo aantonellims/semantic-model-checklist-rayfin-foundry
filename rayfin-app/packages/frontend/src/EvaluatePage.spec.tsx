@@ -6,7 +6,7 @@ import { forgetContext } from '@/evaluate/draft';
 import { forgetAllFlights, endedCount, flightOf, lookingTiming } from '@/evaluate/flights';
 import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, recoveryTiming, reloadApp, SESSION_ENDED } from '@/session-recovery';
-import { evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
+import { coverage, coverageArea, evalState, FakeEval, finishedState, latch, pageProps, question, questions, result, run, runSummary } from '@/test/fixtures-eval';
 
 vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, READ_PAUSES_MS: [0, 0], reloadApp: vi.fn() }));
 
@@ -602,6 +602,87 @@ describe('reviewing the questions', () => {
     expect(within(review).getByText(/Questions marked "Unanswerable by design" check that the assistant says so instead of guessing\./)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
     expect(screen.getByText(/It takes about 1 minute per question, two at a time: about 2 minutes for 4 questions\./)).toBeVisible();
+  });
+
+  it('adds a column for the subject area when the model has areas, and says so for a question that names none', async () => {
+    await open(ready(0, { questions: [question(1, { area: 'Sales' }), question(2, { area: 'Production' }), question(3)] }));
+    const table = screen.getByRole('table', { name: 'Test questions' });
+    expect(within(table).getAllByRole('columnheader').map((header) => header.textContent)).toEqual(['ID', 'Question', 'Area', 'Difficulty', 'Category', 'Type', 'Status', 'Expected result', 'Actions']);
+    const [first, second, third] = rows().map((row) => within(row).getAllByRole('cell'));
+    expect(first[2]).toHaveTextContent(/^Sales$/);
+    expect(second[2]).toHaveTextContent(/^Production$/);
+    expect(third[2]).toHaveTextContent(/^None$/);
+    fireEvent.click(screen.getByRole('button', { name: '12 rows, show details of q01' }));
+    expect(screen.getByRole('region', { name: 'Reference query' }).closest('td')).toHaveAttribute('colspan', '9');
+  });
+
+  it('has no column for the subject area when no question has one', async () => {
+    await open(ready(2));
+    expect(within(screen.getByRole('table', { name: 'Test questions' })).queryByRole('columnheader', { name: 'Area' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '12 rows, show details of q01' }));
+    expect(screen.getByRole('region', { name: 'Reference query' }).closest('td')).toHaveAttribute('colspan', '8');
+  });
+
+  describe('how the questions spread over the model', () => {
+    const lopsided = () => coverage({
+      areas: [coverageArea('Sales', 12, { mentioned: true }), coverageArea('Production', 8), coverageArea('Procurement', 3), coverageArea('Inventory', 0)],
+      gaps: ['Inventory'], overused: [{ measure: 'Total Sales', questions: 7 }], unclassified: 2, concentrated: { area: 'Sales', questions: 12, share: 0.52 },
+    });
+    const card = () => screen.getByRole('region', { name: 'Coverage of the model' });
+
+    it('shows how many questions each subject area of the model has, and how many of its measures they use', async () => {
+      await open(ready(3, { coverage: coverage() }));
+      expect(within(card()).getByText('10 questions spread over 3 of 3 subject areas of the model.')).toBeVisible();
+      expect(within(card()).getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+        'Production4 questions · 4 of 6 measures used', 'Sales3 questions · 3 of 6 measures used', 'Inventory3 questions · 3 of 6 measures used',
+      ]);
+      expect(within(card()).queryByRole('note')).toBeNull();
+      expect(step('Step 2: Review the questions')).toContainElement(card());
+    });
+
+    it('warns that most of the questions are about one area and that nothing asks about another, and says how to spread them', async () => {
+      await open(ready(3, { coverage: lopsided() }));
+      expect(within(card()).getByRole('note')).toHaveTextContent(
+        'Most of the questions are about Sales: 12 of 23 (52 %). The score then says little about the rest of the model. Nothing asks about Inventory. Writing a new set of questions in step 1 spreads them over every area; you can also add questions of your own about the others.',
+      );
+      expect(within(card()).getByText('Named in your context')).toBeVisible();
+      expect(within(card()).getByText('No question yet')).toBeVisible();
+      expect(within(card()).getByText('Measures that many questions are about: Total Sales (7). A few measures then carry the score.')).toBeVisible();
+      expect(within(card()).getByText('2 questions could not be tied to an area: their reference query names no measure or table of one.')).toBeVisible();
+    });
+
+    it('names the areas that nothing asks about even when no area has most of the questions', async () => {
+      await open(ready(3, { coverage: coverage({ areas: [coverageArea('Production', 5), coverageArea('Sales', 5), coverageArea('Inventory', 0), coverageArea('Procurement', 0)], gaps: ['Inventory', 'Procurement'] }) }));
+      expect(within(card()).getByRole('note')).toHaveTextContent('No question asks about Inventory and Procurement yet, so the evaluation says nothing about those areas. Add questions of your own, or write a new set in step 1.');
+      expect(within(card()).getAllByText('No question yet')).toHaveLength(2);
+    });
+
+    it('says which areas the AI assistant cannot see, and does not call them empty', async () => {
+      const areas = [coverageArea('Production', 5), coverageArea('Sales', 1, { exposed: 0 }), coverageArea('Reliability', 0, { exposed: 0 })];
+      await open(ready(3, { coverage: coverage({ areas, blind: ['Sales', 'Reliability'] }) }));
+      expect(within(card()).getAllByText('Hidden from the AI')).toHaveLength(2);
+      expect(within(card()).queryByText('No question yet')).toBeNull();
+      expect(within(card()).getByText('The AI assistant cannot see the measures of Sales and Reliability: they are left out of the AI data schema. A question about those areas can only show that.')).toBeVisible();
+    });
+
+    it('lists the tables that no reference query uses, and is honest that a relationship can still reach them', async () => {
+      await open(ready(3, { coverage: coverage() }));
+      expect(within(card()).getByText('Tables the reference queries use: 3 of 4')).toBeInTheDocument();
+      expect(within(card()).getByText('No reference query uses Assets. A table can still reach a question through a relationship.')).toBeInTheDocument();
+    });
+
+    it('has no card for a model with one subject area, or one whose areas the server could not tell', async () => {
+      const { unmount } = await open(ready(3, { coverage: coverage({ areas: [coverageArea('Sales', 3)] }) }));
+      expect(screen.queryByRole('region', { name: 'Coverage of the model' })).toBeNull();
+      unmount();
+      await open(ready(3));
+      expect(screen.queryByRole('region', { name: 'Coverage of the model' })).toBeNull();
+    });
+
+    it('has no card while there are no questions to spread', async () => {
+      await open(evalState({ coverage: coverage() }));
+      expect(screen.queryByRole('region', { name: 'Coverage of the model' })).toBeNull();
+    });
   });
 
   it('checks the questions it could not use again, with the list as it is, because the model may have changed since', async () => {
@@ -1855,6 +1936,26 @@ describe('reading the results', () => {
     expect(within(difficulty).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Simple9 of 9 passed', 'Medium4 of 6 passed', 'Complex1 of 5 passed']);
     const category = within(resultsStep()).getByRole('heading', { name: 'By category' }).parentElement as HTMLElement;
     expect(within(category).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Multi step3 of 8 passed', 'Total4 of 4 passed']);
+  });
+
+  it('shows how each subject area fared when the run was started with its areas, the most asked about first', async () => {
+    const state = finishedState(['pass', 'fail']);
+    state.runs[0].byArea = { Production: { total: 4, passed: 1 }, Sales: { total: 9, passed: 8 }, Inventory: { total: 2, passed: 2 } };
+    await open(state);
+    const area = within(resultsStep()).getByRole('heading', { name: 'By subject area' }).parentElement as HTMLElement;
+    expect(within(area).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Sales8 of 9 passed', 'Production1 of 4 passed', 'Inventory2 of 2 passed']);
+  });
+
+  it('has no breakdown by subject area for a run from before the areas were told, or for a model with only one', async () => {
+    const before = finishedState(['pass', 'fail']);
+    const { unmount } = await open(before);
+    expect(within(resultsStep()).getByRole('heading', { name: 'By category' })).toBeVisible();
+    expect(within(resultsStep()).queryByRole('heading', { name: 'By subject area' })).toBeNull();
+    unmount();
+    const single = finishedState(['pass', 'fail']);
+    single.runs[0].byArea = { Sales: { total: 2, passed: 1 } };
+    await open(single);
+    expect(within(resultsStep()).queryByRole('heading', { name: 'By subject area' })).toBeNull();
   });
 
   it('lists the earlier runs with their date, assistant, answers, confidence, status and whether the model has changed', async () => {

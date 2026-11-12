@@ -641,17 +641,22 @@ export function diagnose({ question, verdict, status, comparison, error, referen
 /** @param {number} value */
 const round3 = (value) => Math.round(value * 1000) / 1000;
 
+/** @typedef {Map<string, { total: number, passed: number }>} Tallies */
+
 /**
  * The score of a run: the confidence (difficulty-weighted average of the scores), the weighted share of passed questions, how the verdicts split
- * and how each difficulty and category did.
- * @param {{ difficulty: string, category: string, verdict: string, score: number }[]} items one entry per question that was run
+ * and how each difficulty, category and subject area did.
+ * @param {{ difficulty: string, category: string, area?: string, verdict: string, score: number }[]} items one entry per question that was run
  */
 export function summarizeRun(items) {
   const counts = { pass: 0, partial: 0, fail: 0, error: 0, abstained: 0 };
-  /** @type {Record<string, { total: number, passed: number }>} */
-  const byDifficulty = {};
-  /** @type {Record<string, { total: number, passed: number }>} */
-  const byCategory = {};
+  // Maps, because the names of subject areas come from the model (a display folder or a table): a folder called `__proto__` or `constructor` is a name like any other.
+  /** @type {Tallies} */
+  const byDifficulty = new Map();
+  /** @type {Tallies} */
+  const byCategory = new Map();
+  /** @type {Tallies} */
+  const byArea = new Map();
   let weighted = 0;
   let weights = 0;
   let passedWeight = 0;
@@ -662,8 +667,11 @@ export function summarizeRun(items) {
     weights += weight;
     if (passed) passedWeight += weight;
     if (item.verdict in counts) counts[/** @type {keyof typeof counts} */ (item.verdict)] += 1;
-    for (const [group, key] of [[byDifficulty, item.difficulty], [byCategory, item.category]]) {
-      const entry = group[key] ?? (group[key] = { total: 0, passed: 0 });
+    // A question that no subject area owns (it names no measure or table, or the model cannot answer it) is not counted in any area.
+    for (const [group, key] of /** @type {[Tallies, string][]} */ ([[byDifficulty, item.difficulty], [byCategory, item.category], [byArea, item.area ?? '']])) {
+      if (!key) continue;
+      const entry = group.get(key) ?? { total: 0, passed: 0 };
+      group.set(key, entry);
       entry.total += 1;
       if (passed) entry.passed += 1;
     }
@@ -672,6 +680,6 @@ export function summarizeRun(items) {
   const label = confidence >= HIGH_CONFIDENCE ? 'high' : confidence >= MEDIUM_CONFIDENCE ? 'medium' : 'low';
   return {
     total: items.length, confidence, passRate: weights ? round3(passedWeight / weights) : 0, label: /** @type {'high' | 'medium' | 'low'} */ (label),
-    passed: counts.pass, counts, byDifficulty, byCategory,
+    passed: counts.pass, counts, byDifficulty: Object.fromEntries(byDifficulty), byCategory: Object.fromEntries(byCategory), byArea: Object.fromEntries(byArea),
   };
 }

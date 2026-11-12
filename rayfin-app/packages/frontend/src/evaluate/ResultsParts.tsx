@@ -111,15 +111,18 @@ function Bars({ title, entries }: { title: string; entries: [string, Tally][] })
 
 const DIFFICULTY_ORDER = ['simple', 'medium', 'complex'];
 
-/** How the questions fared by difficulty and by category: where the model is strong, and where it is not. */
+/** How the questions fared by difficulty, by category and by subject area: where the model is strong, and where it is not. */
 export function Breakdown({ run }: { run: EvalRunSummary }) {
   const byDifficulty = Object.entries(run.byDifficulty ?? {}).sort(([a], [b]) => DIFFICULTY_ORDER.indexOf(a) - DIFFICULTY_ORDER.indexOf(b)).map(([name, tally]): [string, Tally] => [difficultyLabel(name), tally]);
   const byCategory = Object.entries(run.byCategory ?? {}).sort(([, a], [, b]) => b.total - a.total).map(([name, tally]): [string, Tally] => [categoryLabel(name), tally]);
+  // One area would only repeat the whole run, and a run from before the areas were told has none.
+  const byArea = Object.entries(run.byArea ?? {}).sort(([, a], [, b]) => b.total - a.total);
   if (!byDifficulty.length && !byCategory.length) return null;
   return (
     <div className="grid gap-6 sm:grid-cols-2">
       <Bars title="By difficulty" entries={byDifficulty} />
       <Bars title="By category" entries={byCategory} />
+      {byArea.length > 1 && <Bars title="By subject area" entries={byArea} />}
     </div>
   );
 }

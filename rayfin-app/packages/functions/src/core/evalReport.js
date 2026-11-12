@@ -7,9 +7,9 @@ import { UNANSWERABLE_EXPECTED, renderResultText, toCsv, toDataAgentEvaluationCs
  */
 
 /**
- * @typedef {{ id: string, text: string, difficulty: string, category: string, kind: string, ordered: boolean, referenceDax: string, variantDax: string[], crosscheckDax: string, origin: string, status: string, invalidReason: string, expectedAnswer?: string, expectedApproved?: boolean, referenceReviewed?: boolean, ground?: { columns: string[], rowCount: number, sample: unknown[][], truncated: boolean, frozenAt: string } }} ExportQuestion
+ * @typedef {{ id: string, text: string, difficulty: string, category: string, area?: string, kind: string, ordered: boolean, referenceDax: string, variantDax: string[], crosscheckDax: string, origin: string, status: string, invalidReason: string, expectedAnswer?: string, expectedApproved?: boolean, referenceReviewed?: boolean, ground?: { columns: string[], rowCount: number, sample: unknown[][], truncated: boolean, frozenAt: string } }} ExportQuestion
  * @typedef {{ questionId: string, verdict: string, score: number, tags: string[], evaluatorStatus: string, answer: string, assumptions: string, evaluatorDax: string, expected?: { columns: string[], rows: unknown[][], rowCount: number, truncated: boolean }, actual?: { columns: string[], rows: unknown[][], rowCount: number, truncated: boolean }, hint: string, fix: { route: string, text: string }[], durationMs: number, at: string }} ExportResult
- * @typedef {{ id: string, backend: string, status: string, createdAt: string, finishedAt?: string, current: boolean, questionCount: number, answered: number, confidence?: number, passRate?: number, label?: string, counts?: Record<string, number>, byDifficulty?: Record<string, { total: number, passed: number }>, byCategory?: Record<string, { total: number, passed: number }> }} ExportRun
+ * @typedef {{ id: string, backend: string, status: string, createdAt: string, finishedAt?: string, current: boolean, questionCount: number, answered: number, confidence?: number, passRate?: number, label?: string, counts?: Record<string, number>, byDifficulty?: Record<string, { total: number, passed: number }>, byCategory?: Record<string, { total: number, passed: number }>, byArea?: Record<string, { total: number, passed: number }> }} ExportRun
  */
 
 const ROUTE_WORDS = {
@@ -52,11 +52,11 @@ function groupTable(groups, heading) {
  */
 export function runToCsv({ questions, results }) {
   const byQuestion = new Map(results.map((result) => [result.questionId, result]));
-  const header = ['id', 'question', 'difficulty', 'category', 'kind', 'verdict', 'score', 'tags', 'evaluator_status', 'answer', 'assumptions', 'evaluator_dax', 'reference_dax', 'expected', 'got', 'why', 'suggested_changes', 'duration_ms', 'oracle_provenance'];
+  const header = ['id', 'question', 'difficulty', 'category', 'area', 'kind', 'verdict', 'score', 'tags', 'evaluator_status', 'answer', 'assumptions', 'evaluator_dax', 'reference_dax', 'expected', 'got', 'why', 'suggested_changes', 'duration_ms', 'oracle_provenance'];
   const rows = questions.map((question) => {
     const result = byQuestion.get(question.id);
     return [
-      question.id, question.text, question.difficulty, question.category, question.kind, result?.verdict ?? 'not run', result ? result.score : '',
+      question.id, question.text, question.difficulty, question.category, question.area ?? '', question.kind, result?.verdict ?? 'not run', result ? result.score : '',
       result?.tags.join('; ') ?? '', result?.evaluatorStatus ?? '', result?.answer ?? '', result?.assumptions ?? '', result?.evaluatorDax ?? '', question.referenceDax,
       question.kind === 'unanswerable' ? UNANSWERABLE_EXPECTED : renderResultText(result?.expected ?? question.ground), result?.actual ? renderResultText(result.actual) : '',
       result?.hint ?? '', result?.fix.map((entry) => `[${ROUTE_WORDS[/** @type {keyof typeof ROUTE_WORDS} */ (entry.route)] ?? entry.route}] ${entry.text}`).join(' | ') ?? '', result ? result.durationMs : '',
@@ -75,8 +75,8 @@ function oracleLabel(question) {
 }
 
 /**
- * A readable report of a run: the confidence and what it rests on, how each difficulty and category did, and every question that did not pass
- * with the reason and the changes that would most likely help.
+ * A readable report of a run: the confidence and what it rests on, how each difficulty, category and subject area did, and every question that did not
+ * pass with the reason and the changes that would most likely help.
  * @param {{ model: string, run: ExportRun, questions: ExportQuestion[], results: ExportResult[] }} input
  */
 export function runToMarkdown({ model, run, questions, results }) {
@@ -90,7 +90,7 @@ export function runToMarkdown({ model, run, questions, results }) {
     `- **Model:** ${run.current ? 'unchanged since this run' : 'changed since this run: run the evaluation again'}`,
     `- **Questions:** ${run.questionCount}, answered ${run.answered} (${['pass', 'partial', 'fail', 'error', 'abstained'].map((verdict) => `${verdict} ${counts[verdict] ?? 0}`).join(', ')})`, '',
     `- **Expected answers:** ${questions.filter((question) => question.expectedAnswer && question.expectedApproved).length} user-approved supplied; ${questions.filter((question) => question.referenceDax && question.referenceReviewed).length} reference DAX marked reviewed; ${questions.filter((question) => question.referenceDax && !question.referenceReviewed).length} reference DAX not reviewed. Fixed answers may become outdated after a data refresh.`, '',
-    ...groupTable(run.byDifficulty, 'By difficulty'), ...groupTable(run.byCategory, 'By category'),
+    ...groupTable(run.byDifficulty, 'By difficulty'), ...groupTable(run.byCategory, 'By category'), ...groupTable(run.byArea, 'By subject area'),
   ];
   const missed = questions.filter((question) => { const result = byQuestion.get(question.id); return result && result.verdict !== 'pass'; });
   const notRun = questions.filter((question) => !byQuestion.has(question.id));
@@ -99,6 +99,7 @@ export function runToMarkdown({ model, run, questions, results }) {
   for (const question of missed) {
     const result = /** @type {ExportResult} */ (byQuestion.get(question.id));
     lines.push(`### ${mdText(question.id)} · ${mdText(question.difficulty)} · ${mdText(question.category)}: ${mdText(result.verdict)}`, '', `**Question:** ${mdText(question.text)}`, '');
+    if (question.area) lines.push(`**Subject area:** ${mdText(question.area)}`, '');
     lines.push(`**Expected-answer provenance:** ${mdText(oracleLabel(question))}`, '');
     if (result.tags.length) lines.push(`**Tags:** ${result.tags.map(mdText).join(', ')}`, '');
     if (result.hint) lines.push(`**Why:** ${mdText(result.hint)}`, '');
@@ -120,7 +121,7 @@ export function runToMarkdown({ model, run, questions, results }) {
 export function questionsToMarkdown({ model, questions }) {
   const lines = [`# Evaluation questions: ${mdText(model)}`, '', `${questions.length} question${questions.length === 1 ? '' : 's'}.`, ''];
   for (const question of questions) {
-    lines.push(`## ${mdText(question.id)}: ${mdText(question.text)}`, '', `${mdText(question.difficulty)} · ${mdText(question.category)} · ${question.kind === 'unanswerable' ? 'unanswerable by design' : 'answerable'}${question.ordered ? ' · order matters' : ''}${question.status === 'invalid' ? ` · **cannot be run:** ${mdText(question.invalidReason)}` : ''}`, '');
+    lines.push(`## ${mdText(question.id)}: ${mdText(question.text)}`, '', `${mdText(question.difficulty)} · ${mdText(question.category)}${question.area ? ` · ${mdText(question.area)}` : ''} · ${question.kind === 'unanswerable' ? 'unanswerable by design' : 'answerable'}${question.ordered ? ' · order matters' : ''}${question.status === 'invalid' ? ` · **cannot be run:** ${mdText(question.invalidReason)}` : ''}`, '');
     lines.push(`**Expected-answer provenance:** ${mdText(oracleLabel(question))}`, '');
     if (question.kind === 'unanswerable') lines.push('**Expected:** the assistant says the model does not have this information.', '');
     else if (question.ground) lines.push('**Expected answer:**', '', mdCode(renderResultText(question.ground)), '');

@@ -26,8 +26,16 @@ export function ownerId(ctx: StoreContext): string {
 }
 
 export async function readArtifact(ctx: StoreContext, referenceId: string, name: string): Promise<string> {
+  return (await readArtifactStamped(ctx, referenceId, name)).content;
+}
+
+/**
+ * The artifact, and the id of its first stored part: that id changes whenever the artifact is replaced, so it says which copy was read. A caller that
+ * remembers what it worked out from a copy keeps it under that id, and so can never take what it read before a replacement for the new copy.
+ */
+export async function readArtifactStamped(ctx: StoreContext, referenceId: string, name: string): Promise<{ content: string; stamp: string }> {
   const data = ctx.getDataClient();
-  const parts: { part: number; content: string }[] = [];
+  const parts: { id: string; part: number; content: string }[] = [];
   let cursor: string | undefined;
   for (;;) {
     const after = cursor;
@@ -47,7 +55,7 @@ export async function readArtifact(ctx: StoreContext, referenceId: string, name:
   for (let i = 0; i < parts.length; i++) {
     if (parts[i].part !== i) throw new Error('The stored artifact is incomplete. Retry the operation.');
   }
-  return parts.map((part) => part.content).join('');
+  return { content: parts.map((part) => part.content).join(''), stamp: parts[0].id };
 }
 
 /** How many rows of one artifact are written at a time: enough to hide the round trips, few enough not to crowd a slow service. */

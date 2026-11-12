@@ -840,7 +840,7 @@ test('a batch that was already written is not written again, and a full set take
 test('the set never goes beyond its maximum, even when the agent writes more than fits', async () => {
   const env = await setup();
   await env.save(Array.from({ length: 58 }, (_, index) => question({ text: `Question number ${index}?` })));
-  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: Array.from({ length: 5 }, (_, index) => written({ text: `Fresh idea number ${index}?` })) });
+  env.agent = async ({ tools }) => tools.record_eval_questions({ cases: Array.from({ length: 5 }, (_, index) => written({ text: `Fresh idea number ${index}?`, reference_dax: Q.count })) });
   const result = await json(env.h.evalGenerate(env.ctx, RUN, 1, '', token));
   assert.equal(result.state.questions.length, 60);
   assert.equal(result.added, 2);
@@ -1912,9 +1912,9 @@ test('a run is exported with one row per question, as data and as a report that 
   assert.match(csv.filename, /^Contoso Sales-evaluation-2026-03-01\.csv$/);
   const lines = csv.content.trim().split('\r\n');
   assert.equal(lines.length, 4);
-  assert.match(lines[0], /^id,question,difficulty,category,kind,verdict,score,tags,evaluator_status,answer,assumptions,evaluator_dax,reference_dax,expected,got,why,suggested_changes,duration_ms,oracle_provenance$/);
-  assert.match(lines[1], /^q01,What were total sales\?,simple,total,answerable,fail,0,value-mismatch; different-measure,answered,/);
-  assert.match(lines[2], /^q02,How many orders were placed\?,simple,count,answerable,pass,1,,answered,/);
+  assert.match(lines[0], /^id,question,difficulty,category,area,kind,verdict,score,tags,evaluator_status,answer,assumptions,evaluator_dax,reference_dax,expected,got,why,suggested_changes,duration_ms,oracle_provenance$/);
+  assert.match(lines[1], /^q01,What were total sales\?,simple,total,Sales,answerable,fail,0,value-mismatch; different-measure,answered,/);
+  assert.match(lines[2], /^q02,How many orders were placed\?,simple,count,Sales,answerable,pass,1,,answered,/);
   const data = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'json'))).content);
   assert.deepEqual([data.model, data.run.id, data.run.confidence, data.results.length, data.questions.length], ['Contoso Sales', evalRunId, 0.75, 3, 3]);
   const md = (await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'md'))).content;
@@ -2063,7 +2063,7 @@ function assertShape(value, required, optional, label) {
   for (const key of keys) assert.ok(required.includes(key) || (optional ?? []).includes(key), `${label} has the unexpected key ${key}`);
 }
 const STATE_KEYS = ['questions', 'set', 'sharedContext', 'runs', 'results', 'gate', 'limits', 'backend'];
-const QUESTION_KEYS = ['id', 'text', 'difficulty', 'category', 'kind', 'ordered', 'referenceDax', 'variantDax', 'crosscheckDax', 'origin', 'status', 'invalidReason'];
+const QUESTION_KEYS = ['id', 'text', 'difficulty', 'category', 'area', 'kind', 'ordered', 'referenceDax', 'variantDax', 'crosscheckDax', 'origin', 'status', 'invalidReason'];
 const RESULT_KEYS = ['questionId', 'evalRunId', 'verdict', 'score', 'tags', 'evaluatorStatus', 'answer', 'assumptions', 'evaluatorDax', 'hint', 'fix', 'durationMs', 'at'];
 
 test('everything the page parses has the keys of the contract and nothing internal', async () => {
@@ -2077,7 +2077,10 @@ test('everything the page parses has the keys of the contract and nothing intern
 
   await env.save([...SET, question({ text: 'What is our churn?', kind: 'unanswerable', category: 'unanswerable', referenceDax: '' })]);
   const saved = await env.state();
-  assertShape(saved, STATE_KEYS, [], 'the state of a saved set');
+  assertShape(saved, STATE_KEYS, ['coverage'], 'the state of a saved set');
+  assertShape(saved.coverage, ['areas', 'classified', 'unclassified', 'tables', 'gaps', 'blind', 'overused'], ['concentrated'], 'the coverage');
+  assertShape(saved.coverage.areas[0], ['name', 'measures', 'exposed', 'questions', 'measuresUsed', 'mentioned'], [], 'an area of the coverage');
+  assertShape(saved.coverage.tables, ['used', 'unused'], [], 'the tables of the coverage');
   assertShape(saved.set, ['approved', 'source', 'context', 'targetCount', 'batchesDone', 'updatedAt'], [], 'the saved set');
   for (const entry of saved.questions) assertShape(entry, QUESTION_KEYS, ['ground', 'referenceReviewed'], `question ${entry.id}`);
   assertShape(saved.questions[0].ground, ['columns', 'rowCount', 'sample', 'truncated', 'frozenAt'], [], 'the ground truth');
@@ -2085,7 +2088,7 @@ test('everything the page parses has the keys of the contract and nothing intern
 
   const evalRunId = await env.start();
   const running = (await env.state()).runs[0];
-  assertShape(running, ['id', 'backend', 'status', 'createdAt', 'current', 'questionCount', 'answered'], ['counts', 'byDifficulty', 'byCategory'], 'a run in progress');
+  assertShape(running, ['id', 'backend', 'status', 'createdAt', 'current', 'questionCount', 'answered'], ['counts', 'byDifficulty', 'byCategory', 'byArea'], 'a run in progress');
 
   env.agent = async (options) => {
     const text = /"(.*)"\n/.exec(options.input)[1];
@@ -2107,11 +2110,11 @@ test('everything the page parses has the keys of the contract and nothing intern
   assert.deepEqual([results[3].verdict, results[3].evaluatorStatus], ['pass', 'cannot_answer']);
 
   const state = await env.finish(evalRunId);
-  assertShape(state, STATE_KEYS, ['latestRunId', 'latestOracle'], 'the final state');
+  assertShape(state, STATE_KEYS, ['latestRunId', 'latestOracle', 'coverage'], 'the final state');
   assert.equal(state.latestRunId, evalRunId);
   assert.equal(state.results.length, 4);
   for (const result of state.results) assertShape(result, RESULT_KEYS, ['expected', 'actual'], `the result ${result.questionId} of the state`);
-  assertShape(state.runs[0], ['id', 'backend', 'status', 'createdAt', 'finishedAt', 'current', 'questionCount', 'answered', 'confidence', 'passRate', 'label', 'counts', 'byDifficulty', 'byCategory'], [], 'a finished run');
+  assertShape(state.runs[0], ['id', 'backend', 'status', 'createdAt', 'finishedAt', 'current', 'questionCount', 'answered', 'confidence', 'passRate', 'label', 'counts', 'byDifficulty', 'byCategory'], ['byArea'], 'a finished run');
   assertShape(state.runs[0].counts, ['pass', 'partial', 'fail', 'error', 'abstained'], [], 'the counts');
   assertShape(state.gate, ['state', 'score', 'threshold', 'runId', 'finishedAt', 'ackRequired', 'acknowledged'], [], 'the gate after a run');
   assert.ok(state.questions.every((entry) => !('signature' in entry) && !('nextId' in entry)));
@@ -2129,7 +2132,7 @@ test('every reply of the handlers has the keys of the contract', async () => {
   assertShape(saved, ['state', 'notice'], [], 'the reply of a save');
   const started = await json(env.h.evalStartRun(env.ctx, RUN, token));
   assertShape(started, ['state', 'evalRunId'], [], 'the reply of a start');
-  assertShape(started.state, STATE_KEYS, ['latestRunId', 'latestOracle'], 'the state after the start');
+  assertShape(started.state, STATE_KEYS, ['latestRunId', 'latestOracle', 'coverage'], 'the state after the start');
   env.agent = submits(Q.total);
   const ran = await json(env.h.evalRunQuestion(env.ctx, RUN, started.evalRunId, 'q01', token));
   assertShape(ran, ['result', 'progress'], [], 'the reply of a question');
@@ -2146,4 +2149,269 @@ test('every reply of the handlers has the keys of the contract', async () => {
     assert.ok(exported.filename && exported.mime && exported.content, format);
   }
   assertShape(await json(env.h.evalDelete(env.ctx, RUN)), ['state'], [], 'the reply of a deletion');
+});
+
+// ---- The spread of the questions over the areas of the model ----
+
+/** Three areas: the measures sit in folders that say what they are about, and each area adds up a table of its own. */
+const MEASURES = [
+  'table Measures', '\tcolumn Value', '\t\tdataType: int64', '\t\tisHidden', '',
+  "\tmeasure 'Total Sales' = SUM(Orders[Amount])", '\t\tdisplayFolder: Sales', '', "\tmeasure 'Order Count' = COUNTROWS(Orders)", '\t\tdisplayFolder: Sales', '',
+  "\tmeasure 'Stock Qty' = SUM(Stock[Qty])", '\t\tdisplayFolder: Inventory', '', "\tmeasure 'Stock Value' = SUM(Stock[Value])", '\t\tdisplayFolder: Inventory', '',
+  "\tmeasure 'PO Spend' = SUM(Buying[Amount])", '\t\tdisplayFolder: Procurement', '', "\tmeasure 'PO Count' = COUNTROWS(Buying)", '\t\tdisplayFolder: Procurement', '',
+].join('\n');
+const tableOf = (name, ...columns) => [`table ${name}`, ...columns.flatMap(([column, type]) => [`\tcolumn ${column}`, `\t\tdataType: ${type}`]), ''].join('\n');
+const multi = (extra = {}) => new Map([
+  ['definition/tables/Measures.tmdl', MEASURES], ['definition/tables/Orders.tmdl', tableOf('Orders', ['Amount', 'double'], ['Region', 'string'])],
+  ['definition/tables/Stock.tmdl', tableOf('Stock', ['Qty', 'int64'], ['Value', 'double'])], ['definition/tables/Buying.tmdl', tableOf('Buying', ['Amount', 'double'], ['Vendor', 'string'])],
+  ['definition/tables/Geo.tmdl', GEO], ['definition/relationships.tmdl', ['relationship r1', '\tfromColumn: Orders.Region', '\ttoColumn: Geo.Region', ''].join('\n')], ...Object.entries(extra),
+]);
+const DAX = {
+  'Total Sales': 'EVALUATE ROW("Sales", [Total Sales])', 'Order Count': 'EVALUATE ROW("Orders", [Order Count])', 'Stock Qty': 'EVALUATE ROW("Stock", [Stock Qty])',
+  'Stock Value': 'EVALUATE ROW("Value", [Stock Value])', 'PO Spend': 'EVALUATE ROW("Spend", [PO Spend])', 'PO Count': 'EVALUATE ROW("POs", [PO Count])',
+};
+const AREA_OF = { 'Total Sales': 'Sales', 'Order Count': 'Sales', 'Stock Qty': 'Inventory', 'Stock Value': 'Inventory', 'PO Spend': 'Procurement', 'PO Count': 'Procurement' };
+async function spreadEnv(files = multi()) {
+  const env = await setup({ snapshot: files, live: files });
+  Object.values(DAX).forEach((dax, index) => env.answers.set(dax, [{ '[Value]': 10 * (index + 1) }]));
+  return env;
+}
+
+/** What a prompt asks for each question of its batch: its category and kind, and the area and measure that the application chose (none for a question the model cannot answer). */
+function slotsOf(input) {
+  const lines = input.split('\n');
+  const slots = [];
+  for (let index = lines.findIndex((line) => /^Write exactly \d+ questions/.test(line)) + 1; lines[index] !== ''; index += 1) {
+    const slot = /^\d+\. difficulty (\w+), category ([\w-]+), kind (\w+): /.exec(lines[index]);
+    if (slot) slots.push({ difficulty: slot[1], category: slot[2], kind: slot[3] });
+    else {
+      const topic = /^ {3}Subject area: (.+?)\. Main measure, suggested: \[(.+?)\](?: \(or (.+?)\))?\./.exec(lines[index]);
+      Object.assign(slots.at(-1), { area: topic?.[1], measure: topic?.[2] });
+    }
+  }
+  return slots;
+}
+let written_count = 0;
+const caseFor = (slot) => (slot.kind === 'unanswerable'
+  ? written({ text: `Nobody knows ${++written_count}?`, kind: 'unanswerable', category: 'unanswerable', difficulty: slot.difficulty, reference_dax: '' })
+  : written({
+    text: `What about ${slot.measure} ${++written_count}?`, difficulty: slot.difficulty, category: slot.category, reference_dax: DAX[slot.measure],
+    ...(slot.category === 'ambiguous' ? { variant_dax: [DAX['Order Count']] } : {}),
+  }));
+/** A writer that does what each line of the plan says. */
+const follows = () => async ({ input, tools }) => { await tools.record_eval_questions({ cases: slotsOf(input).map(caseFor) }); };
+async function writeAll(env, writer = follows()) {
+  let state;
+  env.agent = writer;
+  for (let batch = 0; batch < 5; batch += 1) state = (await json(env.h.evalGenerate(env.ctx, RUN, batch, '', token))).state;
+  return state;
+}
+
+test('the prompt gives each question of a batch a subject area and measures to start from, and says what the set has so far', async () => {
+  const env = await spreadEnv();
+  env.agent = async () => {};
+  await env.h.evalGenerate(env.ctx, RUN, 0, 'Buyers and planners use it.', token);
+  const { input } = env.log.agents[0];
+  const slots = slotsOf(input);
+  assert.equal(slots.length, 5);
+  assert.ok(slots.every((slot) => AREA_OF[slot.measure] === slot.area), 'a measure is suggested from the area of the line');
+  assert.ok(new Set(slots.map((slot) => slot.area)).size >= 3, `five questions reach the three areas: ${slots.map((slot) => slot.area)}`);
+  assert.match(input, /\n {3}Subject area: \w+\. Main measure, suggested: \[[^\]]+\] \(or \[[^\]]+\]\)\.\n/);
+  assert.match(input, /\nThe questions of the whole set must spread over the subject areas of this model, and the application chose the area of each question below: it is part of the test, so stay in it\. The areas, with their measures and the questions they already have:\n- Inventory: 2 measures, 0 questions so far\n- Procurement: 2 measures, 0 questions so far\n- Sales: 2 measures, 0 questions so far\nNo measure may be the main subject of more than 5 questions of the set\. The main subject is the first measure the reference query names\.\n/);
+  assert.match(input, /\nTables that no question touches yet: .*Orders.*\. Use one of them when it fits the area\.\n/);
+  assert.match(input, /\nReturn only what the question asks for/, 'the rest of the prompt is as before');
+  // A batch with questions that the model cannot answer has no line for them, and the questions that were written are shown with their area.
+  const fourth = await spreadEnv();
+  fourth.agent = follows();
+  for (const batch of [0, 1]) await fourth.h.evalGenerate(fourth.ctx, RUN, batch, '', token);
+  fourth.agent = async () => {};
+  await fourth.h.evalGenerate(fourth.ctx, RUN, 4, '', token);
+  const last = slotsOf(fourth.log.agents.at(-1).input);
+  assert.deepEqual(last.map((slot) => slot.kind), ['answerable', 'answerable', 'answerable', 'unanswerable', 'unanswerable']);
+  assert.deepEqual(last.map((slot) => slot.area === undefined), [false, false, false, true, true]);
+  assert.match(fourth.log.agents.at(-1).input, /Questions that are already accepted \(do not repeat or rephrase them\):\n- What about [\w ]+ 1\? \[(Sales|Inventory|Procurement)\]/);
+});
+
+test('a writer that ignores the plan is told where its questions fit and can put it right in the same step', async () => {
+  const env = await spreadEnv();
+  const replies = [];
+  env.agent = async ({ input, tools }) => {
+    const slots = slotsOf(input);
+    const sales = slots.filter((slot) => slot.area === 'Sales').length;
+    replies.push(await tools.record_eval_questions({ cases: ['Total Sales', 'Order Count', 'Total Sales', 'Order Count', 'Total Sales'].map((measure, index) => written({ text: `Sales again ${index}?`, reference_dax: DAX[measure] })) }));
+    replies.push(await tools.record_eval_questions({ cases: slots.filter((slot) => slot.area !== 'Sales').map(caseFor) }));
+    replies.push(sales);
+  };
+  const result = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
+  const [first, second, sales] = replies;
+  assert.ok(sales >= 1 && sales <= 3, `${sales} of the five questions are about sales`);
+  assert.match(first, new RegExp(`^Recorded ${sales} questions? so far; ${5 - sales} still to record\\. Record each one as soon as its DAX has run, then reply DONE\\.\\nNot recorded, because the questions of the set must spread over the model: "Sales again \\d\\?": this batch has no room for another question about Sales; its questions are about [A-Za-z0-9 (),]+\\. Write it about one of those areas, with the measures suggested on its line\\. `), first);
+  assert.equal((first.match(/this batch has no room for another question about Sales/g) ?? []).length, 5 - sales, 'each question beyond the room of the area is refused');
+  assert.match(second, /^Recorded 5 questions: the batch is complete\. Reply DONE\.$/);
+  assert.equal(result.added, 5);
+  const counts = (list) => list.reduce((all, area) => ({ ...all, [area]: (all[area] ?? 0) + 1 }), {});
+  assert.deepEqual(counts(result.state.questions.map((entry) => entry.area)), counts(slotsOf(env.log.agents[0].input).map((slot) => slot.area)), 'the batch is about the areas the plan chose');
+});
+
+test('a writer that follows the plan of each batch spreads the questions over every area, and the page is told where they are', async () => {
+  const env = await spreadEnv();
+  const state = await writeAll(env);
+  assert.equal(state.questions.length, 25);
+  assert.deepEqual(state.set.batchesDone, [0, 1, 2, 3, 4]);
+  const { coverage } = state;
+  assert.deepEqual(coverage.areas.map((entry) => entry.name).sort(), ['Inventory', 'Procurement', 'Sales']);
+  assert.ok(coverage.areas.every((entry) => entry.questions >= 7 && entry.questions <= 8 && entry.measuresUsed === 2 && entry.exposed === 2), JSON.stringify(coverage.areas));
+  assert.deepEqual([coverage.classified, coverage.unclassified, coverage.gaps, coverage.blind, coverage.overused, coverage.concentrated], [23, 0, [], [], [], undefined]);
+  assert.deepEqual(coverage.tables, { used: ['Buying', 'Orders', 'Stock'], unused: ['Geo'] });
+  assert.deepEqual(state.questions.filter((entry) => entry.kind === 'unanswerable').map((entry) => entry.area), ['', '']);
+  assert.ok(state.questions.filter((entry) => entry.kind === 'answerable').every((entry) => ['Sales', 'Inventory', 'Procurement'].includes(entry.area)));
+});
+
+test('an area that the AI cannot see gets one question, to confirm it, and the rest are shared by the areas it can see', async () => {
+  const hidden = JSON.stringify({ tables: [{ name: 'Measures', visibility: 'Visible', columns: [], measures: ['Total Sales', 'Order Count', 'Stock Qty', 'Stock Value'].map((name) => ({ name, visibility: 'Visible' }))
+    .concat(['PO Spend', 'PO Count'].map((name) => ({ name, visibility: 'Hidden' }))) }] });
+  const env = await spreadEnv(multi({ 'Copilot/schema.json': hidden }));
+  env.agent = async () => {};
+  await env.h.evalGenerate(env.ctx, RUN, 0, '', token);
+  assert.match(env.log.agents[0].input, /\n- Procurement: 2 measures \(none visible to the AI assistant\), 0 questions so far\n/);
+  const state = await writeAll(env);
+  const { coverage } = state;
+  assert.deepEqual(coverage.areas.map((entry) => [entry.name, entry.questions]).sort(), [['Inventory', 11], ['Procurement', 1], ['Sales', 11]]);
+  assert.deepEqual([coverage.blind, coverage.gaps], [['Procurement'], []]);
+});
+
+test('a set that was written before the areas existed is told by area when it is read, and a lopsided one is called so', async () => {
+  const env = await spreadEnv();
+  await env.save([
+    ...Array.from({ length: 8 }, (_, index) => question({ text: `Sales question ${index}?`, referenceDax: DAX[index % 2 ? 'Order Count' : 'Total Sales'] })),
+    question({ text: 'Stock?', referenceDax: DAX['Stock Qty'] }), question({ text: 'What is our churn?', kind: 'unanswerable', category: 'unanswerable', referenceDax: '' }),
+  ]);
+  const { questions, coverage } = await env.state();
+  assert.deepEqual(questions.map((entry) => entry.area), [...Array(8).fill('Sales'), 'Inventory', '']);
+  assert.deepEqual(coverage.areas.map((entry) => [entry.name, entry.questions]).sort(), [['Inventory', 1], ['Procurement', 0], ['Sales', 8]]);
+  assert.deepEqual([coverage.gaps, coverage.concentrated], [['Procurement'], { area: 'Sales', questions: 8, share: 0.89 }]);
+  assert.deepEqual(coverage.overused, [{ measure: 'Total Sales', questions: 4 }, { measure: 'Order Count', questions: 4 }], 'four of nine questions on one measure, when its share of a set of nine is three');
+  // The remaining batches make it up: the next batch is not about sales.
+  env.agent = async () => {};
+  await env.h.evalGenerate(env.ctx, RUN, 1, '', token);
+  assert.ok(!slotsOf(env.log.agents[0].input).some((slot) => slot.area === 'Sales'), 'a set with eight questions about sales gets none more');
+  // A question that does not run is not counted, and the set is not told by area when the model has no measure to make areas of.
+  const bare = await setup({ snapshot: new Map([['definition/tables/Geo.tmdl', GEO]]), live: new Map([['definition/tables/Geo.tmdl', GEO]]) });
+  await bare.save([question({ referenceDax: Q.byRegion })]);
+  const plain = await bare.state();
+  assert.deepEqual([plain.coverage, plain.questions[0].area], [undefined, '']);
+  bare.agent = async () => {};
+  await bare.h.evalGenerate(bare.ctx, RUN, 0, '', token);
+  assert.ok(!bare.log.agents[0].input.includes('Subject area'), 'a model without areas is written for as before');
+});
+
+test('the area of each question is kept with the run, and the results are told by area whatever happens to the set later', async () => {
+  const env = await spreadEnv();
+  const list = [question({ text: 'Sales?', referenceDax: DAX['Total Sales'] }), question({ text: 'Stock?', referenceDax: DAX['Stock Qty'] }), question({ text: 'Spend?', referenceDax: DAX['PO Spend'] })];
+  const { evalRunId, state } = await evaluated(env, list, { 'Sales?': DAX['Total Sales'], 'Stock?': DAX['Stock Value'], 'Spend?': DAX['PO Spend'] });
+  assert.deepEqual(state.runs[0].byArea, { Sales: { total: 1, passed: 1 }, Inventory: { total: 1, passed: 0 }, Procurement: { total: 1, passed: 1 } });
+  await env.save([]);
+  assert.deepEqual((await env.state()).runs[0].byArea, state.runs[0].byArea, 'a run is told by the areas it was started with');
+  const data = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'json'))).content);
+  assert.deepEqual(data.questions.map((entry) => entry.area), ['Sales', 'Inventory', 'Procurement']);
+  assert.deepEqual(data.run.byArea, state.runs[0].byArea);
+  const csv = (await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'csv'))).content.trim().split('\r\n');
+  assert.match(csv[2], /^q02,Stock\?,simple,total,Inventory,answerable,fail,/);
+  const md = (await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'md'))).content;
+  assert.match(md, /## By subject area\n\n\| Group \| Passed \| Questions \|\n\| --- \| --- \| --- \|\n\| Sales \| 1 \| 1 \|\n\| Inventory \| 0 \| 1 \|\n\| Procurement \| 1 \| 1 \|/);
+  assert.match(md, /### q02 · simple · total: fail\n\n\*\*Question:\*\* Stock\?\n\n\*\*Subject area:\*\* Inventory/);
+  const questionsMd = await env.save(list).then(async () => (await json(env.h.evalExport(env.ctx, RUN, '', 'md'))).content);
+  assert.match(questionsMd, /## q05: Stock\?\n\nsimple · total · Inventory · answerable/);
+});
+
+test('the areas never stop a page or a batch: a model that cannot be read for them is written for and shown as before', async () => {
+  const env = await spreadEnv();
+  env.poisoned = true;
+  env.agent = follows();
+  const result = await json(env.h.evalGenerate(env.ctx, RUN, 0, '', token));
+  assert.equal(result.added, 5, 'settings that cannot be read do not stop a batch');
+  assert.equal(result.state.coverage, undefined, 'a definition that cannot be read as text has no areas to show');
+  assert.ok(result.state.questions.every((entry) => entry.area === ''));
+  const worse = await setup({ snapshot: new Map([['definition/tables/Odd.tmdl', 'table\n\tmeasure\n\t\t\t\t((( [\n\tcolumn\n']]) });
+  await worse.save([question()]);
+  assert.equal((await worse.state()).coverage, undefined);
+});
+
+test('a review that has not been read here yet is read in two rounds, so that a slow database costs two waits for a set that was never run', async () => {
+  const env = await spreadEnv();
+  await env.save([question({ referenceDax: DAX['Total Sales'] })]);
+  const packed = await readArtifact(env.ctx, RUN, 'eval-set');
+  // Another review, as a function host that has not read it yet would find it: its set and its stored model, and nothing in memory.
+  const second = '10000000-0000-4000-8000-000000000002';
+  env.rows.ReviewRun.push({ ...env.rows.ReviewRun[0], id: second });
+  await saveRunIdentity(env.ctx, second, { oid: USER_OID, tenantId: TENANT, name: 'Test User', scopes: ['x'], expiresAt: Date.now() + 3_600_000 }, 'fingerprint');
+  await writeArtifact(env.ctx, second, 'model-definition', Buffer.from(gzipSync(strToU8(JSON.stringify({ info: { id: MODEL, displayName: 'Contoso Sales' }, files: [...multi()] })))).toString('base64'));
+  await writeArtifact(env.ctx, second, 'eval-set', packed);
+  const { slow, asked, answerRound } = slowDatabase(env.ctx);
+  const loading = json(env.h.evalState(slow, second));
+  // Round one: the review, the question set, the shared context twice, the runs and the acknowledgments.
+  await answerRound(6);
+  // Round two: the stored model, and the review it belongs to, together. A model that nothing has remembered is not looked at first: what is read says which copy it is.
+  await answerRound(2);
+  const { state } = await loading;
+  assert.equal(state.questions[0].area, 'Sales');
+  assert.equal(asked.length, 8, 'no third round, and no read twice');
+  // Asked again, it is only looked at.
+  const again = slowDatabase(env.ctx);
+  const reloading = json(env.h.evalState(again.slow, second));
+  await again.answerRound(6);
+  await again.answerRound(1);
+  assert.equal((await reloading).state.questions[0].area, 'Sales');
+  assert.equal(again.asked.length, 7, 'the stored model is not read again while it is the same copy');
+});
+
+test('a writer whose first questions were all refused may still run the queries that it needs to write others', async () => {
+  const env = await spreadEnv();
+  await env.save(Array.from({ length: 8 }, (_, index) => question({ text: `Sales question ${index}?`, referenceDax: DAX[index % 2 ? 'Order Count' : 'Total Sales'] })));
+  const said = [];
+  env.agent = async ({ input, tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    const slots = slotsOf(input);
+    assert.ok(!slots.some((slot) => slot.area === 'Sales'), 'the plan has no room for sales');
+    for (const measure of ['Total Sales', 'Order Count', 'Stock Qty']) await tools.run_dax({ query: DAX[measure] }, signal);
+    // Past the share of its time after which a writer that holds working queries has to record before it runs more.
+    env.ticks = 100_000;
+    said.push(await tools.record_eval_questions({ cases: [written({ text: 'More sales?', reference_dax: DAX['Total Sales'] }), written({ text: 'Even more sales?', reference_dax: DAX['Order Count'] })] }));
+    said.push(await tools.run_dax({ query: DAX['PO Spend'] }, signal));
+    env.ticks = 1000;
+    said.push(await tools.record_eval_questions({ cases: slots.map(caseFor) }));
+  };
+  const result = await json(env.h.evalGenerate(env.ctx, RUN, 1, '', token));
+  assert.match(said[0], /^Recorded 0 questions so far; 5 still to record\..*\nNot recorded, because the questions of the set must spread over the model: "More sales\?"/s);
+  assert.match(said[1], /None of the questions offered is recorded: record ones that fit the plan\. In your next step record every question whose DAX has worked\.\]$/, 'it is told so, and the query ran');
+  assert.match(said[2], /^Recorded 5 questions: the batch is complete\. Reply DONE\.$/);
+  assert.equal(result.added, 5);
+});
+
+test('a snapshot that is replaced while it is being read is not taken for the new one', async () => {
+  const env = await setup();
+  env.rows.EvalRun.push({
+    id: '30000000-0000-4000-8000-000000000001', owner_id: 'test-owner', runId: RUN, backend: 'simulated', status: 'complete', fingerprint: fingerprintFiles(FILES), questionCount: 5, passedCount: 5,
+    confidencePermille: 900, createdAt: new Date('2026-02-01T00:00:00Z'), finishedAt: new Date('2026-02-01T01:00:00Z'),
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let readDone;
+  const didRead = new Promise((resolve) => { readDone = resolve; });
+  let first = true;
+  const racing = createEvalHandlers({
+    snapshot: async (ctx, runId) => {
+      const read = await loadSnapshot(ctx, runId);
+      if (first) { first = false; readDone(); await held; }
+      return read;
+    },
+  });
+  const reading = racing.evaluationGate(env.ctx, RUN);
+  // The copy was read; before the read comes back, a change is applied and the stored copy is replaced.
+  await didRead;
+  await env.writeSnapshot(CHANGED);
+  release();
+  assert.equal((await reading).state, 'ok', 'what was read before the change describes the model as it was');
+  assert.equal((await racing.evaluationGate(env.ctx, RUN)).state, 'stale', 'and is not remembered as the model as it is now');
+  assert.equal((await racing.evaluationGate(env.ctx, RUN)).state, 'stale');
 });

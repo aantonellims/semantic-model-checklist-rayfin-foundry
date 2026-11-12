@@ -67,14 +67,17 @@ export function QuestionTable({ questions, disabled, onEdit, onDelete }: Props) 
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   });
+  // A model with no subject areas would only get a column of dashes.
+  const showArea = questions.some((question) => !!question.area);
   return (
     <div className="overflow-x-auto rounded-xl border border-slate-200">
-      <table className="w-full min-w-[56rem] text-sm">
+      <table className={`w-full text-sm ${showArea ? 'min-w-[64rem]' : 'min-w-[56rem]'}`}>
         <caption className="sr-only">Test questions</caption>
         <thead>
           <tr className="bg-slate-50/70 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
             <th scope="col" className="w-14 px-3 py-2.5">ID</th>
             <th scope="col" className="px-3 py-2.5">Question</th>
+            {showArea && <th scope="col" className="px-3 py-2.5">Area</th>}
             <th scope="col" className="px-3 py-2.5">Difficulty</th>
             <th scope="col" className="px-3 py-2.5">Category</th>
             <th scope="col" className="px-3 py-2.5">Type</th>
@@ -92,6 +95,7 @@ export function QuestionTable({ questions, disabled, onEdit, onDelete }: Props) 
                 <tr className={`align-top ${question.status === 'invalid' ? 'bg-rose-50/40' : ''}`}>
                   <td className="px-3 py-3 font-mono text-xs text-slate-500">{question.id}</td>
                   <td className="max-w-md px-3 py-3 leading-snug break-words text-slate-900">{question.text}</td>
+                  {showArea && <td className="px-3 py-3 text-slate-600">{question.area || <span className="text-slate-400" title="No measure or table of an area is named in its reference query.">None</span>}</td>}
                   <td className="px-3 py-3"><DifficultyChip difficulty={question.difficulty} /></td>
                   <td className="px-3 py-3 text-slate-600">{categoryLabel(question.category)}</td>
                   <td className="px-3 py-3">{question.kind === 'unanswerable' ? <KindBadge /> : <span className="text-slate-500">Answerable</span>}</td>
@@ -116,7 +120,7 @@ export function QuestionTable({ questions, disabled, onEdit, onDelete }: Props) 
                 </tr>
                 {expanded && (
                   <tr id={panelId} className="bg-slate-50/60">
-                    <td colSpan={8} className="px-4 py-4"><Details question={question} /></td>
+                    <td colSpan={showArea ? 9 : 8} className="px-4 py-4"><Details question={question} /></td>
                   </tr>
                 )}
               </Fragment>

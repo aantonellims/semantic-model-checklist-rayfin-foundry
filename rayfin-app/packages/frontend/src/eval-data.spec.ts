@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
-  beyondRoutine, cleanQuestion, evalStateFrom, exportOutputFrom, gateFrom, gateSignature, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
+  beyondRoutine, cleanQuestion, coverageFrom, evalStateFrom, exportOutputFrom, gateFrom, gateSignature, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
   parseQuestionCsv, percent, plural, previousRunOf, questionFrom, questionIssues, resultFrom, runQuestionOutputFrom, runSummaryFrom, safeFileName,
   saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, whyNotContinue, type EditableQuestion,
 } from '@/eval-data';
 import { tabbables } from '@/evaluate/dom';
 import { domId, formatCell, formatDay, formatWhen, minutesFor } from '@/evaluate/format';
-import { evalState, finishedState, gate, ground, question, questions, result, runSummary } from '@/test/fixtures-eval';
+import { coverage, coverageArea, evalState, finishedState, gate, ground, question, questions, result, runSummary } from '@/test/fixtures-eval';
 
 const wire = <T>(value: T): unknown => JSON.parse(JSON.stringify(value));
 const editable = (over: Partial<EditableQuestion> = {}): EditableQuestion => ({
@@ -24,9 +24,17 @@ describe('questions', () => {
   it('fills in what a question may leave out, and none of it for a question the model must refuse', () => {
     const minimal = { id: 'q01', text: 'How many?', difficulty: 'medium', category: 'count', kind: 'unanswerable', status: 'ok' };
     expect(questionFrom(minimal)).toEqual({
-      id: 'q01', text: 'How many?', difficulty: 'medium', category: 'count', kind: 'unanswerable', ordered: false, referenceDax: '', variantDax: [],
+      id: 'q01', text: 'How many?', difficulty: 'medium', category: 'count', kind: 'unanswerable', ordered: false, area: '', referenceDax: '', variantDax: [],
       crosscheckDax: '', origin: 'generated', status: 'ok', invalidReason: '',
     });
+  });
+
+  it('reads the subject area of a question, cuts one that is absurdly long, and has none when the server tells none', () => {
+    expect(questionFrom(wire(question(1, { area: 'Sales' }))).area).toBe('Sales');
+    const long = questionFrom({ ...(wire(question(1)) as object), area: 'A'.repeat(300) }).area;
+    expect(long).toHaveLength(80);
+    expect(long.endsWith('…')).toBe(true);
+    for (const odd of [undefined, null, 42, { name: 'Sales' }]) expect(questionFrom({ ...(wire(question(1)) as object), area: odd }).area).toBe('');
   });
 
   it.each([
@@ -90,6 +98,13 @@ describe('runs', () => {
   it('keeps a score between 0 and 1, whatever the server sends', () => {
     expect(runSummaryFrom(wire(runSummary('ev-1', { confidence: 1.4 }))).confidence).toBe(1);
     expect(runSummaryFrom(wire(runSummary('ev-1', { confidence: -2 }))).confidence).toBe(0);
+  });
+
+  it('reads how the questions of each subject area fared, and has nothing for a run from before the areas were told', () => {
+    const byArea = { Sales: { total: 6, passed: 5 }, Production: { total: 4, passed: 1 } };
+    expect(runSummaryFrom(wire(runSummary('ev-1', { byArea }))).byArea).toEqual(byArea);
+    expect(runSummaryFrom(wire(runSummary('ev-1'))).byArea).toBeUndefined();
+    expect(() => runSummaryFrom({ ...(wire(runSummary('ev-1')) as object), byArea: { Sales: { total: 'x', passed: 1 } } })).toThrow(/^The server returned an invalid/);
   });
 
   it.each([
@@ -307,6 +322,37 @@ describe('the whole evaluation state', () => {
 
   it('refuses a payload that is not an object', () => {
     for (const bad of [null, [], 'state', 3]) expect(() => evalStateFrom(bad)).toThrow('The server returned an invalid response.');
+  });
+
+  it('reads how the questions spread over the subject areas of the model, and has nothing when the server tells none', () => {
+    const spread = coverage({ blind: ['Sales'], gaps: ['Inventory'], concentrated: { area: 'Production', questions: 4, share: 0.4 }, overused: [{ measure: 'Total Sales', questions: 3 }], unclassified: 1 });
+    expect(evalStateFrom(wire(evalState({ coverage: spread }))).coverage).toEqual(spread);
+    expect(evalStateFrom(wire(evalState())).coverage).toBeUndefined();
+    expect('coverage' in evalStateFrom(wire(evalState()))).toBe(false);
+  });
+
+  it('keeps the page when what it is told about the coverage is wrong: the card is left out and nothing else', () => {
+    const base = wire(evalState({ questions: questions(2) })) as Record<string, unknown>;
+    const good = wire(coverage()) as Record<string, unknown>;
+    const bad = [
+      'Sales', { areas: 'Sales' }, { ...good, classified: -1 }, { ...good, tables: { used: [42], unused: [] } }, { ...good, overused: [{ measure: 'Total Sales' }] },
+      { ...good, areas: Array.from({ length: 61 }, (_, index) => wire(coverageArea(`Area ${index}`, 1))) },
+    ];
+    for (const change of bad) {
+      const parsed = evalStateFrom({ ...base, coverage: change });
+      expect(parsed.coverage).toBeUndefined();
+      expect(parsed.questions).toHaveLength(2);
+    }
+  });
+
+  it('cuts the names of areas, measures and tables to what the card can show, and keeps a share between 0 and 1', () => {
+    const long = 'N'.repeat(300);
+    const parsed = coverageFrom(wire(coverage({
+      areas: [coverageArea(long, 1), coverageArea('Sales', 1)], tables: { used: [long], unused: [] }, gaps: [long], blind: [long],
+      concentrated: { area: long, questions: 1, share: 1.7 }, overused: [{ measure: long, questions: 5 }],
+    })));
+    for (const name of [parsed.areas[0].name, parsed.tables.used[0], parsed.gaps[0], parsed.blind[0], parsed.concentrated?.area, parsed.overused[0].measure]) expect(name).toHaveLength(80);
+    expect(parsed.concentrated?.share).toBe(1);
   });
 });
 

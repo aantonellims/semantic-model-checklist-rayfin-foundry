@@ -1,5 +1,6 @@
 import { ArrowDown, FileDown, ListChecks, RotateCw } from 'lucide-react';
 import { plural, validQuestions, type EvalQuestion, type EvalState } from '@/eval-data';
+import { CoverageCard } from '@/evaluate/CoverageCard';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { SOURCE_LABEL } from '@/evaluate/labels';
 import { Menu } from '@/evaluate/Menu';
@@ -65,6 +66,7 @@ export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDe
             </div>
           )}
           {unreviewed > 0 && <p className={callout.warn}>{plural(unreviewed, 'reference query has', 'reference queries have')} not been marked reviewed. AI-generated DAX is not independent validation; edit each question to review its query and expected result.</p>}
+          {state.coverage && <CoverageCard coverage={state.coverage} />}
           <QuestionTable questions={state.questions} disabled={!canEdit} onEdit={onEdit} onDelete={onDelete} />
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-500">Questions marked &quot;Unanswerable by design&quot; check that the assistant says so instead of guessing.</p>

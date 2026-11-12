@@ -42,11 +42,16 @@ const MAX_ROWS = 20;
 const MAX_COLUMNS = 30;
 const MAX_ITEMS = 500;
 const MAX_FILE_CHARS = 10_000_000;
+/** The longest name of an area, a measure or a table that the page shows. */
+const MAX_AREA_NAME = 80;
+const MAX_AREAS = 60;
 
 export type Cell = string | number | boolean | null;
 export interface GroundTruth { columns: string[]; rowCount: number; sample: Cell[][]; truncated: boolean; frozenAt: string }
 export interface EvalQuestion {
   id: string; text: string; difficulty: Difficulty; category: string; kind: QuestionKind; ordered: boolean;
+  /** The subject area of the model that the question is about, told by the server from its reference query; empty when it has none. */
+  area: string;
   referenceDax: string; variantDax: string[]; crosscheckDax: string; origin: Origin;
   expectedAnswer?: string; expectedApproved?: boolean; referenceReviewed?: boolean;
   status: 'ok' | 'invalid'; invalidReason: string; ground?: GroundTruth;
@@ -57,6 +62,23 @@ export interface EvalRunSummary {
   id: string; backend: string; status: RunStatus; createdAt: string; finishedAt?: string; current: boolean;
   questionCount: number; answered: number; confidence?: number; passRate?: number; label?: ConfidenceLabel;
   counts?: VerdictCounts; byDifficulty?: Record<string, Tally>; byCategory?: Record<string, Tally>;
+  /** How the questions of each subject area fared, with the areas the run was started with (an older run has none). */
+  byArea?: Record<string, Tally>;
+}
+/** How many questions an area of the model has, and how much of it they touch. */
+export interface CoverageArea { name: string; measures: number; exposed: number; questions: number; measuresUsed: number; mentioned: boolean }
+/** How the questions of the set spread over the subject areas of the model. */
+export interface EvalCoverage {
+  areas: CoverageArea[];
+  /** The answerable questions that the server could tell an area of, and those it could not (a query that names no measure or table of an area). */
+  classified: number; unclassified: number;
+  tables: { used: string[]; unused: string[] };
+  /** Areas that have a measure the AI assistant can see and no question; areas none of whose measures it can see. */
+  gaps: string[]; blind: string[];
+  /** Present when one area has most of the questions of a model that has several. */
+  concentrated?: { area: string; questions: number; share: number };
+  /** Measures that are the main subject of more questions than their share of a set. */
+  overused: { measure: string; questions: number }[];
 }
 export interface ResultTable { columns: string[]; rows: Cell[][]; rowCount: number; truncated: boolean }
 export interface Fix { route: Route; text: string }
@@ -74,6 +96,8 @@ export interface BackendInfo { id: string; label: string; note: string }
 export interface EvalState {
   questions: EvalQuestion[]; set: QuestionSet; runs: EvalRunSummary[]; latestRunId?: string; results: EvalResult[];
   sharedContext?: string;
+  /** Absent when the model has no measures to make areas of, or when its definition could not be read. */
+  coverage?: EvalCoverage;
   latestOracle?: { supplied: number; reviewedDax: number; unreviewedDax: number; unanswerable: number };
   gate: EvaluationGate; limits: Limits; backend: BackendInfo;
 }
@@ -165,6 +189,7 @@ export function questionFrom(value: unknown): EvalQuestion {
     text: kept(q.text, 'question text', 2_000),
     difficulty: member(q.difficulty, DIFFICULTIES, 'question difficulty'),
     category: kept(q.category, 'question category', 60),
+    area: shown(q.area, MAX_AREA_NAME),
     kind: member(q.kind, KINDS, 'question kind'),
     ordered: q.ordered === true,
     referenceDax: kept(q.referenceDax ?? '', 'reference query', MAX_DAX),
@@ -210,6 +235,37 @@ export function runSummaryFrom(value: unknown): EvalRunSummary {
     } : {}),
     ...(run.byDifficulty === undefined || run.byDifficulty === null ? {} : { byDifficulty: tallyFrom(run.byDifficulty) }),
     ...(run.byCategory === undefined || run.byCategory === null ? {} : { byCategory: tallyFrom(run.byCategory) }),
+    ...(run.byArea === undefined || run.byArea === null ? {} : { byArea: tallyFrom(run.byArea) }),
+  };
+}
+
+/** The names of areas, tables or measures: bounded in number and in length, and never anything but text. */
+function namesFrom(value: unknown, what: string, limit = MAX_ITEMS): string[] {
+  return list(value ?? [], what, limit).map((entry) => clip(string(entry), MAX_AREA_NAME));
+}
+
+export function coverageFrom(value: unknown): EvalCoverage {
+  const coverage = object(value);
+  const tables = object(coverage.tables ?? {});
+  const concentrated = coverage.concentrated === undefined || coverage.concentrated === null ? undefined : object(coverage.concentrated);
+  return {
+    areas: list(coverage.areas, 'coverage areas', MAX_AREAS).map((entry) => {
+      const area = object(entry);
+      return {
+        name: clip(string(area.name), MAX_AREA_NAME), measures: whole(area.measures, 'coverage count'), exposed: whole(area.exposed, 'coverage count'),
+        questions: whole(area.questions, 'coverage count'), measuresUsed: whole(area.measuresUsed, 'coverage count'), mentioned: area.mentioned === true,
+      };
+    }),
+    classified: whole(coverage.classified, 'coverage count'),
+    unclassified: whole(coverage.unclassified, 'coverage count'),
+    tables: { used: namesFrom(tables.used, 'coverage tables'), unused: namesFrom(tables.unused, 'coverage tables') },
+    gaps: namesFrom(coverage.gaps, 'coverage gaps', MAX_AREAS),
+    blind: namesFrom(coverage.blind, 'coverage areas', MAX_AREAS),
+    ...(concentrated ? { concentrated: { area: clip(string(concentrated.area), MAX_AREA_NAME), questions: whole(concentrated.questions, 'coverage count'), share: ratio(concentrated.share, 'coverage share') } } : {}),
+    overused: list(coverage.overused ?? [], 'coverage measures', MAX_ITEMS).map((entry) => {
+      const measure = object(entry);
+      return { measure: clip(string(measure.measure), MAX_AREA_NAME), questions: whole(measure.questions, 'coverage count') };
+    }),
   };
 }
 
@@ -278,16 +334,28 @@ function limitFrom(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1_000 ? value : fallback;
 }
 
+/** What is said about the spread of the questions is advice: a payload that is not as expected hides the card and never takes the page down. */
+function optionalCoverage(value: unknown): EvalCoverage | undefined {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return coverageFrom(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function evalStateFrom(value: unknown): EvalState {
   const state = object(value);
   const limits = state.limits === undefined || state.limits === null ? {} : object(state.limits);
   const backend = state.backend === undefined || state.backend === null ? {} : object(state.backend);
   const latestRunId = optionalText(state.latestRunId, 100);
   const oracle = state.latestOracle === undefined || state.latestOracle === null ? undefined : object(state.latestOracle);
+  const coverage = optionalCoverage(state.coverage);
   return {
     questions: list(state.questions, 'question list', 200).map(questionFrom),
     set: setFrom(state.set),
     ...(typeof state.sharedContext === 'string' ? { sharedContext: kept(state.sharedContext, 'shared context', MAX_CONTEXT) } : {}),
+    ...(coverage ? { coverage } : {}),
     runs: list(state.runs, 'run history', 50).map(runSummaryFrom),
     ...(latestRunId ? { latestRunId } : {}),
     ...(oracle ? { latestOracle: {

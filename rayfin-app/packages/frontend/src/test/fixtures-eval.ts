@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import type {
-  ContextSuggestion, EditableQuestion, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
+  ContextSuggestion, CoverageArea, EditableQuestion, EvalCoverage, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
 } from '@/eval-data';
 import type { ImproveContext } from '@/improve-data';
 import type { PageProps } from '@/page-contracts';
@@ -21,7 +21,7 @@ export function ground(over: Partial<GroundTruth> = {}): GroundTruth {
 
 export function question(n: number, over: Partial<EvalQuestion> = {}): EvalQuestion {
   return {
-    id: qid(n), text: `What is the total sales for region ${n}?`, difficulty: 'simple', category: 'total', kind: 'answerable', ordered: false,
+    id: qid(n), text: `What is the total sales for region ${n}?`, difficulty: 'simple', category: 'total', kind: 'answerable', ordered: false, area: '',
     referenceDax: `EVALUATE ROW("Total", [Total Sales ${n}])`, variantDax: [], crosscheckDax: '', origin: 'generated', status: 'ok', invalidReason: '',
     ground: ground(), ...over,
   };
@@ -51,6 +51,19 @@ export function result(questionId: string, evalRunId: string, verdict: Verdict =
 
 export function runSummary(id: string, over: Partial<EvalRunSummary> = {}): EvalRunSummary {
   return { id, backend: 'simulated', status: 'complete', createdAt: NOW, finishedAt: NOW, current: true, questionCount: 25, answered: 25, ...over };
+}
+
+export const coverageArea = (name: string, questions: number, over: Partial<CoverageArea> = {}): CoverageArea => (
+  { name, measures: 6, exposed: 6, questions, measuresUsed: Math.min(questions, 6), mentioned: false, ...over }
+);
+
+/** How a set of questions spreads over a model of three subject areas, as the server tells it. */
+export function coverage(over: Partial<EvalCoverage> = {}): EvalCoverage {
+  const areas = over.areas ?? [coverageArea('Production', 4), coverageArea('Sales', 3), coverageArea('Inventory', 3)];
+  return {
+    areas, classified: areas.reduce((sum, area) => sum + area.questions, 0), unclassified: 0,
+    tables: { used: ['Sales', 'ProductionLog', 'Products'], unused: ['Assets'] }, gaps: [], blind: [], overused: [], ...over,
+  };
 }
 
 export function gate(over: Partial<EvaluationGate> = {}): EvaluationGate {
@@ -169,7 +182,7 @@ export class FakeEval {
           const expectedApproved = manual && (item.approveExpected === true || (unchanged && known?.expectedApproved === true));
           const bad = item.kind === 'answerable' && (manual ? !expectedApproved : !item.referenceDax || item.referenceDax.includes('FAIL'));
           return {
-            id, text: item.text, difficulty: item.difficulty, category: item.category, kind: item.kind, ordered: item.ordered,
+            id, text: item.text, difficulty: item.difficulty, category: item.category, kind: item.kind, ordered: item.ordered, area: known?.area ?? '',
             referenceDax: item.referenceDax, variantDax: item.variantDax ?? [], crosscheckDax: item.crosscheckDax ?? '', origin: item.origin ?? 'user',
             status: bad ? 'invalid' : 'ok', invalidReason: bad ? manual ? 'Review and approve this supplied expected answer before it can be scored.' : 'The reference query returned no rows.' : '',
             ...(manual ? { expectedAnswer: item.expectedAnswer, expectedApproved } : {}),

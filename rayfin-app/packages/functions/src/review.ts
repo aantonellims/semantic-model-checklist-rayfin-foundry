@@ -4,7 +4,7 @@ import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
-import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
+import { deterministicId, ownerId, readArtifact, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
 import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
@@ -123,14 +123,16 @@ type Snapshot = { files: Map<string, string>; info: { id: string; displayName: s
 /** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. */
 export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>) {
   // The run and the stored copy do not depend on each other, so they are asked for together: a database that answers slowly costs one wait, not two.
-  const stored = readArtifact(ctx, id, 'model-definition');
+  const stored = readArtifactStamped(ctx, id, 'model-definition');
   stored.catch(() => undefined);
   const run = known ?? await loadRun(ctx, id);
-  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(await stored, 'base64'))));
+  const { content, stamp } = await stored;
+  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(content, 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
     throw new Error('Stored model definition is invalid.');
   }
-  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName } };
+  // `stamp` tells which stored copy these files are (see readArtifactStamped).
+  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp };
 }
 
 /** The model of a review as the checks and the agents read it: the stored copy, queried live with the signed-in user's own access. */
