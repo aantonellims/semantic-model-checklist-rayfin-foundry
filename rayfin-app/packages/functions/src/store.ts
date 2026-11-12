@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { RayfinContext } from '@microsoft/fabric-user-data-functions';
 import type { UniversalAppSchema } from '@rayfin-app/shared';
+import { pool, withRetry } from './resilience.js';
 
 export type StoreContext = Pick<RayfinContext<UniversalAppSchema>, 'getDataClient' | 'accessToken' | 'Secrets'>;
 
@@ -29,10 +30,13 @@ export async function readArtifact(ctx: StoreContext, referenceId: string, name:
   const parts: { part: number; content: string }[] = [];
   let cursor: string | undefined;
   for (;;) {
-    let query = data.AgentArtifact.select(['id', 'part', 'content'])
-      .where({ referenceId: { eq: referenceId }, name: { eq: name } }).orderBy({ part: 'asc' }).first(100);
-    if (cursor) query = query.after(cursor);
-    const page = await query.executePaginated();
+    const after = cursor;
+    const page = await withRetry(`read ${name}`, () => {
+      let query = data.AgentArtifact.select(['id', 'part', 'content'])
+        .where({ referenceId: { eq: referenceId }, name: { eq: name } }).orderBy({ part: 'asc' }).first(100);
+      if (after) query = query.after(after);
+      return query.executePaginated();
+    });
     parts.push(...page.items);
     if (parts.length > 3000) throw new Error('Stored artifact exceeds the application size limit.');
     if (!page.hasNextPage) break;
@@ -46,17 +50,26 @@ export async function readArtifact(ctx: StoreContext, referenceId: string, name:
   return parts.map((part) => part.content).join('');
 }
 
-export async function writeArtifact(ctx: StoreContext, referenceId: string, name: string, content: string): Promise<void> {
+/** How many rows of one artifact are written at a time: enough to hide the round trips, few enough not to crowd a slow service. */
+const WRITE_LANES = 6;
+
+/**
+ * Replaces the artifact. Every attempt starts from what is stored at that moment, so an attempt that is repeated after a call that did not
+ * answer (which may still complete) leaves one complete copy, never a mixture. A caller that already abandons slow writes by itself passes
+ * `tries: 1`, so that its abandoned write does not go on repeating itself behind its back.
+ */
+export async function writeArtifact(
+  ctx: StoreContext, referenceId: string, name: string, content: string, options: { tries?: number; quiet?: boolean } = {},
+): Promise<void> {
   if (!content || content.length > 8_000_000) throw new Error('Artifact is empty or exceeds the application size limit.');
   const data = ctx.getDataClient();
-  const existing = await data.AgentArtifact.select(['id'])
-    .where({ referenceId: { eq: referenceId }, name: { eq: name } }).first(3000).execute();
-  for (const row of existing) await data.AgentArtifact.delete({ id: row.id });
   const owner_id = ownerId(ctx);
-  for (let offset = 0; offset < content.length; offset += 4000) {
-    await data.AgentArtifact.create({
-      id: randomUUID(), owner_id, referenceId, name,
-      part: offset / 4000, content: content.slice(offset, offset + 4000),
-    });
-  }
+  const chunks: { part: number; content: string }[] = [];
+  for (let offset = 0; offset < content.length; offset += 4000) chunks.push({ part: offset / 4000, content: content.slice(offset, offset + 4000) });
+  await withRetry(`write ${name}`, async () => {
+    const existing = await data.AgentArtifact.select(['id'])
+      .where({ referenceId: { eq: referenceId }, name: { eq: name } }).first(3000).execute();
+    await pool(existing, WRITE_LANES, (row) => data.AgentArtifact.delete({ id: row.id }));
+    await pool(chunks, WRITE_LANES, (chunk) => data.AgentArtifact.create({ id: randomUUID(), owner_id, referenceId, name, ...chunk }));
+  }, { kind: 'write', tries: options.tries, quiet: options.quiet });
 }

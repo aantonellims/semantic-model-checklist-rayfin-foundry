@@ -3,6 +3,7 @@ import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
 import { findings, loadRun, scoped } from './runs.js';
+import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAuth.js';
 
@@ -17,8 +18,10 @@ async function readRunIdentity(ctx: StoreContext, runId: string): Promise<RunIde
   let raw: string;
   try {
     raw = await readArtifact(ctx, runId, 'run-identity');
-  } catch {
-    return undefined;
+  } catch (error) {
+    // Only a review that has no identity is "from before per-user sign-in": a database that did not answer must not pass for that.
+    if (error instanceof Error && /artifact is not available\.$/.test(error.message)) return undefined;
+    throw error;
   }
   const value: unknown = JSON.parse(raw);
   if (!value || typeof value !== 'object') return undefined;
@@ -41,8 +44,8 @@ export async function requireRunIdentity(ctx: StoreContext, runId: string, ident
 }
 
 async function signoffRows(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
-    .where({ runId: { eq: runId } }).first(200).execute();
+  return await withRetry('read the sign-offs', () => ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
+    .where({ runId: { eq: runId } }).first(200).execute());
 }
 
 export function signoffMap(rows: { itemId: string; done: boolean; updatedAt: Date | string }[]): Record<string, { done: boolean; updatedAt: string }> {
@@ -53,8 +56,8 @@ export async function approvalSummary(ctx: StoreContext, runId: string) {
   const run = await loadRun(ctx, runId);
   const [results, signoffs, approvals, evaluation] = await Promise.all([
     findings(ctx, runId), signoffRows(ctx, runId),
-    ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
-      .where({ runId: { eq: runId } }).first(200).execute(),
+    withRetry('read the approvals', () => ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
+      .where({ runId: { eq: runId } }).first(200).execute()),
     evaluationGate(ctx, runId),
   ]);
   // A tick only counts for the finding it was made against: a re-run that changed the verdict needs a fresh confirmation.
@@ -131,8 +134,10 @@ const signoffRowId = (runId: string, itemId: string) => deterministicId(`signoff
 export async function invalidateStaleSignoff(ctx: StoreContext, runId: string, itemId: string, status: string): Promise<void> {
   const data = ctx.getDataClient();
   const id = signoffRowId(runId, itemId);
-  const [row] = await data.ReviewSignoff.select(['id', 'done', 'statusAtSignoff']).where({ id: { eq: id } }).first(1).execute();
-  if (row?.done && row.statusAtSignoff !== status) await data.ReviewSignoff.update({ id }, { done: false, updatedAt: new Date() });
+  await withRetry(`withdraw the sign-off of ${itemId}`, async () => {
+    const [row] = await data.ReviewSignoff.select(['id', 'done', 'statusAtSignoff']).where({ id: { eq: id } }).first(1).execute();
+    if (row?.done && row.statusAtSignoff !== status) await data.ReviewSignoff.update({ id }, { done: false, updatedAt: new Date() });
+  }, { kind: 'write' });
 }
 
 export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean): Promise<string> {

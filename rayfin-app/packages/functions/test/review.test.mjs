@@ -1,5 +1,6 @@
 import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
@@ -363,7 +364,8 @@ function failing(ctx, { onFindingSelect, onRunUpdate, onFullFindingSelect }) {
   ctx.getDataClient = () => ({
     ...data,
     ReviewFinding: { ...data.ReviewFinding, select: (fields) => {
-      const refusal = fields.length === 1 ? onFindingSelect?.() : onFullFindingSelect?.();
+      // The read of one verdict (before it is written) selects a few fields; the read of the whole review selects all of them.
+      const refusal = fields.length <= 5 ? onFindingSelect?.() : onFullFindingSelect?.();
       if (refusal) return refusal();
       return data.ReviewFinding.select(fields);
     } },
@@ -487,6 +489,129 @@ test('a step that cannot finish answers before the platform gives up: with its v
   const trace = JSON.parse(await readArtifact(second.ctx, prepared.run.id, 'step-trace'));
   assert.equal(trace.state, 'finished');
   assert.match(trace.events.at(-1), /failed: The step did not finish in time/);
+});
+
+test('a database call that fails for a moment is repeated, the step still finishes, and its trace says what had to be repeated', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  let refusals = 2;
+  failing(ctx, { onFullFindingSelect: () => (refusals-- > 0 ? refuses('HTTP Error 503')() : undefined) });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.unsaved, undefined);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:warn']);
+  assert.equal(rows.ReviewFinding.length, 1);
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01'));
+  const events = kept.events.join('\n');
+  assert.match(events, /database call "read the findings" failed after 0s \(HTTP Error 503\); trying again/);
+  assert.match(events, /database calls: 2 repeated, 0 slow/);
+  assert.match(kept.events.at(-1), /answered$/);
+});
+
+test('the verdicts of a step are written side by side, not one after the other', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  let running = 0;
+  let peak = 0;
+  ctx.getDataClient = () => ({
+    ...data,
+    ReviewFinding: {
+      ...data.ReviewFinding,
+      select: (fields) => {
+        const query = data.ReviewFinding.select(fields);
+        // The read that comes before the write of one verdict selects four fields.
+        if (fields.length !== 4) return query;
+        const execute = query.execute.bind(query);
+        query.execute = async () => {
+          running++;
+          peak = Math.max(peak, running);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          running--;
+          return execute();
+        };
+        return query;
+      },
+    },
+  });
+  output = [verdict('i01', 'warn'), verdict('i02', 'fail'), verdict('i03', 'pass')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02', 'i03'], token));
+  assert.equal(peak, 3);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:fail', 'i03:pass']);
+  assert.equal(rows.ReviewFinding.length, 3);
+});
+
+test('results that a step handed back never replace a verdict that was written after they were produced', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const result = (status, headline) => ({ itemId: 'i01', status, headline, evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true });
+  const older = sealVerdicts(ctx, run.id, [result('fail', 'Produced a minute ago')], {}, new Date(Date.now() - 60_000));
+  // A later run of the check finished and saved its verdict while the older results were still waiting to be saved.
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const skipped = JSON.parse(await saveReviewFindings(ctx, run.id, older.payload, older.seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'warn', 'the later verdict stays');
+  assert.deepEqual([skipped.saved, skipped.newer], [[], ['i01']]);
+  assert.equal(skipped.results.find((entry) => entry.itemId === 'i01').status, 'warn');
+
+  const fresh = sealVerdicts(ctx, run.id, [result('fail', 'Produced now')]);
+  const written = JSON.parse(await saveReviewFindings(ctx, run.id, fresh.payload, fresh.seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'fail');
+  assert.deepEqual([written.saved, written.newer], [['i01'], []]);
+
+  // Results sealed before they carried a time (by a server of an older version) are saved as they always were.
+  const payload = JSON.stringify({ verdicts: [result('pass', 'From an older server')], diagnostics: {} });
+  const key = createHmac('sha256', 'test-secret').update('smc.unsaved-verdicts.v1').digest();
+  const seal = createHmac('sha256', key).update(`${run.id}\ntest-owner\n${payload}`).digest('hex');
+  const legacy = JSON.parse(await saveReviewFindings(ctx, run.id, payload, seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'pass');
+  assert.deepEqual([legacy.saved, legacy.newer], [['i01'], []]);
+});
+
+test('saving the results that were handed back answers within its time even when the review cannot be read back, and says which results it saved', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const sealed = sealVerdicts(ctx, run.id, [{ itemId: 'i01', status: 'warn', headline: 'Finding', evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true }]);
+  failing(ctx, { onFullFindingSelect: hangs });
+  const started = Date.now();
+  const answer = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal, { readBackMs: 300 }));
+  assert.ok(Date.now() - started < 3_000, 'it did not wait for the database that went quiet');
+  assert.equal(answer.stateUnavailable, true);
+  assert.deepEqual(answer.saved, ['i01']);
+  assert.equal(rows.ReviewFinding.length, 1);
+});
+
+test('once the verdicts are saved, a database that goes quiet does not turn the step into a failure or hand the saved verdicts back', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  // Everything about the sign-offs (withdrawing a tick, reading the review back) never answers.
+  ctx.getDataClient = () => ({ ...data, ReviewSignoff: { ...data.ReviewSignoff, select: () => chain(() => new Promise(() => undefined)) } });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { deadlineMs: 5_500 }));
+  assert.equal(answer.unsaved, undefined, 'the verdicts are in the database: nothing is handed back');
+  assert.equal(answer.stateUnavailable, true);
+  assert.equal(rows.ReviewFinding.length, 1);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /verdicts saved/);
+  assert.match(events, /the review was not read back in time/);
+
+  // A step that runs out of time during that tail is an ordinary timeout: the page finds the verdicts in the database.
+  const second = testStore();
+  const prepared = JSON.parse(await prepareReview(second.ctx, url, '', token));
+  const secondData = second.ctx.getDataClient();
+  second.ctx.getDataClient = () => ({ ...secondData, ReviewSignoff: { ...secondData.ReviewSignoff, select: () => chain(() => new Promise(() => undefined)) } });
+  await assert.rejects(runReviewItems(second.ctx, prepared.run.id, ['i01'], token, { deadlineMs: 3_000 }), new RegExp(`${STEP_TIMED_OUT} \\(.*verdicts saved\\)`));
+  assert.equal(second.rows.ReviewFinding.length, 1);
+});
+
+test('a database that cannot be read is not mistaken for a review that has no owner', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  ctx.getDataClient = () => ({ ...data, AgentArtifact: { ...data.AgentArtifact, select: () => { throw new Error('HTTP Error 503'); } } });
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], token), /HTTP Error 503/);
+  await assert.rejects(hostedState(ctx), /HTTP Error 503/);
 });
 
 test('the trace of a step that ended with an execution error is kept under a name of its own, and a clean step leaves none', async () => {

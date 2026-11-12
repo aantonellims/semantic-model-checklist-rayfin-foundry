@@ -1,3 +1,8 @@
+import { retryPolicy } from '../../dist/resilience.js';
+
+// A repeated database call waits a few milliseconds here, not the pause of a real service that did not answer.
+retryPolicy.pausesMs = [2, 4];
+
 export const TENANT = '11111111-1111-4111-8111-111111111111';
 export const SIGN_IN_CLIENT = '22222222-2222-4222-8222-222222222222';
 export const USER_OID = '33333333-3333-4333-8333-333333333333';

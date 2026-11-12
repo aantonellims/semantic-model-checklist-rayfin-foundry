@@ -114,6 +114,25 @@ export function planBatches(items: Item[], size: number): Item[][] {
   for (const item of items.filter((candidate) => candidate.heavy)) batches.push([item]);
   return batches;
 }
+
+/**
+ * The backend steps a run takes within one section, in order: the validation questions (i70) first and alone; then, when the run is a retry that the
+ * person asked for or holds nothing but checks that failed before, those checks one per step (sharing a step is what starved them); then every
+ * other check in shared steps. `alone` names the checks that got a step to themselves for that reason: they are not retried again on their own.
+ */
+export function planSection(items: Item[], options: { failedBefore: (itemId: string) => boolean; retrying: boolean; onlyFailed: boolean; size?: number }): { batches: Item[][]; alone: Set<string> } {
+  const preparation = items.filter((item) => item.id === 'i70');
+  const rest = items.filter((item) => item.id !== 'i70');
+  const alone = new Set(options.retrying || options.onlyFailed ? rest.filter((item) => options.failedBefore(item.id)).map((item) => item.id) : []);
+  return {
+    batches: [
+      ...(preparation.length ? [preparation] : []),
+      ...planBatches(rest.filter((item) => alone.has(item.id)), 1),
+      ...planBatches(rest.filter((item) => !alone.has(item.id)), options.size ?? 3),
+    ],
+    alone,
+  };
+}
 export function findingsFrom(value: unknown): Finding[] {
   return array(value).map((entry) => {
     const item = object(entry);

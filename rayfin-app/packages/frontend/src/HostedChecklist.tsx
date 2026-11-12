@@ -1,4 +1,4 @@
-import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, PenLine, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
+import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, PenLine, Play, RotateCw, Save, Sparkles, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
@@ -12,16 +12,18 @@ import { getRayfinClient } from '@/lib/rayfin-client';
 import { NextSteps } from '@/NextSteps';
 import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
+import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
+import { readWithRetry, saveHandedBack, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
   ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, runFrom, sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
+  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { StatusBadge } from '@/status';
 import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
@@ -85,6 +87,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
+  // Results that finished but that the database did not accept are kept in this tab (see pending-saves.ts); each change to them asks for a new render.
+  const [, setPendingVersion] = useState(0);
   // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page. Each time the page
   // changes it is a new `instance`: what a page that was left says afterwards (that it is busy, say) is ignored, and the reason a page gave for
   // being busy goes with it.
@@ -358,7 +362,81 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
-  async function runItems(ids: string[]) {
+  /** What the person reads when results that a step finished could not be saved: where they are now, and what to do next. */
+  function unsavedText(names: string, kept: string[], outcome: Extract<SaveOutcome, { ok: false }>): string {
+    const reason = message(outcome.failure).replace(/[.\s]*$/, '');
+    if (outcome.why === 'refused') return `${names} finished, but the server did not accept their results. ${reason}. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.`;
+    if (outcome.why === 'session') {
+      return kept.length
+        ? `${names} finished, but their results could not be saved yet. ${SESSION_ENDED} The results are kept in this tab and are saved first once you reconnect, without running the checks again. Choose Reconnect and resume.`
+        : `${names} finished, but their results could not be saved. ${SESSION_ENDED} Everything checked before is saved. Choose Reconnect and resume to run the remaining checks again.`;
+    }
+    if (!kept.length) return `${names} finished, but their results could not be saved. ${reason}. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.`;
+    return outcome.why === 'stopped'
+      ? `Stopped while saving the results of ${names}. They are kept in this tab: choose Save pending results to save them without running the checks again.`
+      : `${names} finished, but the database did not accept their results yet (${reason}). They are kept in this tab, so the checks do not run again: choose Save pending results to save them. Everything checked before is saved.`;
+  }
+
+  /**
+   * Saves the results that steps of this review finished and the database did not accept, which this tab kept. It stops at the first that cannot be
+   * saved. `saved` are the checks whose results the database has now, `state` is the review as the server read it back (when it could), and
+   * `failure` is what stopped the rest, which stays kept.
+   */
+  async function savePending(id: string, announce: (text: string) => void): Promise<{ saved: string[]; state?: Record<string, unknown>; failure?: { names: string; kept: string[]; outcome: Extract<SaveOutcome, { ok: false }> } }> {
+    const saved: string[] = [];
+    const api = client;
+    if (!api) return { saved };
+    let state: Record<string, unknown> | undefined;
+    const finish = () => setPendingVersion((version) => version + 1);
+    for (const entry of pendingSavesFor(id)) {
+      const names = entry.itemIds.join(', ');
+      const outcome = await saveHandedBack((timeoutMs) => api.functions.saveReviewFindings.invoke({ runId: id, payload: entry.payload, seal: entry.seal }, { timeoutMs }), {
+        names, announce, stopped: () => stopRequested.current,
+      });
+      if (outcome.ok) {
+        forgetPendingSave(entry.seal);
+        saved.push(...entry.itemIds);
+        if (Array.isArray(outcome.answer.results)) state = outcome.answer;
+      } else if (outcome.why === 'refused') {
+        // The server will never take these results: the checks have to run again, and they are still missing from the review.
+        forgetPendingSave(entry.seal);
+      } else {
+        finish();
+        return { saved, state, failure: { names, kept: entry.itemIds, outcome } };
+      }
+    }
+    finish();
+    return { saved, state };
+  }
+
+  async function savePendingResults() {
+    if (!client || !run || busy || operation.current) return;
+    operation.current = true;
+    setRunning(true);
+    stopRequested.current = false;
+    setError('');
+    setNotice('');
+    try {
+      const flushed = await savePending(run.id, setBusy);
+      if (flushed.saved.length) {
+        applyReview(flushed.state ?? object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })))));
+      }
+      if (flushed.failure) {
+        if (flushed.failure.outcome.why === 'session') rememberInterruptedReview(run.id);
+        setError(unsavedText(flushed.failure.names, flushed.failure.kept, flushed.failure.outcome));
+      } else {
+        setNotice(flushed.saved.length ? `Saved the results of ${flushed.saved.join(', ')}.` : 'Nothing was waiting to be saved.');
+      }
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      operation.current = false;
+      setRunning(false);
+      setBusy('');
+    }
+  }
+
+  async function runItems(ids: string[], options: { retrying?: boolean } = {}) {
     if (!client || !run || !foundryReady || busy || staleInputs || operation.current || !ids.length || !account) return;
     operation.current = true;
     setRunning(true);
@@ -371,8 +449,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setReport(undefined);
     const targets = new Set(ids);
     if (!questionsReady && ids.some((id) => NEEDS_QUESTIONS.test(id))) targets.add('i70');
-    // Checks that have all failed before are retried one per backend step from the start: sharing a step is what starved them.
-    const batchSize = ids.every((id) => results.some((result) => result.itemId === id && lastRunFailed(result))) ? 1 : 3;
+    // Checks that failed before are retried one per backend step from the start (sharing a step is what starved them) when the person asked to retry
+    // failed checks or the run holds nothing else.
+    const failedBefore = (itemId: string) => results.some((result) => result.itemId === itemId && lastRunFailed(result));
+    const onlyFailed = ids.every(failedBefore);
     const dependent = (item: Item) => NEEDS_QUESTIONS.test(item.id);
     const stopped = () => {
       if (!stopRequested.current) return false;
@@ -384,30 +464,53 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       let prepared = questionsReady;
       // Checks the recovery of a lost step has already repeated on their own in this run.
       const repeated = new Set<string>();
-      // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again.
-      const settle = async (answer: Record<string, unknown>, batch: Item[]) => {
-        if (answer.unsaved !== undefined) {
-          const { payload, seal } = object(answer.unsaved);
-          for (let attempt = 1; ; attempt++) {
-            try {
-              return object(functionOutput(await client.functions.saveReviewFindings.invoke({
-                runId: run.id, payload: string(payload), seal: string(seal),
-              }, { timeoutMs: 60_000 })));
-            } catch (failure) {
-              if (attempt < 2 && !isSessionLost(failure)) {
-                await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_PAUSE_MS));
-                continue;
-              }
-              // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
-              const lost = isSessionLost(failure);
-              if (lost) rememberInterruptedReview(run.id);
-              const next = lost ? 'Choose Reconnect and resume to run the remaining checks again.' : 'Run the remaining checks again with Resume remaining checks.';
-              throw new UnsavedVerdictsError(`${batch.map((item) => item.id).join(', ')} finished, but their results could not be saved. ${message(failure).replace(/[.\s]*$/, '.')} Everything checked before is saved. ${next}`);
-            }
-          }
+      // Results that an earlier step finished and the database did not accept are saved before anything runs: running those checks again would only repeat work that is done.
+      if (pendingSavesFor(run.id).length) {
+        const flushed = await savePending(run.id, setBusy);
+        if (flushed.saved.length) {
+          const state = flushed.state ?? object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
+          latest = validateResults(state.results, sections);
+          prepared = state.questionsReady === true;
+          applyReview(state);
+          for (const itemId of flushed.saved) targets.delete(itemId);
         }
-        // The results are saved but the step could not read the review back: the page asks for it.
-        if (!Array.isArray(answer.results)) return object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+        if (flushed.failure) {
+          if (flushed.failure.outcome.why === 'session') rememberInterruptedReview(run.id);
+          throw new UnsavedVerdictsError(unsavedText(flushed.failure.names, flushed.failure.kept, flushed.failure.outcome));
+        }
+      }
+      // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again:
+      // it keeps them in this tab from the moment they arrive, and asks again, with growing waits, while the database does not accept them.
+      const settle = async (handed: Record<string, unknown>, batch: Item[]) => {
+        let answer = handed;
+        if (handed.unsaved !== undefined) {
+          const { payload, seal } = object(handed.unsaved);
+          const names = batch.map((item) => item.id).join(', ');
+          const keptIds = realVerdictIds(string(payload), batch.map((item) => item.id));
+          const entry: PendingSave = { runId: run.id, itemIds: keptIds, payload: string(payload), seal: string(seal), at: Date.now() };
+          // Execution errors are not worth keeping (the checks have to run again anyway); a real verdict is the work of an agent.
+          if (keptIds.length) {
+            rememberPendingSave(entry);
+            setPendingVersion((version) => version + 1);
+          }
+          const outcome = await saveHandedBack((timeoutMs) => client.functions.saveReviewFindings.invoke({ runId: run.id, payload: entry.payload, seal: entry.seal }, { timeoutMs }), {
+            names, announce: setBusy, stopped: () => stopRequested.current,
+          });
+          if (!outcome.ok) {
+            // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
+            if (outcome.why === 'session') rememberInterruptedReview(run.id);
+            if (outcome.why === 'refused') {
+              forgetPendingSave(entry.seal);
+              setPendingVersion((version) => version + 1);
+            }
+            throw new UnsavedVerdictsError(unsavedText(names, keptIds, outcome));
+          }
+          forgetPendingSave(entry.seal);
+          setPendingVersion((version) => version + 1);
+          answer = outcome.answer;
+        }
+        // The results are saved but the server could not read the review back: the page asks for it.
+        if (!Array.isArray(answer.results)) return object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
         return answer;
       };
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
@@ -504,18 +607,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       };
       for (const section of sections) {
         const items = section.items.filter((item) => targets.has(item.id));
-        const preparation = items.filter((item) => item.id === 'i70');
-        const remaining = items.filter((item) => item.id !== 'i70');
-        const batches = [...(preparation.length ? [preparation] : []), ...planBatches(remaining, batchSize)];
+        const { batches, alone } = planSection(items, { failedBefore, retrying: options.retrying === true, onlyFailed });
         for (const batch of batches) {
           if (stopped()) return;
           if (batch.some(dependent) && !prepared) continue;
           await check(batch, section.title, 'Foundry agent checking');
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
-          // service can use up a whole step. Not when failed checks are being retried on request (they already are alone), not i70 (the checks that
+          // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
           // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
-          if (batch.length < 2 && (batchSize === 1 || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
+          if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
           for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
             if (stopped()) return;
             if (dependent(item) && !prepared) continue;
@@ -529,7 +630,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         setBusy('Writing the executive summary...');
         await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
-      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
       if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
     } catch (failure) {
       const reason = message(failure);
@@ -746,6 +847,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const kept = results.filter(keptAfterFailedRerun).map((result) => result.itemId);
   // What Retry failed checks runs: the checks without a result, the ones that kept an earlier result, and the checks that wait for the questions of a failed i70.
   const retryable = [...new Set([...failed, ...kept, ...(failed.includes('i70') ? missing.filter((id) => NEEDS_QUESTIONS.test(id)) : [])])];
+  // Results that finished but that the database did not accept: kept in this tab until they are saved. They are read at each render (a few
+  // kilobytes at most); changing them asks for a new render.
+  const pending = runId ? pendingSavesFor(runId) : [];
+  const pendingIds = [...new Set(pending.flatMap((entry) => entry.itemIds))];
   const unverifiedIds = new Set(approval?.unverified.map((entry) => entry.itemId) ?? []);
   const countOf = (status: string) => results.filter((result) => result.status === status).length;
   const percent = Math.round((assessed.length / (total || 1)) * 100);
@@ -840,7 +945,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>
             <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}><ListChecks className="size-4" aria-hidden />Run selected</button>
             {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
-            {!!retryable.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(retryable)}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
+            {!!retryable.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(retryable, { retrying: true })}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
             {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}><Sparkles className="size-4" aria-hidden />Generate summary</button>}
             {running && <button type="button" className={stop} onClick={() => { stopRequested.current = true; }}><Square className="size-3.5" aria-hidden />Stop after current batch</button>}
             <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}><FileText className="size-4" aria-hidden />Open full report</button>
@@ -857,6 +962,15 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
           </div>
           {!!run && !!authSettings && !account && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to run checks with your own access.</p>}
+          {!!pendingIds.length && (
+            <div role="group" aria-label="Results waiting to be saved" className={callout.warn}>
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span className="min-w-0 flex-1">
+                The results of {pendingIds.join(', ')} are finished but not saved yet: the database did not accept them. They are kept in this browser tab, so the checks do not run again.
+              </span>
+              <button type="button" className={button} disabled={!!busy || running || !client} onClick={() => void savePendingResults()}><Save className="size-4" aria-hidden />Save pending results</button>
+            </div>
+          )}
           {!!kept.length && (
             <p className={callout.warn}>
               <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />

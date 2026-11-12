@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
 } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
@@ -116,6 +116,26 @@ describe('server data decoding', () => {
     expect(ids(planBatches([item('i01'), item('i02'), item('i03')], 1))).toEqual([['i01'], ['i02'], ['i03']]);
     expect(ids(planBatches([item('i01', true), item('i02', true)], 3))).toEqual([['i01'], ['i02']]);
     expect(planBatches([], 3)).toEqual([]);
+  });
+
+  it('plans a section: i70 first and alone, failed checks one per step when the run is a retry or holds nothing else, the rest in shared steps', () => {
+    const item = (id: string, heavy = false) => ({ id, text: id, critical: false, ...(heavy ? { heavy: true } : {}) });
+    const ids = (batches: { id: string }[][]) => batches.map((batch) => batch.map((entry) => entry.id));
+    const items = [item('i70'), item('i71'), item('i72'), item('i73'), item('i74', true)];
+    const failed = new Set(['i71', 'i72']);
+    const failedBefore = (id: string) => failed.has(id);
+    // An ordinary run: everything shares steps, whatever failed before.
+    expect(ids(planSection(items, { failedBefore, retrying: false, onlyFailed: false }).batches)).toEqual([['i70'], ['i71', 'i72', 'i73'], ['i74']]);
+    // A retry on request: the checks that failed run one per step, and what never ran (the checks that waited for i70) still shares steps.
+    const retry = planSection(items, { failedBefore, retrying: true, onlyFailed: false });
+    expect(ids(retry.batches)).toEqual([['i70'], ['i71'], ['i72'], ['i73'], ['i74']]);
+    expect([...retry.alone].sort()).toEqual(['i71', 'i72']);
+    // A run that holds nothing but failed checks does the same without being asked.
+    expect(ids(planSection([item('i01'), item('i02'), item('i03')], { failedBefore: () => true, retrying: false, onlyFailed: true }).batches)).toEqual([['i01'], ['i02'], ['i03']]);
+    // The checks that never ran are shared in threes, after the ones that run alone.
+    const mixed = planSection([item('i01'), item('i02'), item('i03'), item('i04'), item('i05')], { failedBefore: (id) => id === 'i02', retrying: true, onlyFailed: false });
+    expect(ids(mixed.batches)).toEqual([['i02'], ['i01', 'i03', 'i04'], ['i05']]);
+    expect(planSection([], { failedBefore, retrying: true, onlyFailed: false }).batches).toEqual([]);
   });
 
   it('drops the warning sign the checklist source puts in front of a critical check, and nothing else', () => {

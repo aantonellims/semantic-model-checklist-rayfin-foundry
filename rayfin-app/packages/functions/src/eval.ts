@@ -25,6 +25,7 @@ import {
 import { questionsToMarkdown, runToCsv, runToMarkdown, safeFileName } from './core/evalReport.js';
 import { publicError } from './errors.js';
 import { withinDeadline } from './deadline.js';
+import { pool } from './resilience.js';
 import { boundWorkspaceName } from './workspaceName.js';
 
 // ---- What the page receives ----
@@ -164,21 +165,6 @@ const dateText = (value: unknown): string => {
   return Number.isFinite(time) ? new Date(time).toISOString() : '';
 };
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
-
-/** Runs `work` over the items, at most `size` at a time, and returns the results in the order of the items. */
-async function pool<T, R>(items: T[], size: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  const worker = async () => {
-    for (;;) {
-      const index = next++;
-      if (index >= items.length) return;
-      results[index] = await work(items[index], index);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
-  return results;
-}
 
 const pack = (value: unknown): string => Buffer.from(gzipSync(strToU8(JSON.stringify(value)))).toString('base64');
 function unpack(text: string): unknown {

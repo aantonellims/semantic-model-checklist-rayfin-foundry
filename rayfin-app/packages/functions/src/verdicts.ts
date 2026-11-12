@@ -44,8 +44,9 @@ const signature = (ctx: StoreContext, runId: string, payload: string) => {
   return createHmac('sha256', key).update(`${runId}\n${ownerId(ctx)}\n${payload}`).digest();
 };
 
-export function sealVerdicts(ctx: StoreContext, runId: string, verdicts: Verdict[], diagnostics: StepDiagnostics = {}): SealedVerdicts {
-  const payload = JSON.stringify({ verdicts, diagnostics });
+export function sealVerdicts(ctx: StoreContext, runId: string, verdicts: Verdict[], diagnostics: StepDiagnostics = {}, producedAt: Date = new Date()): SealedVerdicts {
+  // The time the verdicts were produced is sealed with them: a verdict that is saved later never replaces one that was written after it.
+  const payload = JSON.stringify({ verdicts, diagnostics, producedAt: producedAt.toISOString() });
   return { payload, seal: signature(ctx, runId, payload).toString('hex') };
 }
 
@@ -53,7 +54,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
 const text = (value: unknown, max: number) => (typeof value === 'string' && value.length <= max ? value : undefined);
 
 /** Checks the signature (which also ties the verdicts to this run and this user) and the shape of what it covers. */
-export function openVerdicts(ctx: StoreContext, runId: string, payload: unknown, seal: unknown): { verdicts: Verdict[]; diagnostics: StepDiagnostics } {
+export function openVerdicts(ctx: StoreContext, runId: string, payload: unknown, seal: unknown): { verdicts: Verdict[]; diagnostics: StepDiagnostics; producedAt?: Date } {
   if (typeof payload !== 'string' || typeof seal !== 'string' || payload.length > MAX_PAYLOAD || !/^[0-9a-f]{64}$/.test(seal)) throw new Error(REFUSED);
   const expected = signature(ctx, runId, payload);
   const given = Buffer.from(seal, 'hex');
@@ -72,5 +73,6 @@ export function openVerdicts(ctx: StoreContext, runId: string, payload: unknown,
     return { itemId, status: entry.status as Verdict['status'], headline, evidence, recommendation, fixable: entry.fixable };
   });
   const diagnostics = isRecord(parsed.diagnostics) && JSON.stringify(parsed.diagnostics).length <= MAX_DIAGNOSTICS ? parsed.diagnostics : {};
-  return { verdicts, diagnostics };
+  const stamp = typeof parsed.producedAt === 'string' ? new Date(parsed.producedAt) : undefined;
+  return { verdicts, diagnostics, producedAt: stamp && Number.isFinite(stamp.getTime()) ? stamp : undefined };
 }

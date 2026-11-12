@@ -3,11 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import { RERUN_FAILED_MARK, type Finding, type Section } from '@/review-data';
 import { peekInterruptedReview, recoveryTiming } from '@/session-recovery';
+import { pendingSavesFor, rememberPendingSave } from '@/pending-saves';
 import { api, authSettings, finding, getClient, guid, portal, resetHarness, resumeLastReview, reviewJson, run, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
-vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, SAVE_RETRY_PAUSE_MS: 0 }));
+vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), LOST_STEP_PAUSE_MS: 0, SAVE_PAUSES_MS: [0, 0, 0], READ_PAUSES_MS: [0, 0] }));
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 const title = sections[0].title;
@@ -782,66 +783,155 @@ describe('a step that the platform gave up on while the server went on with it',
 
 describe('a step whose results could not be saved by the server', () => {
   const sealed = 'ab'.repeat(32);
-  const handedBack = (ids: string[]) => ({ unsaved: { payload: JSON.stringify(ids.map((itemId) => ({ itemId }))), seal: sealed }, saveError: 'HTTP Error 401', errors: {}, tools: [] });
+  const payloadOf = (ids: string[], status = 'pass') => JSON.stringify({ verdicts: ids.map((itemId) => ({ itemId, status })), diagnostics: {} });
+  const handedBack = (ids: string[], status = 'pass') => ({ unsaved: { payload: payloadOf(ids, status), seal: sealed }, saveError: 'HTTP Error 401', errors: {}, tools: [] });
+  const handBackAlways = (status = 'pass') => api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds, status));
   const savingPasses = () => api.saveReviewFindings.invoke.mockImplementation(async () => {
     store.saved = { ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: store.saved.sections.flatMap((section) => section.items).map((item) => finding(item.id, 'pass')) };
     return reviewJson(store.saved);
   });
+  const waiting = () => screen.queryByRole('group', { name: 'Results waiting to be saved' });
 
   it('saves the results it handed back with one more call, and does not run the checks again', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
-    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    handBackAlways();
     savingPasses();
     await openSavedReview();
     press('Run full checklist');
     await screen.findByText(done);
     expect(requested()).toEqual([['i01', 'i02', 'i03']]);
     expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
-    expect(api.saveReviewFindings.invoke).toHaveBeenCalledWith({ runId: run.id, payload: JSON.stringify([{ itemId: 'i01' }, { itemId: 'i02' }, { itemId: 'i03' }]), seal: sealed }, { timeoutMs: 60_000 });
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledWith({ runId: run.id, payload: payloadOf(['i01', 'i02', 'i03']), seal: sealed }, { timeoutMs: 100_000 });
     expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(pendingSavesFor(run.id)).toEqual([]);
   });
 
-  it('tries once more when the save fails, and then carries on', async () => {
+  it('asks again, with waits, while the database does not accept the results, and then carries on', async () => {
     store.saved.sections = [sectionOf(['i01'])];
-    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    handBackAlways();
     savingPasses();
     const saving = api.saveReviewFindings.invoke.getMockImplementation()!;
-    api.saveReviewFindings.invoke.mockRejectedValueOnce(new Error('Failed to fetch')).mockImplementation(saving);
+    api.saveReviewFindings.invoke.mockRejectedValueOnce(new Error('Failed to fetch')).mockRejectedValueOnce(new Error('Request timed out after 100000ms'))
+      .mockRejectedValueOnce(new Error('HTTP Error 503')).mockImplementation(saving);
     await openSavedReview();
     press('Run full checklist');
     await screen.findByText(done);
-    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(2);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(4);
     expect(requested()).toEqual([['i01']]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(pendingSavesFor(run.id)).toEqual([]);
   });
 
-  it('stops with a clear message that keeps what was saved when the results cannot be saved either', async () => {
+  it('keeps the results in this tab when the database never accepts them, and saves them later without running the checks again', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
     store.saved.results = [finding('i04', 'pass')];
-    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
-    api.saveReviewFindings.invoke.mockRejectedValue(new Error('Request timed out after 60000ms'));
+    handBackAlways();
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('Request timed out after 100000ms'));
     await openSavedReview();
     press('Run full checklist');
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('i01, i02, i03 finished, but their results could not be saved. Request timed out after 60000ms. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.');
+    expect(alert).toHaveTextContent('i01, i02, i03 finished, but the database did not accept their results yet (Request timed out after 100000ms). They are kept in this tab, so the checks do not run again: choose Save pending results to save them. Everything checked before is saved.');
     expect(alert).not.toHaveTextContent('Reload the app');
-    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(2);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(4);
     expect(requested()).toEqual([['i01', 'i02', 'i03']]);
     expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
-    expect(await screen.findByRole('button', { name: 'Resume remaining checks' })).toBeEnabled();
+    expect(waiting()).toHaveTextContent('The results of i01, i02, i03 are finished but not saved yet');
+    expect(pendingSavesFor(run.id)).toHaveLength(1);
+
+    savingPasses();
+    press('Save pending results');
+    await waitFor(() => expect(waiting()).toBeNull());
+    expect(await screen.findByText('Saved the results of i01, i02, i03.')).toBeVisible();
+    expect(screen.getByText('4 / 4 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
+    expect(pendingSavesFor(run.id)).toEqual([]);
   });
 
-  it('offers to reconnect, and does not try again, when the results cannot be saved because the session ended', async () => {
+  it('does not keep an execution error: that check has to run again, so there is nothing to save later', async () => {
     store.saved.sections = [sectionOf(['i01', 'i02'])];
-    api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => handedBack(itemIds));
+    handBackAlways('error');
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('HTTP Error 503'));
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('i01, i02 finished, but their results could not be saved. HTTP Error 503. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.');
+    expect(pendingSavesFor(run.id)).toEqual([]);
+    expect(waiting()).toBeNull();
+  });
+
+  it('offers to reconnect, keeps the results, and does not try again, when they cannot be saved because the session ended', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    handBackAlways();
     api.saveReviewFindings.invoke.mockRejectedValue(Object.assign(new Error('HTTP Error 401'), { status: 401 }));
     await openSavedReview();
     press('Run full checklist');
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('i01, i02 finished, but their results could not be saved. Your Fabric session ended, so the app could not continue. Everything checked before is saved. Choose Reconnect and resume to run the remaining checks again.');
+    expect(alert).toHaveTextContent('i01, i02 finished, but their results could not be saved yet. Your Fabric session ended, so the app could not continue. The results are kept in this tab and are saved first once you reconnect, without running the checks again. Choose Reconnect and resume.');
     expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Reconnect and resume' })).toBeVisible();
     expect(peekInterruptedReview()).toBe(run.id);
+    expect(pendingSavesFor(run.id)).toHaveLength(1);
+  });
+
+  it('drops results that the server refuses to save, and says that the checks have to run again', async () => {
+    store.saved.sections = [sectionOf(['i01'])];
+    handBackAlways();
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('UserThrown: These results do not come from this review, so they were not saved. Run the checks again.'));
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('i01 finished, but the server did not accept their results. These results do not come from this review, so they were not saved. Run the checks again. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.');
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+    expect(pendingSavesFor(run.id)).toEqual([]);
+  });
+
+  it('stops asking when the person stops the run, and keeps the results', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02'])];
+    handBackAlways();
+    const refusing = latch();
+    api.saveReviewFindings.invoke.mockImplementation(async () => {
+      await refusing.opened;
+      throw new Error('HTTP Error 503');
+    });
+    await openSavedReview();
+    press('Run full checklist');
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop after current batch' }));
+    await act(async () => { refusing.open(); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Stopped while saving the results of i01, i02. They are kept in this tab: choose Save pending results to save them without running the checks again.');
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+    expect(pendingSavesFor(run.id)).toHaveLength(1);
+    expect(waiting()).toBeVisible();
+  });
+
+  it('saves what is waiting before it runs anything, and does not run those checks again', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03', 'i04'])];
+    rememberPendingSave({ runId: run.id, itemIds: ['i01', 'i02'], payload: payloadOf(['i01', 'i02']), seal: sealed, at: Date.now() });
+    api.saveReviewFindings.invoke.mockImplementation(async () => {
+      store.saved = { ...store.saved, run: { ...store.saved.run, status: 'partial' }, results: [finding('i01', 'pass'), finding('i02', 'pass')] };
+      return reviewJson(store.saved);
+    });
+    answerWith(() => []);
+    await openSavedReview();
+    // A page that was reloaded shows what was still waiting.
+    expect(waiting()).toHaveTextContent('The results of i01, i02 are finished but not saved yet');
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(api.saveReviewFindings.invoke).toHaveBeenCalledTimes(1);
+    expect(requested()).toEqual([['i03', 'i04']]);
+    expect(waiting()).toBeNull();
+    expect(screen.getByText('4 / 4 checks assessed')).toBeVisible();
+  });
+
+  it('runs nothing while the results that are waiting cannot be saved, and keeps them', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    rememberPendingSave({ runId: run.id, itemIds: ['i01'], payload: payloadOf(['i01']), seal: sealed, at: Date.now() });
+    api.saveReviewFindings.invoke.mockRejectedValue(new Error('HTTP Error 503'));
+    answerWith(() => []);
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByRole('alert')).toHaveTextContent('i01 finished, but the database did not accept their results yet (HTTP Error 503).');
+    expect(requested()).toEqual([]);
+    expect(pendingSavesFor(run.id)).toHaveLength(1);
   });
 
   it('asks for the review itself when the step saved its results but could not read them back', async () => {
@@ -854,6 +944,19 @@ describe('a step whose results could not be saved by the server', () => {
     expect(requested()).toEqual([['i01', 'i02', 'i03']]);
     expect(api.reviewState.invoke.mock.calls.length - statesBefore).toBeGreaterThanOrEqual(2);
     expect(api.saveReviewFindings.invoke).not.toHaveBeenCalled();
+    expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('asks for the review again when reading it fails once, and does not report results that were saved as lost', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    answerWith(() => [], () => ({ stateUnavailable: true, errors: {}, tools: [] }) as unknown as Response);
+    await openSavedReview();
+    const read = api.reviewState.invoke.getMockImplementation()!;
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('Request timed out after 90000ms')).mockRejectedValueOnce(new Error('HTTP Error 503')).mockImplementation(read);
+    press('Run full checklist');
+    await screen.findByText(done);
+    expect(requested()).toEqual([['i01', 'i02', 'i03']]);
     expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -989,5 +1092,28 @@ describe('retrying failed checks explicitly', () => {
     press('Run full checklist');
     await screen.findByText(done);
     expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i04']]);
+  });
+
+  it('runs the failed checks one per call even when the checks that wait for the questions of a failed i70 are retried with them', async () => {
+    store.saved.sections = [sectionOf(['i13', 'i15', 'i16'], 's4', 'Performance'), sectionOf(['i70', 'i71', 'i72'], 's8', 'Question validation')];
+    store.saved.results = [failedFinding('i13'), failedFinding('i15'), finding('i16', 'pass'), failedFinding('i70')];
+    answerWith(() => []);
+    await openSavedReview();
+    press('Retry failed checks');
+    await screen.findByText(done);
+    // Before this was fixed the two failed checks of the first section shared a step, as they had when they failed.
+    expect(requested()).toEqual([['i13'], ['i15'], ['i70'], ['i71', 'i72']]);
+    expect(screen.getByText('6 / 6 checks assessed')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not add a second automatic retry to a check that already ran on its own because it failed before', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i02', 'i03'])];
+    store.saved.results = [failedFinding('i01'), finding('i02', 'pass'), finding('i03', 'pass')];
+    answerWith((ids) => ids.filter((id) => id === 'i01'));
+    await openSavedReview();
+    press('Retry failed checks');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Some checks could not finish');
+    expect(requested()).toEqual([['i01']]);
   });
 });

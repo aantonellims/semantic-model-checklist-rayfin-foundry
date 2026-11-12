@@ -3,6 +3,7 @@ import { loadChecklist } from './core/checklist.js';
 import { HEAVY_ITEMS } from './foundryGuidance.js';
 import type { Item, Section } from './engine.js';
 import { resourceDir } from './resources.js';
+import { withRetry } from './resilience.js';
 import type { StoreContext } from './store.js';
 
 /**
@@ -39,16 +40,16 @@ export const scoped = (url: string) => checklist().filter((section) => section.s
 
 export async function loadRun(ctx: StoreContext, id: string) {
   // Rayfin 1.36.2 findById() selects only the primary key, so fields are always selected explicitly.
-  const rows = await ctx.getDataClient().ReviewRun.select([
+  const rows = await withRetry('load the review', () => ctx.getDataClient().ReviewRun.select([
     'id', 'modelUrl', 'dataAgentUrl', 'agentModel', 'displayName', 'status', 'createdAt',
-  ]).where({ id: { eq: id } }).first(1).execute();
+  ]).where({ id: { eq: id } }).first(1).execute());
   const run = rows[0];
   if (!run || ['preparing', 'error'].includes(run.status)) throw new Error('Load the semantic model successfully before running checks.');
   return run;
 }
 
 export async function findings(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewFinding.select([
+  return await withRetry('read the findings', () => ctx.getDataClient().ReviewFinding.select([
     'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'fixable', 'updatedAt',
-  ]).where({ runId: { eq: runId } }).first(100).execute();
+  ]).where({ runId: { eq: runId } }).first(100).execute());
 }
