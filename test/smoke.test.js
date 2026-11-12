@@ -361,6 +361,23 @@ test('the hosted UI must refuse a caller who is not signed in; a UI that answers
   assert.equal(error.calls.filter((call) => call.startsWith('http ')).length, 1, 'an HTTP 500 is an answer: it is not asked again');
 });
 
+test('a hosting address that Fabric refuses because the capacity is over its limits is told as that, and a new deployment is not advised', async () => {
+  const body = JSON.stringify({ code: 'CapacityLimitExceeded', message: 'Unable to complete the action because your organization’s Fabric compute capacity has exceeded its limits. Try again later.' });
+  const refused = await run({ http: async () => ({ status: 429, text: async () => body }) });
+  assert.deepEqual([byId(refused).hosting.status, refused.ok], ['fail', false]);
+  assert.match(byId(refused).hosting.detail, /answered HTTP 429: Fabric says the capacity is over its limits/);
+  assert.match(byId(refused).hosting.fix, /scale it up/);
+  assert.match(byId(refused).hosting.fix, /running step 2 again does not help/);
+  assert.equal(refused.calls.filter((call) => call.startsWith('http ')).length, 1, 'an HTTP 429 is an answer: it is not asked again');
+  // A 429 that does not say so, or whose body cannot be read, keeps the ordinary advice.
+  const plain = await run({ http: async () => ({ status: 429, text: async () => 'slow down' }) });
+  assert.deepEqual([byId(plain).hosting.status, byId(plain).hosting.detail, byId(plain).hosting.fix], ['fail', `${HOSTING} answered HTTP 429`, 'Run step 2 again.']);
+  const unreadable = await run({ http: async () => ({ status: 429, text: async () => { throw new Error('connection reset'); } }) });
+  assert.equal(byId(unreadable).hosting.fix, 'Run step 2 again.');
+  const bare = await run({ http: async () => ({ status: 429 }) });
+  assert.equal(byId(bare).hosting.fix, 'Run step 2 again.');
+});
+
 test('right after a deployment the address of the app is waited for and, if it still does not answer, that is a warning; later it is a failure', async () => {
   const httpCalls = (result) => result.calls.filter((call) => call.startsWith('http ')).length;
   const unreachable = async () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); };

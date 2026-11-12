@@ -14,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { az, azureToken, exec, fabric, isMain, loadState, log, odataString, root, sameTenant, sleep, tenantLogin, tenantSelect } from './lib/cli.mjs';
 import { DEFAULT_ENVIRONMENT, graphRequest, normalizeHostingOrigin, POWER_BI_RESOURCE_APP_ID, SIGNIN_SCOPES, tenantConsentInPlace } from './deploy.mjs';
 import { listCapacities } from './preflight.mjs';
+import { isCapacityLimit } from '../rayfin-app/packages/functions/src/core/capacity.js';
 
 // The app's token exchange accepts a delegated Power BI token that carries this permission (or AppBackend.Execute.All).
 export const APP_SCOPE = 'https://analysis.windows.net/powerbi/api/Item.Execute.All';
@@ -341,6 +342,14 @@ export async function runSmoke(options, deps = {}) {
     }
     if (response.status === 401 || response.status === 403) return check('hosting', 'App hosting', 'ok', `${origin} answers HTTP ${response.status} without a sign-in: the UI is protected`);
     if (response.status < 400) return check('hosting', 'App hosting', 'warn', `${origin} answered HTTP ${response.status} without a sign-in`, 'The UI is meant to be protected (assetAccess: protected in rayfin.yml).');
+    if (response.status === 429) {
+      // A capacity that is over its limits refuses the page of the app too, in Fabric's own words (HTTP 429, code CapacityLimitExceeded): deploying again does not change that.
+      const body = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+      if (isCapacityLimit(body.slice(0, 4000))) {
+        return check('hosting', 'App hosting', 'fail', `${origin} answered HTTP 429: Fabric says the capacity is over its limits, so it refuses the page of the app and every other request to it`,
+          `Wait for the capacity to recover, stop other work on it, or scale it up for a while in the Azure portal; running step 2 again does not help. Then run this check again: node scripts/smoke.mjs --environment ${options.environment}`);
+      }
+    }
     return check('hosting', 'App hosting', 'fail', `${origin} answered HTTP ${response.status}`, 'Run step 2 again.');
   });
 
