@@ -197,7 +197,7 @@ workspaces, capacities or the subscription. All options: [docs/deployment.md](do
 
 ## Costs and security in one paragraph
 
-You pay for the **Fabric capacity** (keep it running while people use the app; a paused capacity makes the app unreachable) and for
+You pay for the **Fabric capacity** (keep it running while people use the app; a paused capacity makes the app unreachable, and in a Microsoft-managed tenant an automation can suspend it every night, so resume it before a demonstration) and for
 **Foundry model usage** (a full review of one model makes several hundred model calls; a proposal and an evaluation of 25 questions make some dozens each). Set Azure budgets: model capacity is a rate
 limit, not a spending limit. The Foundry account is Entra-only, the service principal can only call the Foundry project, tokens of users
 are passed per call and never stored or logged, review records are isolated per user by row-level policies, and the agents' tools cannot write to a model:
