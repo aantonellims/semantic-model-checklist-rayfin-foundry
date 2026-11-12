@@ -22,7 +22,7 @@ export type FoundryHealth = { ready: boolean; model: string; agents: string[]; m
 /** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
 export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
-export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft };
+export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string };
 
 export type Signoff = { done: boolean; updatedAt: string };
 export type Signoffs = Record<string, Signoff>;
@@ -202,6 +202,8 @@ export function fixFrom(value: unknown): Fix {
     summary: string(fix.summary), warnings: array(fix.warnings).map(string), noFix: string(fix.noFix),
     html: diffPart(fix.html), patch: diffPart(fix.patch), zip: diffPart(fix.zip),
     ...(draft ? { draft } : {}),
+    ...(typeof fix.proposalId === 'string' && fix.proposalId ? { proposalId: fix.proposalId, reused: fix.reused === true } : {}),
+    ...(typeof fix.risk === 'string' ? { risk: fix.risk } : {}),
   };
 }
 

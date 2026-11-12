@@ -29,6 +29,7 @@ export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDe
   const total = state.questions.length;
   const ready = validQuestions(state).length;
   const invalid = total - ready;
+  const unreviewed = state.questions.filter((question) => question.status === 'ok' && question.kind === 'answerable' && !!question.referenceDax && !question.referenceReviewed).length;
   const source = SOURCE_LABEL[state.set.source];
   return (
     <StepCard step="review" number={2} title="Review the questions" done={state.runs.length > 0}
@@ -63,6 +64,7 @@ export function ReviewStep({ state, canEdit, busy, notice, problem, onEdit, onDe
               <button type="button" className={button} disabled={!canEdit} onClick={onRecheck}><RotateCw className="size-4" aria-hidden />Check again</button>
             </div>
           )}
+          {unreviewed > 0 && <p className={callout.warn}>{plural(unreviewed, 'reference query has', 'reference queries have')} not been marked reviewed. AI-generated DAX is not independent validation; edit each question to review its query and expected result.</p>}
           <QuestionTable questions={state.questions} disabled={!canEdit} onEdit={onEdit} onDelete={onDelete} />
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-500">Questions marked &quot;Unanswerable by design&quot; check that the assistant says so instead of guessing.</p>

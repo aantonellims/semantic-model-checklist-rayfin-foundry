@@ -14,6 +14,13 @@ export function keepContext(runId: string, text: string): void {
   kept = { runId, text };
 }
 
+/** Clear only the draft that was actually saved; a newer edit must survive. */
+export function forgetSavedContext(runId: string, text: string): boolean {
+  if (kept?.runId !== runId || kept.text !== text) return false;
+  kept = undefined;
+  return true;
+}
+
 /** For the specs: nothing carries over from one test to the next. */
 export function forgetContext(): void {
   kept = undefined;

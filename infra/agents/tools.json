@@ -189,6 +189,28 @@
   "evalWriter": [
     {
       "type": "function",
+      "name": "record_business_context",
+      "description": "For a context-suggestion task only: submit a tentative business context grounded in exact model-definition quotations, and list what the model cannot establish. Do not call this when writing questions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "context": { "type": "string", "description": "Tentative business context, at most 2000 characters." },
+          "evidence": {
+            "type": "array", "minItems": 1, "maxItems": 6,
+            "items": {
+              "type": "object",
+              "properties": { "path": { "type": "string" }, "quote": { "type": "string", "description": "Exact text copied from that file." } },
+              "required": ["path", "quote"], "additionalProperties": false
+            }
+          },
+          "unknowns": { "type": "array", "maxItems": 6, "items": { "type": "string" } }
+        },
+        "required": ["context", "evidence", "unknowns"], "additionalProperties": false
+      },
+      "strict": false
+    },
+    {
+      "type": "function",
       "name": "record_eval_questions",
       "description": "Record business questions of this batch. Call it as soon as one or more questions are ready, and again for the next ones: every call adds to the batch, and whatever is recorded when time runs out is kept. Every answerable question needs the reference DAX you ran with run_dax (it must return rows). An unanswerable question has no DAX.",
       "parameters": {

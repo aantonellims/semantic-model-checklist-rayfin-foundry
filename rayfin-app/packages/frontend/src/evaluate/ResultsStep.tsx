@@ -47,6 +47,12 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
       ) : (
         <>
           <ConfidenceCard run={latest} previous={previousRunOf(state, latest)} onJumpToRun={onJumpToRun} />
+          <div className={`${callout.info} flex-col`}>
+            <p>This score measures a simulated assistant, not actual Copilot or Data Agent certification. Fixed answers may become outdated after data refreshes.</p>
+            {state.latestOracle
+              ? <p>{state.latestOracle.supplied} user-approved supplied answers; {state.latestOracle.reviewedDax} DAX references marked reviewed; {state.latestOracle.unreviewedDax} unreviewed DAX references in this run.</p>
+              : <p>The question-reference provenance for this run is unavailable; do not assume its answers were independently verified.</p>}
+          </div>
           {errors > 0 && canRetry && (
             <div className={`${callout.warn} flex-wrap items-center`}>
               <p className="min-w-0 flex-1">{`${plural(errors, 'question ended', 'questions ended')} in an error. That usually means the assistant could not finish, not that the model is wrong.`}</p>

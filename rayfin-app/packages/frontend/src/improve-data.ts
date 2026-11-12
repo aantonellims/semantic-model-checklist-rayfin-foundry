@@ -20,7 +20,7 @@ export type FileChange = { path: string; added: number; removed: number };
 export type Proposal = {
   id: string; itemId: string; title: string; summary: string; route: Route; risk: ProposalRisk; warnings: string[];
   ops: ChangeOp[]; files: FileChange[]; diffHtml: string; /** The diff was too big to send to the page. */ diffTooLarge: boolean;
-  draft?: Draft; noChange?: string; createdAt: string; stale: boolean;
+  draft?: Draft; noChange?: string; createdAt: string; revision?: string; stale: boolean;
 };
 export type PlanItem = {
   itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; proposable: boolean; proposalId?: string;
@@ -118,13 +118,16 @@ export function proposalFrom(value: unknown): Proposal {
   const diff = entry.diffHtml === undefined || entry.diffHtml === null ? '' : string(entry.diffHtml);
   const noChange = optionalText(entry.noChange, 2000);
   const tooLarge = diff.length > LIMITS.diff;
+  const revision = entry.revision ? ident(entry.revision) : undefined;
+  const stale = flag(entry.stale);
   return {
     id: ident(entry.id), itemId: ident(entry.itemId), title: text(entry.title, 400), summary: text(entry.summary, 4000),
     route: pick(entry.route, ROUTES, 'route'), risk: pick(entry.risk, ['safe', 'review', 'blocked', 'none'], 'risk level'),
     warnings: lines(entry.warnings, LIMITS.listed), ops: entries(entry.ops, LIMITS.ops, opFrom), files: entries(entry.files, LIMITS.files, fileFrom),
     diffHtml: tooLarge ? '' : diff, diffTooLarge: tooLarge,
     ...(entry.draft === undefined || entry.draft === null ? {} : { draft: draftFrom(entry.draft) }),
-    ...(noChange ? { noChange } : {}), createdAt: text(entry.createdAt, 64), stale: flag(entry.stale),
+    ...(noChange ? { noChange } : {}), createdAt: text(entry.createdAt, 64),
+    ...(revision ? { revision } : {}), stale: stale || !revision,
   };
 }
 
@@ -309,15 +312,15 @@ export function isQuickWin(item: PlanItem, proposals: readonly Proposal[]): bool
 
 /**
  * What the user chose for each proposal; a proposal nobody touched follows its default, so a refreshed list never undoes a choice.
- * A choice belongs to the proposal as it was made, by its id and the moment it was made: the server keeps the id of an item's proposal when the
+ * A choice belongs to the proposal as it was made, by its id and revision: the server keeps the id of an item's proposal when the
  * proposal is made again, and what the user agreed to for the old edits says nothing about the new ones.
  */
 export type Choices = Readonly<Record<string, boolean>>;
 
-export const choiceKey = (proposal: Pick<Proposal, 'id' | 'createdAt'>): string => `${proposal.id}:${proposal.createdAt}`;
+export const choiceKey = (proposal: Pick<Proposal, 'id' | 'revision'>): string => `${proposal.id}:${proposal.revision ?? ''}`;
 
 export function isSelectable(proposal: Proposal): boolean {
-  return !proposal.stale && !proposal.draft && !proposal.noChange && proposal.ops.length > 0 && (proposal.risk === 'safe' || proposal.risk === 'review');
+  return !!proposal.revision && !proposal.stale && !proposal.draft && !proposal.noChange && proposal.ops.length > 0 && (proposal.risk === 'safe' || proposal.risk === 'review');
 }
 export function isSelected(proposal: Proposal, choices: Choices): boolean {
   return isSelectable(proposal) && (choices[choiceKey(proposal)] ?? proposal.risk === 'safe');
@@ -333,11 +336,11 @@ export function selectedProposals(proposals: readonly Proposal[], choices: Choic
 }
 
 /**
- * How the page names a proposal when it asks the server to export or apply it: its id and the moment it was made, as the page received it. The server
+ * How the page names a proposal when it asks the server to export or apply it: its id and exact revision, as the page received it. The server
  * keeps the id of an item's proposal when the proposal is made again, so the id alone could stand for edits the person never looked at; a proposal that
  * was made again since is refused.
  */
-export const chosenEntry = (proposal: Pick<Proposal, 'id' | 'createdAt'>): string => `${proposal.id}@${proposal.createdAt}`;
+export const chosenEntry = (proposal: Pick<Proposal, 'id' | 'revision'>): string => `${proposal.id}@${proposal.revision ?? ''}`;
 
 /** The proposal id of such an entry. The server answers about a proposal by its id alone; this reads either form. */
 export function proposalIdOf(entry: string): string {

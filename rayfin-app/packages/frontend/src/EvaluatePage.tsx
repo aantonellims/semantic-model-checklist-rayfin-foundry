@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { latestRunOf, percent, plural, validQuestions, type EvalQuestion } from '@/eval-data';
 import { ConfirmDialog } from '@/evaluate/ConfirmDialog';
 import { bringIntoView, stepAnchor } from '@/evaluate/dom';
-import { keepContext, keptContext } from '@/evaluate/draft';
+import { forgetSavedContext, keepContext, keptContext } from '@/evaluate/draft';
 import { FlowSteps, Intro, type FlowStep } from '@/evaluate/Frame';
 import { BLOCKED_WHILE_LOOKING, LOOKING_REASON, LOOKING_TEXT, RUN_STATUS_LABEL } from '@/evaluate/labels';
 import { QuestionDialog } from '@/evaluate/QuestionDialog';
@@ -49,6 +49,13 @@ function Evaluation(props: PageProps) {
   const typeContext = (text: string) => {
     setDraftContext(text);
     keepContext(run.id, text);
+  };
+  const saveContext = (text: string) => {
+    void ev.saveBusinessContext(text).then((result) => {
+      if (result.kind === 'done' && forgetSavedContext(run.id, text)) {
+        setDraftContext((current) => current === text ? undefined : current);
+      }
+    });
   };
 
   // Writing and running are driven from this page one call at a time, so they stop when the page is left: the shell asks before that happens.
@@ -153,9 +160,11 @@ function Evaluation(props: PageProps) {
         </div>
       )}
       {shellBusy && !working && <p role="status" className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />The app is busy with another operation, such as loading the model or running checks. The buttons here work again when it finishes.</p>}
-      <WriteStep state={state} context={draftContext ?? state.set.context} onContext={typeContext} generation={ev.generation} report={ev.writeReport} importReport={ev.importReport}
+      <WriteStep state={state} context={draftContext ?? state.sharedContext ?? state.set.context} onContext={typeContext} generation={ev.generation} report={ev.writeReport} importReport={ev.importReport}
+        suggestion={ev.contextSuggestion} contextNotice={ev.contextNotice} onSuggest={() => void ev.suggestBusinessContext()}
+        onSaveContext={() => saveContext(draftContext ?? state.sharedContext ?? state.set.context)}
         problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onStop={ev.stopWriting}
-        onGenerate={() => void ev.generate(draftContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches)}
+        onGenerate={() => void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches)}
         onReplace={(opener) => setDialog({ kind: 'replace', opener })}
         onAdd={(opener) => edit(undefined, opener)} onImport={(file) => void ev.importFile(file)} onReview={() => bringIntoView(stepHeading('review'))} onReconnect={ev.reconnect} />
       <ReviewStep state={state} canEdit={canEdit} busy={busy} notice={ev.reviewNotice} problem={ev.problem} onEdit={edit} onDelete={(question, opener) => setDialog({ kind: 'delete', question, opener })}
@@ -178,7 +187,7 @@ function Evaluation(props: PageProps) {
         <ConfirmDialog title="Replace all the questions?" confirmLabel="Replace and write new questions" busyLabel="Starting..." onClose={closeDialog} returnTo={dialog.opener}
           fallbackFocus={() => stepHeading('write') ?? null}
           onConfirm={async () => {
-            void ev.generate(draftContext ?? state.set.context, true);
+            void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, true);
             return { kind: 'done', value: undefined } as const;
           }}>
           <p>{`This deletes the ${plural(state.questions.length, 'question')} in the test set, including the ones you added or changed. The assistant then writes a new set from your model, which takes a few minutes.`}</p>

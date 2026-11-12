@@ -34,6 +34,16 @@ node scripts\review.mjs "<semantic-model-url>" i02,i03,i07 --foundry-service-pri
 
 The harness uses the same compiled engine, native agents, registered Skills and hosted MCP adapter. By default Foundry and Fabric calls use the deploying user's Azure CLI identity. `--foundry-service-principal` instead tests Foundry with the actual application identity from private deployment state; Fabric access still uses the operator's Azure CLI identity. It verifies source-definition fingerprints before/after and can export reports, but **does not validate Rayfin authentication, owner-token bindings, database persistence or browser behavior**.
 
+### Shared proposals and evaluation references (2026-11-12)
+
+The feature branch was checked after the evaluation changes: **1,297 frontend tests, 1,183 functions tests and 428 repository tests passed**, alongside type checking, build, lint and function-contract validation. The app suites used two workers; unbounded, concurrently loaded runs exposed timing-sensitive tests on this machine, so the affected proposal-recovery, focus and request-timing tests were made deterministic. Focused tests cover context evidence and sharing, proposal revisions and stale inputs, user-approved answers and unsafe integers, DAX review and refresh, and historical export integrity; these tests use simulated services and storage.
+
+The feature environment's question writer was republished, and a live harness used real Foundry agents and a scratch Fabric model. It checked the context's exact quoted evidence and explicit save, sharing between pages, reuse of a Review proposal in Improve, refreshing a DAX reference, two evaluation questions (one using a supplied answer), and immutable historical export. Both questions passed, and the model definition was unchanged. The harness used an in-memory app store, not Rayfin persistence, and did not run a full 25-question evaluation. A deployment health check reached the Rayfin management endpoint, but its CLI identity lacked `Item.Execute.All`, so that check did not invoke the deployed app.
+
+A read-only browser check in the deployed feature app restored an existing completed review (79 of 79 checks) and showed the editable business context, **Suggest context from model**, **Save context for both pages**, and **Generate 25 questions** on Evaluate. This exercised the deployed review read and rendered the new controls; it did not save new context or verify persistence of the new proposal and evaluation-reference workflows in Rayfin.
+
+The context suggestion is a draft, not a verified description of the business. A reviewed DAX reference is a person's attestation, not proof of an independent oracle. A model-definition fingerprint does not detect data refreshes: review fixed answers and refresh the DAX result when the data changes. The evaluation simulates an assistant; it does not certify Copilot, a Data Agent or an MCP client.
+
 Before calling a deployment end-to-end verified, test in the actual app: sign-in, model load, all applicable checks, matching counters/rows, reload persistence, executive summary, both report formats, and a real copy-only patch/ZIP. Verify the source definition is unchanged. Record permission/sign-in blockers rather than claiming that mocks or a management health check prove this flow.
 
 ## Following the README as written

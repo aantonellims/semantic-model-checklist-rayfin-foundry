@@ -220,6 +220,39 @@ describe('writing the questions', () => {
     expect(context).toHaveValue('A retailer. Fiscal year starts in July.');
   });
 
+  it('lets the user review a grounded context suggestion, add it to their own text, and save it without changing Improve settings', async () => {
+    const { fake } = await open();
+    fake.improveContext = { consumption: 'reports', stability: 'stable', business: '' };
+    const context = screen.getByRole('textbox', { name: /Business context/ });
+    fireEvent.change(context, { target: { value: 'Our finance team uses this.' } });
+    press('Suggest context from model');
+    const suggestion = await screen.findByRole('region', { name: 'Suggested business context' });
+    expect(suggestion).toHaveTextContent('The model describes sales by region.');
+    expect(suggestion).toHaveTextContent('definition/tables/Sales.tmdl');
+    expect(suggestion).toHaveTextContent('table Sales');
+    expect(suggestion).toHaveTextContent('Who uses the model?');
+    expect(context).toHaveValue('Our finance team uses this.');
+    fireEvent.click(within(suggestion).getByRole('button', { name: 'Add suggestion to my context' }));
+    expect(context).toHaveValue('Our finance team uses this.\n\nThe model describes sales by region.');
+    press('Save context for both pages');
+    await screen.findByText('Business context saved for both Evaluate and Improve.');
+    expect(fake.improveContext).toEqual({ consumption: 'reports', stability: 'stable', business: 'Our finance team uses this.\n\nThe model describes sales by region.' });
+    press('Generate 25 questions');
+    await screen.findByText('Done: the assistant added 25 questions.');
+    expect(fake.functions.evalGenerate.invoke.mock.calls.every(([input]) => input.businessContext === fake.improveContext.business)).toBe(true);
+  });
+
+  it('reports a suggestion failure without replacing the user’s context', async () => {
+    const { fake } = await open();
+    fake.functions.evalSuggestContext.invoke.mockRejectedValueOnce(new Error('The model could not be read.'));
+    const context = screen.getByRole('textbox', { name: /Business context/ });
+    fireEvent.change(context, { target: { value: 'My own context.' } });
+    press('Suggest context from model');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The model could not be read.');
+    expect(context).toHaveValue('My own context.');
+    expect(fake.functions.improveSaveContext.invoke).not.toHaveBeenCalled();
+  });
+
   it('starts from the context the server holds', async () => {
     await open(ready(2, { set: { approved: true, source: 'generated', context: 'Saved context', targetCount: 25, batchesDone: ALL_BATCHES } }));
     expect(screen.getByRole('textbox', { name: /Business context/ })).toHaveValue('Saved context');
@@ -640,7 +673,7 @@ describe('adding and changing a question', () => {
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Check the highlighted fields, then save again.');
     expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveAttribute('aria-invalid', 'true');
     expect(within(dialog).getByRole('textbox', { name: 'Question' })).toHaveAccessibleDescription(expect.stringContaining('Write the question.'));
-    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveAccessibleDescription(expect.stringContaining('Add the reference query that gives the right answer.'));
+    expect(within(dialog).getByRole('textbox', { name: 'Reference query (DAX)' })).toHaveAccessibleDescription(expect.stringContaining('Add a reference query or a supplied expected answer.'));
     expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
     fill(dialog, '  How many orders were placed last year?  ');
     expect(within(dialog).queryByRole('alert')).toBeNull();
@@ -657,6 +690,63 @@ describe('adding and changing a question', () => {
     expect(rows()).toHaveLength(3);
     expect(screen.getByText('3 questions saved.')).toBeVisible();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Add my own question' })).toHaveFocus());
+  });
+
+  it('requires explicit approval before a supplied expected answer is ready, and invalidates approval when edited', async () => {
+    const { fake } = await open();
+    press('Add my own question');
+    const dialog = screen.getByRole('dialog');
+    fill(dialog, 'What were sales?', '');
+    fireEvent.click(within(dialog).getByRole('radio', { name: /My expected answer/ }));
+    const expected = within(dialog).getByRole('textbox', { name: 'Expected answer (JSON)' });
+    fireEvent.change(expected, { target: { value: '{bad json' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(expected).toHaveAttribute('aria-invalid', 'true');
+    expect(fake.functions.evalSaveQuestions.invoke).not.toHaveBeenCalled();
+    fireEvent.change(expected, { target: { value: '1500' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Review and approve this supplied expected answer');
+    expect(rows()[0]).toHaveTextContent('Invalid');
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /I reviewed this question and expected answer/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(savedList(fake)[0]).toMatchObject({ id: 'q01', expectedAnswer: '1500', approveExpected: true, referenceDax: '' });
+    expect(rows()[0]).toHaveTextContent('Ready');
+    press('Edit q01');
+    const edit = screen.getByRole('dialog', { name: 'Edit question q01' });
+    expect(within(edit).getByText(/This saved answer was approved/)).toBeVisible();
+    fireEvent.change(within(edit).getByRole('textbox', { name: 'Expected answer (JSON)' }), { target: { value: '1600' } });
+    expect(within(edit).queryByText(/This saved answer was approved/)).toBeNull();
+    fireEvent.click(within(edit).getByRole('button', { name: 'Save changes' }));
+    expect(await within(edit).findByRole('alert')).toHaveTextContent('Review and approve this supplied expected answer');
+    expect(savedList(fake)[0]).not.toHaveProperty('approveExpected');
+  });
+
+  it('marks a saved DAX reference reviewed only when the user explicitly attests to its query and result', async () => {
+    const { fake } = await open(ready(1));
+    expect(screen.getByText(/AI-generated DAX is not independent validation/)).toBeVisible();
+    press('Edit q01');
+    const dialog = screen.getByRole('dialog', { name: 'Edit question q01' });
+    expect(within(dialog).getByText(/Saved expected-result sample/)).toBeVisible();
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /I reviewed this reference query/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(savedList(fake)[0]).toMatchObject({ id: 'q01', approveReference: true });
+    expect(screen.queryByText(/AI-generated DAX is not independent validation/)).toBeNull();
+  });
+
+  it('refreshes a reference result separately and clears its previous review', async () => {
+    const { fake } = await open(ready(1, { questions: [question(1, { referenceReviewed: true })] }));
+    press('Edit q01');
+    const dialog = screen.getByRole('dialog', { name: 'Edit question q01' });
+    expect(within(dialog).getByText(/marked this reference as reviewed/)).toBeVisible();
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /I reviewed this reference query/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Refresh expected result' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(savedList(fake)[0]).toMatchObject({ id: 'q01', refreshReference: true, approveReference: false });
+    expect(screen.getByText(/was refreshed.*Review it again/)).toBeVisible();
+    press('Edit q01');
+    expect(within(screen.getByRole('dialog')).queryByText(/marked this reference as reviewed/)).toBeNull();
   });
 
   it('asks for the user\'s own token for every call that needs one, with the sign-in scopes only, and never keeps it', async () => {
@@ -718,7 +808,7 @@ describe('adding and changing a question', () => {
     const dialog = screen.getByRole('dialog');
     fill(dialog, 'How many returns were there?', 'EVALUATE ROW("FAIL", 1)');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add question' }));
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The question was saved, but the server could not use its reference query: The reference query returned no rows.');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The question was saved, but it is not ready to run: The reference query returned no rows.');
     expect(screen.getByRole('dialog')).toBeVisible();
     expect(rows()).toHaveLength(3);
     expect(rows()[2]).toHaveTextContent('Invalid');
@@ -1527,7 +1617,7 @@ describe('reading the results', () => {
     const scale = within(card).getAllByRole('listitem').filter((item) => /^(Low|Medium|High):/.test(item.textContent ?? ''));
     expect(scale.map((item) => item.textContent)).toEqual(['Low: below 60 %', 'Medium: 60 to 79 %', 'High: 80 % or more']);
     expect(within(card).getByText('3 of 5 questions passed completely. Harder questions count more.')).toBeVisible();
-    expect(within(card).getByText('This run evaluated the model as it is now.')).toBeVisible();
+    expect(within(card).getByText('The reviewed model definition matches this run; its data may have refreshed.')).toBeVisible();
     expect(within(card).getByText('How is the confidence worked out?')).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: 'Evaluation steps' })).toHaveTextContent('70 % · Medium');
   });
@@ -2198,6 +2288,38 @@ describe('coming back to a step that was left running', () => {
 
 describe('keeping what was typed when the page is left', () => {
   const box = () => screen.getByRole('textbox', { name: /Business context/ });
+
+  it('uses the latest shared context after a saved draft is changed on Improve', async () => {
+    const { fake, props, unmount } = await open();
+    fireEvent.change(box(), { target: { value: 'Original business context' } });
+    press('Save context for both pages');
+    await screen.findByText('Business context saved for both Evaluate and Improve.');
+    unmount();
+    fake.state.sharedContext = 'Updated on Improve';
+    fake.improveContext.business = 'Updated on Improve';
+    await comeBack(props);
+    expect(box()).toHaveValue('Updated on Improve');
+  });
+
+  it('keeps edits typed while saving an earlier context', async () => {
+    const { fake, props, unmount } = await open();
+    const gate = latch<void>();
+    const original = fake.functions.improveSaveContext.invoke.getMockImplementation()!;
+    fake.functions.improveSaveContext.invoke.mockImplementation(async (input) => {
+      await gate.opened;
+      return original(input);
+    });
+    fireEvent.change(box(), { target: { value: 'First draft' } });
+    press('Save context for both pages');
+    await waitFor(() => expect(fake.functions.improveSaveContext.invoke).toHaveBeenCalled());
+    fireEvent.change(box(), { target: { value: 'Newer unsaved edit' } });
+    await act(async () => gate.open());
+    await waitFor(() => expect(fake.state.sharedContext).toBe('First draft'));
+    expect(box()).toHaveValue('Newer unsaved edit');
+    unmount();
+    await comeBack(props);
+    expect(box()).toHaveValue('Newer unsaved edit');
+  });
 
   it('keeps the business context that was typed for the page that comes back, and counts it again', async () => {
     const { props, unmount } = await open();

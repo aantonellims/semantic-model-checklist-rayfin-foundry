@@ -1067,6 +1067,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
               {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
                 <h3 className="font-semibold text-slate-900">{fix.summary || fix.noFix}</h3>
+                {fix.risk && fix.risk !== 'none' && <p className="text-sm text-slate-700">Risk: {fix.risk === 'safe' ? 'safe metadata change' : fix.risk === 'review' ? 'needs careful review' : 'blocked from automatic application'}</p>}
                 <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
                 <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>
                 <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
@@ -1075,6 +1076,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                   <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}><Download className="size-4" aria-hidden />Download model copy ZIP</button>
                 </div>}
               </section>}
+              {fix?.proposalId && <div className="mt-4 flex flex-wrap items-center gap-3">
+                <p className="text-sm text-slate-600">{fix.reused ? 'Showing the saved proposal.' : 'This proposal is saved.'} Improve uses these exact changes.</p>
+                <button type="button" className={button} onClick={() => { setDetail(undefined); setFix(undefined); goToPage('improve'); }}>Open Improve</button>
+              </div>}
             </div>
           </aside>
         </>

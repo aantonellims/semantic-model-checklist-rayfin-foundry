@@ -24,6 +24,12 @@ export interface StoredProposal {
   draft?: DraftText; noChange?: string; createdAt: string;
   /** Fingerprint of the snapshot the proposal was made on: it can only be applied to a model that still has it. */
   baseFingerprint: string;
+  /** Fingerprint of the finding the agent was asked to address. */
+  findingFingerprint?: string;
+  /** Fingerprint of the user's business and model context used to prepare the proposal. */
+  contextFingerprint?: string;
+  /** Identifies this particular proposal, even when two versions have the same timestamp. */
+  revision?: string;
   /** The exact replacements, replayed on the live definition by whoever applies the proposal. */
   edits: ProposedOp[];
 }
@@ -141,7 +147,10 @@ export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
       ? [{ path: file.path.slice(0, 400), added: Number(file.added) || 0, removed: Number(file.removed) || 0 }] : []).slice(0, 200) : [],
     diffHtml: text(raw.diffHtml, 400_000),
     ...(draft ? { draft } : {}), ...(typeof raw.noChange === 'string' && raw.noChange ? { noChange: raw.noChange.slice(0, 300) } : {}),
-    createdAt: text(raw.createdAt, 40) || new Date(0).toISOString(), baseFingerprint: raw.baseFingerprint, edits: parseEdits(raw.edits),
+    createdAt: text(raw.createdAt, 40) || new Date(0).toISOString(), baseFingerprint: raw.baseFingerprint,
+    ...(typeof raw.findingFingerprint === 'string' ? { findingFingerprint: raw.findingFingerprint } : {}),
+    ...(typeof raw.contextFingerprint === 'string' ? { contextFingerprint: raw.contextFingerprint } : {}),
+    ...(typeof raw.revision === 'string' ? { revision: raw.revision } : {}), edits: parseEdits(raw.edits),
   };
 }
 

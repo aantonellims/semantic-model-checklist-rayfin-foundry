@@ -239,14 +239,14 @@ describe('the rules the page applies', () => {
 
   it('keeps a choice for the proposal as it was made: the same id with other edits is a new proposal, and starts from its default', () => {
     const consented = parsed(reviewProposal());
-    const again = parsed(reviewProposal({ createdAt: '2026-11-11T09:45:00.000Z', summary: 'Other edits.' }));
+    const again = parsed(reviewProposal({ revision: 'rev-new', summary: 'Other edits.' }));
     expect(again.id).toBe(consented.id);
     expect(choiceKey(again)).not.toBe(choiceKey(consented));
     const choices = { [choiceKey(consented)]: true };
     expect(isSelected(consented, choices)).toBe(true);
     expect(isSelected(again, choices)).toBe(false);
     const safe = parsed();
-    const safeAgain = parsed({ createdAt: '2026-11-11T09:45:00.000Z' });
+    const safeAgain = parsed({ revision: 'rev-new' });
     expect(isSelected(safeAgain, { [choiceKey(safe)]: false })).toBe(true);
     expect(selectedProposals([safe, again], choices).map((entry) => entry.id)).toEqual(['p-i16']);
   });
@@ -262,22 +262,23 @@ describe('the rules the page applies', () => {
     expect(keptChoices({}, [safe])).toEqual({});
   });
 
-  it('never selects what cannot be applied, whatever was chosen: blocked, out of date, a draft, no change, or nothing to write', () => {
+  it('never selects what cannot be applied, including a legacy proposal with no revision', () => {
     const blocked = parsed({ risk: 'blocked' });
     const stale = parsed({ stale: true });
     const draft = parsed(draftProposal());
     const nothing = parsed({ risk: 'none', ops: [], noChange: 'Nothing to change.' });
     const empty = parsed({ ops: [] });
-    for (const entry of [blocked, stale, draft, nothing, empty]) {
+    const legacy = parsed({ revision: undefined });
+    for (const entry of [blocked, stale, draft, nothing, empty, legacy]) {
       expect(isSelectable(entry), entry.id).toBe(false);
       expect(isSelected(entry, { [choiceKey(entry)]: true }), entry.id).toBe(false);
     }
   });
 
-  it('names a proposal for the server by its id and the moment it was made, exactly as the page received it', () => {
-    expect(chosenEntry(parsed())).toBe('p-i16@2026-11-11T09:30:00.000Z');
-    expect(chosenEntry({ id: 'p-i17', createdAt: '2026-11-11T09:31:12.345678Z' })).toBe('p-i17@2026-11-11T09:31:12.345678Z');
-    expect(chosenEntry(parsed({ id: 'p-i17', createdAt: '2026-11-11T09:45:00.000Z' }))).not.toBe(chosenEntry(parsed({ id: 'p-i17' })));
+  it('names a proposal for the server by the exact revision the person saw', () => {
+    expect(chosenEntry(parsed())).toBe('p-i16@rev-original');
+    expect(chosenEntry({ id: 'p-i17', revision: 'rev-2' })).toBe('p-i17@rev-2');
+    expect(chosenEntry(parsed({ id: 'p-i17', revision: 'rev-new' }))).not.toBe(chosenEntry(parsed({ id: 'p-i17' })));
   });
 
   it('reads the id of such an entry, and of a bare id, as the server does: up to the first @', () => {

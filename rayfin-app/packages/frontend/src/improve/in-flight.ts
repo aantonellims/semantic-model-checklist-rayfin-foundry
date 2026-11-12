@@ -16,7 +16,7 @@ export type InFlight = {
   /** How many findings of "Propose all" were waiting behind this one: the page that ran the loop is gone, so nothing starts them. */
   queued: number;
   /** The proposal the item already had when the call started (an out-of-date one), to tell its replacement from it: the server keeps the id of an item's proposal. */
-  before?: { id: string; createdAt: string };
+  before?: { id: string; createdAt: string; revision?: string };
 };
 
 const inFlight = new Map<string, InFlight>();
@@ -57,7 +57,9 @@ export function hasArrived(entry: InFlight, proposals: readonly Proposal[]): boo
   const found = proposals.find((proposal) => proposal.itemId === entry.itemId);
   if (!found) return false;
   if (!entry.before) return true;
-  return found.id !== entry.before.id || found.createdAt !== entry.before.createdAt;
+  if (found.id !== entry.before.id) return true;
+  if (found.revision || entry.before.revision) return found.revision !== entry.before.revision;
+  return found.createdAt !== entry.before.createdAt;
 }
 
 type Look = {

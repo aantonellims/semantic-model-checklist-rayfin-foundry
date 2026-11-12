@@ -531,7 +531,7 @@ describe('step 3: reviewing the proposals', () => {
     const checkbox = card.getByRole('checkbox', { name: 'Include this change' });
     expect(checkbox).toBeDisabled();
     expect(checkbox).not.toBeChecked();
-    expect(checkbox).toHaveAccessibleDescription('This proposal was built on an older version of the model, so it cannot be used. Propose it again.');
+    expect(checkbox).toHaveAccessibleDescription('This proposal is out of date or predates the current safeguards. The model, finding, or business context may have changed. Propose it again.');
     click('Propose again', card);
     await waitFor(() => expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i19']));
   });
@@ -763,7 +763,7 @@ describe('step 4: exporting and applying', () => {
     const { backend, props } = await ready(withProposals(proposal()));
     click('Export for CI/CD', bar());
     expect(await bar().findByText('Your export was downloaded: sales-model-changes.zip')).toBeVisible();
-    expect(backend.functions.improveExport.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@2026-11-11T09:30:00.000Z'], userToken: token }, { timeoutMs: 245_000 });
+    expect(backend.functions.improveExport.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@rev-original'], userToken: token }, { timeoutMs: 245_000 });
     expect(props.withToken).toHaveBeenCalledWith({}, expect.any(Function));
     expect(downloads).toHaveLength(1);
     expect(downloads[0].name).toBe('sales-model-changes.zip');
@@ -782,7 +782,7 @@ describe('step 4: exporting and applying', () => {
     fireEvent.click(article('Rename 2 columns').getByRole('checkbox'));
     click('Export for CI/CD', bar());
     await bar().findByText(/Your export was downloaded/);
-    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@2026-11-11T09:30:00.000Z', 'p-i17@2026-11-11T09:30:00.000Z']);
+    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@rev-original', 'p-i17@rev-original']);
   });
 
   it('lists what the server left out of the export, by the title of the proposal and the reason', async () => {
@@ -816,7 +816,7 @@ describe('step 4: exporting and applying', () => {
     expect(within(alert).getByText('What to do')).toBeVisible();
     expect(within(alert).getByText(/Each proposal is made on its own, from the same version of the model, so two that change the same lines cannot go in together\./)).toBeVisible();
     expect(within(alert).getByText(/Apply or export one of them first, without the others\. When that change has gone through, the model is a new version and the other proposals are out of date: propose them again/)).toBeVisible();
-    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@2026-11-11T09:30:00.000Z', 'p-i17@2026-11-11T09:30:00.000Z']);
+    expect(backend.named('improveExport')[0].input.proposalIds).toEqual(['p-i16@rev-original', 'p-i17@rev-original']);
     expect(downloads).toHaveLength(0);
     expect(bar().getByRole('button', { name: 'Export for CI/CD' })).toBeEnabled();
     expect(bar().getByText('2 changes selected: 1 safe, 1 needs review.')).toBeVisible();
@@ -1051,7 +1051,7 @@ describe('applying the changes', () => {
     const { backend, props } = await applying();
     const result = await bar().findByText('The changes were applied and checked.');
     expect(result).toBeVisible();
-    expect(backend.functions.improveApply.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@2026-11-11T09:30:00.000Z'], confirm: 'Sales model', userToken: token }, { timeoutMs: 120_000 });
+    expect(backend.functions.improveApply.invoke).toHaveBeenCalledWith({ runId: 'run-1', proposalIds: ['p-i16@rev-original'], confirm: 'Sales model', userToken: token }, { timeoutMs: 120_000 });
     expect(backend.functions.improveAdvance.invoke).toHaveBeenCalledWith({ runId: 'run-1', operationId: 'op-1', userToken: token }, { timeoutMs: 245_000 });
     expect(backend.named('improveAdvance')).toHaveLength(4);
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -1099,7 +1099,7 @@ describe('applying the changes', () => {
     const gate = hold();
     await applying(withProposals(proposal()), {}, (backend) => { backend.before = async (name) => { if (name === 'improveAdvance') await gate.promise; }; });
     await bar().findByRole('list', { name: 'Progress of the apply' });
-    expect(within(screen.getByRole('region', { name: 'Apply' })).getByRole('heading', { name: 'Apply' })).toHaveFocus();
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'Apply' })).getByRole('heading', { name: 'Apply' })).toHaveFocus());
     await act(async () => gate.release());
     await bar().findByText('The changes were applied and checked.');
   });
@@ -2249,7 +2249,7 @@ describe('coming back to a proposal that was being prepared when the page was le
 
     it('tells the new proposal of an item from the out-of-date one it replaces, which keeps its id', async () => {
       const { backend, props, gate } = await leaveMidProposal({ initial: withProposals(proposal({ stale: true })), button: 'Propose again: Measures have descriptions' });
-      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' });
+      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z', revision: 'rev-original' });
       await comeBack(props);
       expect(screen.getByText(looking())).toBeVisible();
       expect(screen.getAllByText('Proposal is out of date').length).toBeGreaterThan(0);
@@ -2279,7 +2279,7 @@ describe('coming back to a proposal that was being prepared when the page was le
         void result.current.propose('i16', 'Measures have descriptions');
       });
       await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(1));
-      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' });
+      expect(leftProposal('run-1')?.before).toEqual({ id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z', revision: 'rev-original' });
       await act(async () => gate.release());
       await waitFor(() => expect(leftProposal('run-1')).toBeUndefined());
       unmount();
@@ -2318,9 +2318,12 @@ describe('coming back to a proposal that was being prepared when the page was le
   describe('when it does not arrive', () => {
     it('stops four minutes after the proposal was asked for, and says that it did not arrive and can be asked for again', async () => {
       const setBusy = vi.fn();
-      startedProposal('run-1', inFlight({ startedAt: Date.now() - PROPOSAL_WAIT_MS + 150 }));
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      startedProposal('run-1', inFlight({ startedAt: now - PROPOSAL_WAIT_MS + 150 }));
       const { backend, props, view } = await ready({}, { setBusy });
       expect(screen.getByText(looking())).toBeVisible();
+      clock.mockReturnValue(now + 150);
       const alert = await screen.findByRole('alert', {}, { timeout: 5_000 });
       expect(alert).toHaveTextContent('A proposal for “Measures have descriptions” was being prepared when you left. It did not arrive. You can ask for it again.');
       expect(screen.queryByText(/Looking for its result/)).toBeNull();
@@ -2336,8 +2339,11 @@ describe('coming back to a proposal that was being prepared when the page was le
     });
 
     it('lets the person ask again, and the proposal that is made then is shown the usual way', async () => {
-      startedProposal('run-1', inFlight({ startedAt: Date.now() - PROPOSAL_WAIT_MS + 100 }));
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      startedProposal('run-1', inFlight({ startedAt: now - PROPOSAL_WAIT_MS + 100 }));
       await ready();
+      clock.mockReturnValue(now + 100);
       await screen.findByRole('alert', {}, { timeout: 5_000 });
       click('Propose: Measures have descriptions');
       expect(await screen.findByText('A proposal for "Measures have descriptions" is ready below.')).toBeVisible();
@@ -2357,9 +2363,12 @@ describe('coming back to a proposal that was being prepared when the page was le
     });
 
     it('says in the same words that the findings that were waiting were not proposed when "Propose all quick wins" was left', async () => {
-      startedProposal('run-1', inFlight({ itemId: 'i17', title: 'Columns have clear names', queued: 2, startedAt: Date.now() - PROPOSAL_WAIT_MS + 100 }));
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      startedProposal('run-1', inFlight({ itemId: 'i17', title: 'Columns have clear names', queued: 2, startedAt: now - PROPOSAL_WAIT_MS + 100 }));
       await ready();
       expect(screen.getByText(`${looking('Columns have clear names')} ${REMAINING}`)).toBeVisible();
+      clock.mockReturnValue(now + 100);
       const alert = await screen.findByRole('alert', {}, { timeout: 5_000 });
       expect(alert).toHaveTextContent(`A proposal for “Columns have clear names” was being prepared when you left. It did not arrive. You can ask for it again. ${REMAINING}`);
     });
@@ -2684,16 +2693,16 @@ describe('telling the shell that the evaluation may be out of date', () => {
 });
 
 describe('a proposal that was made again after the user looked at it', () => {
-  const FIRST = 'p-i16@2026-11-11T09:30:00.000Z';
-  const SECOND = 'p-i17@2026-11-11T09:31:12.345Z';
+  const FIRST = 'p-i16@rev-original';
+  const SECOND = 'p-i17@rev-second';
   const REFUSED_APPLY = `${MADE_AGAIN} Reload the page and choose again.`;
   const NEW_SUMMARY = 'Gives the quantity column a business name.';
-  /** The safe proposal, and the one that needs review, which the user ticks: made at different moments, so that each entry can be told from the other. */
-  const two = () => withProposals(proposal(), reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' }));
+  /** The safe proposal, and the one that needs review, each with its own revision. */
+  const two = () => withProposals(proposal(), reviewProposal({ revision: 'rev-second' }));
   const tickRename = () => fireEvent.click(article('Rename 2 columns').getByRole('checkbox'));
-  /** The agent makes a proposal again behind the page's back, as a call can that finishes after the page gave up on it: the same id, other edits, another moment. */
+  /** The agent makes a proposal again behind the page's back: the same id, other edits and a new revision. */
   const madeAgain = (backend: Backend) => {
-    backend.state.proposals = backend.state.proposals.map((entry) => (entry.id === 'p-i17' ? { ...entry, createdAt: '2026-11-11T09:45:00.000Z', summary: NEW_SUMMARY } : entry));
+    backend.state.proposals = backend.state.proposals.map((entry) => (entry.id === 'p-i17' ? { ...entry, revision: 'rev-new', summary: NEW_SUMMARY } : entry));
   };
   const askToApply = (name: string) => {
     fireEvent.click(bar().getByRole('button', { name }));
@@ -2702,7 +2711,7 @@ describe('a proposal that was made again after the user looked at it', () => {
   };
 
   describe('what the page sends', () => {
-    it('names each proposal of an apply by its id and the moment it was made, each by its own', async () => {
+    it('names each proposal of an apply by its id and revision', async () => {
       const { backend } = await ready(two());
       tickRename();
       click('Back up and apply 2 changes', within(askToApply('Back up and apply 2 changes')));
@@ -2765,12 +2774,12 @@ describe('a proposal that was made again after the user looked at it', () => {
       click('Back up and apply 2 changes', within(askToApply('Back up and apply 2 changes')));
       expect(await bar().findByText('The changes were applied and checked.')).toBeVisible();
       expect(backend.named('improveApply')).toHaveLength(2);
-      expect(backend.named('improveApply')[1].input.proposalIds).toEqual([FIRST, 'p-i17@2026-11-11T09:45:00.000Z']);
+      expect(backend.named('improveApply')[1].input.proposalIds).toEqual([FIRST, 'p-i17@rev-new']);
       expect(backend.named('improveAdvance').length).toBeGreaterThan(0);
     });
 
     it('moves the focus to the proposals when nothing is selected any more, because the button that opened the dialog is gone', async () => {
-      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+      const { backend } = await ready(withProposals(reviewProposal({ revision: 'rev-second' })));
       tickRename();
       const dialog = askToApply('Back up and apply 1 change');
       madeAgain(backend);
@@ -2796,7 +2805,7 @@ describe('a proposal that was made again after the user looked at it', () => {
 
   describe('when an export is refused or leaves one out', () => {
     it('shows the text of the server in the Apply bar when it is the only proposal selected, downloads nothing, and puts the new proposal on the page', async () => {
-      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+      const { backend } = await ready(withProposals(reviewProposal({ revision: 'rev-second' })));
       tickRename();
       madeAgain(backend);
       click('Export for CI/CD', bar());
@@ -2810,8 +2819,8 @@ describe('a proposal that was made again after the user looked at it', () => {
       expect(bar().getByRole('button', { name: 'Export for CI/CD' })).toBeDisabled();
     });
 
-    it('exports the new proposal once the user chose it again, under its new moment, and the message goes away', async () => {
-      const { backend } = await ready(withProposals(reviewProposal({ createdAt: '2026-11-11T09:31:12.345Z' })));
+    it('exports the new proposal once the user chose it again, under its new revision, and the message goes away', async () => {
+      const { backend } = await ready(withProposals(reviewProposal({ revision: 'rev-second' })));
       tickRename();
       madeAgain(backend);
       click('Export for CI/CD', bar());
@@ -2819,7 +2828,7 @@ describe('a proposal that was made again after the user looked at it', () => {
       tickRename();
       click('Export for CI/CD', bar());
       await bar().findByText(/Your export was downloaded/);
-      expect(backend.named('improveExport')[1].input.proposalIds).toEqual(['p-i17@2026-11-11T09:45:00.000Z']);
+      expect(backend.named('improveExport')[1].input.proposalIds).toEqual(['p-i17@rev-new']);
       expect(bar().queryByRole('alert')).toBeNull();
       expect(downloads).toHaveLength(1);
     });

@@ -210,7 +210,7 @@ export function useImprove(props: PageProps) {
    */
   async function proposeItem(itemId: string, title: string, queued: number): Promise<void> {
     const before = known.current?.proposals.find((proposal) => proposal.itemId === itemId);
-    const entry: InFlight = { itemId, title, queued, startedAt: Date.now(), ...(before ? { before: { id: before.id, createdAt: before.createdAt } } : {}) };
+    const entry: InFlight = { itemId, title, queued, startedAt: Date.now(), ...(before ? { before: { id: before.id, createdAt: before.createdAt, revision: before.revision } } : {}) };
     startedProposal(runId, entry);
     try {
       await renewSessionBeforeLongCall(latest.current.client.auth);
@@ -286,7 +286,7 @@ export function useImprove(props: PageProps) {
     if (isMadeAgainError(message(failure))) await syncState();
   }
 
-  function exportChanges(proposals: readonly Pick<Proposal, 'id' | 'createdAt'>[]) {
+  function exportChanges(proposals: readonly Pick<Proposal, 'id' | 'createdAt' | 'revision'>[]) {
     return act('apply', 'Building the export...', async () => {
       await renewSessionBeforeLongCall(latest.current.client.auth);
       setExported(undefined);
@@ -449,7 +449,7 @@ export function useImprove(props: PageProps) {
     });
   }
 
-  function beginApply(proposals: readonly Pick<Proposal, 'id' | 'createdAt'>[], itemIds: string[], confirm: string) {
+  function beginApply(proposals: readonly Pick<Proposal, 'id' | 'createdAt' | 'revision'>[], itemIds: string[], confirm: string) {
     const proposalIds = proposals.map(chosenEntry);
     return beginOperation('apply', 'Applying the changes to the model...', itemIds, (userToken) => latest.current.client.functions.improveApply.invoke({ runId, proposalIds, confirm, userToken }, { timeoutMs: 120_000 }));
   }

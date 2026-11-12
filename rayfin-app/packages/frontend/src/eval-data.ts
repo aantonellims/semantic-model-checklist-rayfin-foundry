@@ -48,6 +48,7 @@ export interface GroundTruth { columns: string[]; rowCount: number; sample: Cell
 export interface EvalQuestion {
   id: string; text: string; difficulty: Difficulty; category: string; kind: QuestionKind; ordered: boolean;
   referenceDax: string; variantDax: string[]; crosscheckDax: string; origin: Origin;
+  expectedAnswer?: string; expectedApproved?: boolean; referenceReviewed?: boolean;
   status: 'ok' | 'invalid'; invalidReason: string; ground?: GroundTruth;
 }
 export interface Tally { total: number; passed: number }
@@ -72,8 +73,11 @@ export interface Limits { maxQuestions: number; concurrency: number; batches: nu
 export interface BackendInfo { id: string; label: string; note: string }
 export interface EvalState {
   questions: EvalQuestion[]; set: QuestionSet; runs: EvalRunSummary[]; latestRunId?: string; results: EvalResult[];
+  sharedContext?: string;
+  latestOracle?: { supplied: number; reviewedDax: number; unreviewedDax: number; unanswerable: number };
   gate: EvaluationGate; limits: Limits; backend: BackendInfo;
 }
+export interface ContextSuggestion { context: string; evidence: { path: string; quote: string }[]; unknowns: string[] }
 export interface Dropped { text: string; reason: string }
 export interface GenerateOutput { state: EvalState; added: number; dropped: Dropped[]; notice: string }
 export interface SaveOutput { state: EvalState; notice: string }
@@ -83,6 +87,7 @@ export interface ExportOutput { filename: string; mime: string; content: string 
 export interface EditableQuestion {
   id?: string; text: string; difficulty: Difficulty; category: string; kind: QuestionKind; ordered: boolean;
   referenceDax: string; variantDax?: string[]; crosscheckDax?: string; origin?: Origin;
+  expectedAnswer?: string; approveExpected?: boolean; approveReference?: boolean; refreshReference?: boolean;
 }
 
 const invalid = (what: string) => new Error(`The server returned an invalid ${what}.`);
@@ -168,6 +173,8 @@ export function questionFrom(value: unknown): EvalQuestion {
     origin: member(q.origin ?? 'generated', ORIGINS, 'question origin'),
     status: member(q.status, ['ok', 'invalid'] as const, 'question status'),
     invalidReason: shown(q.invalidReason, 400),
+    ...(typeof q.expectedAnswer === 'string' && q.expectedAnswer ? { expectedAnswer: kept(q.expectedAnswer, 'expected answer', 100_000), expectedApproved: q.expectedApproved === true } : {}),
+    ...(typeof q.referenceReviewed === 'boolean' ? { referenceReviewed: q.referenceReviewed } : {}),
     ...(q.ground === undefined || q.ground === null ? {} : { ground: groundFrom(q.ground) }),
   };
 }
@@ -276,11 +283,17 @@ export function evalStateFrom(value: unknown): EvalState {
   const limits = state.limits === undefined || state.limits === null ? {} : object(state.limits);
   const backend = state.backend === undefined || state.backend === null ? {} : object(state.backend);
   const latestRunId = optionalText(state.latestRunId, 100);
+  const oracle = state.latestOracle === undefined || state.latestOracle === null ? undefined : object(state.latestOracle);
   return {
     questions: list(state.questions, 'question list', 200).map(questionFrom),
     set: setFrom(state.set),
+    ...(typeof state.sharedContext === 'string' ? { sharedContext: kept(state.sharedContext, 'shared context', MAX_CONTEXT) } : {}),
     runs: list(state.runs, 'run history', 50).map(runSummaryFrom),
     ...(latestRunId ? { latestRunId } : {}),
+    ...(oracle ? { latestOracle: {
+      supplied: whole(oracle.supplied, 'oracle count'), reviewedDax: whole(oracle.reviewedDax, 'oracle count'),
+      unreviewedDax: whole(oracle.unreviewedDax, 'oracle count'), unanswerable: whole(oracle.unanswerable, 'oracle count'),
+    } } : {}),
     results: list(state.results ?? [], 'result list', 200).map(resultFrom),
     gate: gateFrom(state.gate),
     limits: {
@@ -293,6 +306,18 @@ export function evalStateFrom(value: unknown): EvalState {
       label: shown(backend.label, 80) || 'Simulated assistant',
       note: shown(backend.note, 600),
     },
+  };
+}
+
+export function contextSuggestionFrom(value: unknown): ContextSuggestion {
+  const suggestion = object(object(functionOutput(value)).suggestion);
+  return {
+    context: kept(suggestion.context, 'context suggestion', MAX_CONTEXT),
+    evidence: list(suggestion.evidence, 'context evidence', 6).map((entry) => {
+      const evidence = object(entry);
+      return { path: kept(evidence.path, 'evidence path', 400), quote: kept(evidence.quote, 'evidence quote', 600) };
+    }),
+    unknowns: list(suggestion.unknowns, 'context unknowns', 6).map((entry) => kept(entry, 'unknown', 400)),
   };
 }
 
@@ -348,6 +373,7 @@ export function toEditable(question: EvalQuestion): EditableQuestion {
   return {
     id: question.id, text: question.text, difficulty: question.difficulty, category: question.category, kind: question.kind, ordered: question.ordered,
     referenceDax: question.referenceDax, variantDax: question.variantDax, crosscheckDax: question.crosscheckDax, origin: question.origin,
+    ...(question.expectedAnswer ? { expectedAnswer: question.expectedAnswer } : {}),
   };
 }
 export const serializeQuestions = (questions: EditableQuestion[]): string => JSON.stringify(questions);
@@ -366,7 +392,7 @@ export function isReadOnlyDax(dax: string): boolean {
   return /^(?:EVALUATE|DEFINE)\b/i.test(afterLeadingComments(dax));
 }
 
-export type QuestionIssues = Partial<Record<'text' | 'referenceDax' | 'variant0' | 'variant1' | 'crosscheckDax', string>>;
+export type QuestionIssues = Partial<Record<'text' | 'referenceDax' | 'expectedAnswer' | 'variant0' | 'variant1' | 'crosscheckDax', string>>;
 const READ_ONLY_HINT = 'It must be a read-only query that starts with EVALUATE (or DEFINE).';
 
 /** What is wrong with a question before it is sent, in words a person can act on; empty when it can be sent. */
@@ -377,7 +403,29 @@ export function questionIssues(question: EditableQuestion): QuestionIssues {
   else if (text.length > MAX_QUESTION_TEXT) issues.text = `Keep the question to ${MAX_QUESTION_TEXT} characters or fewer.`;
   if (question.kind === 'answerable') {
     const reference = question.referenceDax.trim();
-    if (!reference) issues.referenceDax = 'Add the reference query that gives the right answer.';
+    const expected = question.expectedAnswer?.trim() ?? '';
+    if (expected) {
+      try {
+        const parsed: unknown = JSON.parse(expected);
+        const scalar = (value: unknown) => value === null || typeof value === 'boolean'
+          || (typeof value === 'number' && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
+          || (typeof value === 'string' && value.length <= 2_000);
+        if (!scalar(parsed)) {
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !('columns' in parsed) || !('rows' in parsed)
+            || !Array.isArray(parsed.columns) || !Array.isArray(parsed.rows)) throw new Error();
+          const columns: unknown[] = parsed.columns;
+          const rows: unknown[] = parsed.rows;
+          if (columns.length < 1 || columns.length > 30 || rows.length < 1 || rows.length > 100
+            || !columns.every((column) => typeof column === 'string' && column.trim().length > 0 && column.length <= 120)
+            || new Set(columns.map((column) => String(column).trim().toLowerCase())).size !== columns.length
+            || !rows.every((row) => Array.isArray(row) && row.length === columns.length && row.every(scalar))
+            || JSON.stringify(parsed).length > 100_000) throw new Error();
+        }
+        if (expected.length > 100_000 || reference || (question.variantDax ?? []).some((query) => query.trim()) || question.crosscheckDax?.trim()) throw new Error();
+      } catch {
+        issues.expectedAnswer = 'Use one JSON scalar or a complete JSON table (1–30 unique columns, 1–100 rows), without DAX. Quote integers outside -9007199254740991 to 9007199254740991.';
+      }
+    } else if (!reference) issues.referenceDax = 'Add a reference query or a supplied expected answer.';
     else if (reference.length > MAX_QUERY) issues.referenceDax = QUERY_TOO_LONG;
     else if (!isReadOnlyDax(reference)) issues.referenceDax = `The reference query is not allowed. ${READ_ONLY_HINT}`;
     (question.variantDax ?? []).slice(0, 2).forEach((variant, index) => {
@@ -406,13 +454,16 @@ export function cleanQuestion(question: EditableQuestion): EditableQuestion {
     variantDax: answerable ? (question.variantDax ?? []).map((variant) => variant.trim()).filter(Boolean).slice(0, 2) : [],
     crosscheckDax: answerable ? (question.crosscheckDax ?? '').trim() : '',
     ...(question.origin ? { origin: question.origin } : {}),
+    ...(answerable && question.expectedAnswer?.trim() ? { expectedAnswer: question.expectedAnswer.trim() } : {}),
+    ...(answerable && question.approveExpected ? { approveExpected: true } : {}),
+    ...(answerable && question.approveReference ? { approveReference: true } : {}),
   };
 }
 
 // ---- CSV ------------------------------------------------------------------------------------------------------------------------------------
 
 export interface CsvProblem { row: number; message: string }
-export interface CsvImport { questions: EditableQuestion[]; problems: CsvProblem[]; rows: number }
+export interface CsvImport { questions: EditableQuestion[]; problems: CsvProblem[]; rows: number; notes?: CsvProblem[] }
 export const MAX_CSV_CHARS = 1_000_000;
 
 /** Counts the separators of the first line that are outside quotes, so files saved with a semicolon or a tab (a spreadsheet's regional setting) read too. */
@@ -475,6 +526,10 @@ const COLUMN_NAMES: Record<string, string[]> = {
   category: ['category'],
   kind: ['kind'],
   ordered: ['ordered'],
+  expectedAnswer: ['expected_answer', 'expectedanswer'],
+  variant1: ['variant_dax_1', 'variantdax1', 'variant_dax'],
+  variant2: ['variant_dax_2', 'variantdax2'],
+  crosscheckDax: ['crosscheck_dax', 'crosscheckdax'],
 };
 const normalizeHeader = (name: string) => name.trim().toLowerCase().replace(/[\s-]+/g, '_');
 const DIFFICULTY_WORDS: Record<string, Difficulty> = {
@@ -482,8 +537,7 @@ const DIFFICULTY_WORDS: Record<string, Difficulty> = {
 };
 
 /**
- * Reads a golden set of questions. Columns are found by their names (question or text, difficulty, category, reference_dax or dax; expected_answer is
- * only informational and kept by nobody). A row that cannot be used is reported with its number and skipped; the others are returned.
+ * Reads a golden set. A supplied expected_answer is kept as unapproved JSON when there is no reference DAX.
  */
 export function parseQuestionCsv(content: string, options: { room?: number } = {}): CsvImport {
   const problems: CsvProblem[] = [];
@@ -492,13 +546,20 @@ export function parseQuestionCsv(content: string, options: { room?: number } = {
   if (!records.length) return { questions: [], problems: [{ row: 0, message: 'The file is empty.' }], rows: 0 };
   const header = records[0].map(normalizeHeader);
   const column = (key: string) => header.findIndex((name) => COLUMN_NAMES[key].includes(name));
-  const at = { text: column('text'), referenceDax: column('referenceDax'), difficulty: column('difficulty'), category: column('category'), kind: column('kind'), ordered: column('ordered') };
+  const at = {
+    text: column('text'), referenceDax: column('referenceDax'), expectedAnswer: column('expectedAnswer'), difficulty: column('difficulty'),
+    category: column('category'), kind: column('kind'), ordered: column('ordered'), variant1: column('variant1'), variant2: column('variant2'), crosscheckDax: column('crosscheckDax'),
+  };
   if (at.text < 0) {
     return { questions: [], problems: [{ row: 1, message: 'The first row must name the columns, and one of them must be "question".' }], rows: 0 };
   }
   const questions: EditableQuestion[] = [];
+  const notes: CsvProblem[] = [];
   const room = options.room ?? Number.POSITIVE_INFINITY;
-  const cell = (row: string[], index: number) => (index >= 0 ? (row[index] ?? '').trim() : '');
+  const cell = (row: string[], index: number) => {
+    const value = index >= 0 ? (row[index] ?? '').trim() : '';
+    return /^'[=+\-@\t\r]/.test(value) ? value.slice(1) : value;
+  };
   let rows = 0;
   records.slice(1).forEach((row, offset) => {
     const number = offset + 2;
@@ -509,6 +570,11 @@ export function parseQuestionCsv(content: string, options: { room?: number } = {
     const dax = cell(row, at.referenceDax);
     if (dax.length > MAX_QUERY) { problems.push({ row: number, message: `The reference query is longer than ${MAX_QUERY.toLocaleString('en-US')} characters.` }); return; }
     if (dax && !isReadOnlyDax(dax)) { problems.push({ row: number, message: 'The reference query must start with EVALUATE (or DEFINE).' }); return; }
+    const variants = [cell(row, at.variant1), cell(row, at.variant2)].filter(Boolean);
+    const crosscheck = cell(row, at.crosscheckDax);
+    if ([...variants, crosscheck].some((query) => query.length > MAX_QUERY || (query && !isReadOnlyDax(query)))) {
+      problems.push({ row: number, message: 'Each alternative or cross-check query must be read-only and no longer than 6,000 characters.' }); return;
+    }
     if (questions.length >= room) {
       problems.push({ row: number, message: room > 0 ? `Not added: there is room for only ${plural(room, 'more question')}.` : 'Not added: the question set is full.' });
       return;
@@ -516,6 +582,9 @@ export function parseQuestionCsv(content: string, options: { room?: number } = {
     const difficultyWord = cell(row, at.difficulty).toLowerCase();
     const category = cell(row, at.category).toLowerCase().replace(/[\s_]+/g, '-').slice(0, 60) || 'other';
     const unanswerable = category === 'unanswerable' || cell(row, at.kind).toLowerCase() === 'unanswerable';
+    const expectedAnswer = cell(row, at.expectedAnswer);
+    if (expectedAnswer.length > 100_000) { problems.push({ row: number, message: 'The expected answer is too large.' }); return; }
+    if (!unanswerable && (dax || variants.length || crosscheck) && expectedAnswer) notes.push({ row: number, message: 'DAX is used; expected_answer is informational for this row.' });
     questions.push({
       text,
       difficulty: DIFFICULTY_WORDS[difficultyWord] ?? 'medium',
@@ -523,14 +592,15 @@ export function parseQuestionCsv(content: string, options: { room?: number } = {
       kind: unanswerable ? 'unanswerable' : 'answerable',
       ordered: /^(?:true|yes|y|1)$/i.test(cell(row, at.ordered)),
       referenceDax: unanswerable ? '' : dax,
-      variantDax: [],
-      crosscheckDax: '',
+      variantDax: unanswerable ? [] : variants,
+      crosscheckDax: unanswerable ? '' : crosscheck,
       origin: 'imported',
+      ...(!unanswerable && !dax && !variants.length && !crosscheck && expectedAnswer ? { expectedAnswer } : {}),
     });
   });
   if (unterminated) problems.push({ row: records.length, message: 'The file ends inside a quoted value, so the last row may be incomplete.' });
   if (!rows && !problems.length) problems.push({ row: 0, message: 'The file has a header row but no questions.' });
-  return { questions, problems, rows };
+  return { questions, problems, rows, ...(notes.length ? { notes } : {}) };
 }
 
 // ---- Wording and numbers the page shows -----------------------------------------------------------------------------------------------------

@@ -232,7 +232,7 @@ test('a tool that belongs to one role is offered to that agent alone: drafts, pr
   const only = {
     finish_draft: ['fix'], finish_fix: ['fix'], no_fix: ['fix'], delete_model_file: ['fix'],
     propose_draft: ['improve'], finish_proposal: ['improve'], no_change: ['improve'],
-    record_eval_questions: ['questions'],
+    record_eval_questions: ['questions'], record_business_context: ['questions'],
     get_ai_context: ['evaluate'], submit_answer: ['evaluate'],
     record_item_result: ['model', 'dax', 'prepai'], record_validation_questions: ['dax'], read_data_agent_definition: ['prepai'],
   };

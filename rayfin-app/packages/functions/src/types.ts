@@ -85,6 +85,10 @@ export type AppFunctionsSchema = {
     input: { runId: string };
     output: string;
   };
+  evalSuggestContext: {
+    input: { runId: string; userToken: string };
+    output: string;
+  };
   evalGenerate: {
     input: { runId: string; batch: number; businessContext: string; userToken: string };
     output: string;

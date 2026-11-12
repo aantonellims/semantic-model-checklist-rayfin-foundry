@@ -390,12 +390,22 @@ describe('checking a question before it is sent', () => {
   });
 
   it('asks for a reference query that is read-only, and for the same in the alternatives and the cross-check', () => {
-    expect(questionIssues(editable({ referenceDax: '' })).referenceDax).toBe('Add the reference query that gives the right answer.');
+    expect(questionIssues(editable({ referenceDax: '' })).referenceDax).toBe('Add a reference query or a supplied expected answer.');
     expect(questionIssues(editable({ referenceDax: 'DELETE FROM x' })).referenceDax).toMatch(/not allowed.*EVALUATE/);
     const issues = questionIssues(editable({ variantDax: ['EVALUATE ROW("y", 1)', 'DROP'], crosscheckDax: 'nope' }));
     expect(issues.variant0).toBeUndefined();
     expect(issues.variant1).toMatch(/alternative query is not allowed/);
     expect(issues.crosscheckDax).toMatch(/cross-check query is not allowed/);
+  });
+
+  it('accepts a JSON scalar or complete table as an alternative to DAX and refuses malformed or mixed oracles', () => {
+    for (const value of ['1500', '"West"', 'true', 'null', '9007199254740991', '"9007199254740993"', '{"columns":["ID"],"rows":[["9007199254740993"]]}', '{"columns":["Region","Sales"],"rows":[["West",1500]]}']) {
+      expect(questionIssues(editable({ referenceDax: '', expectedAnswer: value }))).toEqual({});
+    }
+    for (const value of ['not json', '[1,2]', '{"columns":["X","x"],"rows":[[1,2]]}', '{"columns":["A","B"],"rows":[[1]]}', '1e400', '9007199254740993', '{"columns":["ID"],"rows":[[9007199254740993]]}']) {
+      expect(questionIssues(editable({ referenceDax: '', expectedAnswer: value })).expectedAnswer).toBeTruthy();
+    }
+    expect(questionIssues(editable({ expectedAnswer: '1500' })).expectedAnswer).toBeTruthy();
   });
 
   it('asks for a query that is no longer than the server keeps, in the reference, the alternatives and the cross-check', () => {
@@ -469,6 +479,23 @@ describe('reading CSV', () => {
       text: 'Top 3 products, by sales?', difficulty: 'complex', category: 'ranking', kind: 'answerable', ordered: false, referenceDax: 'EVALUATE TOPN(3, Product)',
       variantDax: [], crosscheckDax: '', origin: 'imported',
     }]);
+  });
+
+  it('imports full supplied JSON without approval and keeps DAX alternatives while explaining DAX precedence', () => {
+    const table = '{"columns":["Region","Sales"],"rows":[["West",1500],["East",700]]}';
+    const quotedTable = `"${table.replace(/"/g, '""')}"`;
+    const csv = [
+      'id,question,difficulty,category,kind,ordered,reference_dax,variant_dax_1,variant_dax_2,crosscheck_dax,expected_answer',
+      `q01,Sales by region?,medium,group-by,answerable,no,,,,,${quotedTable}`,
+      'q02,Total?,simple,total,answerable,no,EVALUATE {1},EVALUATE {2},,EVALUATE {3},1',
+    ].join('\r\n');
+    const parsed = parseQuestionCsv(csv);
+    expect(parsed.problems).toEqual([]);
+    expect(parsed.questions[0]).toMatchObject({ expectedAnswer: table, referenceDax: '', origin: 'imported' });
+    expect(parsed.questions[0]).not.toHaveProperty('approveExpected');
+    expect(parsed.questions[1]).toMatchObject({ referenceDax: 'EVALUATE {1}', variantDax: ['EVALUATE {2}'], crosscheckDax: 'EVALUATE {3}' });
+    expect(parsed.questions[1]).not.toHaveProperty('expectedAnswer');
+    expect(parsed.notes).toEqual([{ row: 3, message: 'DAX is used; expected_answer is informational for this row.' }]);
   });
 
   it('understands the names "text" and "dax", easy and hard, yes for ordered, and a question the model must refuse', () => {

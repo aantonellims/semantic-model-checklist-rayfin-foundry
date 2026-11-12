@@ -4,10 +4,9 @@ import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
-import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { proposeFix, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
+import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
@@ -37,7 +36,6 @@ export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
   Math.max(MIN_AGENT_MS, Math.min(REVIEW_TIMEOUT_MS, INVOCATION_BUDGET_MS - (now - invocationStartedAt)));
 /** The checks that run queries and use the saved question set when there is one: the Data Agent testing checks, and the phrasing stability check (i76). */
 const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52|76)$/;
-const FIX_TIMEOUT_MS = 190_000;
 const SUMMARY_TIMEOUT_MS = 150_000;
 
 function decodeFiles(value: unknown): Map<string, string> {
@@ -527,20 +525,6 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
 }
 
 export async function previewReviewFix(ctx: StoreContext, id: string, itemId: string): Promise<string> {
-  const { run, files, info } = await loadSnapshot(ctx, id);
-  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-  const stored = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
-  const finding = stored && withRoute(stored);
-  if (!item || !finding?.route || !(finding.fixable || finding.draftable)) throw new Error('This finding does not support a model-definition fix preview.');
-  const fix = await proposeFix(foundryClient(ctx), {
-    model: { loadDefinition: async () => files }, item, finding, info, route: finding.route,
-    skillsDir: join(resourceDir(), 'skills'), timeoutMs: FIX_TIMEOUT_MS,
-  });
-  const edits = fix.draft ? undefined : fix.changes;
-  return JSON.stringify({
-    summary: fix.summary, warnings: fix.warnings, noFix: fix.noFix, route: finding.route,
-    ...(fix.draft ? { draft: fix.draft } : {}),
-    html: edits ? `<style>${DIFF_CSS}</style>${renderDiffHtml(edits)}` : '',
-    patch: edits ? toPatch(edits) : '', zip: edits ? Buffer.from(toZip(fix.files)).toString('base64') : '',
-  });
+  const { previewSharedProposal } = await import('./improve.js');
+  return await previewSharedProposal(ctx, id, itemId);
 }

@@ -104,10 +104,10 @@ describe('telling when the proposal of an item arrived', () => {
     expect(hasArrived(entry(), [made({ itemId: 'i17', id: 'p-i17' }), made()])).toBe(true);
   });
 
-  it('tells the new proposal of an item from the one it had, which the server gives the same id: only the moment it was made differs', () => {
-    const before = { id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' };
+  it('recognises a replacement by revision even when its timestamp is unchanged', () => {
+    const before = { id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z', revision: 'rev-original' };
     expect(hasArrived(entry({ before }), [made({ stale: true })])).toBe(false);
-    expect(hasArrived(entry({ before }), [made({ createdAt: '2026-11-11T10:01:00.000Z' })])).toBe(true);
+    expect(hasArrived(entry({ before }), [made({ revision: 'rev-new' })])).toBe(true);
     expect(hasArrived(entry({ before }), [made({ id: 'p-other', createdAt: '2026-11-11T09:30:00.000Z' })])).toBe(true);
   });
 });
@@ -226,9 +226,9 @@ describe('looking for the proposal', () => {
   });
 
   it('tells the replacement of an out-of-date proposal from that proposal, and keeps looking until it is there', async () => {
-    const before = { id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z' };
+    const before = { id: 'p-i16', createdAt: '2026-11-11T09:30:00.000Z', revision: 'rev-original' };
     const old = proposal({ stale: true });
-    const load = vi.fn().mockResolvedValueOnce(stateWith(old)).mockResolvedValueOnce(stateWith(old)).mockResolvedValue(stateWith(proposal({ createdAt: '2026-11-11T10:00:40.000Z' })));
+    const load = vi.fn().mockResolvedValueOnce(stateWith(old)).mockResolvedValueOnce(stateWith(old)).mockResolvedValue(stateWith(proposal({ revision: 'rev-new' })));
     const onState = vi.fn();
     const outcome = lookForProposal({ entry: entry({ before }), active: () => true, load, onState });
     await vi.advanceTimersByTimeAsync(8_000);

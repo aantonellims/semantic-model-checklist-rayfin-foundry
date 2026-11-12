@@ -92,6 +92,15 @@ test('the signature of a question follows what decides its answer and nothing el
   }
 });
 
+test('a question CSV preserves a supplied JSON table rather than a shortened display sample', () => {
+  const expectedAnswer = JSON.stringify({ columns: ['Region', 'Sales'], rows: Array.from({ length: 25 }, (_, index) => [`Region ${index}`, index]) });
+  const csv = toQuestionCsv([{ ...base, id: 'q01', referenceDax: '', expectedAnswer, ground: { columns: ['Region', 'Sales'], sample: [['Region 0', 0]], rowCount: 25 } }]);
+  const parsed = parseQuestionCsv(csv);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.questions[0].expectedAnswer, expectedAnswer);
+  assert.deepEqual(JSON.parse(parsed.questions[0].expectedAnswer).rows.at(-1), ['Region 24', 24]);
+});
+
 test('only queries that read are accepted: EVALUATE or DEFINE after any comments', () => {
   for (const dax of ['EVALUATE ROW("a", 1)', 'evaluate {1}', '  \n DEFINE MEASURE T[x] = 1 EVALUATE ROW("a", [x])', '-- note\nEVALUATE {1}', '// note\r\nEVALUATE {1}', '/* a\nb */ EVALUATE {1}', 'EVALUATE{1}']) {
     assert.equal(isReadOnlyDax(dax), true, dax);

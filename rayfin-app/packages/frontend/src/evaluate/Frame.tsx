@@ -39,7 +39,7 @@ export function StepCard({ step, number, title, subtitle, done, children }: Step
 }
 
 const HOW = [
-  ['Write', 'An AI question writer drafts about 25 questions from your model, from simple totals to harder multi-step ones, and a few the model should not be able to answer. The app runs each question\'s reference query itself to fix the expected answer.'],
+  ['Write', 'An AI question writer drafts about 25 questions from your model, from simple totals to harder multi-step ones, and a few the model should not be able to answer. You can use reference DAX or supply and approve a fixed expected answer yourself.'],
   ['Review', 'You read the questions, fix or delete the ones that miss the point, and add your own.'],
   ['Run', 'A separate assistant, which never sees the expected answers, answers each question using only what Copilot can see of your model.'],
   ['Results', 'The answers are compared with the expected results by fixed rules (numbers within a tolerance, the right rows and columns), not by another AI. Each miss comes with a plain explanation and what to fix.'],

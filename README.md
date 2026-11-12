@@ -2,10 +2,10 @@
 
 Paste a Power BI / Fabric semantic model and let **Microsoft Foundry agents** run the whole
 [Semantic Model Data Agent Checklist](https://github.com/microsoft/fabric-toolbox/blob/main/samples/data_agent_checklist_notebooks/Semantic%20Model%20Data%20Agent%20Checklist.md)
-against the live model. Every one of the 79 checks is executed by an agent, nothing is left for a person to verify, and the result is
-plain-language findings with **what to do**, and a report. Two more pages take it from findings to a model you can trust with Copilot:
+against a snapshot of the model, with live read-only queries where needed. Agents attempt the applicable checks and report execution
+errors and evidence limits; a person must review the findings. Two more pages help prepare the model for Copilot:
 **Improve** turns the findings into exact, reviewable changes (with a backup, and a way back), and **Evaluate** asks a simulated AI assistant
-25 business questions about the model and scores the answers against ground truth the app computed itself.
+up to 25 generated business questions and scores the answers against reference queries or user-approved expected answers.
 
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
@@ -25,8 +25,8 @@ see only the workspaces and models their own account can see, and need no local 
   setting for value indexing, descriptive titles on report visuals). 61 checks apply to any model; 18 more apply when you also paste
   the URL of an existing Data Agent.
 - **Agents.** Eight Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP for grounding): the reviewers
-  read the model definition, run read-only DAX through the Power BI authoring MCP, and judge each check, so no check ends as "manual";
-  the improver proposes changes, and a question writer and an evaluator run the evaluation.
+  read the model definition, run read-only DAX through the Power BI authoring MCP, and attempt the applicable checks; the improver
+  proposes changes, and a question writer and an evaluator run the evaluation. A failed execution is not an assessment.
 - **Prep for AI included.** Verified answers, AI instructions and the AI data schema are read from the model definition; report-level
   measures, the Data Agent definition and the workspace's Git connection are collected for the agents. What only you can configure
   there (AI instructions, the AI data schema, verified answers, the Q&A setting) is **drafted** for you to paste, never written.
@@ -35,11 +35,12 @@ see only the workspaces and models their own account can see, and need no local 
 - **Improve.** The improver agent makes exact edits to a copy of the model's definition. The app replays them itself, grades every
   change as **safe**, **needs review** or **blocked** (never applied), and shows the diff. You can **export** the change for your own
   pipeline (a pull request and a GitHub Actions or Azure Pipelines workflow with approval, backup, drift check and restore), or, if the
-  deployment allows it, **back up and apply** it directly and **restore** any backup afterwards.
-- **Evaluate.** One agent writes 25 business questions grounded in the model, and the app runs the reference DAX itself to freeze the
-  ground truth. A second agent, who sees only what an AI assistant would see, answers each one; a deterministic comparator scores it
-  and explains every miss. The final approval shows the result before you make the model available to Copilot and MCP clients. It is a
-  simulation: a way to find gaps, not a certificate.
+  deployment allows it, **back up and apply** it directly and **restore** any backup afterwards. Review previews and Improve share the
+  same saved proposal; changes to its model, finding or business context require a new proposal.
+- **Evaluate.** A question writer can suggest an editable business context from model metadata, then draft questions and reference DAX.
+  Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
+  the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
+  stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
 - **Your permissions, not the app's.** Every model read and query uses the signed-in user's own token. There is no shared service
   identity that can see customer models.
 - **Read-only unless you say otherwise.** The agents never write to a model. By default neither does the app: a change is prepared
@@ -257,7 +258,8 @@ To run checks against a deployed environment from your machine without the brows
   The phrasing check (`i76`) shows how ambiguous the model's wording is: the agent writes the phrasings and the DAX itself, so it does not
   measure how much the real Data Agent varies from one attempt to the next. The Q&A check (`i78`) has to be re-assessed when Microsoft
   documents the setting that replaces Q&A (it retires in December 2026).
-- The platform pieces are previews, so occasional agent stalls happen; a stalled check is retried automatically and can be re-run.
+- The platform pieces are previews, so agent stalls and database or authentication failures can occur. The app retries and preserves
+  received unsaved results in the current browser tab, but an extended outage or closing the tab can still require checks to be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from
   macOS or Linux has not been run.
 - The complete list of what was and was not verified live is in [docs/validation.md](docs/validation.md#not-verified).

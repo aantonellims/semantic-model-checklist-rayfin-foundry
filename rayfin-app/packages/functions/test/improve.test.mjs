@@ -8,7 +8,7 @@ import { deterministicId, readArtifact } from '../dist/store.js';
 import { prepareReview, reviewState } from '../dist/review.js';
 import {
   hooks, improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore, improveSaveContext,
-  improveState, modelWrites,
+  improveState, modelWrites, previewSharedProposal,
 } from '../dist/improve.js';
 import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js';
 import { loadSnapshot } from '../dist/review.js';
@@ -120,6 +120,7 @@ const proposeEdit = async (ctx, runId, itemId, calls) => {
   output = calls;
   return JSON.parse(await improvePropose(ctx, runId, itemId));
 };
+const selection = (result) => `${result.proposalId}@${result.state.proposals.find((proposal) => proposal.id === result.proposalId).revision}`;
 /** Advances an operation the way the page does, until it is done. */
 async function drive(ctx, runId, operationId, limit = 12) {
   let body;
@@ -199,6 +200,34 @@ test('a change of DAX needs review and a change of a source column is never appl
   assert.match(JSON.stringify(blocked.ops), /sourceColumn|source column/i);
 });
 
+test('Review shows blocked changes for inspection but never offers their patch or model ZIP', async () => {
+  const { ctx, runId } = await reviewed();
+  const proposed = await proposeEdit(ctx, runId, 'i13', [retarget(), finish('Retargets a source column')]);
+  const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i13'));
+  assert.equal(preview.reused, true);
+  assert.equal(preview.revision, proposed.state.proposals[0].revision);
+  assert.equal(preview.risk, 'blocked');
+  assert.match(preview.html, /Identifier/);
+  assert.deepEqual([preview.patch, preview.zip], ['', '']);
+  await assert.rejects(improveExport(ctx, runId, [selection(proposed)], token), /never makes automatically/);
+});
+
+test('a finding changed during proposal generation prevents saving that proposal', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const baseFetch = globalThis.fetch;
+  let changed = false;
+  globalThis.fetch = async (target, init) => {
+    const response = await baseFetch(target, init);
+    if (!changed && String(target).includes('/responses?')) {
+      changed = true;
+      rows.ReviewFinding.find((row) => row.itemId === 'i13').recommendation = 'A new recommendation arrived.';
+    }
+    return response;
+  };
+  await assert.rejects(proposeEdit(ctx, runId, 'i13', [noSum(), finish()]), /model, finding, or business context changed while the proposal was being prepared/);
+  assert.deepEqual((await stateOf(ctx, runId)).proposals, []);
+});
+
 test('a setting the user configures becomes a draft, a hopeless finding a no-change note, and neither can change the model', async () => {
   const { ctx, runId } = await reviewed();
   const drafted = (await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)])).state.proposals[0];
@@ -226,13 +255,13 @@ test('a model with an incremental refresh policy is never changed from here: the
   const state = await stateOf(ctx, runId);
   assert.equal(state.writes.enabled, false);
   assert.match(state.writes.reason, /incremental refresh policy \(Sales\).*is not changed from here\. Export the change for your pipeline instead\.$/);
-  const proposalId = (await proposeEdit(ctx, runId, 'i13', [describe(), finish()])).proposalId;
-  await assert.rejects(improveApply(ctx, runId, [proposalId], 'Test model', token), /incremental refresh policy \(Sales\)/);
+  const proposal = await proposeEdit(ctx, runId, 'i13', [describe(), finish()]);
+  await assert.rejects(improveApply(ctx, runId, [selection(proposal)], 'Test model', token), /incremental refresh policy \(Sales\)/);
   const backup = JSON.parse(await improveBackup(ctx, runId, token));
   await assert.rejects(improveRestore(ctx, runId, backup.backupId, 'Test model', token), /incremental refresh policy \(Sales\)/);
   assert.equal(model.updates.length, 0);
   assert.equal((await stateOf(ctx, runId)).operation, undefined, 'no operation was stored');
-  const exported = JSON.parse(await improveExport(ctx, runId, [proposalId], token));
+  const exported = JSON.parse(await improveExport(ctx, runId, [selection(proposal)], token));
   assert.ok(exported.export.files > 0, 'the pipeline route is open');
 });
 
@@ -240,20 +269,55 @@ test('a proposal that was made again after the person looked at it is not the on
   const { ctx, runId } = await reviewed();
   hooks.now = () => Date.parse('2026-11-11T10:00:00Z');
   const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
-  const shown = first.state.proposals.find((entry) => entry.id === first.proposalId).createdAt;
+  const shown = first.state.proposals.find((entry) => entry.id === first.proposalId).revision;
   // The same finding is proposed again, with other edits: the id is the same, what the person reviewed is gone.
-  hooks.now = () => Date.parse('2026-11-11T10:05:00Z');
   const again = await proposeEdit(ctx, runId, 'i13', [describe(), finish('Only the description')]);
   assert.equal(again.proposalId, first.proposalId);
+  assert.equal(again.state.proposals[0].createdAt, first.state.proposals[0].createdAt);
   await assert.rejects(improveExport(ctx, runId, [`${first.proposalId}@${shown}`], token), /It was made again after you looked at it/);
   await assert.rejects(improveApply(ctx, runId, [`${first.proposalId}@${shown}`], 'Test model', token), /It was made again after you looked at it/);
   assert.equal(model.updates.length, 0);
-  const nowShown = again.state.proposals.find((entry) => entry.id === again.proposalId).createdAt;
+  const nowShown = again.state.proposals.find((entry) => entry.id === again.proposalId).revision;
   assert.notEqual(nowShown, shown);
   const exported = JSON.parse(await improveExport(ctx, runId, [`${again.proposalId}@${nowShown}`], token));
   assert.ok(exported.export.files > 0, 'the proposal as it is shown now is accepted');
-  const plain = JSON.parse(await improveExport(ctx, runId, [again.proposalId], token));
-  assert.ok(plain.export.files > 0, 'a bare id still works');
+  await assert.rejects(improveExport(ctx, runId, [again.proposalId], token), /Choose the exact proposal revision/);
+  await assert.rejects(improveApply(ctx, runId, [again.proposalId], 'Test model', token), /Choose the exact proposal revision/);
+});
+
+test('a changed finding invalidates a proposal and prevents exporting or applying it', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  const made = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const selected = made.state.proposals.find((entry) => entry.id === made.proposalId);
+  rows.ReviewFinding.find((row) => row.itemId === 'i13').recommendation = 'A different recommendation after rerunning the check.';
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, true);
+  await assert.rejects(improveExport(ctx, runId, [`${made.proposalId}@${selected.revision}`], token), /model, finding, or business context changed/);
+  await assert.rejects(improveApply(ctx, runId, [`${made.proposalId}@${selected.revision}`], 'Test model', token), /model, finding, or business context changed/);
+  assert.equal(model.updates.length, 0);
+});
+
+test('changing business context invalidates the shared proposal before export or apply', async () => {
+  const { ctx, runId } = await reviewed();
+  const made = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const chosen = selection(made);
+  await improveSaveContext(ctx, runId, JSON.stringify({ consumption: 'both', stability: 'stable', business: 'Sales are in EUR.' }));
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, true);
+  await assert.rejects(improveExport(ctx, runId, [chosen], token), /business context changed/);
+  await assert.rejects(improveApply(ctx, runId, [chosen], 'Test model', token), /business context changed/);
+  assert.equal(model.updates.length, 0);
+});
+
+test('a legacy proposal without a revision is stale and cannot be selected by timestamp', async () => {
+  const { ctx, runId } = await reviewed();
+  const made = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
+  const stored = (await listProposals(ctx, runId))[0];
+  delete stored.revision;
+  const { writeArtifact } = await import('../dist/store.js');
+  await writeArtifact(ctx, runId, `improve-proposal-${made.proposalId}`, JSON.stringify(stored));
+  assert.equal((await stateOf(ctx, runId)).proposals[0].stale, true);
+  await assert.rejects(improveExport(ctx, runId, [`${made.proposalId}@${stored.createdAt}`], token), /made again after you looked at it/);
+  await assert.rejects(improveApply(ctx, runId, [`${made.proposalId}@${stored.createdAt}`], 'Test model', token), /made again after you looked at it/);
+  assert.equal(model.updates.length, 0);
 });
 
 test('a proposal made for an older version of the model is marked stale, and discarding removes it', async () => {
@@ -311,7 +375,7 @@ test('an export bundles the chosen proposals for a pull request, backs the live 
   const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
   const second = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
   const third = await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)]);
-  const body = JSON.parse(await improveExport(ctx, runId, [first.proposalId, second.proposalId, third.proposalId, 'gone'], token));
+  const body = JSON.parse(await improveExport(ctx, runId, [selection(first), selection(second), selection(third), 'gone'], token));
   const bundle = body.export;
   assert.match(bundle.filename, /\.zip$/);
   assert.deepEqual(bundle.included.sort(), [first.proposalId, second.proposalId].sort());
@@ -347,35 +411,35 @@ test('an export refuses what cannot be exported: nothing chosen, drift, stale pr
   await assert.rejects(improveExport(ctx, runId, ['gone'], token), /The proposal no longer exists/);
   await assert.rejects(improveExport(ctx, runId, 'x', token), /Choose the proposals/);
   const conflicting = await proposeEdit(ctx, runId, 'i09', [noSum(), finish()]);
-  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId, conflicting.proposalId], token), /"[^"]+" cannot be combined with the proposals chosen before it: it changes lines that they also change after "[^"]+".*Export them separately/s);
-  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId, conflicting.proposalId], 'Test model', token), /cannot be combined with the proposals chosen before it.*Apply them one at a time/s);
+  await assert.rejects(improveExport(ctx, runId, [selection(proposal), selection(conflicting)], token), /"[^"]+" cannot be combined with the proposals chosen before it: it changes lines that they also change after "[^"]+".*Export them separately/s);
+  await assert.rejects(improveApply(ctx, runId, [selection(proposal), selection(conflicting)], 'Test model', token), /cannot be combined with the proposals chosen before it.*Apply them one at a time/s);
   assert.equal(model.updates.length, 0, 'an overlap is found before anything is written');
   assert.deepEqual(await listBackups(ctx, runId), [], 'and before a backup is made');
   model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// someone else was here\n`);
-  await assert.rejects(improveExport(ctx, runId, [proposal.proposalId], token), /The model in Fabric changed since this review/);
+  await assert.rejects(improveExport(ctx, runId, [selection(proposal)], token), /The model in Fabric changed since this review/);
   const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);
   model.files = new Map(Object.entries(FILES));
-  await assert.rejects(improveExport(ctx, runId, [blocked.proposalId], token), /never makes automatically/);
+  await assert.rejects(improveExport(ctx, runId, [selection(blocked)], token), /never makes automatically/);
 });
 
 test('applying is refused unless the deployment allows it, the model name is typed and the proposals are current', async () => {
   const off = await reviewed({ writes: null });
   const offProposal = await proposeEdit(off.ctx, off.runId, 'i13', [noSum(), finish()]);
-  await assert.rejects(improveApply(off.ctx, off.runId, [offProposal.proposalId], 'Test model', token), /switched off for this deployment/);
+  await assert.rejects(improveApply(off.ctx, off.runId, [selection(offProposal)], 'Test model', token), /switched off for this deployment/);
   await assert.rejects(improveRestore(off.ctx, off.runId, 'x', 'Test model', token), /switched off for this deployment/);
   await assert.rejects(improveAdvance(off.ctx, off.runId, 'x', token), /switched off for this deployment/);
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   const drafted = await proposeEdit(ctx, runId, 'i30', [tool('propose_draft', draft)]);
   const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);
-  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], 'test model', token), /Type the exact name of the model/);
-  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], '', token), /Type the exact name of the model/);
+  await assert.rejects(improveApply(ctx, runId, [selection(proposal)], 'test model', token), /Type the exact name of the model/);
+  await assert.rejects(improveApply(ctx, runId, [selection(proposal)], '', token), /Type the exact name of the model/);
   await assert.rejects(improveApply(ctx, runId, [], 'Test model', token), /Choose at least one proposal/);
-  await assert.rejects(improveApply(ctx, runId, [drafted.proposalId], 'Test model', token), /draft for you to paste/);
-  await assert.rejects(improveApply(ctx, runId, [blocked.proposalId], 'Test model', token), /never makes automatically/);
+  await assert.rejects(improveApply(ctx, runId, [selection(drafted)], 'Test model', token), /draft for you to paste/);
+  await assert.rejects(improveApply(ctx, runId, [selection(blocked)], 'Test model', token), /never makes automatically/);
   await assert.rejects(improveApply(ctx, runId, ['gone'], 'Test model', token), /no longer exists/);
   model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// changed\n`);
-  await assert.rejects(improveApply(ctx, runId, [proposal.proposalId], 'Test model', token), /The model in Fabric changed since this review/);
+  await assert.rejects(improveApply(ctx, runId, [selection(proposal)], 'Test model', token), /The model in Fabric changed since this review/);
   assert.equal(model.updates.length, 0, 'nothing was written by any refused request');
   assert.deepEqual(await listBackups(ctx, runId), [], 'and no backup was made for one');
 });
@@ -387,11 +451,11 @@ test('applying backs the live model up first, writes only the changed part, veri
   rows.ReviewSignoff.push({ id: deterministicId(`signoff:${runId}:i13`), owner_id: 'test-owner', runId, itemId: 'i13', done: true, statusAtSignoff: 'warn', findingUpdatedAt: new Date(), updatedAt: new Date() });
   rows.ReviewRun[0].status = 'complete';
   const original = new Map(model.files);
-  const started = JSON.parse(await improveApply(ctx, runId, [first.proposalId, second.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(first), selection(second)], 'Test model', token)).state;
   assert.equal(started.operation.kind, 'apply');
   assert.equal(started.operation.done, false);
   assert.equal(model.updates.length, 0, 'starting an operation writes nothing');
-  await assert.rejects(improveApply(ctx, runId, [first.proposalId], 'Test model', token), /Another change is still in progress/);
+  await assert.rejects(improveApply(ctx, runId, [selection(first)], 'Test model', token), /Another change is still in progress/);
   const body = await drive(ctx, runId, started.operation.id);
   assert.deepEqual([body.state.operation.state, body.state.operation.ok, body.state.operation.done], ['done', true, true]);
   assert.equal(body.state.operation.verification.ok, true);
@@ -425,7 +489,7 @@ test('a change that Fabric rejects leaves the model untouched and says so', asyn
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   const original = new Map(model.files);
   nextUpdate = ['reject'];
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   const body = await drive(ctx, runId, started.operation.id);
   assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['failed', false]);
   assert.match(body.state.operation.message, /./);
@@ -443,7 +507,7 @@ test('an update that silently changes another part is detected and rolled back t
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   const original = new Map(model.files);
   nextUpdate = ['corrupt', 'apply'];
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   const body = await drive(ctx, runId, started.operation.id);
   assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['failed', false]);
   assert.match(body.state.operation.message, /rolled back/i);
@@ -458,7 +522,7 @@ test('a backup can be restored: the model is byte-identical again and the checks
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   const original = new Map(model.files);
-  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state.operation.id);
   assert.notDeepEqual(model.files, original);
   const backupId = applied.state.backups[0].id;
   await assert.rejects(improveRestore(ctx, runId, backupId, 'wrong name', token), /Type the exact name/);
@@ -479,7 +543,7 @@ test('a backup can be restored: the model is byte-identical again and the checks
 test('a restore marks the checks of every change it undoes, even when they were run again after that change', async () => {
   const { ctx, runId, rows } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state.operation.id);
   const backupId = applied.state.backups[0].id;
   // The check is run again on the changed model and passes: that result describes a model that the restore is about to undo.
   Object.assign(rows.ReviewFinding.find((row) => row.itemId === 'i13'), { status: 'pass', headline: 'All good', fixable: false });
@@ -495,20 +559,20 @@ test('after an apply the review describes the model as Fabric stored it, so the 
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   nextUpdate = ['canonical'];
-  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state.operation.id);
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state.operation.id);
   assert.equal(applied.state.operation.ok, true, 'a difference that Fabric makes is accepted');
   assert.match(model.files.get('definition/tables/Sales.tmdl'), /\n\n$/, 'Fabric kept its own form');
   assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)), 'the review holds what Fabric holds, not the text that was sent');
   assert.equal(JSON.parse(await improveReload(ctx, runId, token)).matched, 'unchanged');
   const again = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
-  const exported = JSON.parse(await improveExport(ctx, runId, [again.proposalId], token));
+  const exported = JSON.parse(await improveExport(ctx, runId, [selection(again)], token));
   assert.ok(exported.export.files > 0, 'the next change is not refused with "the model changed since this review"');
 });
 
 test('reloading matches an exported change that Fabric stored in its own form, and still refuses another change', async () => {
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const exported = JSON.parse(await improveExport(ctx, runId, [proposal.proposalId], token));
+  const exported = JSON.parse(await improveExport(ctx, runId, [selection(proposal)], token));
   const files = unzipSync(Buffer.from(exported.export.zip, 'base64'));
   const proposedName = Object.keys(files).find((name) => name.startsWith('proposed/') && name.endsWith('definition/tables/Sales.tmdl'));
   // The pipeline applied it, and Fabric wrote it with Windows line endings and a final blank line.
@@ -535,7 +599,7 @@ test('a proposal with more edits than one proposal can hold exactly is refused w
 test('a second call for an operation that another call is advancing waits, and takes over when that call died', async () => {
   const { ctx, runId, rows } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   const stored = await loadOperation(ctx, runId);
   await saveOperation(ctx, runId, { ...stored, lease: { id: 'another-call', until: Date.now() + 100_000 } });
   const waiting = JSON.parse(await improveAdvance(ctx, runId, started.operation.id, token));
@@ -556,7 +620,7 @@ test('a second call for an operation that another call is advancing waits, and t
 test('a call that fails frees the operation for the next call', async () => {
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   const { writeArtifact: write } = await import('../dist/store.js');
   await write(ctx, runId, `improve-target-${started.operation.id}`, 'damaged');
   await assert.rejects(improveAdvance(ctx, runId, started.operation.id, token), /./);
@@ -580,7 +644,7 @@ test('a restore of a backup of another model is refused', async () => {
 test('an operation can only be advanced by the account that started the review, and only if it exists', async () => {
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   await assert.rejects(improveAdvance(ctx, runId, started.operation.id, userToken({ oid: '99999999-9999-4999-8999-999999999999' })), /different Microsoft account/);
   await assert.rejects(improveAdvance(ctx, runId, 'another-operation', token), /was not found for this review/);
   assert.equal(model.updates.length, 0);
@@ -591,7 +655,7 @@ test('an operation can only be advanced by the account that started the review, 
 test('an operation that is cut short continues where it was, and finishes only once its outcome is saved', async () => {
   const { ctx, runId, rows } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   let time = 1_000_000;
   hooks.now = () => time;
   // The first advance has no time at all, so it only reports where it is; the page asks again.
@@ -611,7 +675,7 @@ test('reloading after the exported change was applied by another process matches
   const unchanged = JSON.parse(await improveReload(ctx, runId, token));
   assert.equal(unchanged.matched, 'unchanged');
   assert.match(unchanged.message, /same as the one that was reviewed/);
-  const exported = JSON.parse(await improveExport(ctx, runId, [proposal.proposalId], token));
+  const exported = JSON.parse(await improveExport(ctx, runId, [selection(proposal)], token));
   const files = unzipSync(Buffer.from(exported.export.zip, 'base64'));
   const proposedName = Object.keys(files).find((name) => name.startsWith('proposed/') && name.endsWith('definition/tables/Sales.tmdl'));
   assert.equal((JSON.parse(await improveReload(ctx, runId, token))).matched, 'unchanged', 'nothing happened to the model yet');
@@ -643,7 +707,7 @@ test('reloading a model that was changed by something else does not pretend the 
 test('what the page receives never contains definition content or tokens', async () => {
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
-  const started = JSON.parse(await improveApply(ctx, runId, [proposal.proposalId], 'Test model', token)).state;
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
   const body = await drive(ctx, runId, started.operation.id);
   const text = JSON.stringify(body);
   assert.ok(!text.includes(token), 'the token is never echoed');

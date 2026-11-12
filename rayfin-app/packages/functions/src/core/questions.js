@@ -25,10 +25,10 @@ export const MAX_CSV_CHARS = 1_000_000;
  * @typedef {'simple' | 'medium' | 'complex'} Difficulty
  * @typedef {'answerable' | 'unanswerable'} Kind
  * @typedef {'generated' | 'user' | 'imported'} Origin
- * @typedef {{ id: string, text: string, difficulty: Difficulty, category: string, kind: Kind, ordered: boolean, referenceDax: string, variantDax: string[], crosscheckDax: string, origin: Origin }} CleanQuestion
+ * @typedef {{ id: string, text: string, difficulty: Difficulty, category: string, kind: Kind, ordered: boolean, referenceDax: string, variantDax: string[], crosscheckDax: string, origin: Origin, expectedAnswer?: string, approveExpected?: boolean, approveReference?: boolean, refreshReference?: boolean }} CleanQuestion
  * @typedef {{ difficulty: Difficulty, category: string, kind: Kind }} Slot
  * @typedef {{ columns: string[], rows?: unknown[][], sample?: unknown[][], rowCount?: number, truncated?: boolean }} TableLike
- * @typedef {{ id?: string, text: string, difficulty?: string, category?: string, kind: string, ordered?: boolean, referenceDax?: string, variantDax?: string[], crosscheckDax?: string, status?: string, ground?: TableLike }} QuestionLike
+ * @typedef {{ id?: string, text: string, difficulty?: string, category?: string, kind: string, ordered?: boolean, referenceDax?: string, variantDax?: string[], crosscheckDax?: string, expectedAnswer?: string, status?: string, ground?: TableLike }} QuestionLike
  */
 
 /**
@@ -170,10 +170,11 @@ export function namesPeriod(text) {
 /**
  * A short hash of everything that decides what the right answer is. A result belongs to the question as it was when it ran:
  * after the text or a reference query changes, the signature changes and the old result no longer applies.
- * @param {{ text: string, kind: string, ordered: boolean, referenceDax: string, variantDax: string[] }} question
+ * @param {{ text: string, kind: string, ordered: boolean, referenceDax: string, variantDax: string[], expectedAnswer?: string }} question
  */
 export function questionSignature(question) {
   const parts = [question.text, question.kind, question.ordered ? 'ordered' : 'unordered', question.referenceDax.trim(), ...question.variantDax.map((query) => query.trim())];
+  if (question.expectedAnswer) parts.push('manual-expected-answer', question.expectedAnswer);
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 }
 
@@ -241,6 +242,10 @@ export function validateQuestionInput(input) {
   const variants = typeof raw.variantDax === 'string' ? [raw.variantDax] : Array.isArray(raw.variantDax) ? raw.variantDax : [];
   const variantDax = variants.filter((query) => typeof query === 'string' && query.trim()).map((query) => query.trim());
   const crosscheckDax = typeof raw.crosscheckDax === 'string' ? raw.crosscheckDax.trim() : '';
+  const expectedAnswer = typeof raw.expectedAnswer === 'string' ? raw.expectedAnswer.trim() : '';
+  if (raw.expectedAnswer !== undefined && raw.expectedAnswer !== null && typeof raw.expectedAnswer !== 'string') errors.push('The expected answer must be JSON text.');
+  if (expectedAnswer.length > 100_000) errors.push('The expected answer is too large.');
+  if (expectedAnswer && (referenceDax || variantDax.length || crosscheckDax)) errors.push('Choose either a reference query or a supplied expected answer, not both.');
   if (raw.referenceDax !== undefined && raw.referenceDax !== null && typeof raw.referenceDax !== 'string') errors.push('The reference query must be text.');
   if (variantDax.length > MAX_VARIANTS) errors.push(`A question can have at most ${MAX_VARIANTS} alternative queries.`);
   for (const [label, query] of [['reference', referenceDax], ...variantDax.map((query) => ['alternative', query]), ['cross-check', crosscheckDax]]) {
@@ -250,8 +255,11 @@ export function validateQuestionInput(input) {
   }
 
   const unanswerable = kind === 'unanswerable';
-  if (unanswerable && (referenceDax || variantDax.length || crosscheckDax)) {
-    errors.push('A question the model cannot answer has no reference query: clear the query or change the kind to answerable.');
+  if (unanswerable && (referenceDax || variantDax.length || crosscheckDax || expectedAnswer)) {
+    errors.push('A question the model cannot answer has no reference query or expected value: clear it or change the kind to answerable.');
+  }
+  if (raw.refreshReference === true && (!referenceDax || expectedAnswer || unanswerable || raw.approveReference === true)) {
+    errors.push('Refresh a reference query separately before reviewing its new result.');
   }
   if (errors.length) return { ok: false, errors };
 
@@ -264,6 +272,8 @@ export function validateQuestionInput(input) {
     question: {
       id: ID_PATTERN.test(idText) ? idText : '', text, difficulty: /** @type {Difficulty} */ (difficulty), category, kind: /** @type {Kind} */ (kind),
       ordered: !unanswerable && ordered === true, referenceDax, variantDax: unanswerable ? [] : variantDax, crosscheckDax, origin,
+      ...(expectedAnswer ? { expectedAnswer } : {}), ...(raw.approveExpected === true ? { approveExpected: true } : {}),
+      ...(raw.approveReference === true ? { approveReference: true } : {}), ...(raw.refreshReference === true ? { refreshReference: true } : {}),
     },
   };
 }
@@ -420,7 +430,7 @@ export function parseQuestionCsv(text, { maxQuestions = MAX_QUESTIONS } = {}) {
       id: cell('id'), text: cell('text'), difficulty: cell('difficulty'), category: cell('category'), kind: cell('kind'), ordered: cell('ordered'),
       referenceDax: cell('referenceDax'), variantDax: [cell('variant1'), cell('variant2')], crosscheckDax: cell('crosscheckDax'), origin: 'imported',
     });
-    if (checked.ok) questions.push({ ...checked.question, expectedAnswer: oneLine(cell('expectedAnswer')).slice(0, 2000), row });
+    if (checked.ok) questions.push({ ...checked.question, expectedAnswer: cell('expectedAnswer').trim(), row });
     else errors.push({ row, message: checked.errors.join(' ') });
   }
   return { questions, errors, ignoredColumns };
@@ -460,7 +470,7 @@ export function toQuestionCsv(questions) {
   const rows = questions.map((question) => [
     question.id ?? '', question.text, question.difficulty, question.category, question.kind, question.ordered ? 'yes' : 'no', question.referenceDax ?? '',
     question.variantDax?.[0] ?? '', question.variantDax?.[1] ?? '', question.crosscheckDax ?? '',
-    question.kind === 'unanswerable' ? UNANSWERABLE_EXPECTED : question.ground ? renderResultText(question.ground) : '',
+    question.kind === 'unanswerable' ? UNANSWERABLE_EXPECTED : question.expectedAnswer ?? (question.ground ? renderResultText(question.ground) : ''),
   ]);
   return toCsv([header, ...rows]);
 }
@@ -472,5 +482,5 @@ export function toQuestionCsv(questions) {
  */
 export function toDataAgentEvaluationCsv(questions) {
   const usable = questions.filter((question) => question.status !== 'invalid' && (question.kind === 'unanswerable' || question.ground));
-  return toCsv([['question', 'expected_answer'], ...usable.map((question) => [question.text, question.kind === 'unanswerable' ? UNANSWERABLE_EXPECTED : renderResultText(question.ground)])]);
+  return toCsv([['question', 'expected_answer'], ...usable.map((question) => [question.text, question.kind === 'unanswerable' ? UNANSWERABLE_EXPECTED : renderResultText(question.ground, { maxRows: 100 })])]);
 }

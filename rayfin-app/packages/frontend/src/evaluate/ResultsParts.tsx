@@ -70,7 +70,7 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
           )}
           {passed !== undefined && <p className="text-sm text-slate-700">{`${passed} of ${plural(run.answered, 'question')} passed completely. Harder questions count more.`}</p>}
           {run.current
-            ? <p className="flex items-center gap-1.5 text-sm text-emerald-800"><CircleCheck className="size-4 shrink-0" aria-hidden />This run evaluated the model as it is now.</p>
+            ? <p className="flex items-center gap-1.5 text-sm text-emerald-800"><CircleCheck className="size-4 shrink-0" aria-hidden />The reviewed model definition matches this run; its data may have refreshed.</p>
             : <p className={callout.warn}><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />The model changed since this run, so the score may no longer describe it. Run the evaluation again to test the model as it is now.</p>}
           <details className="text-sm text-slate-700">
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the confidence worked out?</summary>

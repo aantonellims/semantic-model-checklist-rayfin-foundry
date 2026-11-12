@@ -722,7 +722,7 @@ test('a setting the user configures gets a paste-ready draft instead of a diff, 
   output = [verdict('i30', 'fail')];
   await runReviewItems(ctx, run.id, ['i30'], token);
   const draft = { target: 'AI instructions', title: 'Starter AI instructions', text: 'When users ask about margin, use [Standard Margin].', steps: ['Open Prep data for AI', 'Paste the text'], warnings: [] };
-  output = [tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }), tool('finish_draft', draft)];
+  output = [tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }), tool('propose_draft', draft)];
   const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i30'));
   assert.deepEqual(preview.draft, draft);
   assert.equal(preview.route, 'user-config');
@@ -743,12 +743,21 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   await runReviewItems(ctx, run.id, ['i13'], token);
   output = [
     tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }),
-    tool('finish_fix', { summary: 'Do not sum IDs', warnings: [] }),
+    tool('finish_proposal', { summary: 'Do not sum IDs', warnings: [] }),
   ];
   const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
   assert.match(preview.patch, /\+\t\tsummarizeBy: none/);
   assert.equal(preview.route, 'agent-editable');
   assert.equal(preview.draft, undefined);
+  assert.ok(preview.proposalId);
+  assert.equal(preview.reused, false);
+  output = [];
+  const reused = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
+  assert.equal(reused.reused, true);
+  assert.equal(reused.proposalId, preview.proposalId);
+  assert.equal(reused.revision, preview.revision);
+  assert.equal(reused.patch, preview.patch);
+  assert.equal(reused.zip, preview.zip);
   const { unzipSync, strFromU8 } = await import('fflate');
   const zip = unzipSync(Buffer.from(preview.zip, 'base64'));
   assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);

@@ -34,7 +34,7 @@ export const proposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayl
     { path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: '[Total Sales]', note: 'Adds a description' },
     { path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: '[Margin %]', note: 'Adds a description' },
   ],
-  files: [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 0 }], diffHtml: DIFF_HTML, createdAt: '2026-11-11T09:30:00.000Z', stale: false, ...overrides,
+  files: [{ path: 'definition/tables/Sales.tmdl', added: 2, removed: 0 }], diffHtml: DIFF_HTML, createdAt: '2026-11-11T09:30:00.000Z', revision: 'rev-original', stale: false, ...overrides,
 });
 
 export const reviewProposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayload => proposal({
@@ -158,8 +158,7 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   const answer = (extra: Record<string, unknown> = {}) => ({ state: structuredClone(backend.state), ...extra });
 
   /**
-   * Like the server: the proposals a person chose, by entry. An entry is a proposal id, optionally followed by `@` and the moment the proposal was made as the
-   * page showed it; a proposal that was made again since (the same id, another moment) is not the one that was looked at, and is left out with its reason.
+   * Like the server: each chosen proposal is identified by its id and the revision shown on the page.
    */
   const choose = (entries: unknown) => {
     if (!Array.isArray(entries) || !entries.every((entry) => typeof entry === 'string')) throw new Error('Choose the proposals to use.');
@@ -174,7 +173,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
       seen.add(id);
       const found = backend.state.proposals.find((candidate) => candidate.id === id);
       if (!found) skipped.push({ proposalId: id, reason: 'The proposal no longer exists.' });
-      else if (shown !== undefined && shown !== found.createdAt) skipped.push({ proposalId: id, reason: MADE_AGAIN });
+      else if (!shown || shown !== found.revision) skipped.push({ proposalId: id, reason: MADE_AGAIN });
+      else if (found.stale) skipped.push({ proposalId: id, reason: 'The model, finding, or business context changed since this proposal. Propose it again.' });
       else chosen.push(found);
     }
     return { chosen, skipped };
@@ -202,8 +202,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   define('improvePropose', (input) => {
     const item = backend.state.plan.find((candidate) => candidate.itemId === input.itemId);
     if (!item) throw new Error('That item is not in the plan.');
-    // Like the server: a proposal that is made again keeps the id of its item, and is stamped with the moment it was made.
-    const made = { ...backend.propose(item), createdAt: new Date(Date.UTC(2026, 10, 11, 11, 0, ++stamped)).toISOString() };
+    // Like the server: a replacement keeps the item's id but receives a new revision.
+    const made = { ...backend.propose(item), createdAt: new Date(Date.UTC(2026, 10, 11, 11, 0, ++stamped)).toISOString(), revision: `rev-${stamped}` };
     backend.state.proposals = [...backend.state.proposals.filter((candidate) => candidate.itemId !== item.itemId), made];
     item.proposalId = made.id;
     return answer({ proposalId: made.id });

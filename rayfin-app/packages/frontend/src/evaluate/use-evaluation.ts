@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  beyondRoutine, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
+  beyondRoutine, contextSuggestionFrom, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
   serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
-  type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalState, type GenerateOutput, type Verdict,
+  type ContextSuggestion, type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalState, type GenerateOutput, type Verdict,
 } from '@/eval-data';
+import { improveEnvelopeFrom } from '@/improve-data';
 import { downloadFile } from '@/evaluate/dom';
 import { endedCount, flightOf, forgetFlight, kindOf, leaveFlight, lookForResult, STOPPED, stillWaiting, trackStep, type Looked, type StepKind } from '@/evaluate/flights';
 import { leftStepNotice, STOPPED_LOOKING } from '@/evaluate/labels';
@@ -25,7 +26,7 @@ export type RunMode = 'new' | 'continue' | 'retry';
 export interface Problem { step: StepKey; text: string; sessionEnded: boolean }
 export interface GenerationView { batch: number; position: number; total: number; added: number; stopping: boolean; waiting: string }
 export interface WriteReport { added: number; planned: number; completed: number; notices: string[]; dropped: Dropped[] }
-export interface ImportReport { fileName: string; added: number; problems: CsvProblem[]; notice: string }
+export interface ImportReport { fileName: string; added: number; problems: CsvProblem[]; notice: string; notes?: CsvProblem[] }
 export type QuestionState = 'waiting' | 'running' | 'unanswered' | { verdict: Verdict };
 export interface RunView { evalRunId: string; mode: RunMode; order: string[]; statuses: Record<string, QuestionState>; stopping: boolean; waiting: string }
 /** What became of an action that a dialog started: the dialog shows a failure itself, so it stays where the person is looking. */
@@ -67,6 +68,8 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
   const [generation, setGeneration] = useState<GenerationView>();
   const [writeReport, setWriteReport] = useState<WriteReport>();
   const [importReport, setImportReport] = useState<ImportReport>();
+  const [contextSuggestion, setContextSuggestion] = useState<ContextSuggestion>();
+  const [contextNotice, setContextNotice] = useState('');
   const [reviewNotice, setReviewNotice] = useState('');
   const [runView, setRunView] = useState<RunView>();
   const [runNotice, setRunNotice] = useState('');
@@ -211,11 +214,31 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
   async function exclusive(step: StepKey, label: string, work: () => Promise<void>) {
     const result = await outcome(step, label, work);
     if (result.kind === 'failed' && alive.current) setProblem({ step, text: result.error, sessionEnded: false });
+    return result;
   }
   /** A step that the page that comes back can wait for, should this page be left while it runs. */
   const track = <T>(kind: StepKind, work: () => Promise<T>) => trackStep(runId, alive, kind, work);
 
   // ---- Step 1: write the questions -----------------------------------------------------------------------------------------------------
+
+  async function suggestBusinessContext() {
+    await exclusive('write', 'Reading the model to suggest business context...', async () => {
+      const response = await withToken({}, (userToken) => client.functions.evalSuggestContext.invoke({ runId, userToken }, { timeoutMs: STEP_TIMEOUT_MS }));
+      if (alive.current) {
+        setContextSuggestion(contextSuggestionFrom(response));
+        setContextNotice('');
+      }
+    });
+  }
+
+  async function saveBusinessContext(context: string) {
+    return await exclusive('write', 'Saving business context...', async () => {
+      const current = improveEnvelopeFrom(await client.functions.improveState.invoke({ runId }, { timeoutMs: QUICK_TIMEOUT_MS })).state.context;
+      await client.functions.improveSaveContext.invoke({ runId, contextJson: JSON.stringify({ ...current, business: context }) }, { timeoutMs: QUICK_TIMEOUT_MS });
+      apply(await read());
+      if (alive.current) setContextNotice('Business context saved for both Evaluate and Improve.');
+    });
+  }
 
   async function generateBatch(batch: number, context: string, before: EvalState, announce: (text: string) => void): Promise<GenerateOutput> {
     for (let tries = 1; ; tries++) {
@@ -345,7 +368,7 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
       return;
     }
     const output = await saveList([...state.questions.map(toEditable), ...parsed.questions]);
-    setImportReport({ fileName: file.name, added: Math.max(0, output.state.questions.length - state.questions.length), problems: parsed.problems, notice: output.notice });
+    setImportReport({ fileName: file.name, added: Math.max(0, output.state.questions.length - state.questions.length), problems: parsed.problems, notice: output.notice, notes: parsed.notes });
   });
 
   // ---- Step 3: run the evaluation ------------------------------------------------------------------------------------------------------
@@ -497,7 +520,8 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
   };
 
   return {
-    state, loadError, retryLoad, working, problem, generation, writeReport, importReport, reviewNotice, runView, runNotice, finishedTick, looking, caughtUp,
+    state, loadError, retryLoad, working, problem, generation, writeReport, importReport, contextSuggestion, contextNotice, reviewNotice, runView, runNotice, finishedTick, looking, caughtUp,
+    suggestBusinessContext, saveBusinessContext,
     generate, stopWriting: requestStopWriting, saveQuestion, deleteQuestion, recheck, importFile, drive, stopRunning: requestStopRunning, stopLooking,
     exportFile, deleteAll, reconnect,
   };

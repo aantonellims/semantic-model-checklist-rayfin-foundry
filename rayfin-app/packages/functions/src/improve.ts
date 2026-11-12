@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { parseModelUrl } from './core/fabric.js';
-import { DIFF_CSS, renderDiffHtml } from './core/fixes.js';
+import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
 import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
 import * as definition from './core/definition-apply.js';
@@ -23,7 +23,7 @@ import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAu
 import {
   addChange, contextText, deleteOperationTarget, deleteProposals, findBackup, itemsOf, listBackups, listChangeRecords, listChanges, listProposals,
   loadOperation, loadOperationTarget, loadPackedBackup, MAX_EDITS, parseContext, proposalId, readContext, saveBackup, saveContext, saveOperation, saveOperationTarget,
-  saveProposal, type BackupInfo, type ChangeOp, type ChangeRecord, type OperationRecord, type StoredProposal,
+  saveProposal, type BackupInfo, type ChangeOp, type ChangeRecord, type ImproveContext, type OperationRecord, type StoredProposal,
 } from './improveStore.js';
 
 type Part = definition.Part;
@@ -106,9 +106,24 @@ interface PlanItem {
   itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; proposable: boolean; proposalId?: string;
 }
 
-function publicProposal(proposal: StoredProposal, current: string) {
-  const { baseFingerprint, edits: _edits, ...rest } = proposal;
-  return { ...rest, stale: baseFingerprint !== current };
+type ProposalFinding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean; route?: Route };
+
+function findingFingerprint(finding: ProposalFinding): string {
+  return createHash('sha256').update(JSON.stringify([
+    finding.itemId, finding.status, finding.headline, finding.evidence, finding.recommendation, finding.fixable, finding.route,
+  ])).digest('hex');
+}
+
+const contextFingerprint = (context: ImproveContext): string => createHash('sha256').update(JSON.stringify([context.consumption, context.stability, context.business])).digest('hex');
+
+function proposalIsCurrent(proposal: StoredProposal, current: string, finding: ProposalFinding | undefined, context: ImproveContext): boolean {
+  return !!finding && !!proposal.revision && proposal.baseFingerprint === current && !!proposal.findingFingerprint
+    && proposal.findingFingerprint === findingFingerprint(finding) && proposal.contextFingerprint === contextFingerprint(context) && !!finding.route;
+}
+
+function publicProposal(proposal: StoredProposal, current: string, finding: ProposalFinding | undefined, context: ImproveContext) {
+  const { baseFingerprint: _base, findingFingerprint: _finding, contextFingerprint: _context, edits: _edits, ...rest } = proposal;
+  return { ...rest, stale: !proposalIsCurrent(proposal, current, finding, context) };
 }
 
 /** What the page sees of the operation: it is done only once its outcome has been saved, so a page that reloads in between resumes it. */
@@ -142,7 +157,7 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
     }
   }
   return {
-    writes, context, plan, proposals: proposals.map((proposal) => publicProposal(proposal, current)), backups, changes,
+    writes, context, plan, proposals: proposals.map((proposal) => publicProposal(proposal, current, byItem.get(proposal.itemId), context)), backups, changes,
     ...(record && (!record.finalized || options.finishedOperation) ? { operation: operationView(record) } : {}),
   };
 }
@@ -185,6 +200,7 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   if (!isProposable(finding.route, finding.fixable)) throw new Error(`The app cannot propose a change for this finding (${ROUTE_LABELS[finding.route]}).`);
   const context = await readContext(ctx, runId);
   const baseFingerprint = fingerprintFiles(files);
+  const sourceFingerprint = findingFingerprint(finding);
   let result: Awaited<ReturnType<typeof proposeFix>>;
   try {
     result = await proposeFix(foundryClient(ctx), {
@@ -194,8 +210,17 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   } catch (error) {
     throw new Error(proposalError(error));
   }
+  const [latestSnapshot, latestRows, latestContext] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId)]);
+  const latestFinding = latestRows.find((candidate) => candidate.itemId === itemId);
+  if (fingerprintFiles(latestSnapshot.files) !== baseFingerprint || !latestFinding
+    || findingFingerprint(withRoute(latestFinding)) !== sourceFingerprint || contextFingerprint(latestContext) !== contextFingerprint(context)) {
+    throw new Error('The model, finding, or business context changed while the proposal was being prepared. Nothing was saved; review it and propose again.');
+  }
   const id = proposalId(runId, itemId);
-  const common = { id, itemId, title: titleOf(item.text), route: finding.route, createdAt: new Date(clock()).toISOString(), baseFingerprint };
+  const common = {
+    id, itemId, title: titleOf(item.text), route: finding.route, createdAt: new Date(clock()).toISOString(),
+    baseFingerprint, findingFingerprint: sourceFingerprint, contextFingerprint: contextFingerprint(context), revision: randomUUID(),
+  };
   let proposal: StoredProposal;
   if (result.draft) {
     proposal = { ...common, summary: result.draft.title, risk: 'none', warnings: result.draft.warnings, ops: [], files: [], diffHtml: '', draft: result.draft, edits: [] };
@@ -206,6 +231,43 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   }
   await saveProposal(ctx, runId, proposal);
   return JSON.stringify({ state: await buildState(ctx, runId), proposalId: id });
+}
+
+/** A Review preview and the Improve plan use the same stored proposal and exact edit journal. */
+export async function previewSharedProposal(ctx: StoreContext, runId: string, itemId: string): Promise<string> {
+  let { run, files } = await loadSnapshot(ctx, runId);
+  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+  let row = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  let finding = row && withRoute(row);
+  let context = await readContext(ctx, runId);
+  if (!item || !finding?.route || !isProposable(finding.route, finding.fixable)) {
+    throw new Error('This finding does not support a model-definition fix preview.');
+  }
+  let proposal = (await listProposals(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  const reused = !!proposal && proposalIsCurrent(proposal, fingerprintFiles(files), finding, context);
+  if (!reused) {
+    await improvePropose(ctx, runId, itemId);
+    ({ run, files } = await loadSnapshot(ctx, runId));
+    row = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+    finding = row && withRoute(row);
+    context = await readContext(ctx, runId);
+    proposal = (await listProposals(ctx, runId)).find((candidate) => candidate.itemId === itemId);
+  }
+  if (!proposal || !proposalIsCurrent(proposal, fingerprintFiles(files), finding, context)) {
+    throw new Error('The model, finding, or business context changed before the proposal could be shown. Review it and try again.');
+  }
+  const replayed = proposal.edits.length ? replayOps(files, proposal.edits).files : files;
+  const changes = [...files].flatMap(([path, before]) => {
+    const after = replayed.get(path);
+    return after !== undefined && after !== before ? [{ path, before, after }] : [];
+  });
+  return JSON.stringify({
+    proposalId: proposal.id, revision: proposal.revision, reused, risk: proposal.risk,
+    summary: proposal.summary, warnings: proposal.warnings, noFix: proposal.noChange ?? '', route: proposal.route,
+    ...(proposal.draft ? { draft: proposal.draft } : {}),
+    html: changes.length ? proposal.diffHtml : '',
+    patch: changes.length && proposal.risk !== 'blocked' ? toPatch(changes) : '', zip: changes.length && proposal.risk !== 'blocked' ? base64(toZip(replayed)) : '',
+  });
 }
 
 type Fix = Awaited<ReturnType<typeof proposeFix>>;
@@ -241,12 +303,13 @@ export async function improveDiscard(ctx: StoreContext, runId: string, proposalI
 }
 
 /**
- * The proposals a person chose, each checked against the model as it is reviewed now. An entry is a proposal id, optionally followed by `@` and the
- * time the proposal was made, as the page showed it: a proposal that was made again since is not the one that was looked at, and is not used.
+ * The proposals a person chose, each checked against the model and the exact revision the page showed.
  */
 async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, current: string) {
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new Error('Choose the proposals to use.');
   const known = await listProposals(ctx, runId);
+  const currentFindings = new Map((await findings(ctx, runId)).map((row) => [row.itemId, withRoute(row)]));
+  const context = await readContext(ctx, runId);
   const chosen: StoredProposal[] = [];
   const skipped: { proposalId: string; reason: string }[] = [];
   const seen = new Set<string>();
@@ -258,8 +321,9 @@ async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, c
     seen.add(id);
     const proposal = known.find((candidate) => candidate.id === id);
     if (!proposal) skipped.push({ proposalId: id, reason: 'The proposal no longer exists.' });
-    else if (shown !== undefined && shown !== proposal.createdAt) skipped.push({ proposalId: id, reason: 'It was made again after you looked at it. Look at the new proposal and choose it again.' });
-    else if (proposal.baseFingerprint !== current) skipped.push({ proposalId: id, reason: 'It was made for an older version of the model. Propose it again.' });
+    else if (!shown) skipped.push({ proposalId: id, reason: 'Choose the exact proposal revision shown on the Improve page.' });
+    else if (shown !== proposal.revision) skipped.push({ proposalId: id, reason: 'It was made again after you looked at it. Look at the new proposal and choose it again.' });
+    else if (!proposalIsCurrent(proposal, current, currentFindings.get(proposal.itemId), context)) skipped.push({ proposalId: id, reason: 'The model, finding, or business context changed since this proposal. Propose it again.' });
     else if (proposal.draft) skipped.push({ proposalId: id, reason: 'It is a draft for you to paste in Power BI, not a change to the model.' });
     else if (proposal.noChange || !proposal.edits.length) skipped.push({ proposalId: id, reason: 'It proposes no change.' });
     else if (proposal.risk === 'blocked') skipped.push({ proposalId: id, reason: 'It contains a change the app never makes automatically.' });

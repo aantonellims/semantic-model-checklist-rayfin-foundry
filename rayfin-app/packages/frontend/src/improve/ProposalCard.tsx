@@ -50,7 +50,7 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
   // Each change carries its own label only when they differ: the label of the proposal already says it when they do not.
   const mixedRisk = new Set(proposal.ops.map((op) => op.risk)).size > 1;
   const reason = stale
-    ? 'This proposal was built on an older version of the model, so it cannot be used. Propose it again.'
+    ? 'This proposal is out of date or predates the current safeguards. The model, finding, or business context may have changed. Propose it again.'
     : risk === 'blocked' ? `${RISK_TEXT.blocked.note} Make this change yourself in Power BI, or through your own review process.` : '';
   const badge = draft ? 'Draft' : noChange ? 'No change needed' : undefined;
 

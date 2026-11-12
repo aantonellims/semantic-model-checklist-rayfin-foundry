@@ -8,7 +8,7 @@ import {
 } from './review.js';
 import { applyCopilotApproval, approvalState, setItemSignoff } from './remediation.js';
 import {
-  evalAcknowledge, evalDelete, evalExport, evalFinishRun, evalGenerate, evalRunQuestion, evalSaveQuestions, evalStartRun, evalState,
+  evalAcknowledge, evalDelete, evalExport, evalFinishRun, evalGenerate, evalRunQuestion, evalSaveQuestions, evalStartRun, evalState, evalSuggestContext,
 } from './eval.js';
 import {
   improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore,
@@ -47,6 +47,7 @@ udf.func('approvalState', async (runId: string, ctx: RayfinContext<UniversalAppS
 udf.func('applyCopilotApproval', async (runId: string, setting: string, method: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => applyCopilotApproval(ctx, runId, setting, method, userToken)), []);
 
 udf.func('evalState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalState(ctx, runId)), []);
+udf.func('evalSuggestContext', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalSuggestContext(ctx, runId, userToken)), []);
 udf.func('evalGenerate', async (runId: string, batch: number, businessContext: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalGenerate(ctx, runId, batch, businessContext, userToken)), []);
 udf.func('evalSaveQuestions', async (runId: string, questions: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalSaveQuestions(ctx, runId, questions, userToken)), []);
 udf.func('evalStartRun', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalStartRun(ctx, runId, userToken)), []);

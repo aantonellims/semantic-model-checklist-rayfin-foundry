@@ -1,7 +1,8 @@
 import { vi } from 'vitest';
 import type {
-  EditableQuestion, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
+  ContextSuggestion, EditableQuestion, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
 } from '@/eval-data';
+import type { ImproveContext } from '@/improve-data';
 import type { PageProps } from '@/page-contracts';
 import type { Run } from '@/review-data';
 
@@ -105,6 +106,12 @@ export class FakeEval {
   perBatch = 5;
   dropped: { text: string; reason: string }[] = [];
   notice = '';
+  improveContext: ImproveContext = { consumption: 'both', stability: 'unknown', business: '' };
+  suggestion: ContextSuggestion = {
+    context: 'The model describes sales by region.',
+    evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'table Sales' }],
+    unknowns: ['Who uses the model?'],
+  };
   private nextQuestion: number;
   private nextRun = 1;
   private tick = 0;
@@ -112,6 +119,7 @@ export class FakeEval {
   constructor(state: EvalState = evalState()) {
     this.state = clone(state);
     this.nextQuestion = this.state.questions.length + 1;
+    this.improveContext.business = state.sharedContext ?? '';
   }
 
   /** The server's clock: every change it saves is a second later than the one before, starting just after `NOW`. */
@@ -121,6 +129,19 @@ export class FakeEval {
 
   readonly functions = {
     evalState: { invoke: vi.fn(async () => ({ state: clone(this.state) })) },
+    evalSuggestContext: { invoke: vi.fn(async () => ({ suggestion: clone(this.suggestion) })) },
+    improveState: {
+      invoke: vi.fn(async () => ({
+        state: { writes: { enabled: false, reason: '' }, context: clone(this.improveContext), plan: [], proposals: [], backups: [], changes: [] },
+      })),
+    },
+    improveSaveContext: {
+      invoke: vi.fn(async (input: { runId: string; contextJson: string }) => {
+        this.improveContext = JSON.parse(input.contextJson) as ImproveContext;
+        this.state.sharedContext = this.improveContext.business;
+        return { state: clone(this.state) };
+      }),
+    },
     evalGenerate: {
       invoke: vi.fn(async (input: { runId: string; batch: number; businessContext: string; userToken: string }) => {
         if (this.state.set.batchesDone.includes(input.batch)) {
@@ -142,11 +163,17 @@ export class FakeEval {
         this.state.questions = incoming.map((item) => {
           const known = item.id ? before.get(item.id) : undefined;
           const id = known?.id ?? qid(this.nextQuestion++);
-          const bad = item.kind === 'answerable' && (!item.referenceDax || item.referenceDax.includes('FAIL'));
+          const manual = !!item.expectedAnswer;
+          const unchanged = !!known && known.text === item.text && known.ordered === item.ordered
+            && known.expectedAnswer === item.expectedAnswer && known.referenceDax === item.referenceDax;
+          const expectedApproved = manual && (item.approveExpected === true || (unchanged && known?.expectedApproved === true));
+          const bad = item.kind === 'answerable' && (manual ? !expectedApproved : !item.referenceDax || item.referenceDax.includes('FAIL'));
           return {
             id, text: item.text, difficulty: item.difficulty, category: item.category, kind: item.kind, ordered: item.ordered,
             referenceDax: item.referenceDax, variantDax: item.variantDax ?? [], crosscheckDax: item.crosscheckDax ?? '', origin: item.origin ?? 'user',
-            status: bad ? 'invalid' : 'ok', invalidReason: bad ? 'The reference query returned no rows.' : '',
+            status: bad ? 'invalid' : 'ok', invalidReason: bad ? manual ? 'Review and approve this supplied expected answer before it can be scored.' : 'The reference query returned no rows.' : '',
+            ...(manual ? { expectedAnswer: item.expectedAnswer, expectedApproved } : {}),
+            ...(item.referenceDax && !item.refreshReference && (item.approveReference || (unchanged && known?.referenceReviewed)) ? { referenceReviewed: true } : {}),
             ...(bad || item.kind === 'unanswerable' ? {} : { ground: ground() }),
           } satisfies EvalQuestion;
         });
@@ -154,7 +181,8 @@ export class FakeEval {
         this.state.set.source = !incoming.length ? 'none' : incoming.some((item) => item.origin === 'imported') ? 'mixed' : 'edited';
         if (!incoming.length) this.state.set.batchesDone = [];
         this.state.set.updatedAt = this.stamp();
-        return { state: clone(this.state), notice: `${incoming.length} questions saved.` };
+        return { state: clone(this.state), notice: incoming.some((item) => item.refreshReference)
+          ? 'The expected result was refreshed. Review it again before marking the reference DAX reviewed.' : `${incoming.length} questions saved.` };
       }),
     },
     evalStartRun: {

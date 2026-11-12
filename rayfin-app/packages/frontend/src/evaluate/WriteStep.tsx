@@ -1,6 +1,6 @@
 import { ArrowDown, LoaderCircle, Plus, Sparkles, Square, TriangleAlert, Upload } from 'lucide-react';
 import { useEffect, useId, useRef, type ChangeEvent } from 'react';
-import { MAX_CONTEXT, plural, type EvalState } from '@/eval-data';
+import { MAX_CONTEXT, plural, type ContextSuggestion, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { GENERATE_REST_LABEL } from '@/evaluate/labels';
 import type { GenerationView, ImportReport, Problem, WriteReport } from '@/evaluate/use-evaluation';
@@ -10,6 +10,10 @@ type Props = {
   state: EvalState;
   context: string;
   onContext: (value: string) => void;
+  suggestion?: ContextSuggestion;
+  contextNotice: string;
+  onSuggest: () => void;
+  onSaveContext: () => void;
   generation?: GenerationView;
   report?: WriteReport;
   importReport?: ImportReport;
@@ -96,13 +100,16 @@ function ImportSummary({ report, onReview }: { report: ImportReport; onReview: (
           {report.problems.length > shown.length && <p>{`and ${report.problems.length - shown.length} more.`}</p>}
         </div>
       )}
+      {!!report.notes?.length && <div className={`${callout.info} flex-col`}><p className="font-medium">Import notes:</p>
+        <ul className="list-disc pl-5">{report.notes.slice(0, MAX_SHOWN).map((note, index) => <li key={`${index}-${note.row}`}>Row {note.row}: {note.message}</li>)}</ul>
+      </div>}
       {report.added > 0 && <button type="button" className={button} onClick={onReview}>Review the questions{REVIEW_NEXT}</button>}
     </div>
   );
 }
 
 /** Step 1: the business context, and the three ways to get questions: written by the assistant, typed by hand, or imported. */
-export function WriteStep({ state, context, onContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, onReplace, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
+export function WriteStep({ state, context, onContext, suggestion, contextNotice, onSuggest, onSaveContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, onReplace, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
   const contextId = useId();
   const hintId = useId();
   const counterId = useId();
@@ -128,12 +135,30 @@ export function WriteStep({ state, context, onContext, generation, report, impor
       {problem?.step === 'write' && <Alert text={problem.text} onReconnect={problem.sessionEnded ? onReconnect : undefined} />}
       <div className="space-y-1.5">
         <label htmlFor={contextId} className="text-sm font-medium text-slate-900">Business context <span className="font-normal text-slate-500">(optional)</span></label>
-        <p id={hintId} className="text-xs text-slate-500">Say who uses the model and what they ask it. The question writer uses this to ask what matters to them.</p>
+        <p id={hintId} className="text-xs text-slate-500">Write your own context or ask the assistant to suggest one from the model. Review its assumptions before using them.</p>
         <textarea id={contextId} rows={3} maxLength={MAX_CONTEXT} className={field} value={context} disabled={!!generation} aria-describedby={`${hintId} ${counterId}`}
           placeholder="Example: Sales model for a retailer. Finance reviews monthly revenue and margin by product category and region; the fiscal year starts in July."
           onChange={(event) => onContext(event.target.value)} />
         <p id={counterId} className="text-right text-xs tabular-nums text-slate-500">{context.length} / {MAX_CONTEXT}</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={!canWrite} onClick={onSuggest}><Sparkles className="size-4" aria-hidden />Suggest context from model</button>
+          <button type="button" className={button} disabled={!canEdit} onClick={onSaveContext}>Save context for both pages</button>
+        </div>
+        <p className="text-xs text-slate-500">Saving shares this text with Improve. A suggestion never changes your text until you choose to add it.</p>
+        {contextNotice && context === state.sharedContext && <p role="status" className="text-sm text-emerald-700">{contextNotice}</p>}
       </div>
+      {suggestion && <section aria-label="Suggested business context" className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/60 p-4 text-sm">
+        <h3 className="font-semibold text-slate-900">Suggested context — review before using</h3>
+        <p className="whitespace-pre-wrap">{suggestion.context}</p>
+        <p className="font-medium">Model evidence</p>
+        <ul className="space-y-1">{suggestion.evidence.map((entry, index) => <li key={`${entry.path}-${index}`}><code>{entry.path}</code>: <q>{entry.quote}</q></li>)}</ul>
+        {suggestion.unknowns.length > 0 && <><p className="font-medium">Unknowns to confirm</p><ul className="list-disc pl-5">{suggestion.unknowns.map((entry, index) => <li key={index}>{entry}</li>)}</ul></>}
+        <button type="button" className={button} disabled={!canEdit || (context.trim() ? `${context.trim()}\n\n${suggestion.context}` : suggestion.context).length > MAX_CONTEXT}
+          onClick={() => onContext(context.trim() ? `${context.trim()}\n\n${suggestion.context}` : suggestion.context)}>
+          {context.trim() ? 'Add suggestion to my context' : 'Use suggestion as draft'}
+        </button>
+        {context.trim() && `${context.trim()}\n\n${suggestion.context}`.length > MAX_CONTEXT && <p className="text-xs text-rose-700">The suggestion will not fit alongside your text. Edit the context first.</p>}
+      </section>}
       <div className="flex flex-wrap items-center gap-2.5">
         <button type="button" className={replacing ? button : primary} disabled={!canWrite || (full && !replacing)} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
           <Sparkles className="size-4" aria-hidden />{label}
@@ -175,9 +200,9 @@ export function WriteStep({ state, context, onContext, generation, report, impor
         <div className="mt-2 space-y-2 leading-relaxed">
           <p>
             One question per row, with a header row. The columns can be in any order: <strong>question</strong> (required), <strong>difficulty</strong> (simple, medium or complex),
-            <strong> category</strong> and <strong>reference_dax</strong>, the read-only EVALUATE query that returns the right answer. Other columns, such as expected_answer, are ignored.
+            <strong> category</strong>, <strong>reference_dax</strong>, or <strong>expected_answer</strong>. A supplied answer must be a JSON scalar (for text, include JSON quotes) or a JSON table with columns and rows.
           </p>
-          <p>The app runs every reference query to fix the expected answer. A question without one is kept but marked invalid until you add it.</p>
+          <p>The app runs each reference query. Imported expected answers are kept but cannot be scored until you review and approve each one. If both columns are present, reference DAX is used and the answer column is informational.</p>
           <pre role="region" aria-label="Example CSV file" tabIndex={0} className="overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{CSV_EXAMPLE}</pre>
         </div>
       </details>

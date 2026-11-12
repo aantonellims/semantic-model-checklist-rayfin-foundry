@@ -76,6 +76,7 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
   const cannotContinue = unfinished ? whyNotContinue(state, latest) : undefined;
   const canContinue = !!unfinished && !cannotContinue;
   const hasRuns = state.runs.length > 0;
+  const unreviewed = valid.filter((question) => question.kind === 'answerable' && !!question.referenceDax && !question.referenceReviewed).length;
   return (
     <StepCard step="run" number={3} title="Run the evaluation" done={latest?.status === 'complete'}
       subtitle="The assistant answers each ready question, and the app scores the answers against the expected results.">
@@ -86,6 +87,8 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
         {valid.length > 0 ? `: about ${plural(minutes, 'minute')} for ${plural(valid.length, 'question')}.` : '.'}
         {' '}The assistant sees only what your model exposes to AI, and only runs read-only queries.
       </p>
+      {unreviewed > 0 && <p className={callout.warn}>{plural(unreviewed, 'reference query is', 'reference queries are')} not marked reviewed. The score depends on those queries being correct; AI-generated DAX is not an independent oracle.</p>}
+      {valid.some((question) => !!question.expectedAnswer) && <p className="text-xs text-slate-600">Fixed expected answers can become outdated after a data refresh even when the model definition has not changed.</p>}
       {unfinished && (
         <div className={`${callout.info} flex-col`}>
           <p className="font-medium">

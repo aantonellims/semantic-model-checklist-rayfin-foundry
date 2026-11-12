@@ -175,6 +175,246 @@ test('damaged saved data is reported with a way out, never as a crash or as an e
 
 // ---- Generating questions ----
 
+test('a business-context suggestion uses only model files, verifies quotes and does not save or overwrite context', async () => {
+  const env = await setup();
+  const suggestion = { context: 'The model appears to track orders and sales.', evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'Every order line we sold.' }], unknowns: ['Who uses it?'] };
+  env.agent = async ({ tools }) => {
+    assert.deepEqual(Object.keys(tools).sort(), ['list_model_files', 'read_model_file', 'record_business_context', 'search_model']);
+    await assert.rejects(tools.record_business_context({ ...suggestion, evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'invented text' }] }), /exact text/);
+    await tools.record_business_context(suggestion);
+  };
+  const result = await json(env.h.evalSuggestContext(env.ctx, RUN, token));
+  assert.deepEqual(result.suggestion, suggestion);
+  assert.equal((await env.state()).sharedContext, '');
+  assert.equal(env.log.opened, 0);
+  assert.equal(env.log.agents[0].agent, AGENT_NAMES.questions);
+});
+
+test('a context suggestion is refused if the model snapshot changes while the agent is working', async () => {
+  const env = await setup();
+  env.agent = async ({ tools }) => {
+    await tools.record_business_context({ context: 'Sales.', evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'Every order line we sold.' }], unknowns: [] });
+    await env.writeSnapshot(CHANGED);
+  };
+  await assert.rejects(env.h.evalSuggestContext(env.ctx, RUN, token), /model changed/);
+});
+
+test('supplied scalar and table answers require explicit approval and are scored without revealing them to the evaluator', async () => {
+  const env = await setup();
+  const supplied = [
+    question({ referenceDax: '', expectedAnswer: '1500' }),
+    question({ text: 'Sales by region?', category: 'group-by', referenceDax: '', expectedAnswer: JSON.stringify({ columns: ['Region', 'Sales'], rows: [['East', 10], ['West', 20], ['North', 30], ['South', 40]] }) }),
+  ];
+  const pending = (await env.save(supplied)).state.questions;
+  assert.ok(pending.every((entry) => entry.status === 'invalid' && !entry.expectedApproved));
+  assert.match(pending[0].invalidReason, /approve this supplied expected answer/);
+  assert.deepEqual(env.log.queries, [], 'saving supplied answers does not run reference DAX');
+  await assert.rejects(env.start(), /at least one valid question/);
+  const approved = (await env.save(pending.map((entry) => ({ ...entry, approveExpected: true })))).state;
+  assert.ok(approved.questions.every((entry) => entry.status === 'ok' && entry.expectedApproved));
+  const id = await env.start();
+  env.agent = async (options) => {
+    assert.deepEqual(Object.keys(options.tools).sort(), ['get_ai_context', 'run_dax', 'submit_answer']);
+    assert.doesNotMatch(options.input, /1500|expectedAnswer|approveExpected/);
+    assert.doesNotMatch(await options.tools.get_ai_context({}), /1500|expectedAnswer/);
+    await submits(options.input.includes('Sales by region?') ? Q.byRegion : Q.total)(options);
+  };
+  assert.equal((await env.run(id, 'q01')).result.verdict, 'pass');
+  assert.equal((await env.run(id, 'q02')).result.verdict, 'pass');
+  const state = await env.finish(id);
+  assert.deepEqual(state.latestOracle, { supplied: 2, reviewedDax: 0, unreviewedDax: 0, unanswerable: 0 });
+});
+
+test('supplied answers reject malformed or ambiguous values, while formatted text is not silently treated as a number', async () => {
+  const env = await setup();
+  for (const value of ['not json', '[1,2]', '{"columns":["A","a"],"rows":[[1,2]]}', '{"columns":["A","B"],"rows":[[1]]}', '{"columns":["A"],"rows":[]}', '1e400']) {
+    const saved = (await env.save([question({ referenceDax: '', expectedAnswer: value, approveExpected: true })])).state.questions[0];
+    assert.equal(saved.status, 'invalid', value);
+    assert.match(saved.invalidReason, /JSON|expected table/i, value);
+  }
+  const value = question({ referenceDax: '', expectedAnswer: '"1,500"', approveExpected: true });
+  const saved = (await env.save([value])).state.questions[0];
+  assert.equal(saved.status, 'ok');
+  const id = await env.start();
+  env.agent = submits(Q.total);
+  assert.notEqual((await env.run(id, saved.id)).result.verdict, 'pass', 'formatted text must not be accepted as the number 1500');
+});
+
+test('supplied answers reject unsafe integers instead of silently rounding them', async () => {
+  const env = await setup();
+  for (const value of ['9007199254740993', '{"columns":["ID"],"rows":[[9007199254740993]]}']) {
+    const saved = (await env.save([question({ referenceDax: '', expectedAnswer: value, approveExpected: true })])).state.questions[0];
+    assert.equal(saved.status, 'invalid');
+    assert.match(saved.invalidReason, /Quote integers outside -9007199254740991/);
+  }
+  for (const value of ['9007199254740991', '"9007199254740993"', '{"columns":["ID"],"rows":[["9007199254740993"]]}']) {
+    const saved = (await env.save([question({ referenceDax: '', expectedAnswer: value, approveExpected: true })])).state.questions[0];
+    assert.equal(saved.status, 'ok');
+  }
+});
+
+test('a previously saved unsafe integer is shown as invalid and is not included in a new run', async () => {
+  const env = await setup();
+  await env.save([question({ referenceDax: '', expectedAnswer: '1500', approveExpected: true })]);
+  const raw = await readArtifact(env.ctx, RUN, 'eval-set');
+  const set = JSON.parse(strFromU8(gunzipSync(Buffer.from(raw, 'base64'))));
+  set.questions[0].expectedAnswer = '9007199254740993';
+  await writeArtifact(env.ctx, RUN, 'eval-set', Buffer.from(gzipSync(strToU8(JSON.stringify(set)))).toString('base64'));
+  const displayed = (await env.state()).questions[0];
+  assert.equal(displayed.status, 'invalid');
+  assert.equal(displayed.expectedApproved, false);
+  assert.match(displayed.invalidReason, /Quote integers outside -9007199254740991/);
+  await assert.rejects(env.start(), /at least one valid question/);
+});
+
+test('a run keeps its approved supplied answer even when the question is edited afterwards', async () => {
+  const env = await setup();
+  const original = question({ referenceDax: '', expectedAnswer: '1500', approveExpected: true });
+  await env.save([original]);
+  const id = await env.start();
+  await env.save([{ ...original, id: 'q01', expectedAnswer: '999', approveExpected: true }]);
+  env.agent = submits(Q.total);
+  assert.equal((await env.run(id, 'q01')).result.verdict, 'pass', 'the run scores the original expected answer');
+  const state = await env.finish(id);
+  assert.equal(state.results.length, 0, 'a result for changed content is not attributed to the edited question');
+  assert.equal(state.latestOracle.supplied, 1);
+  const exported = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, id, 'json'))).content);
+  assert.equal(exported.questions[0].expectedAnswer, '1500');
+  assert.equal(exported.questions[0].expectedApproved, true);
+  const dataAgent = (await json(env.h.evalExport(env.ctx, RUN, id, 'dataagent-csv'))).content;
+  assert.match(dataAgent, /What were total sales\?,"1,500"/, 'the run exports its own immutable expected answer');
+});
+
+test('a historical DAX run exports its own expected result, not a later refreshed question result', async () => {
+  const env = await setup();
+  await env.save([question()]);
+  const id = await env.start();
+  env.agent = submits(Q.total);
+  await env.run(id, 'q01');
+  await env.finish(id);
+  env.answers.set(Q.total, [{ '[Total]': 999 }]);
+  await env.writeSnapshot(CHANGED);
+  const current = (await env.state()).questions[0];
+  await env.save([{ ...current, approveReference: true }]);
+  assert.deepEqual((await env.state()).questions[0].ground.sample, [[999]]);
+  const historical = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, id, 'json'))).content);
+  assert.deepEqual(historical.questions[0].ground.sample, [[1500]]);
+  const dataAgent = (await json(env.h.evalExport(env.ctx, RUN, id, 'dataagent-csv'))).content;
+  assert.match(dataAgent, /What were total sales\?,"1,500"/);
+  assert.doesNotMatch(dataAgent, /999/);
+});
+
+test('a historical Data Agent export keeps complete results beyond the on-screen sample', async () => {
+  const env = await setup();
+  env.answers.set(Q.byRegion, Array.from({ length: 21 }, (_, index) => ({ 'Geo[Region]': `Region ${index}`, '[Sales]': index })));
+  await env.save([question({ text: 'Sales by region?', referenceDax: Q.byRegion })]);
+  const id = await env.start();
+  env.agent = submits(Q.byRegion);
+  await env.run(id, 'q01');
+  await env.finish(id);
+  const historical = (await json(env.h.evalExport(env.ctx, RUN, id, 'dataagent-csv'))).content;
+  assert.match(historical, /Region 20/);
+});
+
+test('a historical export uses the primary reference, not the best-matching alternative', async () => {
+  const env = await setup();
+  await env.save([question({ text: 'What were sales?', category: 'ambiguous', variantDax: [Q.net] })]);
+  const id = await env.start();
+  env.agent = submits(Q.net);
+  assert.deepEqual((await env.run(id, 'q01')).result.expected.rows, [[1485]]);
+  await env.finish(id);
+  const historical = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, id, 'json'))).content);
+  assert.deepEqual(historical.questions[0].ground.sample, [[1500]]);
+  assert.deepEqual(historical.results[0].expected.rows, [[1485]]);
+  const dataAgent = (await json(env.h.evalExport(env.ctx, RUN, id, 'dataagent-csv'))).content;
+  assert.match(dataAgent, /What were sales\?,"1,500"/);
+  assert.doesNotMatch(dataAgent, /1,485/);
+});
+
+test('a historical Data Agent export refuses an older run without a complete primary expected result', async () => {
+  const env = await setup();
+  await env.save([question()]);
+  const id = await env.start();
+  env.agent = submits(Q.total);
+  await env.run(id, 'q01');
+  await env.finish(id);
+  const name = `eval-result-${id}-q01`;
+  const legacy = JSON.parse(await readArtifact(env.ctx, RUN, name));
+  delete legacy.referenceExpected;
+  await writeArtifact(env.ctx, RUN, name, JSON.stringify(legacy));
+  await assert.rejects(env.h.evalExport(env.ctx, RUN, id, 'dataagent-csv'), /does not have a complete saved expected answer/);
+});
+
+test('a supplied answer is invalidated by definition changes before or during a run', async () => {
+  const env = await setup();
+  const manual = question({ referenceDax: '', expectedAnswer: '1500', approveExpected: true });
+  await env.save([manual]);
+  env.live = CHANGED;
+  await assert.rejects(env.start(), /definition changed since a supplied expected answer was approved/);
+  env.live = FILES;
+  const id = await env.start();
+  env.agent = async (options) => { await submits(Q.total)(options); env.live = CHANGED; };
+  const result = (await env.run(id, 'q01')).result;
+  assert.equal(result.verdict, 'error');
+  assert.match(result.hint, /model definition changed/);
+  await env.writeSnapshot(CHANGED);
+  const stale = (await env.state()).questions[0];
+  assert.equal(stale.expectedApproved, false);
+  assert.equal(stale.status, 'invalid');
+  assert.match(stale.invalidReason, /model definition changed/i);
+  const dataAgent = (await json(env.h.evalExport(env.ctx, RUN, '', 'dataagent-csv'))).content;
+  assert.equal(dataAgent, 'question,expected_answer\r\n', 'a stale supplied answer must not be exported as a usable test');
+});
+
+test('a supplied answer reports an unavailable definition instead of claiming the model changed', async () => {
+  const env = await setup();
+  await env.save([question({ referenceDax: '', expectedAnswer: '1500', approveExpected: true })]);
+  await writeArtifact(env.ctx, RUN, 'model-definition', 'not a packed snapshot');
+  const unavailable = (await env.state()).questions[0];
+  assert.equal(unavailable.status, 'invalid');
+  assert.equal(unavailable.expectedApproved, false);
+  assert.match(unavailable.invalidReason, /could not be verified/i);
+  await env.writeSnapshot(FILES);
+  assert.equal((await env.state()).questions[0].expectedApproved, true);
+});
+
+test('reference review is explicit and a changed model refreshes the old result before accepting review', async () => {
+  const env = await setup();
+  await assert.rejects(env.save([question({ approveReference: true })]), /Save the reference query and review its expected result/);
+  const saved = (await env.save([question()])).state.questions[0];
+  assert.equal(saved.referenceReviewed, false);
+  const reviewed = (await env.save([{ ...saved, approveReference: true }])).state.questions[0];
+  assert.equal(reviewed.referenceReviewed, true);
+  await env.writeSnapshot(CHANGED);
+  const stale = (await env.state()).questions[0];
+  assert.equal(stale.referenceReviewed, false);
+  const refresh = await env.save([{ ...stale, approveReference: true }]);
+  assert.equal(refresh.state.questions[0].referenceReviewed, false);
+  assert.match(refresh.notice, /was refreshed.*Review it again/);
+  const again = (await env.save([{ ...refresh.state.questions[0], approveReference: true }])).state.questions[0];
+  assert.equal(again.referenceReviewed, true);
+  const changedText = (await env.save([{ ...again, text: 'Sales for a different period?' }])).state.questions[0];
+  assert.equal(changedText.referenceReviewed, false);
+});
+
+test('refreshing a reference after a data change runs it again and requires a separate review', async () => {
+  const env = await setup();
+  const saved = (await env.save([question()])).state.questions[0];
+  const reviewed = (await env.save([{ ...saved, approveReference: true }])).state.questions[0];
+  env.answers.set(Q.total, [{ '[Total]': 1800 }]);
+  await assert.rejects(env.save([{ ...reviewed, approveReference: true, refreshReference: true }]), /Refresh a reference query separately/);
+  const refreshed = await env.save([{ ...reviewed, refreshReference: true }]);
+  assert.deepEqual(refreshed.state.questions[0].ground.sample, [[1800]]);
+  assert.equal(refreshed.state.questions[0].referenceReviewed, false);
+  assert.match(refreshed.notice, /refreshed.*Review it again/);
+  const again = (await env.save([{ ...refreshed.state.questions[0], approveReference: true }])).state.questions[0];
+  assert.equal(again.referenceReviewed, true);
+  env.answers.set(Q.total, new Error('DAX failed'));
+  const failed = (await env.save([{ ...again, refreshReference: true }])).state.questions[0];
+  assert.equal(failed.status, 'invalid');
+  assert.equal(failed.referenceReviewed, false);
+});
+
 test('a batch is written by the agent from its slice of the plan, and the app runs and freezes every reference query itself', async () => {
   const env = await setup();
   env.agent = async ({ tools }) => {
@@ -1654,7 +1894,7 @@ test('a run is exported with one row per question, as data and as a report that 
   assert.match(csv.filename, /^Contoso Sales-evaluation-2026-03-01\.csv$/);
   const lines = csv.content.trim().split('\r\n');
   assert.equal(lines.length, 4);
-  assert.match(lines[0], /^id,question,difficulty,category,kind,verdict,score,tags,evaluator_status,answer,assumptions,evaluator_dax,reference_dax,expected,got,why,suggested_changes,duration_ms$/);
+  assert.match(lines[0], /^id,question,difficulty,category,kind,verdict,score,tags,evaluator_status,answer,assumptions,evaluator_dax,reference_dax,expected,got,why,suggested_changes,duration_ms,oracle_provenance$/);
   assert.match(lines[1], /^q01,What were total sales\?,simple,total,answerable,fail,0,value-mismatch; different-measure,answered,/);
   assert.match(lines[2], /^q02,How many orders were placed\?,simple,count,answerable,pass,1,,answered,/);
   const data = JSON.parse((await json(env.h.evalExport(env.ctx, RUN, evalRunId, 'json'))).content);
@@ -1804,7 +2044,7 @@ function assertShape(value, required, optional, label) {
   for (const key of required) assert.ok(keys.includes(key), `${label} lacks ${key}`);
   for (const key of keys) assert.ok(required.includes(key) || (optional ?? []).includes(key), `${label} has the unexpected key ${key}`);
 }
-const STATE_KEYS = ['questions', 'set', 'runs', 'results', 'gate', 'limits', 'backend'];
+const STATE_KEYS = ['questions', 'set', 'sharedContext', 'runs', 'results', 'gate', 'limits', 'backend'];
 const QUESTION_KEYS = ['id', 'text', 'difficulty', 'category', 'kind', 'ordered', 'referenceDax', 'variantDax', 'crosscheckDax', 'origin', 'status', 'invalidReason'];
 const RESULT_KEYS = ['questionId', 'evalRunId', 'verdict', 'score', 'tags', 'evaluatorStatus', 'answer', 'assumptions', 'evaluatorDax', 'hint', 'fix', 'durationMs', 'at'];
 
@@ -1821,7 +2061,7 @@ test('everything the page parses has the keys of the contract and nothing intern
   const saved = await env.state();
   assertShape(saved, STATE_KEYS, [], 'the state of a saved set');
   assertShape(saved.set, ['approved', 'source', 'context', 'targetCount', 'batchesDone', 'updatedAt'], [], 'the saved set');
-  for (const entry of saved.questions) assertShape(entry, QUESTION_KEYS, ['ground'], `question ${entry.id}`);
+  for (const entry of saved.questions) assertShape(entry, QUESTION_KEYS, ['ground', 'referenceReviewed'], `question ${entry.id}`);
   assertShape(saved.questions[0].ground, ['columns', 'rowCount', 'sample', 'truncated', 'frozenAt'], [], 'the ground truth');
   assert.equal(saved.questions[3].ground, undefined, 'a question that cannot be answered has no ground truth');
 
@@ -1849,7 +2089,7 @@ test('everything the page parses has the keys of the contract and nothing intern
   assert.deepEqual([results[3].verdict, results[3].evaluatorStatus], ['pass', 'cannot_answer']);
 
   const state = await env.finish(evalRunId);
-  assertShape(state, STATE_KEYS, ['latestRunId'], 'the final state');
+  assertShape(state, STATE_KEYS, ['latestRunId', 'latestOracle'], 'the final state');
   assert.equal(state.latestRunId, evalRunId);
   assert.equal(state.results.length, 4);
   for (const result of state.results) assertShape(result, RESULT_KEYS, ['expected', 'actual'], `the result ${result.questionId} of the state`);
@@ -1871,7 +2111,7 @@ test('every reply of the handlers has the keys of the contract', async () => {
   assertShape(saved, ['state', 'notice'], [], 'the reply of a save');
   const started = await json(env.h.evalStartRun(env.ctx, RUN, token));
   assertShape(started, ['state', 'evalRunId'], [], 'the reply of a start');
-  assertShape(started.state, STATE_KEYS, ['latestRunId'], 'the state after the start');
+  assertShape(started.state, STATE_KEYS, ['latestRunId', 'latestOracle'], 'the state after the start');
   env.agent = submits(Q.total);
   const ran = await json(env.h.evalRunQuestion(env.ctx, RUN, started.evalRunId, 'q01', token));
   assertShape(ran, ['result', 'progress'], [], 'the reply of a question');
