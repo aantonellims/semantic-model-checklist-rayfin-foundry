@@ -25,5 +25,8 @@ infra/foundry-native/.azure/
 infra/foundry-native/**/.azure/
 infra/**/*.parameters.local.json
 
-# Output of scripts/review.mjs
+# Output of scripts/review.mjs and scripts/e2e.mjs
 reports/
+
+# The pages built for the local end-to-end rig, and the CSV files and manifest of scripts/e2e-sample.mjs (scripts/e2e.mjs)
+.e2e/

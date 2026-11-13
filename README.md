@@ -226,7 +226,8 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-rayfin.mjs (step 2: the app, with rayfin up), deploy.mjs (both steps),
                          preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
                          deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
-                         model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore)
+                         model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore),
+                         e2e.mjs (the end-to-end journey through Review, Improve and Evaluate in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),
                          ci/ (the pipeline templates that an Improve export carries)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
@@ -247,11 +248,13 @@ cd rayfin-app; npm run typecheck; npm run lint; npm run build
 node scripts/coverage.mjs         # regenerates docs/task-coverage.md (needs npm run functions:build first; a test fails when it is out of date)
 node scripts/check-upstream.mjs   # compares the bundled checklist.md with Microsoft's (needs npm run functions:build first; item ids are positions in it)
 npm run acceptance -- --subscription <id>    # maintainers: follows this README from a fresh clone, checks, tears down (about 30 minutes, real resources)
+node scripts/e2e.mjs --workspace "<workspace name>" --model "<model name>"    # a person's whole journey (Review, Improve, Evaluate) on a real model, in a real browser (about an hour; real agents)
 ```
 
-Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)), except the last, which needs a cloud. It reads the
+Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)), except the last two, which need a cloud. It reads the
 commands from this README, so a README that no longer matches the scripts fails there first; see [docs/validation.md](docs/validation.md#following-the-readme-as-written).
-To run checks against a deployed environment from your machine without the browser, see `scripts/review.mjs` in the same guide.
+To run checks against a deployed environment from your machine without the browser, see `scripts/review.mjs` in the same guide; for the browser, the whole journey and what it needs, see
+[the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-three-pages).
 
 ## Known limits
 
@@ -261,6 +264,9 @@ To run checks against a deployed environment from your machine without the brows
   The phrasing check (`i76`) shows how ambiguous the model's wording is: the agent writes the phrasings and the DAX itself, so it does not
   measure how much the real Data Agent varies from one attempt to the next. The Q&A check (`i78`) has to be re-assessed when Microsoft
   documents the setting that replaces Q&A (it retires in December 2026).
+- The agents query a model through the Power BI MCP server. For a model in a workspace on a Premium per user capacity it answered "(401) Unauthorized" in the one test made, while the REST
+  query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
+  capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-three-pages).
 - The platform pieces are previews, so agent stalls and database or authentication failures can occur. The app retries and preserves
   received unsaved results in the current browser tab, but an extended outage or closing the tab can still require checks to be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from

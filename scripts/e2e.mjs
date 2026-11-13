@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// End-to-end journey through the three pages of the app, from the Review to Improve to Evaluate, on a semantic model you name, in a real browser:
+//   node scripts/e2e.mjs --workspace "LabDataAgent" --model "ManufacturingOps"
+// By default the app runs on this machine (scripts/e2e/rig.mjs): the real pages and functions, the real Foundry agents of a deployed environment, the real Fabric and
+// Power BI services with your Azure CLI sign-in, and an in-memory database. It writes REPORT.md, report.json and screenshots to reports/e2e/<time>-<model>/, and exits 1
+// when a step fails and 2 when the environment blocked the run (a capacity that refuses requests or is paused), which is not a failure of the app. Nothing is written to the model
+// unless you also give --apply "<the model's exact name>" (then a backup is taken first and put back at the end).
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { exec, isMain, log, root, step } from './lib/cli.mjs';
+import { createReport, clock } from './e2e/report.mjs';
+
+export const USAGE = `Usage: node scripts/e2e.mjs --workspace "<workspace name>" --model "<semantic model name>" [options]
+
+Where it runs
+  (default)               the app on this machine: the real pages and functions, in-memory database, your Azure CLI sign-in
+  --environment <name>    the deployment whose Foundry agents it uses (default smcfeatai)
+  --url <address>         an app that is already running instead: the deployed Rayfin app (needs --cdp), or a rig you started with node scripts/e2e/rig.mjs
+  --cdp <address>         a running Edge or Chrome that is signed in to it, e.g. http://127.0.0.1:9333 (started with --remote-debugging-port=9333)
+  --headed                show the browser while it runs (default: hidden)
+  --no-build              do not build the functions and the pages first
+
+What it does
+  --phases <list>         review,improve,evaluate (default: all three). Improve works on the findings of a Review: without review it needs --url of a rig that already holds one
+  --proposals <n>         findings the agent proposes a change for on the Improve page (default 3)
+  --apply "<model name>"  also back up, apply, check, re-run and restore: writes to the model, so give its exact name (use a copy you own)
+  --out <folder>          where the report goes (default reports/e2e/<time>-<model>)
+  --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
+  --min-questions <n>     how many answerable questions the assistant must have written for Evaluate to count as working (default 20; a tiny model supports fewer)
+  --wait <minutes>        start by waiting up to that long for the model's capacity to answer (local rig only; default: do not wait)
+
+Exit code: 0 when every step passed, 1 when a step failed, 2 when the environment blocked the run (a capacity that refuses requests or is paused).
+`;
+
+const NUMBERS = { proposals: 3, 'review-minutes': 60, 'evaluate-minutes': 45, 'min-questions': 20, wait: 0 };
+const PHASES = ['review', 'improve', 'evaluate'];
+
+export function parseE2eArgs(argv) {
+  const options = { environment: 'smcfeatai', phases: [...PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait };
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    if (!flag.startsWith('--')) throw new Error(`Unexpected argument "${flag}".\n${USAGE}`);
+    const key = flag.slice(2);
+    if (['headed', 'no-build', 'help'].includes(key)) { options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = true; continue; }
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) throw new Error(`--${key} needs a value.\n${USAGE}`);
+    index += 1;
+    if (key in NUMBERS) {
+      const number = Number(value);
+      if (!Number.isInteger(number) || number < 1) throw new Error(`--${key} must be a whole number of at least 1 (got "${value}").`);
+      options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = number;
+    } else if (key === 'phases') {
+      const list = value.split(',').map((entry) => entry.trim()).filter(Boolean);
+      const unknown = list.filter((entry) => !PHASES.includes(entry));
+      if (!list.length || unknown.length) throw new Error(`--phases takes a list of ${PHASES.join(', ')} (got "${value}").`);
+      options.phases = PHASES.filter((phase) => list.includes(phase));
+    } else if (['workspace', 'model', 'environment', 'url', 'cdp', 'out', 'apply'].includes(key)) {
+      options[key] = value;
+    } else {
+      throw new Error(`Unknown option --${key}.\n${USAGE}`);
+    }
+  }
+  if (options.help) return options;
+  if (!options.workspace || !options.model) throw new Error(`--workspace and --model are required.\n${USAGE}`);
+  // A rig that was started by hand (node scripts/e2e/rig.mjs) has no sign-in to pass; only a deployed app needs a browser that is signed in to it.
+  const local = options.url && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(options.url);
+  if (options.url && !options.cdp && !local) throw new Error(`--url needs --cdp: the deployed app asks for a Microsoft sign-in that only a signed-in browser can pass.\n${USAGE}`);
+  if (options.apply !== undefined && options.apply !== options.model) throw new Error(`--apply writes to the model, so it must repeat the model's exact name: --apply "${options.model}" (got "${options.apply}").`);
+  if (options.apply !== undefined && !options.phases.includes('improve')) throw new Error('--apply belongs to the improve phase, which --phases leaves out.');
+  // The plan of the Improve page is made of the findings of a Review; a rig that starts with the journey has none to resume.
+  if (options.phases.includes('improve') && !options.phases.includes('review') && !options.url) throw new Error('--phases with improve and without review needs --url: the Improve page works on the findings of a Review, and the rig that starts with this command has none. Add review to --phases, or point --url at a rig that already holds the Review of this model (node scripts/e2e/rig.mjs).');
+  return options;
+}
+
+const slug = (text) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'model';
+
+function playwright() {
+  const require = createRequire(path.join(root, 'package.json'));
+  try {
+    return require('playwright-core');
+  } catch {
+    throw new Error('The browser driver is not installed. Run: npm install --no-save playwright-core   (in the repository root; Microsoft Edge or Chrome must be installed)');
+  }
+}
+
+async function main() {
+  const options = parseE2eArgs(process.argv.slice(2));
+  if (options.help) { console.log(USAGE); return; }
+  const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+  const out = path.resolve(options.out ?? path.join(root, 'reports', 'e2e', `${stamp}-${slug(options.model)}`));
+  fs.mkdirSync(out, { recursive: true });
+
+  if (!options.url && !options.noBuild) {
+    step('Building the functions and the pages');
+    exec('npm', ['run', 'functions:build', '--prefix', 'rayfin-app'], { cwd: root });
+    exec('npx', ['vite', 'build', '-c', 'vite.e2e.config.ts'], { cwd: path.join(root, 'rayfin-app', 'packages', 'frontend') });
+  }
+
+  const { startRig } = await import('./e2e/rig.mjs');
+  const { resolveModel } = await import('./e2e/fabric.mjs');
+  const { runJourney } = await import('./e2e/journey.mjs');
+  const { workspaceId, modelId } = await resolveModel(options.workspace, options.model);
+  const target = { workspaceName: options.workspace, modelName: options.model, workspaceId, modelId, writable: options.apply !== undefined };
+
+  const rig = options.url ? undefined : await startRig({ environment: options.environment, modelWrites: target.writable ? 'enabled' : 'disabled' });
+  const appUrl = options.url ?? rig.url;
+  const { chromium } = playwright();
+  let browser;
+  let page;
+  if (options.cdp) {
+    browser = await chromium.connectOverCDP(options.cdp);
+    const context = browser.contexts()[0] ?? await browser.newContext();
+    page = context.pages().find((candidate) => candidate.url().startsWith(appUrl.replace(/\/$/, ''))) ?? await context.newPage();
+    await page.setViewportSize({ width: 1536, height: 900 });
+  } else {
+    browser = await chromium.launch({ channel: process.env.E2E_BROWSER_CHANNEL || 'msedge', headless: !options.headed });
+    page = await (await browser.newContext({ viewport: { width: 1536, height: 900 }, acceptDownloads: true })).newPage();
+  }
+
+  const hosted = !!options.url && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(options.url);
+  options.deployed = hosted;
+  const report = createReport({
+    title: `End-to-end journey: ${options.workspace} / ${options.model}`,
+    onStep: (entry) => {
+      if (entry.status === 'phase') log(`\n== ${entry.phase}`);
+      else log(`  ${entry.status === 'pass' ? 'PASS' : entry.status === 'fail' ? 'FAIL' : entry.status === 'blocked' ? 'BLOCKED' : 'skip'}  ${entry.name} (${clock(entry.seconds)})${entry.status === 'fail' || entry.status === 'blocked' ? `\n        ${entry.error}` : entry.detail ? `\n        ${String(entry.detail).slice(0, 220)}` : ''}`);
+    },
+    target: `${options.workspace} / ${options.model} (${options.phases.join(', ')}${target.writable ? ', with apply and restore' : ', read-only'})`,
+    mode: hosted ? `the deployed app at ${new URL(options.url).origin}` : options.url ? `a local rig that was already running at ${new URL(options.url).origin}` : `the local rig (${options.environment} agents, in-memory database)`,
+  });
+  log(`Running the journey: ${report.target}\nReport: ${out}`);
+  let crashed;
+  try {
+    await runJourney({ page, rig, report, target, options, appUrl, out });
+  } catch (error) {
+    if (!error?.reported) crashed = error;
+    report.note(`The journey stopped early: ${error instanceof Error ? error.message : error}`);
+  } finally {
+    const totals = report.totals();
+    fs.writeFileSync(path.join(out, 'REPORT.md'), report.toMarkdown());
+    fs.writeFileSync(path.join(out, 'report.json'), JSON.stringify(report.toJSON(), null, 2));
+    const verdict = totals.failed ? `${totals.failed} of ${totals.total} steps FAILED${totals.blocked ? ` (and ${totals.blocked} blocked by the environment)` : ''}`
+      : totals.blocked ? `Blocked by the environment, not failed (${totals.passed} steps passed before it)`
+        : `All ${totals.passed} steps passed${totals.skipped ? ` (${totals.skipped} skipped)` : ''}`;
+    log(`\n${verdict} in ${clock(totals.seconds)}. Report: ${path.join(out, 'REPORT.md')}`);
+    await browser.close().catch(() => undefined);
+    await rig?.close();
+    process.exitCode = totals.failed || crashed ? 1 : totals.blocked ? 2 : 0;
+  }
+  if (crashed) throw crashed;
+}
+
+if (isMain(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

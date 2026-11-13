@@ -1,0 +1,110 @@
+// What a person does on the pages, in the roles and labels they see, for the end-to-end journey (scripts/e2e/journey.mjs).
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The entries of a list by what `key` says of each (Object.groupBy needs Node.js 21; the repository supports 20). */
+export function groupBy(list, key) {
+  const groups = {};
+  for (const entry of list) (groups[key(entry)] ??= []).push(entry);
+  return groups;
+}
+
+export async function waitFor(check, { timeout = 60_000, every = 1_000, label = 'the condition' } = {}) {
+  const started = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - started > timeout) throw new Error(`Timed out after ${Math.round(timeout / 1000)} s waiting for ${label}.`);
+    await sleep(every);
+  }
+}
+
+/** Fails the step, with the reason, when the condition does not hold. */
+export function expect(condition, message) {
+  if (!condition) throw new Error(`Expected: ${message}`);
+}
+
+const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+
+export function ui(page, { shotDir, downloadDir }) {
+  fs.mkdirSync(shotDir, { recursive: true });
+  fs.mkdirSync(downloadDir, { recursive: true });
+  const bodyText = (max = 120_000) => page.evaluate(() => document.body?.innerText ?? '').then((text) => text.slice(0, max));
+  const tab = (name) => page.getByRole('tab', { name: new RegExp(`^${name}`) });
+  const panelText = async () => {
+    for (const panel of await page.getByRole('tabpanel').all()) if (await panel.isVisible()) return panel.innerText();
+    return '';
+  };
+  const texts = (selector) => page.locator(selector).allInnerTexts().then((list) => list.map(squash).filter(Boolean));
+  const rowOf = (id) => page.locator('tr', { has: page.getByLabel(`Select ${id}`, { exact: true }) });
+  const statusOf = async (id) => (await rowOf(id).getAttribute('data-status').catch(() => null)) ?? '';
+
+  /** The Review page in numbers: how many checks are assessed, the pills, the status line and the alerts. */
+  const reviewNumbers = async () => {
+    const text = await bodyText();
+    const pill = (name) => Number((text.match(new RegExp(`${name}: (\\d+)`)) ?? [])[1] ?? NaN);
+    const assessed = text.match(/(\d+) \/ (\d+) checks assessed/);
+    return {
+      assessed: assessed ? Number(assessed[1]) : NaN, total: assessed ? Number(assessed[2]) : NaN,
+      pass: pill('pass'), warn: pill('warn'), fail: pill('fail'), na: pill('n/a'), error: pill('error'),
+      status: (await texts('[role="status"]')).join(' | '), alerts: (await texts('[role="alert"]')).join(' | '),
+      running: (await page.getByRole('button', { name: /^Stop after current batch/ }).count()) > 0,
+    };
+  };
+
+  /** Every row of the checklist: id, status, whether it is critical, and the headline of its finding. */
+  const reviewRows = () => page.evaluate(() => {
+    const text = (element) => (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    return [...document.querySelectorAll('tbody tr')].flatMap((row) => {
+      const id = row.querySelector('input[aria-label^="Select "]')?.getAttribute('aria-label')?.replace('Select ', '');
+      if (!id) return [];
+      const cells = row.querySelectorAll('td');
+      return [{ id, status: row.dataset.status ?? '', critical: /Critical/.test(text(cells[1]?.querySelector('strong'))), title: text(cells[1]?.querySelector('button')).replace(/^Critical:?\s*/, ''), headline: row.dataset.status ? text(cells[2]?.querySelector('p')) : '' }];
+    });
+  });
+
+  const shot = async (name) => {
+    const file = path.join(shotDir, `${name}.png`);
+    await page.screenshot({ path: file });
+    return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
+  };
+  const fullShot = async (name) => {
+    const file = path.join(shotDir, `${name}.png`);
+    await page.screenshot({ path: file, fullPage: true });
+    return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
+  };
+
+  /** Starts a download with `trigger` and keeps the file; returns its name, path and bytes. */
+  const saveDownload = async (trigger, { timeout = 120_000 } = {}) => {
+    const [download] = await Promise.all([page.waitForEvent('download', { timeout }), trigger()]);
+    const file = path.join(downloadDir, download.suggestedFilename());
+    await download.saveAs(file);
+    return { name: download.suggestedFilename(), file, bytes: fs.readFileSync(file) };
+  };
+
+  /** Chooses a workspace and a semantic model by name and loads it; resolves when the checklist is ready (or says why it is not). */
+  const loadModel = async (workspaceName, modelName, { timeout = 240_000 } = {}) => {
+    await waitFor(async () => /agents ready/i.test(await bodyText()), { timeout: 120_000, every: 1_500, label: 'the Foundry agents to be ready' });
+    const change = page.getByRole('button', { name: /^Change model/ });
+    if (await change.count()) await change.click();
+    const workspaces = page.getByRole('listbox', { name: 'Workspace' });
+    await workspaces.waitFor({ timeout: 120_000 });
+    await workspaces.getByRole('option', { name: workspaceName, exact: true }).click();
+    const models = page.getByRole('listbox', { name: 'Semantic model' });
+    await models.waitFor({ timeout: 120_000 });
+    await models.getByRole('option', { name: modelName, exact: true }).click();
+    const load = page.getByRole('button', { name: /^Load model/ });
+    await waitFor(async () => load.isEnabled(), { timeout: 60_000, label: 'Load model to be enabled' });
+    await load.click();
+    return waitFor(async () => {
+      const text = await bodyText();
+      if (/Loaded:/.test(text) && !(await page.getByText(/Reading the model/i).count())) return { loaded: true };
+      const alerts = await texts('[role="alert"]');
+      return alerts.length ? { loaded: false, alerts } : null;
+    }, { timeout, every: 2_000, label: 'the model to load' });
+  };
+
+  return { bodyText, panelText, tab, texts, rowOf, statusOf, reviewNumbers, reviewRows, shot, fullShot, saveDownload, loadModel, squash };
+}

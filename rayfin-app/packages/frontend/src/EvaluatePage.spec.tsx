@@ -1243,6 +1243,16 @@ describe('running the evaluation', () => {
   });
   const finished = () => screen.findByRole('button', { name: 'Run the evaluation again' });
 
+  it('does not start a run of questions that the model cannot answer: declining would score 100 % for nothing', async () => {
+    const declining = (n: number) => question(n, { kind: 'unanswerable', category: 'unanswerable', referenceDax: '', ground: undefined, text: `Nobody knows ${n}?` });
+    const { fake } = await open(ready(0, { questions: [declining(1), declining(2)] }));
+    const run = screen.getByRole('button', { name: 'Run evaluation' });
+    expect(run).toBeDisabled();
+    expect(screen.getByText(/Every ready question is one that the model cannot answer, so a run would only show that the assistant declines/)).toBeVisible();
+    fireEvent.click(run);
+    expect(fake.functions.evalStartRun.invoke).not.toHaveBeenCalled();
+  });
+
   it('answers every ready question, never more than two at a time, and then finishes the run', async () => {
     const { fake } = await open(ready(0, { questions: [...questions(6), question(7, { status: 'invalid', invalidReason: 'Broken.', ground: undefined })] }));
     const held = holdAnswers(fake);

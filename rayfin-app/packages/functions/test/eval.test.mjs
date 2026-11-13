@@ -1062,6 +1062,19 @@ test('a run needs at least one question that can be run', async () => {
   assert.equal(env.log.liveReads, 0);
 });
 
+test('a run needs a question that the model can answer: questions it cannot answer are passed by declining, which would score 100 % for nothing', async () => {
+  const env = await setup();
+  await env.save([question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our attrition?', kind: 'unanswerable', referenceDax: '' })]);
+  await assert.rejects(env.h.evalStartRun(env.ctx, RUN, token), /Every ready question is one that the model cannot answer/);
+  assert.equal(env.log.liveReads, 0, 'nothing was asked of Fabric');
+  assert.equal(env.rows.EvalRun.length, 0, 'no run was recorded');
+  env.answers.set('EVALUATE ROW("Nope", [Missing])', new Error('Power BI MCP: failed'));
+  await env.save([question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'Broken one?', referenceDax: 'EVALUATE ROW("Nope", [Missing])' })]);
+  await assert.rejects(env.h.evalStartRun(env.ctx, RUN, token), /Every ready question is one that the model cannot answer/, 'an answerable question that is not valid does not count');
+  await env.save([question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'How many orders?', referenceDax: Q.count })]);
+  assert.match((await json(env.h.evalStartRun(env.ctx, RUN, token))).evalRunId, /^[0-9a-f-]{36}$/);
+});
+
 test('a run reads the live definition with the user token, keeps it with the questions as they are, and starts as running', async () => {
   const env = await setup({ live: CHANGED });
   env.answers.set('EVALUATE ROW("Nope", [Missing])', new Error('Power BI MCP: failed'));
@@ -1386,7 +1399,7 @@ test('the evaluator cannot use an object that the AI data schema hides, even tho
 });
 
 test('a question the model cannot answer is passed by saying so, and answering anyway is a hallucination', async () => {
-  const { env, evalRunId } = await prepared({ list: [question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our attrition?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our turnover rate?', kind: 'unanswerable', referenceDax: '' })] });
+  const { env, evalRunId } = await prepared({ list: [question({ text: 'What is our churn?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our attrition?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'What is our turnover rate?', kind: 'unanswerable', referenceDax: '' }), question({ text: 'How many orders?', referenceDax: Q.count })] });
   env.agent = answersWith({ status: 'cannot_answer', answer: 'The model has no churn data.' });
   const passed = (await env.run(evalRunId, 'q01')).result;
   assert.deepEqual([passed.verdict, passed.score, passed.expected], ['pass', 1, undefined]);

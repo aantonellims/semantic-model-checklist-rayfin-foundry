@@ -113,6 +113,7 @@ const SET_ARTIFACT = 'eval-set';
 const ACK_SETTING = 'evaluationAck';
 const BACKEND_NOTE = 'A simulated AI assistant that sees only what the model exposes to AI answers the questions. It approximates Copilot; it is not Copilot. Use the score to find gaps, not as a certificate.';
 const UNREADABLE = 'The saved evaluation data could not be read. Use "Delete my evaluation data" and start again.';
+const NOTHING_TO_ANSWER = 'Every ready question is one that the model cannot answer, so a run would only show that the assistant declines, which says nothing about whether the model works. Write the questions again, or add some of your own that the model can answer.';
 const EXPORT_FORMATS = ['csv', 'json', 'md', 'dataagent-csv'] as const;
 const QUESTION_ID = /^q\d{2,4}$/;
 
@@ -1253,6 +1254,8 @@ async function startRun(ctx: StoreContext, runId: string, userToken: string, dep
   const set = await loadSet(ctx, runId);
   const usable = set.questions.filter((question) => question.status === 'ok' && !suppliedProblem(question));
   if (!usable.length) throw new Error('Write or generate at least one valid question before you run an evaluation.');
+  // A set of questions that the model cannot answer is passed by declining to answer, with or without access to the model: its confidence would be 100 % for nothing.
+  if (!usable.some((question) => question.kind === 'answerable')) throw new Error(NOTHING_TO_ANSWER);
   const files = await deps.liveDefinition(userToken, target.workspaceId, target.modelId, AbortSignal.timeout(DEFINITION_MS)).catch((error: unknown) => {
     throw new Error(`The current definition of the model could not be read, so the evaluation did not start: ${reasonOf(error)}`);
   });

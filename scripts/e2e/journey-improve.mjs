@@ -1,0 +1,260 @@
+// The Improve phase of the journey (scripts/e2e/journey.mjs): the plan the Review leads to, the context the agent is told, the proposals it makes, the export for a pipeline,
+// and, for a model you own and named with --apply, the apply with its backup, the check against Fabric, the re-run of the affected checks, and the restore.
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect, sleep, waitFor } from './ui.mjs';
+
+const require = createRequire(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'rayfin-app', 'packages', 'functions', 'package.json'));
+
+async function openImprove({ page, view }) {
+  await view.tab('Improve').click();
+  await waitFor(async () => /Improve the model/.test(await view.bodyText()), { timeout: 60_000, label: 'the Improve page' });
+  await waitFor(async () => !/Loading the improvement plan/.test(await view.bodyText()), { timeout: 180_000, every: 2_000, label: 'the improvement plan to load' });
+  await page.getByRole('heading', { name: 'Plan', exact: true }).waitFor({ timeout: 30_000 });
+}
+
+export async function improvePhase(world) {
+  const { page, view, report, step, target, options, state, truth } = world;
+  report.startPhase('3. Improve: plan, context, proposals, export' + (target.writable ? ', apply and restore' : ''));
+  // The statuses before any change, for the comparison after the apply (the Review phase keeps them when it ran; otherwise the resumed review is read now).
+  state.reviewRows ??= await view.reviewRows();
+
+  await step('The Improve page opens with a plan, grouped by the sections of the Review', async (entry) => {
+    await openImprove(world);
+    const text = await view.bodyText();
+    const reviewSections = await page.locator('main section').filter({ has: page.locator('tbody tr') }).evaluateAll((sections) => sections.map((section) => section.querySelector('h2')?.textContent?.trim() ?? ''));
+    const groups = await page.getByRole('heading', { level: 3 }).evaluateAll((heads) => heads.map((head) => head.textContent?.replace(/\s*·\s*\d+\s*$/, '').trim() ?? ''));
+    const planGroups = groups.filter((title) => reviewSections.some((section) => section && title.startsWith(section.replace(/\s*\(.*$/, ''))));
+    const proposable = await page.getByRole('button', { name: /^(Propose|Propose again): / }).evaluateAll((list) => list.filter((button) => !button.disabled).length);
+    state.improve = { proposable, planGroups: [...new Set(planGroups)] };
+    entry.detail = `${proposable} findings the agent can work on, in ${state.improve.planGroups.length} Review sections`;
+    expect(/Plan/.test(text), 'the Plan step is shown');
+    expect(proposable > 0, 'the plan has at least one finding the agent can propose a change for');
+    expect(state.improve.planGroups.length > 0, 'the plan names the Review sections its findings belong to');
+    entry.screenshot = await view.fullShot('05-improve-plan');
+  }, { fatal: true });
+
+  await step('"Suggest context from model": the agent reads the model and suggests what it is for, with evidence', async (entry) => {
+    const open = page.getByRole('button', { name: /^Edit answers/ });
+    if ((await open.getAttribute('aria-expanded')) === 'false') await open.click();
+    // From nothing, so that the suggestion is offered as the draft and the text is the same on every run.
+    await page.getByLabel(/What is the model for\?/).fill('');
+    await page.getByRole('button', { name: /^Suggest context from model/ }).click();
+    const card = page.getByRole('region', { name: 'Suggested business context' });
+    await card.waitFor({ timeout: 6 * 60_000 });
+    const text = await card.innerText();
+    expect(/Model evidence/.test(text), 'the suggestion shows the evidence it rests on');
+    const quotes = await card.locator('q').count();
+    expect(quotes >= 1, `at least one quotation from the model (${quotes} shown)`);
+    state.suggestedContext = (await card.locator('p.whitespace-pre-wrap').first().innerText()).trim();
+    expect(state.suggestedContext.length >= 60, `a real description of the model (${state.suggestedContext.length} characters)`);
+    entry.detail = `${state.suggestedContext.length} characters, ${quotes} quotations from the model`;
+    entry.screenshot = await view.shot('06-context-suggested');
+    await card.getByRole('button', { name: /^(Use suggestion as draft|Add suggestion to my context)/ }).click();
+    const box = page.getByLabel(/What is the model for\?/);
+    expect((await box.inputValue()).includes(state.suggestedContext.slice(0, 40)), 'the suggestion went into the text box');
+    await page.getByRole('button', { name: 'Save answers' }).click();
+    await waitFor(async () => (await page.getByRole('button', { name: 'Save answers' }).isDisabled()) && !(await page.getByRole('alert').count()), { timeout: 60_000, every: 500, label: 'the answers to be saved' });
+  });
+
+  await step('The saved context comes back from the server after leaving the page', async () => {
+    await view.tab('Review').click();
+    await view.tab('Improve').click();
+    await waitFor(async () => /Tell the agent about your model/.test(await view.bodyText()), { timeout: 60_000, label: 'the form again' });
+    const open = page.getByRole('button', { name: /^Edit answers/ });
+    if ((await open.getAttribute('aria-expanded')) === 'false') await open.click();
+    expect((await page.getByLabel(/What is the model for\?/).inputValue()).includes(state.suggestedContext.slice(0, 40)), 'the saved text is still there');
+  });
+
+  // The findings the agent is asked about: one for each Review section that has one, so that the kinds of fix differ.
+  const asked = [];
+  await step(`The agent proposes a change for ${options.proposals} findings`, async (entry) => {
+    const buttons = await page.getByRole('button', { name: /^Propose: / }).evaluateAll((list) => list.filter((button) => !button.disabled).map((button) => ({ label: button.getAttribute('aria-label') ?? '', group: button.closest('section')?.querySelector('h3')?.textContent?.replace(/\s*·\s*\d+\s*$/, '').trim() ?? '' })));
+    const chosen = [];
+    for (const button of buttons) if (chosen.length < options.proposals && !chosen.some((other) => other.group === button.group)) chosen.push(button);
+    for (const button of buttons) if (chosen.length < options.proposals && !chosen.includes(button)) chosen.push(button);
+    expect(chosen.length > 0, 'findings to ask about');
+    const lines = [];
+    for (const { label, group } of chosen) {
+      const title = label.replace(/^Propose: /, '');
+      const began = Date.now();
+      await page.getByRole('button', { name: label, exact: true }).click();
+      await page.getByRole('button', { name: `View the proposal for ${title}`, exact: true }).waitFor({ timeout: 8 * 60_000 });
+      const seconds = Math.round((Date.now() - began) / 1000);
+      const card = page.locator('article').filter({ has: page.getByRole('heading', { level: 4, name: title }) }).first();
+      const cardText = (await card.innerText()).replace(/\s+/g, ' ');
+      const kind = /No change to the model was proposed/.test(cardText) ? 'no automatic fix' : /Draft/.test(cardText.slice(0, 80)) ? 'draft to paste' : /What this proposal changes/.test(cardText) ? 'change' : 'unknown';
+      const risk = (cardText.match(/\b(Safe|Needs review|Blocked)\b/) ?? [''])[0];
+      asked.push({ title, group, kind, risk, seconds, grounded: /How this answers the check/.test(cardText) });
+      lines.push(`${title.slice(0, 48)}… (${group.replace(/\s*\(.*$/, '')}): ${kind}${risk ? `, ${risk}` : ''}, ${seconds} s`);
+      expect(kind !== 'unknown', `the proposal for "${title.slice(0, 50)}" says what it changes, or why nothing is proposed (it says: ${cardText.slice(0, 160)})`);
+    }
+    state.proposals = asked;
+    report.metric('Improve: proposals', asked.map((entry) => `${entry.kind}${entry.risk ? ` (${entry.risk})` : ''} ${entry.seconds}s`).join('; '));
+    entry.detail = lines.join(' · ');
+    entry.screenshot = await view.fullShot('07-improve-proposals');
+  });
+
+  await step('Every proposal that changes the model shows the exact changes and how they answer the check', async (entry) => {
+    const changing = asked.filter((proposal) => proposal.kind === 'change');
+    if (!asked.length) { entry.status = 'skip'; entry.detail = 'no proposal was made'; return; }
+    entry.detail = `${changing.length} proposals change the model, ${asked.length - changing.length} do not`;
+    for (const proposal of changing) {
+      const card = page.locator('article').filter({ has: page.getByRole('heading', { level: 4, name: proposal.title }) }).first();
+      const toggle = card.getByRole('button', { name: /the exact changes/ });
+      if (await toggle.count() && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+      expect(await card.getByRole('list', { name: 'Changes' }).count() === 1, `"${proposal.title.slice(0, 50)}" lists what it changes`);
+      expect(proposal.grounded || /How this answers the check/.test(await card.innerText()), `"${proposal.title.slice(0, 50)}" says how it answers the check`);
+    }
+  });
+
+  await step('Nothing was written to the model by proposing', async () => {
+    if (!state.before) return;
+    expect(truth.fingerprint(await truth.parts(target.workspaceId, target.modelId)) === state.beforeFingerprint, 'the model is byte-identical to what it was');
+  });
+
+  await step('Export for CI/CD: a ZIP with the proposed model folder, a patch and the scripts; the model is not written', async (entry) => {
+    const selectedText = await page.getByText(/changes? selected:/).first().innerText().catch(() => '');
+    if (!(await page.getByRole('button', { name: /Export for CI\/CD/ }).count()) || !/^[1-9]/.test(selectedText.trim())) {
+      entry.status = 'skip';
+      entry.detail = 'nothing is selected to export (no proposal was a safe change)';
+      report.note('The proposals made on this model are all drafts, reviews or "no automatic fix": none is selected by itself, so there was nothing to export.');
+      return;
+    }
+    const file = await view.saveDownload(() => page.getByRole('button', { name: /Export for CI\/CD/ }).click(), { timeout: 120_000 });
+    const { unzipSync } = require('fflate');
+    const names = Object.keys(unzipSync(new Uint8Array(file.bytes)));
+    entry.detail = `${file.name}: ${names.length} files (${(file.bytes.length / 1024).toFixed(0)} KB)`;
+    for (const wanted of ['change-set.json', 'README.md']) expect(names.some((name) => name.endsWith(wanted)), `the bundle has ${wanted}`);
+    expect(names.some((name) => /\.SemanticModel\/definition\//.test(name)), 'the bundle has the proposed model folder');
+    expect(names.some((name) => /apply-bundle\.(ps1|sh)$/.test(name)), 'the bundle has the apply scripts');
+    await waitFor(async () => /Your export was downloaded/.test(await view.bodyText()), { timeout: 30_000, label: 'the page to say the export was downloaded' });
+    entry.screenshot = await view.shot('08-exported');
+  });
+
+  if (!target.writable) {
+    await step('The journey does not write to the model unless it was asked to (--apply)', async (entry) => {
+      const offered = (await page.getByRole('button', { name: /^Back up and apply/ }).count()) > 0;
+      if (offered) {
+        // The app itself may write (its administrator turned that on, or this is a rig started with model writes): the journey simply does not use it.
+        entry.status = 'skip';
+        entry.detail = 'this app is allowed to write to models; the journey did not use it';
+        return;
+      }
+      entry.detail = 'the page offers no "Back up and apply"';
+      expect(/Only when your administrator turned it on/i.test(await view.bodyText()), 'the page says that applying directly needs the administrator');
+    });
+    return;
+  }
+  await applyAndRestore(world, asked);
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------ apply and restore
+async function applyAndRestore(world, asked) {
+  const { page, view, report, step, target, state, truth } = world;
+  report.startPhase('4. Apply, check against Fabric, re-run, restore');
+  const selectedText = await page.getByText(/changes? selected:/).first().innerText().catch(() => '');
+  if (!/^[1-9]/.test(selectedText.trim())) {
+    report.skip('Back up and apply the safe changes', 'no proposal was a safe change, so none is selected');
+    report.note('No safe change was proposed on this model, so the apply and the restore could not be tried here. Run the journey on a model whose findings have safe fixes (for example one without descriptions).');
+    return;
+  }
+  const expectedChanges = Number((selectedText.match(/^(\d+)/) ?? [])[1] ?? 0);
+
+  await step('The apply asks first: the model’s name must be typed, and nothing else confirms it', async () => {
+    await page.getByRole('button', { name: /^Back up and apply/ }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor({ timeout: 15_000 });
+    const confirm = dialog.getByRole('button', { name: /^Back up and apply/ });
+    expect(await confirm.isDisabled(), 'the confirm button starts disabled');
+    await page.keyboard.press('Enter');
+    expect((await page.getByRole('dialog').count()) === 1 && (await confirm.isDisabled()), 'Enter does nothing');
+    await dialog.getByRole('textbox').fill(target.modelName.toLowerCase() === target.modelName ? `${target.modelName}x` : target.modelName.toLowerCase());
+    expect(await confirm.isDisabled(), 'a name that is not exact does not confirm');
+    await dialog.getByRole('textbox').fill(target.modelName);
+    await waitFor(async () => confirm.isEnabled(), { timeout: 10_000, label: 'the confirm button after the exact name' });
+  });
+
+  await step('Back up and apply: a backup is saved, the changes are written, and the model is read back and compared', async (entry) => {
+    const began = Date.now();
+    await page.getByRole('dialog').getByRole('button', { name: /^Back up and apply/ }).click();
+    await waitFor(async () => (await page.getByRole('dialog').count()) === 0, { timeout: 60_000, label: 'the dialog to close' });
+    await waitFor(async () => /The model was updated and checked|The changes were not applied|needs your attention|Checked: /.test(await view.bodyText()), { timeout: 10 * 60_000, every: 3_000, label: 'the end of the apply' });
+    const text = await view.bodyText();
+    entry.detail = (text.match(/Checked: [^\n]*/) ?? [''])[0].slice(0, 200) || (text.match(/The changes were not applied[^\n]*/) ?? [''])[0];
+    entry.screenshot = await view.fullShot('09-applied');
+    expect(/The model was updated and checked|The changes were applied and checked/.test(text), `the apply succeeded (the page says: ${(text.match(/This needs your attention[^\n]*|The changes were not applied[^\n]*/) ?? ['nothing recognisable'])[0]})`);
+    expect(/Checked: \d+ changed file/.test(text), 'the page says what was checked');
+    report.metric('Improve: apply', `${Math.round((Date.now() - began) / 1000)} s; ${entry.detail}`);
+    state.applied = true;
+  }, { fatal: true });
+
+  await step('Fabric agrees: only what the proposals changed was changed, and the version of the model is new', async (entry) => {
+    if (!state.before) { entry.detail = 'not compared: the definition could not be read before'; return; }
+    const after = await truth.parts(target.workspaceId, target.modelId);
+    const changed = truth.changedPaths(state.before, after);
+    state.changedByApply = changed;
+    entry.detail = `${changed.length} files changed: ${changed.slice(0, 6).join(', ')}`;
+    expect(changed.length > 0, 'the model changed');
+    expect(truth.fingerprint(after) !== state.beforeFingerprint, 'the version of the model is new');
+    expect(changed.every((file) => /^definition\/|^Copilot\//.test(file)), `only model files changed (${changed.join(', ')})`);
+    expect(changed.length <= expectedChanges * 6, `the number of changed files is in proportion to the ${expectedChanges} changes`);
+  });
+
+  await step('Backups: the model as it was is kept, marked as the first backup, and the change log has the apply', async (entry) => {
+    const text = await view.bodyText();
+    expect(/First backup/.test(text), 'a "First backup" mark');
+    expect(/Before applying \d+ proposal/.test(text), 'the backup is named after the apply');
+    expect(/Applied \d+ proposal/.test(text), 'the change log has the apply');
+    entry.detail = (text.match(/Before applying[^\n]*/) ?? [''])[0].slice(0, 120);
+  });
+
+  await step('Re-run the affected checks: the verdicts after the change are not worse than before', async (entry) => {
+    const before = Object.fromEntries(state.reviewRows.map((row) => [row.id, row.status]));
+    await page.getByRole('button', { name: /Re-run the affected checks/ }).click();
+    await waitFor(async () => (await view.tab('Review').getAttribute('aria-selected')) === 'true' || (await page.getByRole('button', { name: /^Run full checklist/ }).count()) > 0, { timeout: 30_000, label: 'the Review page' }).catch(() => undefined);
+    await view.tab('Review').click();
+    await sleep(5_000);
+    await waitFor(async () => {
+      const numbers = await view.reviewNumbers();
+      return !numbers.running && await page.getByRole('button', { name: /^Run full checklist/ }).isEnabled();
+    }, { timeout: 20 * 60_000, every: 10_000, label: 'the re-run to finish' });
+    const after = await view.reviewRows();
+    const numbersAfter = await view.reviewNumbers();
+    const rank = { pass: 3, not_applicable: 3, warn: 2, fail: 1, error: 0, '': 0 };
+    const changed = after.filter((row) => before[row.id] !== row.status);
+    const worse = changed.filter((row) => rank[row.status] < rank[before[row.id]]);
+    const better = changed.filter((row) => rank[row.status] > rank[before[row.id]]);
+    state.rerun = { changed: changed.map((row) => `${row.id} ${before[row.id]}→${row.status}`), worse: worse.map((row) => row.id), better: better.map((row) => row.id) };
+    entry.detail = `all ${numbersAfter.assessed} of ${numbersAfter.total} checks are assessed again; ${changed.length} verdicts changed (${better.length} better, ${worse.length} worse)${changed.length ? `: ${state.rerun.changed.slice(0, 8).join(', ')}` : ''}`;
+    report.metric('Improve: verdicts after the change', `${better.length} better, ${worse.length} worse, ${changed.length - better.length - worse.length} other`);
+    state.reviewRows = after;
+    expect(numbersAfter.assessed === numbersAfter.total, `every check is assessed again after the re-run (${numbersAfter.assessed} of ${numbersAfter.total})`);
+    expect(numbersAfter.error === 0, `no check ended in an execution error in the re-run (${numbersAfter.error} did)`);
+    expect(worse.length === 0, `no check got worse after the change (worse: ${worse.map((row) => `${row.id} ${before[row.id]}→${row.status}`).join(', ')})`);
+    entry.screenshot = await view.fullShot('10-review-after-apply');
+  });
+
+  await step('Restore the first backup: the name is typed, the model is put back, read back and compared', async (entry) => {
+    await view.tab('Improve').click();
+    await waitFor(async () => /Backups/.test(await view.bodyText()), { timeout: 60_000, label: 'the Improve page' });
+    await page.getByRole('button', { name: /^Dismiss/ }).first().click().catch(() => undefined);
+    const first = page.getByRole('button', { name: /^Restore this backup: / });
+    await first.last().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor({ timeout: 15_000 });
+    await dialog.getByRole('textbox').fill(target.modelName);
+    await dialog.getByRole('button', { name: 'Restore this backup' }).click();
+    await waitFor(async () => /The model was restored from the backup and checked|The restore did not finish|needs your attention|The backup was restored and checked/.test(await view.bodyText()), { timeout: 10 * 60_000, every: 3_000, label: 'the end of the restore' });
+    expect(/The model was restored from the backup and checked|The backup was restored and checked/.test(await view.bodyText()), 'the restore succeeded');
+    entry.screenshot = await view.shot('11-restored');
+    if (state.before) {
+      const after = await truth.parts(target.workspaceId, target.modelId);
+      expect(truth.fingerprint(after) === state.beforeFingerprint, 'the model equals the original again, byte for byte');
+      entry.detail = 'byte-identical to the original';
+    }
+    state.restored = true;
+  });
+}

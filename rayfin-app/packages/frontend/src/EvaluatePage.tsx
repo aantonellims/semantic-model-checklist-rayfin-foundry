@@ -104,7 +104,8 @@ function Evaluation(props: PageProps) {
       : shellBusy ? 'Wait until the Review page finishes what it is doing.'
         : working ? 'Wait for the current step to finish.'
           : ev.looking ? BLOCKED_WHILE_LOOKING
-            : valid.length === 0 ? 'Write or add at least one valid question first.' : '';
+            : valid.length === 0 ? 'Write or add at least one valid question first.'
+              : !valid.some((question) => question.kind === 'answerable') ? 'Every ready question is one that the model cannot answer, so a run would only show that the assistant declines. Write the questions again, or add some of your own that the model can answer.' : '';
   const canRetry = canWrite && !!latest && latest.current && latest.status !== 'running';
 
   const hasQuestions = state.questions.length > 0;
