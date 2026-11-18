@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
+import { evaluationGate } from './eval.js';
 import { findings, loadRun, scoped } from './runs.js';
+import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAuth.js';
 
@@ -16,8 +18,10 @@ async function readRunIdentity(ctx: StoreContext, runId: string): Promise<RunIde
   let raw: string;
   try {
     raw = await readArtifact(ctx, runId, 'run-identity');
-  } catch {
-    return undefined;
+  } catch (error) {
+    // Only a review that has no identity is "from before per-user sign-in": a database that did not answer must not pass for that.
+    if (error instanceof Error && /artifact is not available\.$/.test(error.message)) return undefined;
+    throw error;
   }
   const value: unknown = JSON.parse(raw);
   if (!value || typeof value !== 'object') return undefined;
@@ -40,20 +44,25 @@ export async function requireRunIdentity(ctx: StoreContext, runId: string, ident
 }
 
 async function signoffRows(ctx: StoreContext, runId: string) {
-  return await ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
-    .where({ runId: { eq: runId } }).first(200).execute();
+  return await withRetry('read the sign-offs', () => ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
+    .where({ runId: { eq: runId } }).first(200).execute());
 }
 
 export function signoffMap(rows: { itemId: string; done: boolean; updatedAt: Date | string }[]): Record<string, { done: boolean; updatedAt: string }> {
   return Object.fromEntries(rows.map((row) => [row.itemId, { done: row.done, updatedAt: new Date(row.updatedAt).toISOString() }]));
 }
 
-export async function approvalSummary(ctx: StoreContext, runId: string) {
-  const run = await loadRun(ctx, runId);
-  const [results, signoffs, approvals] = await Promise.all([
-    findings(ctx, runId), signoffRows(ctx, runId),
-    ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
-      .where({ runId: { eq: runId } }).first(200).execute(),
+export async function approvalSummary(
+  ctx: StoreContext, runId: string,
+  known: { run?: Promise<Awaited<ReturnType<typeof loadRun>>>; results?: Promise<Awaited<ReturnType<typeof findings>>> } = {},
+) {
+  // None of these reads depends on another, so they are asked for together: a throttled capacity delays every round of requests by 20 s. A caller that
+  // is reading the review and its findings itself hands them over, so that they are read once.
+  const [run, results, signoffs, approvals, evaluation] = await Promise.all([
+    known.run ?? loadRun(ctx, runId), known.results ?? findings(ctx, runId), signoffRows(ctx, runId),
+    withRetry('read the approvals', () => ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
+      .where({ runId: { eq: runId } }).first(200).execute()),
+    evaluationGate(ctx, runId),
   ]);
   // A tick only counts for the finding it was made against: a re-run that changed the verdict needs a fresh confirmation.
   const statusOf = new Map(results.map((result) => [result.itemId, result.status]));
@@ -61,12 +70,12 @@ export async function approvalSummary(ctx: StoreContext, runId: string) {
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   return {
     ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current }),
-    settingsUrl: settingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
+    evaluation, settingsUrl: settingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
   };
 }
 
-export async function remediationState(ctx: StoreContext, runId: string) {
-  const { signoffs, ...approval } = await approvalSummary(ctx, runId);
+export async function remediationState(ctx: StoreContext, runId: string, known?: Parameters<typeof approvalSummary>[2]) {
+  const { signoffs, ...approval } = await approvalSummary(ctx, runId, known);
   return { signoffs, approval };
 }
 
@@ -76,6 +85,17 @@ export async function approvalState(ctx: StoreContext, runId: string): Promise<s
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] as string);
 const SETTING_LABELS: Record<SettingKey, string> = { approvedForCopilot: 'Approved for Copilot', copilotMcpAccess: "Copilot and Microsoft's MCP tools" };
+
+/** The evaluation as the report states it, in the words of the approval panel. A review saved before evaluations existed has none. */
+function evaluationText(gate: Awaited<ReturnType<typeof evaluationGate>> | undefined): string {
+  if (!gate) return 'not evaluated';
+  const percent = (value: number) => `${Math.round(value * 100)} %`;
+  const accepted = gate.ackRequired && gate.acknowledged ? ', accepted by the reviewer' : '';
+  if (gate.state === 'ok') return `${percent(gate.score ?? 0)} on the current model`;
+  if (gate.state === 'low') return `${percent(gate.score ?? 0)}, below the ${percent(gate.threshold)} threshold${accepted}`;
+  if (gate.state === 'stale') return `${gate.score === undefined ? 'evaluated' : `${percent(gate.score)}`} before the model changed, so out of date${accepted}`;
+  return `not evaluated${accepted}`;
+}
 
 /** The sign-off and approval trail appended to the exported report, so the file shows what was acted on and what was not. */
 export function remediationReport(
@@ -97,16 +117,18 @@ export function remediationReport(
     return { label: SETTING_LABELS[setting], text };
   });
   const heading = `${state.approval.done} of ${state.approval.actionable} actionable items marked done by the reviewer.`;
+  const evaluation = evaluationText(state.approval.evaluation);
   const markdown = [
     '## Remediation sign-off', '', heading, '',
     ...(rows.length ? ['| Item | Status | Remediation |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.id} ${row.text.replace(/\|/g, '\\|')} | ${row.status} | ${row.remediation} |`)] : ['No items needed remediation.']),
     '', '## Final Copilot approval', '',
     ...settings.map((setting) => `- ${setting.label}: ${setting.text}`),
-    '', '_A done mark is the reviewer\'s own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification._', '',
+    `- Evaluation of the model with a simulated AI assistant: ${evaluation}`,
+    '', '_A done mark is the reviewer\'s own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot._', '',
   ].join('\n');
   const html = `<section><h2>Remediation sign-off</h2><p>${escapeHtml(heading)}</p>${rows.length
     ? `<table><thead><tr><th>Item</th><th>Status</th><th>Remediation</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(`${row.id} ${row.text}`)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.remediation)}</td></tr>`).join('')}</tbody></table>`
-    : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}</ul><p><em>A done mark is the reviewer's own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification.</em></p></section>`;
+    : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}<li>${escapeHtml(`Evaluation of the model with a simulated AI assistant: ${evaluation}`)}</li></ul><p><em>A done mark is the reviewer's own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot.</em></p></section>`;
   return { markdown, html };
 }
 
@@ -116,8 +138,10 @@ const signoffRowId = (runId: string, itemId: string) => deterministicId(`signoff
 export async function invalidateStaleSignoff(ctx: StoreContext, runId: string, itemId: string, status: string): Promise<void> {
   const data = ctx.getDataClient();
   const id = signoffRowId(runId, itemId);
-  const [row] = await data.ReviewSignoff.select(['id', 'done', 'statusAtSignoff']).where({ id: { eq: id } }).first(1).execute();
-  if (row?.done && row.statusAtSignoff !== status) await data.ReviewSignoff.update({ id }, { done: false, updatedAt: new Date() });
+  await withRetry(`withdraw the sign-off of ${itemId}`, async () => {
+    const [row] = await data.ReviewSignoff.select(['id', 'done', 'statusAtSignoff']).where({ id: { eq: id } }).first(1).execute();
+    if (row?.done && row.statusAtSignoff !== status) await data.ReviewSignoff.update({ id }, { done: false, updatedAt: new Date() });
+  }, { kind: 'write' });
 }
 
 export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean): Promise<string> {
@@ -145,6 +169,9 @@ export async function applyCopilotApproval(ctx: StoreContext, runId: string, set
   const run = await loadRun(ctx, runId);
   const approval = (await remediationState(ctx, runId)).approval;
   if (!approval.ready) throw new Error(`Final approval is not available yet. ${approval.reasons.join(' ')}`);
+  if (approval.evaluation.ackRequired && !approval.evaluation.acknowledged) {
+    throw new Error('Look at the evaluation of this model first: it is missing, out of date or below the threshold. Accept its result on the approval panel (or run the evaluation again) before you approve.');
+  }
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   // The claims were not signature-checked here, so prove the token is genuine (and still has access) before recording who acted.
   await verifyModelAccess(userToken, workspaceId, modelId);

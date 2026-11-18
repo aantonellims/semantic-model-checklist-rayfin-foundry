@@ -27,6 +27,7 @@ declare module '@microsoft/fabric-user-data-functions' {
     FOUNDRY_MODEL_DEPLOYMENT: string;
     FOUNDRY_PROJECT_ENDPOINT: string;
     FOUNDRY_TENANT_ID: string;
+    MODEL_WRITES: string;
     USER_AUTH_CLIENT_ID: string;
   }
 }

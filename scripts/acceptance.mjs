@@ -4,12 +4,13 @@
 // The commands are not copied into this script: they are read from the README of the clone, in the order the README gives them, so a README
 // that has drifted from the scripts (a renamed script, an option that no longer exists) fails here before it can fail a person.
 // The only differences from the README are names, so that nothing of a real deployment is touched, and the options a machine needs
-// (--azd-path, --capacity-id, ...) when they are given. The report lists every difference.
+// (--azd-path, --capacity-id, ...) when they are given, and --model-writes, the choice of whether the deployed app may write to a model. The report lists every difference.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { az, fabric, GUID, isMain, log, root, sleep } from './lib/cli.mjs';
+import { modelWritesProblem } from './deploy.mjs';
 
 const HELP = `Usage: node scripts/acceptance.mjs --subscription <id> [options]
 
@@ -24,6 +25,10 @@ any deployment). Run it before a release, or when an upstream preview service ha
   --workspace-name <name>  Name of the Fabric workspace it creates (default "SMC Acceptance <environment>"). It must not exist yet.
   --capacity-id <guid>, --azd-path <path>, --location <region>, --model-capacity <n>
                            Passed on to the README commands that take them, when this machine needs them.
+  --model-writes <enabled|disabled>
+                           Passed on to step 2 (the README's node scripts/deploy-rayfin.mjs): whether the Improve page of the app it deploys may write to a
+                           model. Not passed unless you give it, so the deployment's own default ("disabled") applies. A README command that already sets
+                           it must say the same, or the run is refused before anything is created.
   --review-model <url>     Also run two real checks (i01, i09) through the new agents against this semantic model, after the README steps.
   --work-dir <dir>         Where the clone is made (default: a new folder in the temporary directory).
   --keep                   Do not tear down afterwards: the environment and the clone stay, and the command to remove them is printed.
@@ -32,7 +37,7 @@ any deployment). Run it before a release, or when an upstream preview service ha
 It signs in to nothing: "az login" in the README is not run, the account that is signed in to the Azure CLI is used.
 `;
 
-const VALUE_OPTIONS = ['subscription', 'source', 'ref', 'environment', 'workspace-name', 'capacity-id', 'azd-path', 'location', 'model-capacity', 'review-model', 'work-dir'];
+const VALUE_OPTIONS = ['subscription', 'source', 'ref', 'environment', 'workspace-name', 'capacity-id', 'azd-path', 'location', 'model-capacity', 'model-writes', 'review-model', 'work-dir'];
 const FLAG_OPTIONS = ['keep', 'dry-run', 'help'];
 
 export function parseAcceptanceArgs(argv) {
@@ -54,6 +59,9 @@ export function parseAcceptanceArgs(argv) {
   if (!GUID.test(options.subscription)) throw new Error('--subscription must be a subscription id (a GUID).');
   if (options.environment !== undefined && !/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
   if (options.capacityId !== undefined && !GUID.test(options.capacityId)) throw new Error('--capacity-id must be a capacity id (a GUID).');
+  // The words are the deployment scripts' own, so what is refused here is what they would refuse, and nothing is looked at or created first.
+  const modelWrites = options.modelWrites === undefined ? undefined : modelWritesProblem(options.modelWrites);
+  if (modelWrites) throw new Error(modelWrites);
   return options;
 }
 
@@ -97,16 +105,26 @@ export function tableCommand(markdown, label) {
   return undefined;
 }
 
-// Options this script adds, by name, to the README commands of the scripts that take them. They only change names and what a machine needs.
+// Options this script adds, by name, to the README commands of the scripts that take them. They only change names, what a machine needs, and (modelWrites) a choice of the
+// deployment that only step 2 and deploy.mjs take: step 1 refuses it.
 const PASS_THROUGH = {
   environment: ['provision', 'deploy-rayfin', 'deploy', 'smoke', 'teardown', 'deploy-agents'],
   workspaceName: ['deploy-rayfin', 'deploy'],
-  capacityId: ['deploy-rayfin', 'deploy'],
+  capacityId: ['preflight', 'deploy-rayfin', 'deploy'],
+  modelWrites: ['deploy-rayfin', 'deploy'],
   azdPath: ['preflight', 'provision', 'deploy'],
   location: ['preflight', 'provision', 'deploy'],
   modelCapacity: ['preflight', 'provision', 'deploy'],
 };
 const flagOf = (camel) => `--${camel.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+
+// A README command that already sets --model-writes to another value than the one asked for is not followed in silence: the option is not added twice, and neither value is
+// dropped without a word, least of all "disabled" in favour of "enabled". Returns the README's value when it differs.
+function conflictingModelWrites(script, argv, asked) {
+  if (asked === undefined || !PASS_THROUGH.modelWrites.includes(script)) return undefined;
+  const at = argv.indexOf('--model-writes');
+  return at >= 0 && argv[at + 1] !== undefined && argv[at + 1] !== asked ? argv[at + 1] : undefined;
+}
 
 // What the README says that each step prints, so that a sentence that has stopped being true fails here.
 const CLAIMS = {
@@ -143,6 +161,8 @@ export function buildPlan(markdown, options) {
     else if (script) {
       const argv = substitute(tokens.slice(2), values, problems, where);
       const added = addedFor(script, argv);
+      const clash = conflictingModelWrites(script, argv, options.modelWrites);
+      if (clash !== undefined) problems.push(`${where}: the command sets --model-writes ${clash}, and --model-writes ${options.modelWrites} was asked for. The README is followed as written, so make them the same, or leave the option out.`);
       steps.push({ id: script, kind: 'script', readme: text, line, script, argv: [...argv, ...added.flat()], added, expect: CLAIMS[script] ?? [] });
     } else problems.push(`${where}: "${text}" is not a command this script knows how to run (git clone, cd, az login, node scripts/<name>.mjs)`);
   }
@@ -271,6 +291,9 @@ export function formatReport(report) {
 }
 
 export async function runAcceptance(options, deps = {}) {
+  // Nothing is looked at, cloned or created with a value that the deployment scripts would refuse (the command line is checked first, too: parseAcceptanceArgs).
+  const refused = options.modelWrites === undefined ? undefined : modelWritesProblem(options.modelWrites);
+  if (refused) throw new Error(refused);
   const d = { ...defaults, ...deps };
   const say = deps.log ?? log;
   const random = deps.random ?? (() => Math.random().toString(36).slice(2, 6).padEnd(4, '0'));

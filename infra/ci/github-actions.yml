@@ -1,0 +1,222 @@
+# Semantic Model Checklist: applies a semantic model change from this repository to Fabric, with a backup, a check and an approval.
+#
+# Install: copy this file to .github/workflows/apply-semantic-model.yml (the script apply-bundle does it for you), then follow .smc/README.md:
+# a service principal with a federated credential, the repository variables below, and an environment with required reviewers.
+#
+# Repository variables (not secrets: nothing in this workflow needs a secret):
+#   FABRIC_WORKSPACE_ID  the one Fabric workspace this pipeline may change (required)
+#   AZURE_CLIENT_ID      application (client) id of the service principal (required)
+#   AZURE_TENANT_ID      Microsoft Entra tenant id (required)
+#   FABRIC_MODEL_ID      optional: the only semantic model this pipeline may change
+#   SMC_ENVIRONMENT      optional: name of the environment that holds the approval (default: fabric)
+name: Apply semantic model
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.SemanticModel/**'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'verify compares the live model with the repository. apply updates the live model. restore puts back the version in "ref".'
+        type: choice
+        options: [verify, apply, restore]
+        default: verify
+      ref:
+        description: 'restore: the commit, tag or branch that holds the version to put back. verify: optional, compare with that version.'
+        type: string
+        required: false
+      model_folder:
+        description: 'The model folder, for example Sales.SemanticModel. Needed when the repository has more than one.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: apply-semantic-model-${{ vars.FABRIC_WORKSPACE_ID }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Semantic model (${{ inputs.mode || 'apply' }})
+    # A push deploys only from the default branch; apply and restore are refused from any other branch inside the job as well.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The environment is where reviewers approve the run before it can reach Fabric.
+    environment: ${{ vars.SMC_ENVIRONMENT || 'fabric' }}
+    env:
+      MODE: ${{ inputs.mode || 'apply' }}
+      WORKSPACE_ID: ${{ vars.FABRIC_WORKSPACE_ID }}
+      MODEL_ID: ${{ vars.FABRIC_MODEL_ID }}
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_FOLDER: ${{ inputs.model_folder }}
+      EVENT_NAME: ${{ github.event_name }}
+      BEFORE_SHA: ${{ github.event.before }}
+      AFTER_SHA: ${{ github.sha }}
+      REF_NAME: ${{ github.ref_name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check the settings and the request
+        shell: bash
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          guid='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+          [[ "$WORKSPACE_ID" =~ $guid ]] || fail 'Set the repository variable FABRIC_WORKSPACE_ID to the id of the one workspace this pipeline may change (see .smc/README.md).'
+          [[ "${AZURE_CLIENT_ID:-}" =~ $guid ]] || fail 'Set the repository variable AZURE_CLIENT_ID to the application (client) id of the service principal (see .smc/README.md).'
+          [[ "${AZURE_TENANT_ID:-}" =~ $guid ]] || fail 'Set the repository variable AZURE_TENANT_ID to the id of your Microsoft Entra tenant (see .smc/README.md).'
+          if [ -n "$MODEL_ID" ] && ! [[ "$MODEL_ID" =~ $guid ]]; then fail 'The repository variable FABRIC_MODEL_ID must be the id of a semantic model (a GUID), or be left empty.'; fi
+          case "$MODE" in verify|apply|restore) ;; *) fail 'The mode must be verify, apply or restore.' ;; esac
+          if [ "$MODE" != verify ] && [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then fail 'Apply and restore run only from the default branch. Start this workflow from that branch.'; fi
+          if [ "$MODE" = restore ] && [ -z "$INPUT_REF" ]; then fail 'Restore needs "ref": the commit, tag or branch that holds the version to put back.'; fi
+          if [ "$MODE" = apply ] && [ -n "$INPUT_REF" ]; then fail '"ref" is for restore and verify. Apply always uses the commit this run starts from.'; fi
+          if [ -n "$INPUT_REF" ] && ! [[ "$INPUT_REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]]; then fail '"ref" must be a branch, a tag or a commit id.'; fi
+
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the version to restore or to compare with
+        if: env.MODE == 'restore' || (env.MODE == 'verify' && env.INPUT_REF != '')
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: smc-source
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Exactly one model folder is allowed per run: more than one, or none, stops the run before anything is read from Fabric.
+      - name: Find the model folder
+        id: folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f .smc/model-ci.mjs ]; then echo '::error::.smc/model-ci.mjs is missing: add the pipeline kit to this repository (see .smc/README.md).'; exit 1; fi
+          source_dir=.
+          if [ "$MODE" = restore ] || { [ "$MODE" = verify ] && [ -n "$INPUT_REF" ]; }; then source_dir=smc-source; fi
+          args=(detect --source "$source_dir")
+          if [ -n "$INPUT_FOLDER" ]; then
+            args+=(--folder "$INPUT_FOLDER")
+          elif [ "$EVENT_NAME" = push ]; then
+            args+=(--from "$BEFORE_SHA" --to "$AFTER_SHA")
+          fi
+          folder=$(node .smc/model-ci.mjs "${args[@]}")
+          echo "path=$folder" >> "$GITHUB_OUTPUT"
+          echo "change_set=.smc/change-sets/$(basename "$folder").json" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to Azure with the workload identity (OpenID Connect, no stored secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Back up the live model
+        if: env.MODE == 'apply' || env.MODE == 'restore'
+        shell: bash
+        env:
+          FOLDER: ${{ steps.folder.outputs.path }}
+        run: |
+          set -uo pipefail
+          mkdir -p backups "$RUNNER_TEMP/smc"
+          args=(backup --workspace "$WORKSPACE_ID" --folder "$FOLDER" --out backups)
+          if [ -n "$MODEL_ID" ]; then args+=(--model "$MODEL_ID"); fi
+          rc=0
+          node .smc/model-ci.mjs "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/smc/backup.txt" || rc=$?
+          exit "$rc"
+
+      - name: Apply the change
+        if: env.MODE == 'apply'
+        shell: bash
+        env:
+          FOLDER: ${{ steps.folder.outputs.path }}
+          CHANGE_SET: ${{ steps.folder.outputs.change_set }}
+        run: |
+          set -uo pipefail
+          args=(apply --workspace "$WORKSPACE_ID" --folder "$FOLDER" --backup-dir backups)
+          if [ -n "$MODEL_ID" ]; then args+=(--model "$MODEL_ID"); fi
+          if [ -f "$CHANGE_SET" ]; then args+=(--change-set "$CHANGE_SET"); fi
+          rc=0
+          node .smc/model-ci.mjs "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/smc/apply.txt" || rc=$?
+          if [ "$rc" -eq 2 ]; then echo '::error::The live model is not the one these changes were prepared on. Nothing was written. Export the changes again from the current model.'; fi
+          exit "$rc"
+
+      - name: Restore the live model
+        if: env.MODE == 'restore'
+        shell: bash
+        env:
+          FOLDER: ${{ steps.folder.outputs.path }}
+        run: |
+          set -uo pipefail
+          args=(restore --workspace "$WORKSPACE_ID" --folder "$FOLDER" --backup-dir backups)
+          if [ -n "$MODEL_ID" ]; then args+=(--model "$MODEL_ID"); fi
+          rc=0
+          node .smc/model-ci.mjs "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/smc/restore.txt" || rc=$?
+          exit "$rc"
+
+      - name: Verify the live model against the repository
+        shell: bash
+        env:
+          FOLDER: ${{ steps.folder.outputs.path }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/smc"
+          args=(verify --workspace "$WORKSPACE_ID" --folder "$FOLDER")
+          if [ -n "$MODEL_ID" ]; then args+=(--model "$MODEL_ID"); fi
+          rc=0
+          node .smc/model-ci.mjs "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/smc/verify.txt" || rc=$?
+          if [ "$rc" -eq 2 ]; then echo '::error::The live model is different from the folder in the repository.'; fi
+          exit "$rc"
+
+      # The backups hold model definitions: keep this repository private, or the artifacts are public too.
+      - name: Keep the backups
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-model-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: backups/
+          retention-days: 90
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+      - name: Write the summary
+        if: always()
+        shell: bash
+        env:
+          FOLDER: ${{ steps.folder.outputs.path }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -uo pipefail
+          {
+            echo "## Semantic model: $MODE"
+            echo
+            echo "- Folder: \`$(printf '%s' "${FOLDER:-none}" | tr '`' "'")\`"
+            echo "- Commit: \`$AFTER_SHA\`"
+            if [ -n "$INPUT_REF" ]; then echo "- Version read from: \`$INPUT_REF\`"; fi
+            echo "- Started by: $(printf '%s' "$ACTOR" | tr -c 'A-Za-z0-9_-' '_')"
+            for step in backup apply restore verify; do
+              file="$RUNNER_TEMP/smc/$step.txt"
+              if [ -f "$file" ]; then
+                echo
+                echo "### $step"
+                echo
+                echo '````text'
+                tr '`' "'" < "$file"
+                echo '````'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

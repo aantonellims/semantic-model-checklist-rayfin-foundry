@@ -18,6 +18,12 @@ async function collect(dir, prefix) {
 }
 for (const name of ['checklist.md', 'checklist-extra.md']) embedded[name] = await readFile(path.join(resources, name), 'utf8');
 await collect(path.join(resources, 'skills'), 'skills');
+// The pipeline kit that an exported change bundle carries: the CLI, the apply code it imports and the templates (see src/ciKit.ts).
+for (const name of ['github-actions.yml', 'azure-pipelines.yml', 'README.md', 'apply-bundle.ps1.tpl', 'apply-bundle.sh.tpl', 'pr-body.md.tpl', 'bundle-readme.md.tpl']) {
+  embedded[`ci/${name}`] = await readFile(path.join(root, 'infra', 'ci', name), 'utf8');
+}
+embedded['ci/model-ci.mjs'] = await readFile(path.join(root, 'scripts', 'model-ci.mjs'), 'utf8');
+for (const name of ['definition-apply.js', 'fingerprint.js']) embedded[`ci/core/${name}`] = await readFile(path.join(functions, 'src', 'core', name), 'utf8');
 const learnPolicy = JSON.parse(await readFile(path.join(root, 'infra', 'foundry-native', 'smc-native-model-reviewer', 'skills', 'microsoft-learn-semantic-models', 'references', 'grounding.json'), 'utf8'));
 await writeFile(
   path.join(functions, 'src', 'resources.generated.ts'),

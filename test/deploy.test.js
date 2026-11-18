@@ -10,6 +10,7 @@ import {
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
   applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest, resolveWorkspace, tenantGuardedGraph,
+  DEFAULT_MODEL_WRITES, MODEL_WRITES_VALUES, modelWritesProblem, modelWritesSummary, resolveModelWrites,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
 
@@ -707,9 +708,10 @@ test('end to end (sandbox): the sign-in app is configured through az rest betwee
     assert.deepEqual(app.spa.redirectUris, spaUris(HOSTING));
 
     const secrets = secretsSet(entries);
-    assert.deepEqual(secrets.map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID']);
-    assert.equal(secrets.at(-1).value, app.appId);
+    assert.deepEqual(secrets.map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID', 'MODEL_WRITES']);
+    assert.equal(secrets.find((entry) => entry.args[2] === 'USER_AUTH_CLIENT_ID').value, app.appId);
     assert.equal(secrets.find((entry) => entry.args[2] === 'FOUNDRY_TENANT_ID').value, TENANT);
+    assert.equal(secrets.find((entry) => entry.args[2] === 'MODEL_WRITES').value, 'disabled', 'the app does not write to a model unless it was asked to');
 
     assert.ok(!first.stdout.includes(SECRET) && !first.stderr.includes(SECRET));
     assert.match(first.stdout, new RegExp(`sp-signin-rayfin-signin \\(client id ${app.appId}`));
@@ -726,7 +728,7 @@ test('end to end (sandbox): the sign-in app is configured through az rest betwee
     const rerun = takeCalls(box);
     assert.deepEqual(graphCalls(rerun).map((call) => call.method), ['GET', 'GET', 'GET', 'GET', 'GET'], 'a rerun only reads');
     assert.match(second.stdout, /already up to date/);
-    assert.equal(secretsSet(rerun).at(-1).value, app.appId);
+    assert.equal(secretsSet(rerun).find((entry) => entry.args[2] === 'USER_AUTH_CLIENT_ID').value, app.appId);
     assert.equal(JSON.parse(readFileSync(box.tenant, 'utf8')).apps.length, 1);
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });
@@ -738,7 +740,7 @@ test('end to end (sandbox): --skip-signin skips the step and --skip-rayfin skips
     assert.equal(skipped.status, 0, skipped.stderr);
     const entries = takeCalls(box);
     assert.deepEqual(graphCalls(entries), []);
-    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID is not touched');
+    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'MODEL_WRITES'], 'USER_AUTH_CLIENT_ID is not touched');
     assert.match(skipped.stdout, /Skipping the user sign-in app \(--skip-signin\)/);
     assert.doesNotMatch(skipped.stdout, /requires each user to sign in/);
     assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).userSignIn, undefined);
@@ -1184,16 +1186,17 @@ function optionsInSource() {
 }
 const SHARED_OPTIONS = ['environment', 'help', 'skip-preflight', 'subscription'];
 
-// The options a script takes: the ones parseArgs does not refuse for its phase.
+// The options a script takes: the ones parseArgs does not refuse for its phase. A value option is probed with a word it accepts ("enabled" for the one that takes only two words).
+const PROBE_VALUES = { 'model-writes': 'enabled' };
 function acceptedBy(phase) {
   const { flags, values } = optionsInSource();
-  const accepts = (key, argv) => {
+  const accepts = (argv) => {
     try { parseArgs(argv, phase); return true; } catch (error) {
-      if (/Unknown option/.test(error.message)) throw error;
-      return false;
+      if (/is not an option of scripts\//.test(error.message)) return false;
+      throw error;
     }
   };
-  return [...flags.filter((key) => accepts(key, [`--${key}`])), ...values.filter((key) => accepts(key, [`--${key}`, 'x']))].sort();
+  return [...flags.filter((key) => accepts([`--${key}`])), ...values.filter((key) => accepts([`--${key}`, PROBE_VALUES[key] ?? 'x']))].sort();
 }
 
 test('each step takes its own options and refuses the other step\'s by naming the script that has them; deploy.mjs takes all of them', () => {
@@ -1253,7 +1256,7 @@ test('end to end (sandbox): step 2 deploys from what step 1 recorded, without a 
       ['--dry-run', '--json', '--workspace-id', WORKSPACE, '--item-name', DEFAULT_ITEM_NAME],
       ['--yes', '--json', '--workspace-id', WORKSPACE, '--item-name', DEFAULT_ITEM_NAME],
     ], 'rayfin up previews, then deploys');
-    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID']);
+    assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'USER_AUTH_CLIENT_ID', 'MODEL_WRITES']);
     assert.equal(secretsSet(entries).find((entry) => entry.args[2] === 'FOUNDRY_PROJECT_ENDPOINT').value, 'https://example.invalid/api/projects/p', 'the values are the ones step 1 recorded');
     // The fake az exits with an error on any call it does not expect, so a deployment, an agent publication or a credential reset would have failed.
     assert.ok(entries.filter((entry) => entry.tool === 'az').every((entry) => ['account', 'rest'].includes(entry.args[0])), 'only sign-in lookups and the sign-in app registration use az');
@@ -1366,6 +1369,172 @@ test('end to end (sandbox): step 1 does no Fabric or Rayfin work, checks the sig
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });
 
+// ---------- the switch of the Improve page: --model-writes and the MODEL_WRITES secret ----------
+const deployRayfinArgs = ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE];
+
+test('--model-writes takes exactly "enabled" or "disabled", belongs to step 2, and anything else is refused before any work is done', () => {
+  assert.deepEqual(MODEL_WRITES_VALUES, ['enabled', 'disabled']);
+  assert.equal(DEFAULT_MODEL_WRITES, 'disabled', 'writing is off unless somebody turns it on');
+  assert.equal(parseArgs([]).modelWrites, undefined, 'not given: the recorded value, or else the default, applies later');
+  for (const phase of ['all', 'rayfin']) {
+    for (const value of MODEL_WRITES_VALUES) assert.equal(parseArgs(['--model-writes', value], phase).modelWrites, value, `${phase} ${value}`);
+  }
+  for (const value of ['', 'Enabled', 'ENABLED', 'enable', 'on', 'off', 'true', '1', 'yes', 'enabled ', ' disabled', 'enabled,disabled', 'none']) {
+    assert.throws(() => parseArgs(['--model-writes', value]), (error) => error.message === `--model-writes must be "enabled" or "disabled" (it was "${value}").`, JSON.stringify(value));
+  }
+  assert.throws(() => parseArgs(['--model-writes', 'x'.repeat(500)]), (error) => error.message.length < 120 && error.message.includes('x'.repeat(40)) && !error.message.includes('x'.repeat(41)), 'a long value is cut in the message');
+  // The check that the parser makes is available to the scripts that pass the option on (scripts/acceptance.mjs), in the same words.
+  for (const value of MODEL_WRITES_VALUES) assert.equal(modelWritesProblem(value), undefined, value);
+  for (const value of ['', 'Enabled', 'on', undefined, null, 1]) assert.equal(modelWritesProblem(value), `--model-writes must be "enabled" or "disabled" (it was "${value}").`, String(value));
+  assert.throws(() => parseArgs(['--model-writes']), /Missing value for --model-writes/);
+  assert.throws(() => parseArgs(['--model-writes', '--skip-signin']), /Missing value for --model-writes/);
+  assert.throws(() => parseArgs(['--model-writes=enabled']), /Unknown option: --model-writes=enabled/);
+  assert.throws(() => parseArgs(['--model-write', 'enabled']), /Unknown option/);
+  assert.throws(() => parseArgs(['--model-writes', 'enabled'], 'provision'), /--model-writes is not an option of scripts\/provision\.mjs \(step 1\): it belongs to step 2, scripts\/deploy-rayfin\.mjs/);
+  assert.ok(STEP_TWO_OPTIONS.includes('model-writes') && !STEP_ONE_OPTIONS.includes('model-writes'));
+});
+
+test('the value of the switch is the one asked for, else the one the environment has, else "disabled", and a value that is not one of the two words never turns writing on', () => {
+  assert.equal(resolveModelWrites({}, {}), 'disabled');
+  assert.equal(resolveModelWrites({}, { modelWrites: 'enabled' }), 'enabled', 'kept for the reruns');
+  assert.equal(resolveModelWrites({}, { modelWrites: 'disabled' }), 'disabled');
+  assert.equal(resolveModelWrites({ modelWrites: 'disabled' }, { modelWrites: 'enabled' }), 'disabled', 'what is asked for wins');
+  assert.equal(resolveModelWrites({ modelWrites: 'enabled' }, { modelWrites: 'disabled' }), 'enabled');
+  assert.equal(resolveModelWrites({ modelWrites: 'enabled' }, {}), 'enabled');
+  for (const recorded of ['Enabled', 'ENABLED', 'true', true, 1, null, '', 'maybe', ['enabled'], { enabled: true }]) assert.equal(resolveModelWrites({}, { modelWrites: recorded }), 'disabled', JSON.stringify(recorded));
+});
+
+test('the summary says what the switch is set to, what that means for the Improve page and the command that changes it, with the environment when it is not the default', () => {
+  const off = modelWritesSummary('disabled').join('\n');
+  assert.match(off, /Model writes: disabled \(the MODEL_WRITES secret\)/);
+  assert.match(off, /The app never writes to a semantic model[^]*exports them for your own pipeline/);
+  assert.ok(off.endsWith('\n    node scripts/deploy-rayfin.mjs --model-writes enabled'));
+  const on = modelWritesSummary('enabled', 'team1').join('\n');
+  assert.match(on, /Model writes: enabled \(the MODEL_WRITES secret\)/);
+  assert.match(on, /apply approved changes to a semantic model: after a backup, with the signed-in user's own permissions, and only once the user has typed the model's name/);
+  assert.ok(on.endsWith('\n    node scripts/deploy-rayfin.mjs --environment team1 --model-writes disabled'));
+  // Anything that is not "enabled" is described as off: the summary never claims more than the secret allows.
+  for (const value of [undefined, 'Enabled', 'true', '']) assert.match(modelWritesSummary(value).join('\n'), /Model writes: disabled/, String(value));
+  // The commands it prints are commands step 2 accepts.
+  for (const line of [...modelWritesSummary('enabled', 'team1'), ...modelWritesSummary('disabled')].filter((entry) => entry.trim().startsWith('node scripts/'))) {
+    assert.doesNotThrow(() => parseArgs(line.trim().split(/\s+/).slice(2), 'rayfin'), line);
+  }
+});
+
+test('--model-writes is in the help of the scripts that take it, under its name because the name is wider than the column, and every other option keeps its column', () => {
+  for (const phase of ['all', 'rayfin']) {
+    const text = helpText(phase);
+    assert.match(text, /\n {2}--model-writes <enabled\|disabled>\n {29}Whether the Improve page may write approved changes to a semantic model, after a backup \(the MODEL_WRITES secret\)\.\n {29}"disabled" still lets it propose changes and export them for your own pipeline\. Default: what the\n {29}environment already has, else "disabled"\./);
+    for (const line of text.split('\n').filter((entry) => /^ {2}--/.test(entry))) {
+      const name = /^ {2}(--[a-z-]+(?: <[^>]+>)?)/.exec(line)[1];
+      assert.ok(line.trim() === name ? name.length >= 27 : line[28] === ' ' && line[29] !== ' ' && line.slice(2, 28).trim() === name, `${phase}: ${line}`);
+    }
+  }
+  assert.doesNotMatch(helpText('provision'), /model-writes|MODEL_WRITES/);
+});
+
+test('end to end (sandbox): step 2 sets MODEL_WRITES to "disabled" unless asked, keeps what was chosen for the reruns, and says what it is set to', () => {
+  const box = makeSandbox();
+  try {
+    const valueOf = (entries) => secretsSet(entries).find((entry) => entry.args[2] === 'MODEL_WRITES');
+    const recorded = () => JSON.parse(readFileSync(box.stateFile, 'utf8')).modelWrites;
+    const step2 = (extra = []) => runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-signin', ...extra]);
+    const check = (result, expected, how) => {
+      assert.equal(result.status, 0, `${how}: ${result.stderr}`);
+      const entries = takeCalls(box);
+      const secret = valueOf(entries);
+      assert.deepEqual(secret.args, ['secret', 'set', 'MODEL_WRITES', '--stdin'], `${how}: the value is passed on standard input, never on a command line`);
+      assert.equal(secret.value, expected, how);
+      assert.deepEqual(secretsSet(entries).map((entry) => entry.args[2]), [...FOUNDRY_SECRETS, 'MODEL_WRITES'], `${how}: the other secrets are set as before`);
+      assert.equal(recorded(), expected, `${how}: recorded for the reruns`);
+      assert.match(result.stdout, new RegExp(`\\nModel writes: ${expected} \\(the MODEL_WRITES secret\\)\\n`), how);
+      assert.ok(result.stdout.indexOf('Done. Open the app in Fabric') < result.stdout.indexOf('Model writes:') && result.stdout.indexOf('Model writes:') < result.stdout.indexOf('To remove everything'), `${how}: part of the summary`);
+      assert.match(result.stdout, /MODEL_WRITES: set\n/);
+      assert.ok(!result.stdout.includes(SECRET) && !result.stderr.includes(SECRET));
+    };
+
+    check(step2(), 'disabled', 'first run, nothing asked');
+    check(step2(['--model-writes', 'enabled']), 'enabled', 'asked to enable');
+    check(step2(), 'enabled', 'a rerun without the option keeps it');
+    check(step2(['--model-writes', 'disabled']), 'disabled', 'asked to disable');
+    check(step2(), 'disabled', 'a rerun keeps that too');
+
+    // deploy.mjs, which runs both steps, takes the option as well and follows the same rule.
+    check(runDeploy(box, ['--skip-signin', '--model-writes', 'enabled']), 'enabled', 'deploy.mjs asked to enable');
+    check(runDeploy(box, ['--skip-signin']), 'enabled', 'deploy.mjs rerun');
+
+    // A state edited by hand to something else never turns writing on, and is put right.
+    const state = JSON.parse(readFileSync(box.stateFile, 'utf8'));
+    state.modelWrites = 'Enabled';
+    writeFileSync(box.stateFile, JSON.stringify(state));
+    check(step2(), 'disabled', 'a recorded value that is not one of the two words');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): the choice is recorded before anything is deployed, so a run that stops early does not lose it', () => {
+  const box = makeSandbox();
+  const OTHER_TENANT = '99999999-8888-4777-8666-555555555555';
+  const recorded = () => JSON.parse(readFileSync(box.stateFile, 'utf8')).modelWrites;
+  try {
+    // Stopped by a change of tenant at the start of step 2, before the workspace is looked up: nothing was done, and the choice is already recorded.
+    const moved = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-signin', '--model-writes', 'enabled'], { FAKE_ACTIVE_TENANT: OTHER_TENANT, FAKE_SWITCH_AFTER: '1' });
+    assert.equal(moved.status, 1);
+    assert.match(moved.stderr, /signed in to the tenant/);
+    assert.deepEqual(takeCalls(box).filter((entry) => entry.tool === 'rayfin'), [], 'the Rayfin CLI did not run');
+    assert.equal(recorded(), 'enabled');
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).rayfin, undefined, 'and nothing else was recorded');
+
+    // Stopped by a failure of rayfin up: no secret was set, and the choice is recorded.
+    const failed = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-signin', '--model-writes', 'disabled'], { FAKE_RAYFIN_UP_EXIT: '1' });
+    assert.equal(failed.status, 1);
+    assert.deepEqual(secretsSet(takeCalls(box)), [], 'no secret was set');
+    assert.equal(recorded(), 'disabled');
+
+    const again = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-signin', '--model-writes', 'enabled']);
+    assert.equal(again.status, 0, again.stderr);
+    takeCalls(box);
+    const repeated = runScript(box, 'deploy-rayfin.mjs', [...deployRayfinArgs, '--skip-signin']);
+    assert.equal(repeated.status, 0, repeated.stderr);
+    assert.equal(secretsSet(takeCalls(box)).find((entry) => entry.args[2] === 'MODEL_WRITES').value, 'enabled', 'the rerun without the option applies what was chosen');
+    assert.match(repeated.stdout, /Model writes: enabled/);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a value that is not "enabled" or "disabled" stops every script before any cloud call, and step 1 does not take the option', () => {
+  const box = makeSandbox();
+  try {
+    const before = readFileSync(box.stateFile, 'utf8');
+    for (const [script, args] of [
+      ['deploy-rayfin.mjs', ['--environment', 'signin']],
+      ['deploy.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--skip-azure', '--skip-agents']],
+      ['preflight.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin']],
+    ]) {
+      const result = runScript(box, script, [...args, '--model-writes', 'ENABLED', '--skip-preflight']);
+      assert.equal(result.status, 1, script);
+      assert.match(result.stderr, /--model-writes must be "enabled" or "disabled" \(it was "ENABLED"\)/, script);
+      assert.deepEqual(takeCalls(box), [], `${script}: nothing ran, not even az account show`);
+    }
+    assert.equal(readFileSync(box.stateFile, 'utf8'), before, 'nothing was recorded');
+
+    const stepOne = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--model-writes', 'enabled', '--skip-preflight']);
+    assert.equal(stepOne.status, 1);
+    assert.match(stepOne.stderr, /--model-writes is not an option of scripts\/provision\.mjs \(step 1\): it belongs to step 2, scripts\/deploy-rayfin\.mjs/);
+    assert.deepEqual(takeCalls(box), []);
+    assert.equal(readFileSync(box.stateFile, 'utf8'), before);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): --model-writes with --skip-rayfin is not applied, says so, and records nothing', () => {
+  const box = makeSandbox();
+  try {
+    const result = runDeploy(box, ['--skip-rayfin', '--skip-signin', '--model-writes', 'enabled']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(takeCalls(box).filter((entry) => entry.tool === 'rayfin'), [], 'step 2 did not run');
+    assert.match(result.stdout, /WARNING: --model-writes enabled was not applied: it is set by step 2, which was skipped \(--skip-rayfin\)\./);
+    assert.equal(JSON.parse(readFileSync(box.stateFile, 'utf8')).modelWrites, undefined);
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
 // ---------- what is recorded about the workspace and the app, and the check of the deployed app at the end ----------
 const ID_A = '00000000-0000-4000-8000-0000000000a1';
 const ID_B = '00000000-0000-4000-8000-0000000000b2';
@@ -1401,8 +1570,6 @@ const stubSmokeScript = `
   console.log('SMOKE-STUB');
   process.exit(Number(process.env.FAKE_SMOKE_EXIT ?? 0));
 `;
-const deployRayfinArgs = ['--environment', 'signin', '--skip-preflight', '--workspace-id', WORKSPACE];
-
 test('end to end (sandbox): step 2 records how to reach the app, checks it before it prints the way in, and reports a problem without hiding the link', () => {
   const box = makeSandbox();
   try {

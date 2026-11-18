@@ -1,3 +1,5 @@
+import { CapacityLimitError } from '@/capacity';
+
 /**
  * When the Rayfin session ends in the middle of a review, everything already checked is saved on the server, but the page can no
  * longer call the backend. The app remembers which review was running so that, once the session is back (a reload re-establishes
@@ -23,7 +25,7 @@ export function isSessionLost(error: unknown): boolean {
  */
 export function isStepLost(error: unknown): boolean {
   // The page's own explanations quote the reason of an earlier failure, which can read like a lost step; they are final.
-  if (!(error instanceof Error) || error instanceof LostStepError || error instanceof UnsavedVerdictsError || isSessionLost(error)) return false;
+  if (!(error instanceof Error) || error instanceof LostStepError || error instanceof UnsavedVerdictsError || error instanceof CapacityLimitError || isSessionLost(error)) return false;
   const text = error.message.replace(/^UserThrown:\s*/, '').trim();
   return /\btimed out after \d+\s*ms\b/i.test(text)
     || /^The step did not finish in time\b/.test(text)
@@ -49,8 +51,17 @@ export class LostStepError extends Error {}
 /** A step that finished its checks but whose results could not be saved, not even by the page; the message already says what to do next. */
 export class UnsavedVerdictsError extends Error {}
 
-/** How long the page waits before it tries once more to save the results that a step handed back. */
-export const SAVE_RETRY_PAUSE_MS = 2_000;
+/**
+ * How the page saves the results that a step handed back because the database did not accept them: the waits between its tries (the database
+ * is the slow one, not the step, so these are longer than a blink) and how long one try may take. When every try fails, the results stay in
+ * this browser tab until the person saves them, so the checks are never run again for want of a database that was busy.
+ */
+export const SAVE_PAUSES_MS: readonly number[] = [3_000, 15_000, 45_000];
+export const SAVE_TIMEOUT_MS = 100_000;
+
+/** How the page asks for the review while the database may be struggling: the tries it makes and the waits between them. */
+export const READ_PAUSES_MS: readonly number[] = [2_000, 6_000];
+export const READ_TIMEOUT_MS = 90_000;
 
 /** A step is sent with the session as it is when the call is made, and the server cannot renew it: it must outlast the longest step. */
 const SESSION_MARGIN_MS = 5 * 60_000;

@@ -1,0 +1,280 @@
+// The journey of scripts/e2e.mjs: a person opens the app, loads a semantic model, has it checked (Review), improves it (Improve) and tests it with questions (Evaluate),
+// each step in the roles and labels of the pages, with the model in Fabric as the witness of what really happened.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createReport } from './report.mjs';
+import { expect, groupBy, sleep, ui, waitFor } from './ui.mjs';
+import { improvePhase } from './journey-improve.mjs';
+import { evaluatePhase } from './journey-evaluate.mjs';
+import { modelTruth } from './fabric.mjs';
+
+export const slug = (text) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+export const modelUrl = (target) => `https://app.powerbi.com/groups/${target.workspaceId}/modeling/${target.modelId}`;
+// What the page says when Fabric refuses to read a model because of its capacity, and what it has to tell the person to do about it.
+export const REFUSALS = [
+  { cause: 'its capacity is over its limits', says: /Fabric capacity is over its limits/i, advice: [/recovers by itself/i, /scale it up|capacity of its own/i] },
+  { cause: 'its capacity is paused', says: /capacity that hosts this model is paused/i, advice: [/Resume the capacity/i, /active capacity/i] },
+];
+export const refusalIn = (text) => REFUSALS.find((refusal) => refusal.says.test(text));
+
+/** Every call the page makes to the app's functions, with how long it took and why it failed, and what the browser itself complained about. */
+export function watchPage(page) {
+  const started = new WeakMap();
+  const calls = [];
+  const problems = [];
+  page.on('request', (request) => {
+    const match = /\/functions\/([A-Za-z0-9_]+)\/invoke/.exec(request.url());
+    if (match) started.set(request, { name: match[1], at: Date.now() });
+  });
+  page.on('response', async (response) => {
+    const info = started.get(response.request());
+    if (!info) return;
+    const entry = { name: info.name, http: response.status(), ms: Date.now() - info.at };
+    if (response.status() >= 400) entry.error = await response.json().then((body) => String(body?.errors?.[0]?.message ?? '').slice(0, 300), () => '');
+    calls.push(entry);
+  });
+  page.on('pageerror', (error) => problems.push({ kind: 'uncaught error', text: String(error?.message ?? error).slice(0, 300) }));
+  page.on('console', (message) => { if (message.type() === 'error') problems.push({ kind: 'console error', text: message.text().slice(0, 300) }); });
+  return { calls, problems };
+}
+
+/** A step that failed with a dialog still open must not leave it in the way of the next one: a person would close it. */
+async function dismissDialogs(page) {
+  for (let attempt = 0; attempt < 3 && await page.getByRole('dialog').count().catch(() => 0); attempt += 1) {
+    await page.keyboard.press('Escape').catch(() => undefined);
+    await sleep(500);
+  }
+}
+
+export async function runJourney({ page, rig, report, target, options, appUrl, out }) {
+  const view = ui(page, { shotDir: path.join(out, 'screenshots'), downloadDir: path.join(out, 'downloads') });
+  const { calls, problems } = watchPage(page);
+  const step = (name, work, flags) => report.step(name, work, { onFail: async (title) => { const shot = await view.shot(`fail-${slug(title)}`); await dismissDialogs(page); return shot; }, ...flags });
+  const truth = await modelTruth();
+  const world = { page, view, report, step, target, options, truth, rig, calls, problems, appUrl, out, state: {} };
+  try {
+    await journeySteps(world);
+  } finally {
+    // Whatever stopped the journey, the report says what the model is now.
+    await endOfJourney(world);
+  }
+}
+
+/** A way back if the journey stops between the apply and the restore: the model as it was, part by part, next to the report. */
+function saveBeforeImage(parts, folder) {
+  for (const part of parts) {
+    if (/^[\\/]|(^|[\\/])\.\.([\\/]|$)|:/.test(part.path)) continue;
+    const file = path.join(folder, ...part.path.split('/'));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, Buffer.from(part.payload, 'base64'));
+  }
+}
+
+async function journeySteps(world) {
+  const { page, view, report, step, target, options, truth, rig, appUrl, out } = world;
+  const phases = new Set(options.phases);
+
+  // ---------------------------------------------------------------------------------------------------------------- 0. before the journey
+  report.startPhase('0. Before the journey');
+  await step('Fabric: the model is read before the journey (what it is, to compare with afterwards)', async (entry) => {
+    try {
+      world.state.before = await truth.parts(target.workspaceId, target.modelId);
+      world.state.beforeFingerprint = truth.fingerprint(world.state.before);
+      entry.detail = `${world.state.before.length} parts, version ${world.state.beforeFingerprint.slice(0, 12)}`;
+      if (target.writable) {
+        world.state.beforeFolder = path.join(out, 'model-before');
+        saveBeforeImage(world.state.before, world.state.beforeFolder);
+        entry.detail += `; kept in ${world.state.beforeFolder}, as a way back if the journey stops before the restore`;
+      }
+    } catch (error) {
+      report.notVerified(`The definition of the model could not be read before the journey (${String(error?.message ?? error).slice(0, 160)}), so what the model is after it could not be compared.`);
+      entry.detail = 'could not be read: see Not verified';
+    }
+  });
+
+  if (rig) {
+    // The app's own probe: one query that reads nothing, with the person's token.
+    const probe = async () => {
+      const response = await fetch(`${rig.origin}/functions/capacityCheck/invoke`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelUrl: modelUrl(target), userToken: rig.token() }),
+      });
+      return JSON.parse(JSON.parse(await response.text()).output || '{}');
+    };
+    await step('The capacity answers a query that reads nothing (the app’s own probe)', async (entry) => {
+      const answer = await probe();
+      world.state.capacity = answer.state;
+      report.metric('Capacity probe', `${answer.state}${answer.ms ? ` in ${answer.ms} ms` : ''}`);
+      entry.detail = `${answer.state}${answer.reason ? `: ${answer.reason}` : ''}`;
+    });
+    if (options.wait && world.state.capacity !== 'ok') {
+      await step(`Wait for the capacity to answer (up to ${options.wait} minutes)`, async (entry) => {
+        const began = Date.now();
+        while (world.state.capacity !== 'ok') {
+          if (Date.now() - began >= options.wait * 60_000) throw Object.assign(new Error(`the capacity did not answer within ${options.wait} minutes (it said ${world.state.capacity})`), { blocked: true });
+          await sleep(60_000);
+          world.state.capacity = (await probe()).state;
+        }
+        entry.detail = `answered after ${Math.round((Date.now() - began) / 60_000)} minutes`;
+        report.metric('Capacity probe', `ok after waiting ${Math.round((Date.now() - began) / 60_000)} min`);
+      }, { fatal: true });
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------- the app and the model
+  report.startPhase('1. Open the app and load the model');
+  await step('The app opens, signed in, with its Foundry agents ready', async (entry) => {
+    await page.goto(appUrl, { waitUntil: 'load' });
+    await waitFor(async () => /agents ready/i.test(await view.bodyText()) || /agents are not ready/i.test(await view.bodyText()), { timeout: 150_000, every: 1_500, label: 'the agent status' });
+    const text = await view.bodyText();
+    const agents = Number((text.match(/(\d+) agents/) ?? [])[1] ?? 0);
+    expect(/Microsoft Foundry agents ready/i.test(text), `the Foundry agents are ready (the page says: ${(text.match(/Microsoft Foundry agents[^\n]*/) ?? [''])[0]})`);
+    expect(agents >= 8, `at least 8 agents (the page says ${agents})`);
+    entry.detail = `${agents} agents`;
+    report.metric('Foundry agents', agents);
+    entry.screenshot = await view.shot('01-app-ready');
+  }, { fatal: true });
+
+  let loaded = false;
+  try {
+    await step('The model is chosen from the lists and loaded', async (entry) => {
+      // Without the Review phase the journey needs the checks of an earlier review: the last one is resumed when it is of this model.
+      const resume = page.getByRole('button', { name: /^Resume last review/ });
+      if (!phases.has('review') && await resume.count() && (await view.bodyText()).includes(`Last review: ${target.modelName}`)) {
+        await resume.click();
+        await waitFor(async () => /Loaded:/.test(await view.bodyText()), { timeout: 150_000, every: 2_000, label: 'the last review to come back' });
+        const numbers = await view.reviewNumbers();
+        expect(numbers.assessed > 0, 'the last review of this model has results to improve on');
+        entry.detail = `resumed the last review: ${numbers.assessed} of ${numbers.total} checks assessed`;
+        entry.screenshot = await view.shot('02-review-resumed');
+        loaded = true;
+        return;
+      }
+      const result = await view.loadModel(target.workspaceName, target.modelName);
+      if (!result.loaded) {
+        const text = result.alerts.join(' | ');
+        entry.screenshot = await view.shot('02-load-refused');
+        const refusal = refusalIn(text);
+        if (refusal) {
+          world.state.refusal = refusal;
+          throw Object.assign(new Error(`Fabric refused to read the model because ${refusal.cause}. The app said so: "${text.slice(0, 220)}"`), { blocked: true });
+        }
+        throw new Error(`The model did not load: ${text.slice(0, 260)}`);
+      }
+      const rows = await view.reviewRows();
+      const sections = await page.locator('main section').filter({ has: page.locator('tbody tr') }).count();
+      expect(rows.length === 61, `61 checks are listed without a Data Agent (found ${rows.length})`);
+      entry.detail = `${rows.length} checks in ${sections} sections`;
+      entry.screenshot = await view.shot('02-model-loaded');
+      loaded = true;
+    }, { fatal: true });
+  } catch (error) {
+    if (world.state.refusal) await capacityRefusedPath(world);
+    throw error;
+  }
+
+  if (loaded && phases.has('review')) await reviewPhase(world);
+  if (loaded && phases.has('improve')) await improvePhase(world);
+  if (loaded && phases.has('evaluate')) await evaluatePhase(world);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- the end
+async function endOfJourney(world) {
+  const { report, step, target, options, truth, calls, problems } = world;
+  report.startPhase('9. The end');
+  await step('The model in Fabric is what the journey left it as', async (entry) => {
+    if (!world.state.before) { entry.detail = 'not compared: it could not be read before'; return; }
+    const after = await truth.parts(target.workspaceId, target.modelId);
+    const changed = truth.changedPaths(world.state.before, after);
+    entry.detail = changed.length ? `${changed.length} parts differ: ${changed.slice(0, 4).join(', ')}` : 'byte-identical to what it was before';
+    // An apply that was not restored leaves a model of someone's changed: the report says so first, and where the way back is.
+    const left = target.writable && world.state.applied === true && world.state.restored !== true;
+    if (left) report.note(`THE MODEL WAS LEFT CHANGED: the journey applied changes and stopped before the restore. ${world.state.beforeFolder ? `Its definition before the journey is kept in ${world.state.beforeFolder}. ` : ''}The app's own backup is in the memory of the rig, and goes when the rig stops.`);
+    expect(!left, 'the changes of the apply were put back (the journey stopped before the restore, so the model is left as the apply made it)');
+    expect(changed.length === 0, target.writable ? `the model equals the original again after the restore (these differ: ${changed.join(', ')})` : `a read-only journey left the model unchanged (these parts differ: ${changed.join(', ')})`);
+  });
+  await step('The browser had nothing uncaught to complain about', async (entry) => {
+    const uncaught = problems.filter((problem) => problem.kind === 'uncaught error');
+    entry.detail = `${problems.length} console messages, ${uncaught.length} uncaught`;
+    expect(uncaught.length === 0, `no uncaught error in the page (${uncaught.map((problem) => problem.text).slice(0, 2).join(' | ')})`);
+  });
+
+  const byName = new Map();
+  for (const call of calls) {
+    const entry = byName.get(call.name) ?? { name: call.name, n: 0, failed: 0, ms: 0, slowest: 0 };
+    entry.n += 1; entry.ms += call.ms; entry.slowest = Math.max(entry.slowest, call.ms); if (call.http >= 400) entry.failed += 1;
+    byName.set(call.name, entry);
+  }
+  report.metric('Calls to the app', `${calls.length} (${calls.filter((call) => call.http >= 400).length} refused)`);
+  const failedCalls = calls.filter((call) => call.http >= 400);
+  for (const [name, group] of Object.entries(groupBy(failedCalls, (call) => `${call.name}: ${call.error || `HTTP ${call.http}`}`))) report.note(`${group.length} × ${name}`);
+  report.note(`Calls by function: ${[...byName.values()].sort((a, b) => b.n - a.n).map((entry) => `${entry.name} ${entry.n}× (slowest ${Math.round(entry.slowest / 1000)} s${entry.failed ? `, ${entry.failed} refused` : ''})`).join('; ')}`);
+  if (!options.deployed) report.notVerified('Run on the local rig, the journey does not cover the Rayfin host, the Fabric SQL database that keeps the results, the Microsoft sign-in page or the 250 s limit of the Functions host; run it with --url against the deployed app for those.');
+}
+
+// What the page does when Fabric refuses the model because of its capacity: it says so, and what to do. The refusal is a state of the environment and the
+// page's answer to it is what is checked, so the Review, Improve and Evaluate steps that could not be run are not counted as failures of the app.
+async function capacityRefusedPath(world) {
+  const { page, view, report, step } = world;
+  const { refusal } = world.state;
+  report.startPhase('1b. Fabric refuses the model because of its capacity');
+  await step(`The app says that ${refusal.cause}, and what to do about it, and offers nothing that would be refused again`, async (entry) => {
+    const alerts = (await view.texts('[role="alert"]')).join(' | ');
+    expect(refusal.says.test(alerts), `the alert says that ${refusal.cause}`);
+    for (const advice of refusal.advice) expect(advice.test(alerts), `the alert says what to do (${advice})`);
+    expect(await page.getByRole('button', { name: /^Run full checklist/ }).isDisabled(), '"Run full checklist" is off: no model was loaded');
+    expect(!/timed out/i.test(await view.bodyText()), 'the page does not talk of a timeout');
+    entry.detail = alerts.slice(0, 200);
+    entry.screenshot = await view.shot('03-capacity-refused');
+  });
+  report.note(`The model could not be loaded because ${refusal.cause}: the Review, Improve and Evaluate steps were not run. Run the journey again when the capacity answers (--wait <minutes> waits for it), or on a copy of the model in a workspace on another Fabric capacity.`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- Review
+export async function reviewPhase(world) {
+  const { page, view, report, step, target, options, state } = world;
+  report.startPhase('2. Review: the 61 checks');
+
+  await step('Run the whole checklist: the agents assess every check', async (entry) => {
+    const started = Date.now();
+    await page.getByRole('button', { name: /^Run full checklist/ }).click();
+    const deadline = started + options.reviewMinutes * 60_000;
+    let last = '';
+    let changedAt = Date.now();
+    let retries = 0;
+    for (;;) {
+      await sleep(15_000);
+      const numbers = await view.reviewNumbers();
+      const line = `${numbers.assessed}/${numbers.total} pass ${numbers.pass} warn ${numbers.warn} fail ${numbers.fail} n/a ${numbers.na} error ${numbers.error}`;
+      if (line !== last) { last = line; changedAt = Date.now(); console.log(`    [${Math.round((Date.now() - started) / 1000)} s] ${line} — ${numbers.status.slice(0, 110)}`); }
+      const idle = !numbers.running && await page.getByRole('button', { name: /^Run full checklist/ }).isEnabled();
+      if (idle && Date.now() - started > 20_000) {
+        const retry = page.getByRole('button', { name: /^Retry failed checks/ });
+        if (numbers.error > 0 && await retry.count() && retries < 2) {
+          retries += 1;
+          report.note(`${numbers.error} checks ended in an execution error; "Retry failed checks" was chosen (attempt ${retries}), as a person would.`);
+          await retry.click();
+          continue;
+        }
+        break;
+      }
+      expect(Date.now() < deadline, `the review to finish within ${options.reviewMinutes} minutes (last state: ${line})`);
+      expect(Date.now() - changedAt < 20 * 60_000, `progress: nothing changed for 20 minutes (last state: ${line})`);
+    }
+    const numbers = await view.reviewNumbers();
+    state.review = numbers;
+    state.reviewRows = await view.reviewRows();
+    entry.detail = `${numbers.assessed}/${numbers.total} assessed in ${Math.round((Date.now() - started) / 60000)} min: pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}, error ${numbers.error}${retries ? `, ${retries} retry` : ''}`;
+    for (const [key, value] of Object.entries({ 'Review: checks assessed': `${numbers.assessed} of ${numbers.total}`, 'Review: pass / warn / fail / n/a / error': `${numbers.pass} / ${numbers.warn} / ${numbers.fail} / ${numbers.na} / ${numbers.error}`, 'Review: duration': `${Math.round((Date.now() - started) / 60000)} min`, 'Review: retries': retries })) report.metric(key, value);
+    entry.screenshot = await view.fullShot('04-review-done');
+    expect(numbers.assessed === numbers.total, `all ${numbers.total} checks are assessed (${numbers.assessed} are)`);
+    expect(numbers.error === 0, `no check ended in an execution error (${numbers.error} did: ${state.reviewRows.filter((row) => row.status === 'error').map((row) => row.id).join(', ')})`);
+  }, { fatal: true });
+
+  await step('Every verdict says what it found', async (entry) => {
+    const rows = state.reviewRows.filter((row) => ['pass', 'warn', 'fail', 'not_applicable'].includes(row.status));
+    const silent = rows.filter((row) => !row.headline);
+    entry.detail = `${rows.length} verdicts, ${silent.length} without a headline`;
+    expect(rows.length === state.reviewRows.length, `every check has a verdict (${state.reviewRows.length - rows.length} have none)`);
+    expect(silent.length === 0, `every verdict has a headline (missing: ${silent.map((row) => row.id).join(', ')})`);
+  });
+}

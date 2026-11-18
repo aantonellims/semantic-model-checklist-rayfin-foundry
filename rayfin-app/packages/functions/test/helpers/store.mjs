@@ -1,3 +1,9 @@
+import assert from 'node:assert/strict';
+import { retryPolicy } from '../../dist/resilience.js';
+
+// A repeated database call waits a few milliseconds here, not the pause of a real service that did not answer.
+retryPolicy.pausesMs = [2, 4];
+
 export const TENANT = '11111111-1111-4111-8111-111111111111';
 export const SIGN_IN_CLIENT = '22222222-2222-4222-8222-222222222222';
 export const USER_OID = '33333333-3333-4333-8333-333333333333';
@@ -15,7 +21,7 @@ export function userToken(overrides = {}, secondsFromNow = 3600) {
 }
 
 export function testStore() {
-  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [], ReviewSignoff: [], ReviewApproval: [] };
+  const rows = { ReviewRun: [], ReviewFinding: [], AgentArtifact: [], ReviewSignoff: [], ReviewApproval: [], EvalRun: [], ModelBackup: [], ModelChange: [] };
   class Query {
     constructor(table, fields) { this.table = table; this.fields = fields; this.limit = 100; this.offset = 0; this.filter = {}; }
     select(fields) { this.fields = fields; return this; }
@@ -70,4 +76,36 @@ export function testStore() {
     },
     owner: subject,
   };
+}
+
+/**
+ * A database that answers only when the test lets it: every read waits, so that the test sees which reads were asked for together. When the platform
+ * throttles the capacity every request is delayed by 20 s, so what counts is how many rounds of requests a page waits for, not how many requests it makes.
+ */
+export function slowDatabase(ctx) {
+  const data = ctx.getDataClient();
+  const waiting = [];
+  const asked = [];
+  const wrap = (table) => ({
+    ...data[table],
+    select: (fields) => {
+      const query = data[table].select(fields);
+      // A paginated read goes through `execute`, so this is the one place every read passes.
+      const original = query.execute.bind(query);
+      query.execute = async () => {
+        asked.push(`${table}${query.filter?.name?.eq ? `:${query.filter.name.eq}` : ''}`);
+        await new Promise((resolve) => waiting.push(resolve));
+        return original();
+      };
+      return query;
+    },
+  });
+  const slow = { ...ctx, getDataClient: () => Object.fromEntries(Object.keys(data).map((table) => [table, wrap(table)])) };
+  /** Waits until the page is waiting for exactly `count` answers, then answers them all: one round of the database. */
+  const answerRound = async (count) => {
+    for (let turn = 0; turn < 500 && waiting.length < count; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(waiting.length, count, `${count} reads are asked for together; asked so far: ${asked.join(', ')}`);
+    waiting.splice(0).forEach((answer) => answer());
+  };
+  return { slow, asked, answerRound };
 }

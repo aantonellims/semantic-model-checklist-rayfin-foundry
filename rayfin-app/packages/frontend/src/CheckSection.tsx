@@ -1,6 +1,7 @@
-import { Play, RotateCw } from 'lucide-react';
+import { History, Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
-import { checkTitle, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, checkTitle, keptAfterFailedRerun, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { RouteBadge } from '@/RouteBadge';
 import { StatusBadge } from '@/status';
 import { assessedIn, sectionAnchor } from '@/sections';
 import { button, card, compact } from '@/ui';
@@ -60,7 +61,21 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                   </td>
                   <td className="px-3 py-3.5">
                     {finding
-                      ? <div className="space-y-1"><StatusBadge status={finding.status} /><p className="leading-snug text-slate-600">{finding.headline}</p></div>
+                      ? (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <StatusBadge status={finding.status} />
+                            {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
+                            {keptAfterFailedRerun(finding) && (
+                              <span title="The latest run of this check did not finish, so this is the result of an earlier run on this model. Re-run it to refresh the result."
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900 ring-1 ring-inset ring-amber-300">
+                                <History className="size-3.5 shrink-0" aria-hidden />Re-run did not finish
+                              </span>
+                            )}
+                          </div>
+                          <p className="leading-snug text-slate-600">{finding.headline}</p>
+                        </div>
+                      )
                       : <span className="text-slate-400">Not run</span>}
                   </td>
                   <td className="px-3 py-3.5">

@@ -1,7 +1,8 @@
-import { BadgeCheck, CircleAlert, CircleCheckBig, CircleDashed, ExternalLink, Info, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { BadgeCheck, CircleAlert, CircleCheckBig, CircleDashed, ExternalLink, FlaskConical, Info, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { message, type Approval, type SettingKey, type SettingState } from '@/review-data';
+import { evaluationStatus, message, percentText, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
+import { SESSION_ENDED } from '@/session-recovery';
 import { button, callout, card, iconTile, primary } from '@/ui';
 
 export type ApprovalMethod = 'api' | 'attest';
@@ -136,6 +137,89 @@ function SettingCard({ title, description, setting, who, icon: Icon, children }:
   );
 }
 
+function evaluationHelp(gate: EvaluationGate): string {
+  switch (gate.state) {
+    case 'none': return 'The model has not been tested with questions yet. A test shows how well an AI assistant answers real questions from it. To continue without one, accept this result.';
+    case 'stale': return `${gate.score === undefined ? 'The last evaluation' : `The last evaluation, which scored ${percentText(gate.score)},`} was made before the model changed. Test it again, or accept this result to continue.`;
+    case 'low': return 'The questions the assistant got wrong show where the model needs work. Improve it and test again, or accept this result to continue.';
+    case 'ok': return '';
+  }
+}
+
+type EvaluationRowProps = {
+  gate: EvaluationGate; signedIn: boolean; disabled: boolean;
+  onAcknowledge: () => Promise<void>; onOpenEvaluate: () => void; onReconnect: () => void;
+};
+
+/** The latest evaluation of the model, and, when it is missing, old or below the threshold, the person's acceptance of that. */
+function EvaluationRow({ gate, signedIn, disabled, onAcknowledge, onOpenEvaluate, onReconnect }: EvaluationRowProps) {
+  const [acknowledging, setAcknowledging] = useState(false);
+  const [failure, setFailure] = useState('');
+  const accepted = useRef<HTMLParagraphElement>(null);
+  const refocus = useRef(false);
+  const good = gate.state === 'ok';
+  const needsAcceptance = !good && gate.ackRequired && !gate.acknowledged;
+  const hasAccepted = !good && gate.ackRequired && gate.acknowledged;
+  const help = hasAccepted ? '' : evaluationHelp(gate);
+  const StateIcon = good ? CircleCheckBig : needsAcceptance ? TriangleAlert : Info;
+  // The button leaves when the choice is recorded, so the keyboard focus goes to the line that says so.
+  useEffect(() => {
+    if (hasAccepted && refocus.current) {
+      refocus.current = false;
+      accepted.current?.focus();
+    }
+  }, [hasAccepted]);
+
+  async function acknowledge() {
+    if (acknowledging) return;
+    refocus.current = true;
+    setAcknowledging(true);
+    setFailure('');
+    try {
+      await onAcknowledge();
+    } catch (error) {
+      refocus.current = false;
+      setFailure(message(error));
+    } finally {
+      setAcknowledging(false);
+    }
+  }
+
+  return (
+    <div className={`${good ? callout.success : needsAcceptance ? callout.warn : callout.info} flex-col`} data-evaluation={gate.state}>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <StateIcon className="size-4 shrink-0" aria-hidden />
+        <span className="font-medium">Evaluation:</span>{' '}
+        <span>{evaluationStatus(gate)}</span>{' '}
+        <button type="button" className="inline-flex items-center gap-1 rounded-sm font-medium text-primary underline underline-offset-2 hover:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" onClick={onOpenEvaluate}>
+          <FlaskConical className="size-3.5" aria-hidden />Open the Evaluate tab
+        </button>
+      </p>
+      {!!help && <p>{help}</p>}
+      {needsAcceptance && (
+        <div className="flex flex-wrap items-center gap-3">
+          <button type="button" className={button} disabled={!signedIn || disabled || acknowledging} onClick={() => void acknowledge()}>
+            <BadgeCheck className="size-4" aria-hidden />I accept this evaluation result
+          </button>
+          {acknowledging && <p role="status" className="text-sm text-slate-600">Recording...</p>}
+        </div>
+      )}
+      {hasAccepted && (
+        <p ref={accepted} tabIndex={-1} role="status" className="flex items-center gap-1.5 rounded-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+          <BadgeCheck className="size-4 shrink-0 text-emerald-700" aria-hidden />You accepted this evaluation result.
+        </p>
+      )}
+      {!!failure && (
+        <div role="alert" className={`${callout.error} flex-wrap items-center`}>
+          <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1">{failure}</span>
+          {failure.includes(SESSION_ENDED) && <button type="button" className={button} onClick={onReconnect}><RotateCw className="size-4" aria-hidden />Reconnect and resume</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 type Props = {
   approval: Approval; modelName: string;
   /** Display name of the signed-in user; empty when nobody is signed in. */
@@ -146,9 +230,15 @@ type Props = {
   itemText: (itemId: string) => string;
   /** Acquires the user's token and calls the function; rejects with a readable message on failure. */
   onApply: (setting: SettingKey, method: ApprovalMethod) => Promise<void>;
+  /** Records the person's acceptance of the latest evaluation as it is, then refreshes the approval; rejects with a readable message on failure. */
+  onAcknowledgeEvaluation: () => Promise<void>;
+  /** Shows the Evaluate tab. */
+  onOpenEvaluate: () => void;
+  /** After a session that ended: reloads the app, which restores this review. */
+  onReconnect: () => void;
 };
 
-export function ApprovalPanel({ approval, modelName, userName, extraPermissions, signedIn, disabled, itemText, onApply }: Props) {
+export function ApprovalPanel({ approval, modelName, userName, extraPermissions, signedIn, disabled, itemText, onApply, onAcknowledgeEvaluation, onOpenEvaluate, onReconnect }: Props) {
   const headingId = useId();
   const gateId = useId();
   const unverifiedKey = approval.unverified.map((entry) => `${entry.itemId}:${entry.status}`).join('|');
@@ -160,7 +250,10 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
   const opener = useRef<HTMLElement | null>(null);
   const needsAcknowledgement = approval.ready && approval.unverified.length > 0;
   const acknowledged = acknowledgedKey === unverifiedKey;
-  const canAct = approval.ready && (!needsAcknowledgement || acknowledged) && signedIn && !disabled;
+  const { evaluation } = approval;
+  // An evaluation that is missing, old or below the threshold is the person's call; it never blocks once they accepted it, nor when it is fine.
+  const awaitingEvaluation = !!evaluation && evaluation.state !== 'ok' && evaluation.ackRequired && !evaluation.acknowledged;
+  const canAct = approval.ready && (!needsAcknowledgement || acknowledged) && !awaitingEvaluation && signedIn && !disabled;
   const who = userName || 'your Microsoft account';
 
   function ask(setting: SettingKey, method: ApprovalMethod, trigger: HTMLElement) {
@@ -226,7 +319,10 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
               </label>
             </div>
           )}
-          {approval.ready && !signedIn && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to record an approval.</p>}
+          {evaluation && (
+            <EvaluationRow gate={evaluation} signedIn={signedIn} disabled={disabled} onAcknowledge={onAcknowledgeEvaluation} onOpenEvaluate={onOpenEvaluate} onReconnect={onReconnect} />
+          )}
+          {(approval.ready || awaitingEvaluation) && !signedIn && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to record an approval.</p>}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
           <SettingCard title={LABELS.approvedForCopilot} who={who} setting={approval.settings.approvedForCopilot} icon={BadgeCheck}

@@ -4,23 +4,24 @@ import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
-import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
-import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
+import { deterministicId, ownerId, readArtifact, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { proposeFix, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
+import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries } from './powerbi.js';
 import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
 import { within } from './deadline.js';
+import { observeData, pool, withRetry, type DataObserver } from './resilience.js';
 import { describeTokenWindow } from './sessionToken.js';
-import { failedVerdict, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
+import { failedVerdict, keptEvidence, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
 import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
+import { withRoute } from './routes.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -35,7 +36,6 @@ export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
   Math.max(MIN_AGENT_MS, Math.min(REVIEW_TIMEOUT_MS, INVOCATION_BUDGET_MS - (now - invocationStartedAt)));
 /** The checks that run queries and use the saved question set when there is one: the Data Agent testing checks, and the phrasing stability check (i76). */
 const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52|76)$/;
-const FIX_TIMEOUT_MS = 190_000;
 const SUMMARY_TIMEOUT_MS = 150_000;
 
 function decodeFiles(value: unknown): Map<string, string> {
@@ -53,8 +53,8 @@ function decodeFiles(value: unknown): Map<string, string> {
 const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODEL_DEPLOYMENT');
 
 export async function hostedState(ctx: StoreContext): Promise<string> {
-  const runs = await ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
-    .orderBy({ createdAt: 'desc' }).first(1).execute();
+  const runs = await withRetry('find the last review', () => ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
+    .orderBy({ createdAt: 'desc' }).first(1).execute());
   const latest = runs[0];
   // The app offers the last review for resuming only when it can be continued: it finished loading and records who started it.
   const resumable = !!latest && latest.status !== 'preparing' && latest.status !== 'error' && await hasRunIdentity(ctx, latest.id);
@@ -76,7 +76,7 @@ export async function foundryStatus(ctx: StoreContext): Promise<string> {
   }
 }
 
-function modelClient(url: string, userToken: string) {
+export function modelClient(url: string, userToken: string) {
   return new SemanticModelClient({
     ...parseModelUrl(url),
     signal: AbortSignal.timeout(190_000),
@@ -118,17 +118,25 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   }
 }
 
-async function loadSnapshot(ctx: StoreContext, id: string) {
-  const run = await loadRun(ctx, id);
-  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'model-definition'), 'base64'))));
+type Snapshot = { files: Map<string, string>; info: { id: string; displayName: string } };
+
+/** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. */
+export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>) {
+  // The run and the stored copy do not depend on each other, so they are asked for together: a database that answers slowly costs one wait, not two.
+  const stored = readArtifactStamped(ctx, id, 'model-definition');
+  stored.catch(() => undefined);
+  const run = known ?? await loadRun(ctx, id);
+  const { content, stamp } = await stored;
+  const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(content, 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
     throw new Error('Stored model definition is invalid.');
   }
-  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName } };
+  // `stamp` tells which stored copy these files are (see readArtifactStamped).
+  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp };
 }
 
-async function loadModel(ctx: StoreContext, id: string, userToken: string) {
-  const { run, info, files } = await loadSnapshot(ctx, id);
+/** The model of a review as the checks and the agents read it: the stored copy, queried live with the signed-in user's own access. */
+function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Snapshot, userToken: string) {
   const model = modelClient(run.modelUrl, userToken);
   model.info = info;
   model.files = files;
@@ -145,59 +153,105 @@ async function loadModel(ctx: StoreContext, id: string, userToken: string) {
   };
 }
 
-export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
-  const run = await loadRun(ctx, id);
-  const results = await findings(ctx, id);
-  const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
-    ? await ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute()
-    : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results, questionsReady: artifacts.length > 0, ...(await remediationState(ctx, id)) });
+export async function loadModel(ctx: StoreContext, id: string, userToken: string) {
+  const { run, ...snapshot } = await loadSnapshot(ctx, id);
+  return openModel(run, snapshot, userToken);
 }
 
-/** What one invocation shares with the function that wraps it: when it began, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
-interface StepState { startedAt: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean }
+export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
+  // The review, its findings and what the approval panel needs do not depend on each other, so they are asked for together; only the look for the
+  // question set waits for the findings. A throttled capacity delays every round of requests by 20 s, so the rounds are what a page waits for.
+  const runRead = loadRun(ctx, id);
+  const resultsRead = findings(ctx, id);
+  const remediation = remediationState(ctx, id, { run: runRead, results: resultsRead });
+  for (const pending of [runRead, resultsRead, remediation]) pending.catch(() => undefined);
+  const run = await runRead;
+  const results = await resultsRead;
+  const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
+    ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
+    : [];
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediation) });
+}
+
+/** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
+interface StepState { startedAt: number; deadlineMs: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean }
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
-interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[] }
+interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean }
 
 /** The platform ends an invocation at 250 s and the page stops waiting at 245 s: a step answers before either, so one that is stuck can still say where. */
 const STEP_DEADLINE_MS = 230_000;
+/** A database call that failed is not tried again when less than this is left before the step must answer. */
+const NO_RETRY_LAST_MS = 25_000;
+/** What follows the saving of the verdicts (withdrawing ticks, remembering conversations, reading the review back) leaves this much of the time before the step must answer. */
+const TAIL_MARGIN_MS = 10_000;
 /** How the page recognises a step that ran out of time, wherever it was; it matches this wording. */
 export const STEP_TIMED_OUT = 'The step did not finish in time';
 
+/**
+ * What the database calls of one operation had to do: the first few that were repeated or slow are told to its trace, all of them are counted.
+ * A service that answers slowly never raises an error of its own, so this is the only place where it shows.
+ */
+function dataCalls(note: (event: string, unusual?: boolean) => void, expired?: () => boolean) {
+  const stats = { repeated: 0, slow: 0, slowestMs: 0 };
+  const said = () => stats.repeated + stats.slow;
+  const observer: DataObserver = {
+    slow(label, ms) {
+      stats.slow++;
+      stats.slowestMs = Math.max(stats.slowestMs, ms);
+      if (said() <= 8) note(`slow database call: ${label} took ${Math.round(ms / 1000)}s`, true);
+    },
+    retry(label, _attempt, error, ms) {
+      stats.repeated++;
+      stats.slowestMs = Math.max(stats.slowestMs, ms);
+      if (said() <= 8) note(`database call "${label}" failed after ${Math.round(ms / 1000)}s (${publicError(error).slice(0, 70)}); trying again`, true);
+    },
+    expired,
+  };
+  return { observer, stats, summary: () => (said() ? `database calls: ${stats.repeated} repeated, ${stats.slow} slow, the slowest ${Math.round(stats.slowestMs / 1000)}s` : undefined) };
+}
+
 export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number } = {}): Promise<string> {
-  const step: StepState = { startedAt: Date.now() };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<string>((resolve, reject) => {
-    timer = setTimeout(() => {
-      // Past the agent's run the verdicts exist, so they go back to the page rather than being lost with the step.
-      step.problem = true;
-      if (step.pending) {
-        try {
-          resolve(unsavedAnswer(ctx, id, step, step.pending, new Error('the step ran out of time before its results were saved')));
-          return;
-        } catch {
-          // Without the seal the step can only report that it ran out of time.
+  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS };
+  const calls = dataCalls((event, unusual) => step.trace?.note(event, unusual), () => Date.now() - step.startedAt > step.deadlineMs - NO_RETRY_LAST_MS);
+  return observeData(calls.observer, async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<string>((resolve, reject) => {
+      timer = setTimeout(() => {
+        // Past the agent's run the verdicts exist, so they go back to the page rather than being lost with the step.
+        step.problem = true;
+        if (step.pending) {
+          try {
+            resolve(unsavedAnswer(ctx, id, step, step.pending, new Error('the step ran out of time before its results were saved')));
+            return;
+          } catch {
+            // Without the seal the step can only report that it ran out of time.
+          }
         }
-      }
-      reject(new Error(`${STEP_TIMED_OUT} (${step.trace?.recent(4) || 'it had not started yet'}). Whatever it saved is kept.`));
-    }, options.deadlineMs ?? STEP_DEADLINE_MS);
+        reject(new Error(`${STEP_TIMED_OUT} (${step.trace?.recent(4) || 'it had not started yet'}). Whatever it saved is kept.`));
+      }, step.deadlineMs);
+    });
+    try {
+      const answer = await Promise.race([runStep(ctx, id, itemIds, userToken, step), deadline]);
+      const summary = calls.summary();
+      if (summary) step.trace?.note(summary, true);
+      await step.trace?.finish('answered', { problem: step.problem });
+      return answer;
+    } catch (error) {
+      const summary = calls.summary();
+      if (summary) step.trace?.note(summary, true);
+      await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`, { problem: true });
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   });
-  try {
-    const answer = await Promise.race([runStep(ctx, id, itemIds, userToken, step), deadline]);
-    await step.trace?.finish('answered', { problem: step.problem });
-    return answer;
-  } catch (error) {
-    await step.trace?.finish(`failed: ${publicError(error).slice(0, 100)}`, { problem: true });
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function unsavedAnswer(ctx: StoreContext, id: string, step: StepState, pending: PendingVerdicts, error: unknown): string {
   const saveError = publicError(error).slice(0, 300);
   return JSON.stringify({
     unsaved: sealVerdicts(ctx, id, pending.verdicts, { ...step.trace?.describe(), saveError }), saveError, errors: pending.errors, tools: pending.tools,
+    ...(pending.capacityLimited ? { capacityLimited: true } : {}),
   });
 }
 
@@ -209,11 +263,13 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // Only a caller that owns the run gets a trace, and the trace is the one place that shows where a step that disappeared stopped.
   step.trace = startStepTrace(ctx, id, itemIds, { opening: [describeTokenWindow(ctx.accessToken)] });
   const note = (event: string, unusual?: boolean) => step.trace?.note(event, unusual);
-  // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model.
-  const target = parseModelUrl((await loadRun(ctx, id)).modelUrl);
-  await verifyModelAccess(userToken, target.workspaceId, target.modelId);
+  // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model. The access check goes to Power BI and
+  // the stored model comes from the database: neither waits for the other, and nothing of the model is used before the check has passed.
+  const known = await loadRun(ctx, id);
+  const target = parseModelUrl(known.modelUrl);
+  const [, snapshot] = await Promise.all([verifyModelAccess(userToken, target.workspaceId, target.modelId), loadSnapshot(ctx, id, known)]);
   note('access confirmed');
-  const { run, model, info, queries } = await loadModel(ctx, id, userToken);
+  const { run, model, info, queries } = openModel(known, snapshot, userToken);
   note('model loaded');
   const sections = scoped(run.dataAgentUrl);
   const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
@@ -221,32 +277,52 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const targets = sections.filter((section) => section.items.some((item) => itemIds.includes(item.id)));
   if (targets.length !== 1) throw new Error('Each bounded invocation must target items from one checklist section.');
   if (itemIds.includes('i70') && itemIds.length !== 1) throw new Error('Prepare the validation questions (i70) before running the dependent checks.');
-  let questions: QuestionCase[] | undefined;
-  if (itemIds.some((item) => /^i7[1-5]$/.test(item))) {
-    if (!(await findings(ctx, id)).some((finding) => finding.itemId === 'i70' && finding.status !== 'error')) {
-      throw new Error('Run question preparation (i70) before the validation checks.');
+  // What the agent still needs from the database is read at once: a service that answers slowly costs the time of its slowest call, not of all of them.
+  let savedRows: ReturnType<typeof findings> | undefined;
+  const saved = () => (savedRows ??= findings(ctx, id));
+  const notStored = (error: unknown) => error instanceof Error && /artifact is not available\.$/.test(error.message);
+  const questionSet = async (): Promise<QuestionCase[] | undefined> => {
+    if (itemIds.some((item) => /^i7[1-5]$/.test(item))) {
+      const [rows, stored] = await Promise.allSettled([saved(), readArtifact(ctx, id, 'validation-questions')]);
+      if (rows.status === 'rejected') throw rows.reason;
+      if (!rows.value.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')) {
+        throw new Error('Run question preparation (i70) before the validation checks.');
+      }
+      if (stored.status === 'rejected') throw stored.reason;
+      return questionCases(JSON.parse(stored.value));
     }
-    questions = questionCases(JSON.parse(await readArtifact(ctx, id, 'validation-questions')));
-  } else if (itemIds.some((item) => TESTING_ITEMS.test(item))) {
-    // The Data Agent testing checks use the saved question set when the review has one, and write their own questions otherwise.
-    questions = await readArtifact(ctx, id, 'validation-questions').then((saved) => questionCases(JSON.parse(saved))).catch(() => undefined);
-  }
-  let dataAgent: { url: string; files: Map<string, string> } | undefined;
-  if (run.dataAgentUrl) {
-    dataAgent = { url: run.dataAgentUrl, files: decodeFiles(JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'data-agent-definition'), 'base64'))))) };
-  }
+    if (!itemIds.some((item) => TESTING_ITEMS.test(item))) return undefined;
+    // The Data Agent testing checks use the saved question set when the review has one, and write their own questions otherwise. A set that
+    // could not be read because the database did not answer is not the same as no set: that failure is reported, not hidden.
+    const text = await readArtifact(ctx, id, 'validation-questions').catch((error: unknown) => {
+      if (notStored(error)) return undefined;
+      throw error;
+    });
+    try {
+      return text === undefined ? undefined : questionCases(JSON.parse(text));
+    } catch {
+      return undefined;
+    }
+  };
+  const dataAgentFiles = async (): Promise<{ url: string; files: Map<string, string> } | undefined> => run.dataAgentUrl
+    ? { url: run.dataAgentUrl, files: decodeFiles(JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'data-agent-definition'), 'base64'))))) }
+    : undefined;
+  const recorded = async () => (itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await saved()).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined);
+  const [questions, dataAgent, savedFindings] = await Promise.all([questionSet(), dataAgentFiles(), recorded()]);
   const data = ctx.getDataClient();
-  await data.ReviewRun.update({ id }, { status: 'partial' });
   // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the invocation.
-  const reportScan = itemIds.some((item) => REPORT_ITEMS.has(item) || VISUAL_ITEMS.has(item)) ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
-    .catch((): ReportScan => ({ workspaceId: model.workspaceId, total: 0, inspected: 0, connected: 0, unreadable: 0, truncated: false, timedOut: false, reports: [], error: 'the scan failed unexpectedly' })) : undefined;
-  let git: GitState[] | undefined;
-  if (itemIds.includes('i54')) {
+  const scanReports = async (): Promise<ReportScan | undefined> => (itemIds.some((item) => REPORT_ITEMS.has(item) || VISUAL_ITEMS.has(item)) ? await scanReportMeasures({ workspaceId: model.workspaceId, modelId: model.modelId, token: userToken })
+    .catch((): ReportScan => ({ workspaceId: model.workspaceId, total: 0, inspected: 0, connected: 0, unreadable: 0, truncated: false, timedOut: false, reports: [], error: 'the scan failed unexpectedly' })) : undefined);
+  const readGit = async (): Promise<GitState[] | undefined> => {
+    if (!itemIds.includes('i54')) return undefined;
     const agentWorkspace = run.dataAgentUrl ? parseDataAgentUrl(run.dataAgentUrl).workspaceId : undefined;
     const workspaces = [...(agentWorkspace ? [{ id: agentWorkspace, label: 'Data Agent' }] : []), ...(agentWorkspace?.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [{ id: model.workspaceId, label: 'Semantic model' }])];
-    git = await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
-  }
-  const savedFindings = itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await findings(ctx, id)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined;
+    return await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
+  };
+  const [, reportScan, git] = await Promise.all([
+    withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
+    scanReports(), readGit(),
+  ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
   const result = await (async () => {
@@ -260,17 +336,17 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     }
   })();
   note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
+  if (result.capacityLimited) note('Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors', true);
   const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
-    for (const previous of (await findings(ctx, id)).filter((finding) => /^i7[1-5]$/.test(finding.itemId))) {
-      await data.ReviewFinding.update({ id: previous.id }, {
-        status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false,
-        evidence: '- **Reason:** This result used an older set of questions.',
-        recommendation: '- Re-run this check to validate the saved question set.', updatedAt: new Date(),
-      });
-      changed.push({ itemId: previous.itemId, status: 'error' });
-    }
+    const outdated = (await findings(ctx, id)).filter((finding) => /^i7[1-5]$/.test(finding.itemId));
+    await pool(outdated, SAVE_LANES, (previous) => withRetry(`mark ${previous.itemId} as out of date`, () => data.ReviewFinding.update({ id: previous.id }, {
+      status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false,
+      evidence: '- **Reason:** This result used an older set of questions.',
+      recommendation: '- Re-run this check to validate the saved question set.', updatedAt: new Date(),
+    }), { kind: 'write' }));
+    changed.push(...outdated.map((previous) => ({ itemId: previous.itemId, status: 'error' })));
   }
   const verdicts = itemIds.map((itemId) => result.findings.get(itemId) ?? failedVerdict(itemId, result.failures.get(itemId)));
   // The trace of a step with an execution error is kept: the next step replaces the record that shows what went wrong.
@@ -278,10 +354,13 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
   // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
-  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) };
+  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited };
   step.pending = pending;
+  let kept: string[] = [];
   try {
-    changed.push(...await saveVerdicts(ctx, id, verdicts));
+    const saved = await saveVerdicts(ctx, id, verdicts);
+    changed.push(...saved.changed);
+    kept = saved.kept;
   } catch (error) {
     if (!pending) throw error;
     step.problem = true;
@@ -292,64 +371,123 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
       throw error;
     }
   }
-  await withdrawStaleSignoffs(ctx, id, changed);
-  for (const [itemId, conversationId] of Object.entries(result.conversations)) {
-    await writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
-      .catch(() => console.error('Could not save a conversation reference.'));
-  }
-  note('verdicts saved');
+  // The verdicts are saved: a step that runs out of time from here on has nothing to hand back (the page finds them in the database), and
+  // what is left to do is secondary, so it gets only the time that remains before the step has to answer.
+  step.pending = undefined;
+  note(kept.length ? `verdicts saved; the earlier verdict of ${kept.join(', ')} was kept because this run did not finish` : 'verdicts saved');
+  const spare = () => Math.max(2_000, step.startedAt + step.deadlineMs - TAIL_MARGIN_MS - Date.now());
+  await within(spare(), Promise.all([
+    withdrawStaleSignoffs(ctx, id, changed),
+    ...Object.entries(result.conversations).map(([itemId, conversationId]) => writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
+      .catch(() => console.error('Could not save a conversation reference.'))),
+  ]), undefined);
   // The verdicts are saved: failing to read the review back must not turn the step into a failure, the page asks for the state itself.
-  const state = await reviewState(ctx, id).then((value) => JSON.parse(value) as Record<string, unknown>, (error: unknown) => {
+  const readBack: { state?: Record<string, unknown>; failed?: boolean } = {};
+  await within(spare(), reviewState(ctx, id).then((value) => { readBack.state = JSON.parse(value) as Record<string, unknown>; }, (error: unknown) => {
+    readBack.failed = true;
     note(`the review could not be read back: ${publicError(error)}`);
-    return undefined;
+  }), undefined);
+  if (!readBack.state && !readBack.failed) note('the review was not read back in time; the page asks for it');
+  return JSON.stringify({
+    ...(readBack.state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), kept, tools: result.toolCalls.slice(0, 40),
+    // Said so that the page stops the run: every other step would be refused as well, and each would only keep the capacity busy longer.
+    ...(result.capacityLimited ? { capacityLimited: true } : {}),
   });
-  return JSON.stringify({ ...(state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40) });
 }
 
-/** Writes each verdict as the one row of its check (the id is derived from run and check, so writing again only replaces it). */
-export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verdict[]): Promise<{ itemId: string; status: string }[]> {
+/** What writing the verdicts of a step did to the review. */
+export interface SavedVerdicts {
+  /** The checks that got a new verdict: a tick made against an older verdict no longer counts for them. */
+  changed: { itemId: string; status: string }[];
+  /** The checks that keep the verdict of an earlier run because the run meant to replace it did not finish. */
+  kept: string[];
+  /** The checks whose stored verdict is newer than the verdicts that were handed back, so these were not written. */
+  newer: string[];
+}
+
+/** How many verdicts of a step are written at a time (a step has at most three). */
+const SAVE_LANES = 3;
+/** How long the page that saves handed-back verdicts waits for the review to be read back, which it can also ask for by itself. */
+const READ_BACK_MS = 20_000;
+/** What the page that saves handed-back verdicts leaves of the secondary work (withdrawing ticks, writing the trace of the step). */
+const SECONDARY_MS = 15_000;
+
+/**
+ * Writes each verdict as the one row of its check (the id is derived from run and check, so writing again only replaces it); the verdicts are
+ * written side by side, each one repeated on its own when the database did not answer.
+ * An execution error is not an assessment, so it never replaces a real verdict of the same review: that verdict stays, under a note that
+ * its latest run did not finish. A check that never had a verdict is the only one that is left as an execution error.
+ * Verdicts that were handed back by a step carry the time they were produced (`notAfter`): a row that was written after that time is newer
+ * than they are (another run of the check finished meanwhile) and is left as it is.
+ */
+export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verdict[], options: { notAfter?: Date } = {}): Promise<SavedVerdicts> {
   const data = ctx.getDataClient();
-  const changed: { itemId: string; status: string }[] = [];
-  for (const finding of verdicts) {
+  const outcomes = await pool(verdicts, SAVE_LANES, async (finding) => {
     const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
       status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
       recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
     };
-    const existing = await data.ReviewFinding.select(['id']).where({ id: { eq: findingId } }).first(1).execute();
-    if (existing.length) await data.ReviewFinding.update({ id: findingId }, fields);
-    else {
-      try {
-        await data.ReviewFinding.create({ id: findingId, owner_id: ownerId(ctx), runId: id, itemId: finding.itemId, ...fields });
-      } catch (error) {
-        // The same verdict may have been written a moment ago by the step that handed it back: then replacing it is all that is left to do.
-        await data.ReviewFinding.update({ id: findingId }, fields).catch(() => { throw error; });
+    return await withRetry(`save the verdict of ${finding.itemId}`, async (): Promise<'changed' | 'kept' | 'newer'> => {
+      const [earlier] = await data.ReviewFinding.select(['id', 'status', 'evidence', 'updatedAt']).where({ id: { eq: findingId } }).first(1).execute();
+      if (earlier && options.notAfter && new Date(earlier.updatedAt).getTime() > options.notAfter.getTime()) return 'newer';
+      if (earlier && finding.status === 'error' && STATUSES.includes(earlier.status as Status)) {
+        // The stamp moves too: a page that lost the answer of this step tells that it was saved by it.
+        await data.ReviewFinding.update({ id: findingId }, { evidence: keptEvidence(String(earlier.evidence ?? ''), finding), updatedAt: new Date() });
+        return 'kept';
       }
-    }
-    changed.push({ itemId: finding.itemId, status: finding.status });
-  }
-  return changed;
+      if (earlier) await data.ReviewFinding.update({ id: findingId }, fields);
+      else {
+        try {
+          await data.ReviewFinding.create({ id: findingId, owner_id: ownerId(ctx), runId: id, itemId: finding.itemId, ...fields });
+        } catch (error) {
+          // The same verdict may have been written a moment ago by the step that handed it back, or by an attempt that did not answer but went
+          // through: then replacing it is all that is left to do.
+          await data.ReviewFinding.update({ id: findingId }, fields).catch(() => { throw error; });
+        }
+      }
+      return 'changed';
+    }, { kind: 'write' });
+  });
+  const saved: SavedVerdicts = { changed: [], kept: [], newer: [] };
+  verdicts.forEach((finding, index) => {
+    if (outcomes[index] === 'kept') saved.kept.push(finding.itemId);
+    else if (outcomes[index] === 'newer') saved.newer.push(finding.itemId);
+    else saved.changed.push({ itemId: finding.itemId, status: finding.status });
+  });
+  return saved;
 }
 
 /** A tick made against an older verdict is withdrawn (reads already ignore it). This is secondary to the verdicts and must never cost one. */
 async function withdrawStaleSignoffs(ctx: StoreContext, id: string, changed: { itemId: string; status: string }[]): Promise<void> {
-  for (const { itemId, status } of changed) {
-    await invalidateStaleSignoff(ctx, id, itemId, status).catch(() => console.error('Could not withdraw an outdated sign-off.'));
-  }
+  await Promise.all(changed.map(({ itemId, status }) => invalidateStaleSignoff(ctx, id, itemId, status)
+    .catch(() => console.error('Could not withdraw an outdated sign-off.'))));
 }
 
-/** Saves the verdicts a step handed back because it could not save them itself, then returns the review as `reviewState` does. */
-export async function saveReviewFindings(ctx: StoreContext, id: string, payload: string, seal: string): Promise<string> {
-  const { verdicts, diagnostics } = openVerdicts(ctx, id, payload, seal);
-  const run = await loadRun(ctx, id);
-  const inScope = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
-  if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
-  await withdrawStaleSignoffs(ctx, id, await saveVerdicts(ctx, id, verdicts));
-  // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
-  if (Object.keys(diagnostics).length) {
-    await within(5_000, writeArtifact(ctx, id, STEP_TRACE_ARTIFACT, JSON.stringify({ ...diagnostics, state: 'saved by the page', savedAt: new Date().toISOString() })), undefined);
-  }
-  return reviewState(ctx, id);
+/**
+ * Saves the verdicts a step handed back because it could not save them itself, then returns the review as `reviewState` does. The page calls
+ * this while the database may still be struggling, so it does only what the verdicts need (the rest is bounded in time) and reads the review back
+ * only as long as that does not put the answer at risk: without it the page asks for the state itself.
+ */
+export async function saveReviewFindings(ctx: StoreContext, id: string, payload: string, seal: string, options: { readBackMs?: number } = {}): Promise<string> {
+  const { verdicts, diagnostics, producedAt } = openVerdicts(ctx, id, payload, seal);
+  const calls = dataCalls(() => undefined);
+  return await observeData(calls.observer, async () => {
+    const run = await loadRun(ctx, id);
+    const inScope = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
+    if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+    const saved = await saveVerdicts(ctx, id, verdicts, { notAfter: producedAt });
+    // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
+    const trace = Object.keys(diagnostics).length
+      ? writeArtifact(ctx, id, STEP_TRACE_ARTIFACT, JSON.stringify({
+        ...diagnostics, state: 'saved by the page', savedAt: new Date().toISOString(), ...(calls.summary() ? { databaseCalls: calls.summary() } : {}),
+      }), { tries: 1, quiet: true }).catch(() => undefined)
+      : undefined;
+    await within(SECONDARY_MS, Promise.all([withdrawStaleSignoffs(ctx, id, saved.changed), trace]), undefined);
+    const readBack: { state?: Record<string, unknown> } = {};
+    await within(options.readBackMs ?? READ_BACK_MS, reviewState(ctx, id).then((value) => { readBack.state = JSON.parse(value) as Record<string, unknown>; }), undefined);
+    return JSON.stringify({ ...(readBack.state ?? { stateUnavailable: true }), saved: verdicts.map((verdict) => verdict.itemId).filter((itemId) => !saved.newer.includes(itemId)), newer: saved.newer });
+  });
 }
 
 export async function itemDetails(ctx: StoreContext, id: string, itemId: string): Promise<string> {
@@ -404,17 +542,6 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
 }
 
 export async function previewReviewFix(ctx: StoreContext, id: string, itemId: string): Promise<string> {
-  const { run, files, info } = await loadSnapshot(ctx, id);
-  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
-  const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
-  if (!item || !finding?.fixable) throw new Error('This finding does not support a model-definition fix preview.');
-  const fix = await proposeFix(foundryClient(ctx), {
-    model: { loadDefinition: async () => files }, item, finding, info,
-    skillsDir: join(resourceDir(), 'skills'), timeoutMs: FIX_TIMEOUT_MS,
-  });
-  return JSON.stringify({
-    summary: fix.summary, warnings: fix.warnings, noFix: fix.noFix,
-    html: `<style>${DIFF_CSS}</style>${renderDiffHtml(fix.changes)}`,
-    patch: toPatch(fix.changes), zip: Buffer.from(toZip(fix.files)).toString('base64'),
-  });
+  const { previewSharedProposal } = await import('./improve.js');
+  return await previewSharedProposal(ctx, id, itemId);
 }

@@ -47,3 +47,5 @@ secrets:
     description: Client secret of the Foundry service principal
   - name: USER_AUTH_CLIENT_ID
     description: Client ID of the Entra single-page-app registration users sign in with (delegated Power BI access)
+  - name: MODEL_WRITES
+    description: Whether the Improve page may write approved changes to a semantic model (enabled or disabled; disabled by default)

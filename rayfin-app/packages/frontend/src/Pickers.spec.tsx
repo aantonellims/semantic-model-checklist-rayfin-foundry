@@ -441,7 +441,8 @@ describe('user tokens', () => {
     expect(tokens).toHaveLength(3);
     expect(tokens.every((token) => /^test-token-\d+$/.test(token))).toBe(true);
     expect(new Set(tokens).size).toBe(3);
-    expect(tokensBeyondLists()).toBe(3);
+    // One more for the question to the capacity that is asked before the checks.
+    expect(tokensBeyondLists()).toBe(4);
     expect(userAuth.getToken.mock.calls.every(([scopes]) => scopes.length === authSettings.scopes.length)).toBe(true);
   });
 

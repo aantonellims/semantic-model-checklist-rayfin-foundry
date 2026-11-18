@@ -53,7 +53,7 @@ export function Hero({ health, ready, total }: Props) {
           </div>
           <h1 className="mt-5 text-3xl font-semibold tracking-tight sm:text-[2.5rem] sm:leading-[1.1]">Semantic Model Checklist Agent</h1>
           <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-sky-100/90">
-            Find out whether a semantic model is ready for Copilot and AI. Foundry agents run {total ? `${total} checks` : 'the checks'} with your own Microsoft sign-in,
+            Find out whether a semantic model is ready for Copilot and AI, then improve it and test it with real questions. Foundry agents run {total ? `${total} checks` : 'the checks'} with your own Microsoft sign-in,
             right here in Fabric, and nothing changes until you confirm it.
           </p>
           <ul className="mt-6 flex flex-wrap gap-2">

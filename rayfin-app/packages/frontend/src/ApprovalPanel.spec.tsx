@@ -1,0 +1,231 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { ApprovalPanel } from '@/ApprovalPanel';
+import { approvalFrom } from '@/review-data';
+import { SESSION_ENDED } from '@/session-recovery';
+
+const settings = { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } };
+const SETTINGS_URL = 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi';
+
+const approval = (overrides: Record<string, unknown> = {}) => approvalFrom({
+  ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [], settingsUrl: SETTINGS_URL, settings, ...overrides,
+});
+const gateOf = (overrides: Record<string, unknown> = {}) => ({ state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false, ...overrides });
+const NONE = gateOf();
+const STALE = gateOf({ state: 'stale', score: 0.86, runId: 'eval-run-1' });
+const LOW = gateOf({ state: 'low', score: 0.62, runId: 'eval-run-1' });
+const OK = gateOf({ state: 'ok', score: 0.86, runId: 'eval-run-1', ackRequired: false });
+
+type Handlers = { onAcknowledgeEvaluation: () => Promise<void>; onOpenEvaluate: () => void; onReconnect: () => void };
+function setup(overrides: Record<string, unknown> = {}, panel: Partial<{ signedIn: boolean; disabled: boolean }> = {}, handlers: Partial<Handlers> = {}) {
+  const calls = {
+    onApply: vi.fn(async () => undefined),
+    onAcknowledgeEvaluation: vi.fn(async () => undefined),
+    onOpenEvaluate: vi.fn(),
+    onReconnect: vi.fn(),
+    ...handlers,
+  };
+  const element = (next: Record<string, unknown> = overrides) => (
+    <ApprovalPanel approval={approval(next)} modelName="Sales model" userName="Test User" extraPermissions={[]} signedIn={panel.signedIn ?? true} disabled={panel.disabled ?? false}
+      itemText={(itemId) => itemId} {...calls} />
+  );
+  const view = render(element());
+  return { ...calls, rerender: (next: Record<string, unknown>) => view.rerender(element(next)) };
+}
+
+const accept = () => screen.getByRole('button', { name: 'I accept this evaluation result' });
+const approvalActions = () => [...screen.getAllByRole('button', { name: 'I enabled this setting' }), screen.getByRole('button', { name: 'Apply automatically (experimental)' })];
+const expectActions = (enabled: boolean) => {
+  for (const action of approvalActions()) {
+    if (enabled) expect(action).toBeEnabled(); else expect(action).toBeDisabled();
+  }
+};
+
+describe('the evaluation in the final approval', () => {
+  it('asks nothing about an evaluation when the server reports none', () => {
+    setup();
+    expect(screen.queryByText('Evaluation:')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+  });
+
+  it('says that the model was evaluated, and lets the approval go ahead without asking', () => {
+    const { onOpenEvaluate } = setup({ evaluation: OK });
+    expect(screen.getByText('Evaluation:')).toBeVisible();
+    expect(screen.getByText('86 % (high) on the current model')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open the Evaluate tab' }));
+    expect(onOpenEvaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['not evaluated', NONE, 'Not evaluated', /has not been tested with questions yet.*accept this result/],
+    ['evaluated before the model changed', STALE, 'The model changed since the last evaluation', /The last evaluation, which scored 86 %, was made before the model changed\. Test it again, or accept this result to continue\./],
+    ['below the threshold', LOW, '62 %, below the 80 % threshold', /questions the assistant got wrong.*accept this result/i],
+  ])('asks the person to accept a model that is %s, and holds the approval until they do', (_name, evaluation, status, help) => {
+    setup({ evaluation });
+    expect(screen.getByText('Evaluation:')).toBeVisible();
+    expect(screen.getByText(status)).toBeVisible();
+    expect(screen.getByText(help)).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+  });
+
+  it('tells a person whose old evaluation has no score what to do too', () => {
+    setup({ evaluation: gateOf({ state: 'stale', runId: 'eval-run-1' }) });
+    expect(screen.getByText('The last evaluation was made before the model changed. Test it again, or accept this result to continue.')).toBeVisible();
+  });
+
+  it('describes why the approval is held, on every button it holds', () => {
+    setup({ evaluation: NONE });
+    for (const action of approvalActions()) expect(action).toHaveAccessibleDescription(/Evaluation: Not evaluated/);
+  });
+
+  it('links to the Evaluate tab from every state', () => {
+    for (const evaluation of [NONE, STALE, LOW, OK]) {
+      const { onOpenEvaluate } = setup({ evaluation });
+      fireEvent.click(screen.getByRole('button', { name: 'Open the Evaluate tab' }));
+      expect(onOpenEvaluate).toHaveBeenCalledTimes(1);
+      cleanup();
+    }
+  });
+
+  it.each([['not evaluated', NONE], ['evaluated before the model changed', STALE], ['below the threshold', LOW]])('lets the approval go ahead once a model that is %s was accepted', (_name, evaluation) => {
+    setup({ evaluation: { ...evaluation, acknowledged: true } });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expect(screen.getByText('You accepted this evaluation result.')).toBeVisible();
+    expect(screen.queryByText(/accept this result/)).toBeNull();
+    expectActions(true);
+  });
+
+  it('never holds the approval when the server says no acknowledgment is needed', () => {
+    setup({ evaluation: { ...LOW, ackRequired: false } });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expect(screen.queryByText('You accepted this evaluation result.')).toBeNull();
+    expectActions(true);
+  });
+
+  it('never holds the approval for a model that was evaluated and is fine, even if the server asks', () => {
+    setup({ evaluation: { ...OK, ackRequired: true } });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+  });
+
+  it('shows the evaluation, and asks for the acceptance, before the other checks are done too', () => {
+    setup({ ready: false, reasons: ['3 checks have not been run yet.'], evaluation: NONE });
+    expect(screen.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(screen.getByText('Not evaluated')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+  });
+
+  it('still wants the other acknowledgment as well', () => {
+    setup({ unverified: [{ itemId: 'i01', status: 'warn' }], evaluation: { ...NONE, acknowledged: true } });
+    expectActions(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I understand these items were not re-verified/ }));
+    expectActions(true);
+  });
+
+  it('disables the acceptance until the person is signed in, and says why', () => {
+    setup({ evaluation: NONE }, { signedIn: false });
+    expect(accept()).toBeDisabled();
+    expect(screen.getByText('Finish the Microsoft sign-in above to record an approval.')).toBeVisible();
+  });
+
+  it('says to sign in only once when the approval is also ready', () => {
+    setup({ evaluation: NONE }, { signedIn: false });
+    expect(screen.getAllByText('Finish the Microsoft sign-in above to record an approval.')).toHaveLength(1);
+  });
+
+  it('disables the acceptance while the page is busy', () => {
+    setup({ evaluation: NONE }, { disabled: true });
+    expect(accept()).toBeDisabled();
+  });
+
+  it('records the acceptance once, shows that it is recording, and ignores a second click meanwhile', async () => {
+    let finish!: () => void;
+    const onAcknowledgeEvaluation = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const { rerender } = setup({ evaluation: NONE }, {}, { onAcknowledgeEvaluation });
+    fireEvent.click(accept());
+    expect(onAcknowledgeEvaluation).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Recording...')).toBeVisible();
+    expect(accept()).toBeDisabled();
+    fireEvent.click(accept());
+    expect(onAcknowledgeEvaluation).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    await act(async () => { rerender({ evaluation: { ...NONE, acknowledged: true } }); });
+    expect(screen.queryByText('Recording...')).toBeNull();
+    expect(screen.getByText('You accepted this evaluation result.')).toBeVisible();
+    expectActions(true);
+  });
+
+  it('moves the keyboard focus to the line that confirms the acceptance, because the button it was on is gone', async () => {
+    const { rerender } = setup({ evaluation: NONE });
+    accept().focus();
+    fireEvent.click(accept());
+    await act(async () => { rerender({ evaluation: { ...NONE, acknowledged: true } }); });
+    expect(screen.getByText('You accepted this evaluation result.')).toHaveFocus();
+  });
+
+  it('does not take the focus when the panel is shown with the acceptance already recorded', () => {
+    setup({ evaluation: { ...NONE, acknowledged: true } });
+    expect(screen.getByText('You accepted this evaluation result.')).not.toHaveFocus();
+  });
+
+  it('shows why the acceptance failed next to its button, and lets the person try again', async () => {
+    const onAcknowledgeEvaluation = vi.fn().mockRejectedValueOnce(new Error('The data service is unavailable.')).mockResolvedValueOnce(undefined);
+    setup({ evaluation: LOW }, {}, { onAcknowledgeEvaluation });
+    await act(async () => { fireEvent.click(accept()); });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('The data service is unavailable.');
+    expect(within(alert).queryByRole('button', { name: 'Reconnect and resume' })).toBeNull();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+    await act(async () => { fireEvent.click(accept()); });
+    expect(onAcknowledgeEvaluation).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not take the focus when the acceptance failed', async () => {
+    setup({ evaluation: LOW }, {}, { onAcknowledgeEvaluation: vi.fn().mockRejectedValue(new Error('Not now.')) });
+    accept().focus();
+    await act(async () => { fireEvent.click(accept()); });
+    expect(accept()).toHaveFocus();
+  });
+
+  it('offers to reconnect, and says what ended, when the session ended during the acceptance', async () => {
+    const onReconnect = vi.fn();
+    const ended = Object.assign(new Error('HTTP Error 401'), { status: 401 });
+    setup({ evaluation: NONE }, {}, { onAcknowledgeEvaluation: vi.fn().mockRejectedValue(ended), onReconnect });
+    await act(async () => { fireEvent.click(accept()); });
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    fireEvent.click(within(alert).getByRole('button', { name: 'Reconnect and resume' }));
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the evaluation it is given when that changes, as when the shell reads the approval again', () => {
+    const { rerender } = setup({ evaluation: OK });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+    rerender({ evaluation: NONE });
+    expect(screen.getByText('Not evaluated')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+    rerender({ evaluation: STALE });
+    expect(screen.getByText('The model changed since the last evaluation')).toBeVisible();
+    expect(accept()).toBeEnabled();
+    expectActions(false);
+    rerender({ evaluation: OK });
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
+  });
+
+  it('shows the rest of the approval as it was', () => {
+    setup({ evaluation: OK });
+    expect(screen.getByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeVisible();
+    expect(screen.getByText('Every check has a result and every item that needs action is marked done.')).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Open model settings to verify' })).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+});

@@ -1,21 +1,34 @@
-import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, Play, RotateCw, Sparkles, Square, X } from 'lucide-react';
+import { ArrowRight, Box, CircleAlert, CircleCheck, Download, FileText, History, Info, ListChecks, LoaderCircle, PenLine, Play, RotateCw, Save, Sparkles, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react';
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_PROBE_TIMEOUT_MS, CapacityLimitError, capacityProbeFrom, isCapacityLimit, type CapacityProbe } from '@/capacity';
 import { CheckSection } from '@/CheckSection';
+import { DraftCard } from '@/DraftCard';
+import EvaluatePage from '@/EvaluatePage';
+import { GroundingNote } from '@/GroundingNote';
 import { Hero } from '@/Hero';
+import ImprovePage from '@/ImprovePage';
+import { LeavePageDialog } from '@/LeavePageDialog';
 import { getRayfinClient } from '@/lib/rayfin-client';
+import { NextSteps } from '@/NextSteps';
+import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
+import type { Page, PageProps } from '@/page-contracts';
+import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { RemediationSummary } from '@/Remediation';
+import { RouteBadge } from '@/RouteBadge';
+import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  approvalFrom, array, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, healthFrom, listingFrom, message, modelUrlOf, object, runFrom,
-  sectionsFrom, signoffsFrom, planBatches, STATUSES, string, validateResults,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
-import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_RETRY_PAUSE_MS, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
+import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
-import { toneOf } from '@/status-tones';
+import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
 import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
@@ -27,6 +40,19 @@ const NOTHING_CHOSEN: Selection = {};
 
 /** The check that reads the definitions of the workspace's reports to find report-level measures. */
 const REPORT_SCAN_ITEM = 'i14';
+
+/** Room kept above the tabs when the page scrolls back to them. */
+const TABS_MARGIN_ABOVE = 16;
+
+/** What a page that says it is busy without saying with what is taken to be doing, and the most of a sentence that is kept. */
+const GENERIC_WORK = 'Work on this page is still running.';
+const MAX_REASON_LENGTH = 300;
+
+/** The heading of a preview that has no proposal, and that says why in the paragraph under it. */
+const NO_AUTOMATIC_FIX = 'No automatic fix for this check';
+
+/** What a page that asked to be left should do once the Review page is showing: open a finding's details, or run checks again. */
+type Follow = { open: string } | { rerun: string[] };
 
 /** " · started 1 Nov 2026, 09:12" for a saved review, or nothing when the server sent no usable date. */
 function startedOn(createdAt?: string): string {
@@ -66,7 +92,25 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
+  // What Fabric's capacity said when the last run began, when it was slow to answer: it belongs to the review it was said about.
+  const [capacityNote, setCapacityNote] = useState<{ runId: string; text: string }>();
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
+  // Results that finished but that the database did not accept are kept in this tab (see pending-saves.ts); each change to them asks for a new render.
+  const [, setPendingVersion] = useState(0);
+  // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page. Each time the page
+  // changes it is a new `instance`: what a page that was left says afterwards (that it is busy, say) is ignored, and the reason a page gave for
+  // being busy goes with it.
+  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string }>();
+  // The person asked to leave a page that is busy, and has not answered yet.
+  const [leaving, setLeaving] = useState<{ next: Page; follow?: Follow; instance: number }>();
+  // How many proposals the Improve page said are waiting, for the review it said it about.
+  const [proposals, setProposals] = useState<{ runId: string; count: number | null }>();
+  const tabsBase = useId();
+  const selectedTab = useRef<HTMLButtonElement>(null);
+  const shownPage = useRef<Page>('review');
+  const drawer = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const leaveOpener = useRef<HTMLElement | null>(null);
   // The review that was running when the session ended: once the session is back it is restored and its unfinished checks carry on.
   const interrupted = useRef<string | undefined | null>(null);
   if (interrupted.current === null) interrupted.current = peekInterruptedReview();
@@ -94,6 +138,95 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const showPickers = !run || changing;
   const staleInputs = !!run && showPickers && (!loaded || loaded.modelUrl !== modelUrl || loaded.dataAgentUrl !== dataAgentUrl);
   const canRun = !!run && foundryReady && !busy && !staleInputs && !!account;
+  const runId = run?.id;
+  const shown = runId && view?.runId === runId ? view : undefined;
+  const page: Page = shown?.page ?? 'review';
+  const instance = shown?.instance ?? 0;
+  // What the open page says it is busy with: leaving it asks first. The Review page has none: its checks go on when it is left.
+  const reason = page === 'review' ? undefined : shown?.reason;
+  const showPage = useCallback((next: Page) => {
+    if (!runId) return;
+    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1 }));
+  }, [runId]);
+  const reportBusy = useCallback((from: number, why: string | null) => {
+    const text = typeof why === 'string' ? why.trim().slice(0, MAX_REASON_LENGTH) || GENERIC_WORK : undefined;
+    setView((previous) => (previous && previous.instance === from && previous.reason !== text ? { ...previous, reason: text } : previous));
+  }, []);
+  // One function for each time a page is opened, so that a page that was left cannot speak for the one that replaced it.
+  const setPageBusy = useMemo(() => (why: string | null) => reportBusy(instance, why), [instance, reportBusy]);
+  const reportProposals = useCallback((count: number | null) => {
+    if (runId) setProposals({ runId, count: typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : null });
+  }, [runId]);
+  const improveCount = runId && proposals?.runId === runId && proposals.count !== null ? proposals.count : undefined;
+  const asking = !!leaving && leaving.instance === instance;
+  // When the page that is open goes away, because another page is shown or another review is loaded, what it said about being busy and a
+  // question about leaving it go with it.
+  useEffect(() => {
+    const mounted = instance;
+    return () => {
+      reportBusy(mounted, null);
+      setLeaving((previous) => (previous?.instance === mounted ? undefined : previous));
+    };
+  }, [instance, runId, reportBusy]);
+  // After the page changed, the keyboard focus goes to its tab (the control that was used may be on the page that was just hidden), and the
+  // tabs are brought into view when the person had scrolled past them.
+  useEffect(() => {
+    if (shownPage.current === page) return;
+    shownPage.current = page;
+    const tab = selectedTab.current;
+    if (!tab) return;
+    tab.focus({ preventScroll: true });
+    const top = tab.getBoundingClientRect().top;
+    if (top < 0) window.scrollTo({ top: Math.max(0, top + window.scrollY - TABS_MARGIN_ABOVE), behavior: 'auto' });
+  }, [page]);
+  // The finding details are a dialog: the keyboard focus goes into them when they open, and back to what opened them when they close
+  // (to the Review tab when that control is gone, as when another page asked for the details).
+  const detailOpen = !!detail;
+  useEffect(() => {
+    if (!detailOpen) return;
+    drawer.current?.focus();
+    const reviewTab = selectedTab.current;
+    return () => (opener.current?.isConnected ? opener.current : reviewTab)?.focus();
+  }, [detailOpen]);
+  // The question about leaving a busy page is a dialog too: when it closes the focus goes back to what asked it (to the tab of the open page
+  // when that is gone). When the page was left, the effect above then moves it to the tab of the new page.
+  useEffect(() => {
+    if (!asking) return;
+    const pageTab = selectedTab.current;
+    return () => (leaveOpener.current?.isConnected ? leaveOpener.current : pageTab)?.focus();
+  }, [asking]);
+  // The evaluation gate comes with the approval, which each reply that carries it replaces. A page that changed what the evaluation says (a run
+  // finished, its data was deleted, a change made it out of date) asks for the approval to be read again, and so does coming back to the Review
+  // page. A read is a background job: nothing is shown while it runs, and when it fails the gate that is shown stays. The reads are numbered: one
+  // that is answered after a newer read, or after a reply that replaced the approval, is dropped, and so is an answer for a review that is no
+  // longer the open one.
+  const gateReads = useRef({ started: 0, applied: 0 });
+  const putApproval = useCallback((update: (previous: Approval | undefined) => Approval | undefined) => {
+    gateReads.current.applied = gateReads.current.started;
+    setApproval(update);
+  }, []);
+  const readGate = useCallback(async () => {
+    if (!client || !runId) return;
+    gateReads.current.started += 1;
+    const read = gateReads.current.started;
+    try {
+      const reply = object(functionOutput(await client.functions.approvalState.invoke({ runId }, { timeoutMs: 60_000 })));
+      const next = approvalFrom(reply.approval === undefined ? reply : reply.approval);
+      if (currentRun.current !== runId || read <= gateReads.current.applied) return;
+      gateReads.current.applied = read;
+      setApproval((previous) => carryEvaluation(next, previous));
+    } catch {
+      // The gate that is shown stays. The next read, when the person comes back to the Review page, tries again.
+    }
+  }, [client, runId]);
+  const refreshGate = useCallback(() => { void readGate(); }, [readGate]);
+  const cameBackToReview = useEffectEvent(() => { if (account) refreshGate(); });
+  const lastView = useRef<{ runId?: string; page: Page }>({ page: 'review' });
+  useEffect(() => {
+    const before = lastView.current;
+    lastView.current = { runId, page };
+    if (page === 'review' && before.page !== 'review' && before.runId === runId) cameBackToReview();
+  }, [page, runId]);
 
   const applyReview = useCallback((value: unknown) => {
     const state = object(functionOutput(value));
@@ -106,9 +239,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setSections(nextSections);
     setResults(nextResults);
     setSignoffs(nextSignoffs);
-    setApproval(nextApproval);
+    // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
+    putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(state.questionsReady === true);
-  }, []);
+  }, [putApproval]);
 
   useEffect(() => {
     let active = true;
@@ -116,7 +250,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       try {
         const api = await getRayfinClient();
         const [hosted, checked] = await Promise.allSettled([
-          api.functions.getHostedState.invoke(undefined, { timeoutMs: 60_000 }),
+          api.functions.getHostedState.invoke(undefined, { timeoutMs: READ_TIMEOUT_MS }),
           api.functions.foundryStatus.invoke(undefined, { timeoutMs: 75_000 }),
         ]);
         if (!active) return;
@@ -188,7 +322,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setReport(undefined);
     setBusy('Restoring your last review...');
     try {
-      applyReview(await client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs: 60_000 }));
+      // The review is read again, with waits, when the server does not answer: it only reads, and the database is usually just busy.
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs }), undefined, {
+        shouldRetry: didNotAnswer,
+        onWait: ({ attempt, tries }) => setBusy(`Restoring your last review... The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
+      }));
       // A resumed review was not loaded through the pickers in this visit, so changing it starts from an empty choice.
       setResumable(undefined);
       setLoaded(undefined);
@@ -202,7 +340,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     } catch (failure) {
       // The session is still not back: keep the marker, so the next reconnect restores this review too.
       if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(resumable.id);
-      setError(message(failure));
+      setError(didNotAnswer(failure) ? `${message(failure)} ${SLOW_DATABASE}` : message(failure));
     } finally {
       operation.current = false;
       setBusy('');
@@ -236,7 +374,100 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
-  async function runItems(ids: string[]) {
+  /** What the person reads when results that a step finished could not be saved: where they are now, and what to do next. */
+  function unsavedText(names: string, kept: string[], outcome: Extract<SaveOutcome, { ok: false }>): string {
+    const reason = message(outcome.failure).replace(/[.\s]*$/, '');
+    if (outcome.why === 'refused') return `${names} finished, but the server did not accept their results. ${reason}. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.`;
+    if (outcome.why === 'session') {
+      return kept.length
+        ? `${names} finished, but their results could not be saved yet. ${SESSION_ENDED} The results are kept in this tab and are saved first once you reconnect, without running the checks again. Choose Reconnect and resume.`
+        : `${names} finished, but their results could not be saved. ${SESSION_ENDED} Everything checked before is saved. Choose Reconnect and resume to run the remaining checks again.`;
+    }
+    if (!kept.length) return `${names} finished, but their results could not be saved. ${reason}. Everything checked before is saved. Run the remaining checks again with Resume remaining checks.`;
+    if (outcome.why === 'stopped') return `Stopped while saving the results of ${names}. They are kept in this tab: choose Save pending results to save them without running the checks again.`;
+    // A refused call of the function to its own database reads like an ended session: reconnecting is the way out when it does not go away.
+    return message(outcome.failure) === SESSION_ENDED
+      ? `${names} finished, but the database did not accept their results yet. ${SESSION_ENDED} They are kept in this tab, so the checks do not run again: choose Reconnect and resume, or Save pending results. Everything checked before is saved.`
+      : `${names} finished, but the database did not accept their results yet (${reason}). They are kept in this tab, so the checks do not run again: choose Save pending results to save them. Everything checked before is saved.`;
+  }
+
+  /**
+   * Saves the results that steps of this review finished and the database did not accept, which this tab kept. It stops at the first that cannot be
+   * saved. `saved` are the checks whose results the database has now, `state` is the review as the server read it back (when it could), and
+   * `failure` is what stopped the rest, which stays kept.
+   */
+  async function savePending(id: string, announce: (text: string) => void): Promise<{ saved: string[]; dropped: string[]; state?: Record<string, unknown>; failure?: { names: string; kept: string[]; outcome: Extract<SaveOutcome, { ok: false }> } }> {
+    const saved: string[] = [];
+    const dropped: string[] = [];
+    const api = client;
+    if (!api) return { saved, dropped };
+    let state: Record<string, unknown> | undefined;
+    const finish = () => setPendingVersion((version) => version + 1);
+    for (const entry of pendingSavesFor(id)) {
+      const names = entry.itemIds.join(', ');
+      const outcome = await saveHandedBack((timeoutMs) => api.functions.saveReviewFindings.invoke({ runId: id, payload: entry.payload, seal: entry.seal }, { timeoutMs }), {
+        names, announce, stopped: () => stopRequested.current,
+      });
+      if (outcome.ok) {
+        forgetPendingSave(entry.seal);
+        saved.push(...entry.itemIds);
+        if (Array.isArray(outcome.answer.results)) state = outcome.answer;
+      } else if (outcome.why === 'refused') {
+        // The server will never take these results: the checks have to run again, and they are still missing from the review.
+        forgetPendingSave(entry.seal);
+        dropped.push(...entry.itemIds);
+      } else {
+        finish();
+        return { saved, dropped, state, failure: { names, kept: entry.itemIds, outcome } };
+      }
+    }
+    finish();
+    return { saved, dropped, state };
+  }
+
+  async function savePendingResults() {
+    if (!client || !run || busy || operation.current) return;
+    operation.current = true;
+    setRunning(true);
+    stopRequested.current = false;
+    setError('');
+    setNotice('');
+    try {
+      const flushed = await savePending(run.id, setBusy);
+      if (flushed.saved.length) {
+        applyReview(flushed.state ?? object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })))));
+      }
+      if (flushed.failure) {
+        if (flushed.failure.outcome.why === 'session') rememberInterruptedReview(run.id);
+        setError(unsavedText(flushed.failure.names, flushed.failure.kept, flushed.failure.outcome));
+      } else if (flushed.dropped.length) {
+        setError(`The server did not accept the kept results of ${flushed.dropped.join(', ')}: they do not come from this review, so they were dropped. Run those checks again with Retry failed checks or Resume remaining checks.`);
+      } else {
+        setNotice(flushed.saved.length ? `Saved the results of ${flushed.saved.join(', ')}.` : 'Nothing was waiting to be saved.');
+      }
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      operation.current = false;
+      setRunning(false);
+      setBusy('');
+    }
+  }
+
+  /**
+   * Asks the server whether the capacity of the model takes a query that reads nothing. Fabric says so in its own words when it does not, which is the only
+   * certain sign that the capacity is what is wrong. It never throws: a probe that cannot be made says nothing about the capacity.
+   */
+  async function probeCapacity(): Promise<CapacityProbe | undefined> {
+    if (!client || !run) return undefined;
+    try {
+      return capacityProbeFrom(await withToken({}, (userToken) => client.functions.capacityCheck.invoke({ modelUrl: run.modelUrl, userToken }, { timeoutMs: CAPACITY_PROBE_TIMEOUT_MS })));
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function runItems(ids: string[], options: { retrying?: boolean } = {}) {
     if (!client || !run || !foundryReady || busy || staleInputs || operation.current || !ids.length || !account) return;
     operation.current = true;
     setRunning(true);
@@ -244,14 +475,17 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     carryOn.current = undefined;
     setError('');
     setNotice('');
+    setCapacityNote(undefined);
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
     const targets = new Set(ids);
-    if (!questionsReady && ids.some((id) => /^i7[1-5]$/.test(id))) targets.add('i70');
-    // Checks that have all failed before are retried one per backend step from the start: sharing a step is what starved them.
-    const batchSize = ids.every((id) => results.some((result) => result.itemId === id && result.status === 'error')) ? 1 : 3;
-    const dependent = (item: Item) => /^i7[1-5]$/.test(item.id);
+    if (!questionsReady && ids.some((id) => NEEDS_QUESTIONS.test(id))) targets.add('i70');
+    // Checks that failed before are retried one per backend step from the start (sharing a step is what starved them) when the person asked to retry
+    // failed checks or the run holds nothing else.
+    const failedBefore = (itemId: string) => results.some((result) => result.itemId === itemId && lastRunFailed(result));
+    const onlyFailed = ids.every(failedBefore);
+    const dependent = (item: Item) => NEEDS_QUESTIONS.test(item.id);
     const stopped = () => {
       if (!stopRequested.current) return false;
       setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
@@ -262,30 +496,61 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       let prepared = questionsReady;
       // Checks the recovery of a lost step has already repeated on their own in this run.
       const repeated = new Set<string>();
-      // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again.
-      const settle = async (answer: Record<string, unknown>, batch: Item[]) => {
-        if (answer.unsaved !== undefined) {
-          const { payload, seal } = object(answer.unsaved);
-          for (let attempt = 1; ; attempt++) {
-            try {
-              return object(functionOutput(await client.functions.saveReviewFindings.invoke({
-                runId: run.id, payload: string(payload), seal: string(seal),
-              }, { timeoutMs: 60_000 })));
-            } catch (failure) {
-              if (attempt < 2 && !isSessionLost(failure)) {
-                await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_PAUSE_MS));
-                continue;
-              }
-              // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
-              const lost = isSessionLost(failure);
-              if (lost) rememberInterruptedReview(run.id);
-              const next = lost ? 'Choose Reconnect and resume to run the remaining checks again.' : 'Run the remaining checks again with Resume remaining checks.';
-              throw new UnsavedVerdictsError(`${batch.map((item) => item.id).join(', ')} finished, but their results could not be saved. ${message(failure).replace(/[.\s]*$/, '.')} Everything checked before is saved. ${next}`);
-            }
-          }
+      // A capacity that refuses requests fails every step that follows, after minutes of work: it is asked first, and the run does not start when it says no.
+      // The probe does not use the database, so it answers when the database is what the capacity refuses.
+      setBusy('Asking Fabric whether its capacity takes requests...');
+      const capacity = await probeCapacity();
+      if (capacity?.state === 'limited') throw new CapacityLimitError(`${CAPACITY_LIMIT_TEXT} Nothing was started. When it has recovered, run the checks again.`);
+      if (capacity?.state === 'slow') {
+        setCapacityNote({ runId: run.id, text: `The Fabric capacity is slow to answer (${seconds(capacity.ms)} for a query that reads nothing), probably because it is close to its limits (or because the model had to be loaded first). The checks go on, but they may take longer than usual, and some may not finish: if so, wait a while and use Retry failed checks.` });
+      }
+      // Results that an earlier step finished and the database did not accept are saved before anything runs: running those checks again would only repeat work that is done.
+      if (pendingSavesFor(run.id).length) {
+        const flushed = await savePending(run.id, setBusy);
+        if (flushed.saved.length) {
+          const state = flushed.state ?? object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
+          latest = validateResults(state.results, sections);
+          prepared = state.questionsReady === true;
+          applyReview(state);
+          for (const itemId of flushed.saved) targets.delete(itemId);
         }
-        // The results are saved but the step could not read the review back: the page asks for it.
-        if (!Array.isArray(answer.results)) return object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+        if (flushed.failure) {
+          if (flushed.failure.outcome.why === 'session') rememberInterruptedReview(run.id);
+          throw new UnsavedVerdictsError(unsavedText(flushed.failure.names, flushed.failure.kept, flushed.failure.outcome));
+        }
+      }
+      // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again:
+      // it keeps them in this tab from the moment they arrive, and asks again, with growing waits, while the database does not accept them.
+      const settle = async (handed: Record<string, unknown>, batch: Item[]) => {
+        let answer = handed;
+        if (handed.unsaved !== undefined) {
+          const { payload, seal } = object(handed.unsaved);
+          const names = batch.map((item) => item.id).join(', ');
+          const keptIds = realVerdictIds(string(payload), batch.map((item) => item.id));
+          const entry: PendingSave = { runId: run.id, itemIds: keptIds, payload: string(payload), seal: string(seal), at: Date.now() };
+          // Execution errors are not worth keeping (the checks have to run again anyway); a real verdict is the work of an agent.
+          if (keptIds.length) {
+            rememberPendingSave(entry);
+            setPendingVersion((version) => version + 1);
+          }
+          const outcome = await saveHandedBack((timeoutMs) => client.functions.saveReviewFindings.invoke({ runId: run.id, payload: entry.payload, seal: entry.seal }, { timeoutMs }), {
+            names, announce: setBusy, stopped: () => stopRequested.current,
+          });
+          if (!outcome.ok) {
+            // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
+            if (outcome.why === 'session') rememberInterruptedReview(run.id);
+            if (outcome.why === 'refused') {
+              forgetPendingSave(entry.seal);
+              setPendingVersion((version) => version + 1);
+            }
+            throw new UnsavedVerdictsError(unsavedText(names, keptIds, outcome));
+          }
+          forgetPendingSave(entry.seal);
+          setPendingVersion((version) => version + 1);
+          answer = outcome.answer;
+        }
+        // The results are saved but the server could not read the review back: the page asks for it.
+        if (!Array.isArray(answer.results)) return object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
         return answer;
       };
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
@@ -301,13 +566,18 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         latest = validateResults(response.results, sections);
         prepared = response.questionsReady === true;
         applyReview(response);
+        // Fabric refused the queries of the step because its capacity is over its limits: what the step could not check is an error to run again, and every step that
+        // follows would be refused the same way, so the run ends here.
+        if (answer.capacityLimited === true) {
+          throw new CapacityLimitError(`Fabric refused the queries of ${batch.map((item) => item.id).join(', ')}, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept: when it has recovered, choose Resume remaining checks.`);
+        }
       };
       // A step that never answered says nothing about its checks: the server may have saved some of them, or may still be running them (a platform
       // failure ends the request, not the step). Ask it what it kept, wait for the step to finish if it can still be running, then repeat
       // only what is missing, one check per step, and once. A second silence ends the run with a message that says how to carry on.
       // `before` holds the stamp of each check's saved verdict when the step was sent: a verdict the step saved has another one, whatever it said
       // before (a check that is run again already has a verdict, and so may one that failed earlier).
-      const recoverLostStep = async (batch: Item[], title: string, lost: unknown, startedAt: number, before: Map<string, string | undefined>) => {
+      const recoverLostStep = async (batch: Item[], title: string, startedAt: number, before: Map<string, string | undefined>) => {
         const names = batch.map((item) => item.id).join(', ');
         const rowOf = (item: Item) => latest.find((result) => result.itemId === item.id);
         // Without stamps (a server that sends none) a verdict counts as saved by the step once it is not an execution error.
@@ -316,7 +586,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           return !!row && (row.updatedAt === undefined ? row.status !== 'error' : row.updatedAt !== before.get(item.id));
         };
         const stillRunning = () => batch.filter((item) => !saved(item));
-        const toRepeat = () => batch.filter((item) => !saved(item) || rowOf(item)?.status === 'error');
+        const toRepeat = () => batch.filter((item) => {
+          const row = rowOf(item);
+          return !row || !saved(item) || lastRunFailed(row);
+        });
         const elapsed = () => recoveryTiming.now() - startedAt;
         const readSaved = async (timeoutMs = 60_000) => {
           const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
@@ -326,31 +599,40 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         };
         setBusy(`The server did not answer for ${names}. Checking what it saved...`);
         await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
+        // The page could not read what a step that never answered saved. Fabric can say why, for certain, when its capacity is the reason: the probe answers without the database.
+        const silence = async (failure: unknown): Promise<Error> => {
+          if (isSessionLost(failure)) return failure instanceof Error ? failure : new Error(SESSION_ENDED);
+          setBusy(`The server did not answer for ${names}. Asking Fabric whether its capacity is over its limits...`);
+          if (isCapacityLimit(failure) || (await probeCapacity())?.state === 'limited') {
+            return new CapacityLimitError(`The server did not answer for ${names}, and Fabric says why. ${CAPACITY_LIMIT_TEXT} Everything checked before is saved, and the step may have saved some of its own checks too. When the capacity has recovered, reload the app and choose Resume last review: it shows what was saved.`);
+          }
+          return new LostStepError(`The server did not answer for ${names}, and the page could not read what it had saved. The database behind this app is probably slow because the Fabric capacity is busy. Everything checked before is saved: wait a minute or two, then reload the app and choose Resume last review to carry on.`);
+        };
         try {
           await readSaved();
-        } catch {
-          throw lost;
+        } catch (failure) {
+          throw await silence(failure);
         }
-        let lastReadFailed = false;
+        let lastReadFailed: unknown;
         while (stillRunning().length && elapsed() < recoveryTiming.stepCeilingMs) {
           setBusy(`The server did not answer for ${names}. Waiting for the step to finish on the server...`);
           await new Promise((resolve) => setTimeout(resolve, Math.min(recoveryTiming.pollMs, recoveryTiming.stepCeilingMs - elapsed())));
           if (stopped()) return;
           try {
             await readSaved(Math.min(60_000, Math.max(5_000, recoveryTiming.stepCeilingMs - elapsed())));
-            lastReadFailed = false;
+            lastReadFailed = undefined;
           } catch (failure) {
             // A session that ended says so now, not after the wait; any other failure is tried again at the next look.
             if (isSessionLost(failure)) throw failure;
-            lastReadFailed = true;
+            lastReadFailed = failure;
           }
         }
         // Nothing is repeated on what was read before a read that failed: the step may have saved its verdicts since.
-        if (lastReadFailed) {
+        if (lastReadFailed !== undefined) {
           try {
             await readSaved();
-          } catch {
-            throw lost;
+          } catch (failure) {
+            throw await silence(failure);
           }
         }
         for (const item of toRepeat()) {
@@ -362,7 +644,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             await callStep([item]);
           } catch (again) {
             if (!isStepLost(again)) throw again;
-            throw new LostStepError(`${message(again)}. The server did not answer for ${item.id}, even when it ran on its own. Everything checked so far is saved. Run the remaining checks again with Resume remaining checks (or Run full checklist if nothing has been assessed yet).`);
+            const why = (await probeCapacity())?.state === 'limited' ? ` ${CAPACITY_LIMIT_TEXT}` : '';
+            throw new LostStepError(`${message(again).replace(/[.\s]*$/, '')}. The server did not answer for ${item.id}, even when it ran on its own.${why} Everything checked so far is saved. Run the remaining checks again with Resume remaining checks (or Run full checklist if nothing has been assessed yet).`);
           }
         }
       };
@@ -374,24 +657,22 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           await callStep(batch);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
-          await recoverLostStep(batch, title, failure, startedAt, before);
+          await recoverLostStep(batch, title, startedAt, before);
         }
       };
       for (const section of sections) {
         const items = section.items.filter((item) => targets.has(item.id));
-        const preparation = items.filter((item) => item.id === 'i70');
-        const remaining = items.filter((item) => item.id !== 'i70');
-        const batches = [...(preparation.length ? [preparation] : []), ...planBatches(remaining, batchSize)];
+        const { batches, alone } = planSection(items, { failedBefore, retrying: options.retrying === true, onlyFailed });
         for (const batch of batches) {
           if (stopped()) return;
           if (batch.some(dependent) && !prepared) continue;
           await check(batch, section.title, 'Foundry agent checking');
-          // Checks that shared a backend step may have run out of time together: each one that failed gets a single retry with a whole step to itself.
-          // A check that already had a step to itself gets the same single retry when it ends in an execution error, because a one-off delay of the
-          // service can use up a whole step. Not when failed checks are being retried on request (they already are alone), not i70 (the checks that
+          // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
+          // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
+          // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
           // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
-          if (batch.length < 2 && (batchSize === 1 || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
-          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && result.status === 'error'))) {
+          if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
+          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
             if (stopped()) return;
             if (dependent(item) && !prepared) continue;
             await check([item], section.title, 'Foundry agent re-checking', ' on its own');
@@ -404,20 +685,29 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         setBusy('Writing the executive summary...');
         await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
-      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
-      if (latest.some((result) => result.status === 'error')) setError('Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
+      if (latest.some((result) => result.status === 'error')) {
+        // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
+        setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
+          ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
+          : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      }
     } catch (failure) {
       const reason = message(failure);
       if (isSessionLost(failure)) {
         // Everything already checked is saved. Remember the review, so that once the session is back it is restored and carries on.
         rememberInterruptedReview(run.id);
         setError(`${reason} Completed findings have been saved. Choose Reconnect and resume to carry on where it stopped.`);
-      } else if (failure instanceof LostStepError || failure instanceof UnsavedVerdictsError) {
+      } else if (failure instanceof LostStepError || failure instanceof UnsavedVerdictsError || failure instanceof CapacityLimitError) {
         setError(reason);
+      } else if (isCapacityLimit(failure)) {
+        // Fabric's own words for it, from somewhere the page did not expect them: the review is read again by reloading, as after any call that did not answer.
+        setError(`${reason} Everything checked before is saved. When the capacity has recovered, reload the app and choose Resume last review.`);
       } else {
         // A review tied to another sign-in cannot be resumed by reloading; the message already says to load the model again.
         const advice = /load the model again/i.test(reason) ? '' : ' Completed findings have been saved. Reload the app and choose Resume last review to continue.';
-        setError(`${reason}${advice}`);
+        const stated = advice && !/[.!?]\s*$/.test(reason) ? `${reason.trimEnd()}.` : reason;
+        setError(`${stated}${advice}`);
       }
     } finally {
       operation.current = false;
@@ -444,7 +734,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setSelected(new Set());
     try {
       await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
-      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: 60_000 }));
+      applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: READ_TIMEOUT_MS }));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -457,6 +747,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     if (!client || !run || busy) return;
     setError('');
     setBusy('Loading finding details...');
+    // The page behind becomes inert as the details open, and the focus has to be read before that.
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       setDetail({ item, html: await client.functions.itemDetails.invoke({ runId: run.id, itemId: item.id }) });
       setFix(undefined);
@@ -469,17 +761,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
 
   async function previewFix() {
     if (!client || !run || !foundryReady || !detail || busy) return;
+    const finding = results.find((result) => result.itemId === detail.item.id);
     setError('');
     setFix(undefined);
-    setBusy('Foundry agent is preparing proposed TMDL edits on a copy. The semantic model will not be modified...');
+    setBusy(finding?.fixable
+      ? 'Foundry agent is preparing proposed TMDL edits on a copy. The semantic model will not be modified...'
+      : 'Foundry agent is drafting the text for you to paste. Nothing in the semantic model or its settings is changed...');
     try {
-      const value = object(functionOutput(await client.functions.previewReviewFix.invoke({
+      setFix(fixFrom(functionOutput(await client.functions.previewReviewFix.invoke({
         runId: run.id, itemId: detail.item.id,
-      }, { timeoutMs: 245_000 })));
-      setFix({
-        summary: string(value.summary), warnings: array(value.warnings).map(string),
-        noFix: string(value.noFix), html: string(value.html), patch: string(value.patch), zip: string(value.zip),
-      });
+      }, { timeoutMs: 245_000 }))));
     } catch (failure) {
       setError(message(failure));
     } finally {
@@ -523,7 +814,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         settle();
         if (currentRun.current !== runId) return;
         setSignoffs({ ...confirmed, ...Object.fromEntries(unsaved.current) });
-        setApproval(gate);
+        putApproval((previous) => carryEvaluation(gate, previous));
       } catch (failure) {
         settle();
         if (currentRun.current !== runId) return;
@@ -546,17 +837,84 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       const response = object(functionOutput(await withToken({ approval: method === 'api' }, (userToken) => client.functions.applyCopilotApproval.invoke({
         runId: run.id, setting, method, userToken,
       }, { timeoutMs: 120_000 }))));
-      setApproval(approvalFrom(response.approval));
+      const next = approvalFrom(response.approval);
+      putApproval((previous) => carryEvaluation(next, previous));
     } finally {
       operation.current = false;
       setBusy('');
     }
   }
 
+  // The acceptance is recorded for the evaluation the person is looking at; the approval is then read again, because the server decides
+  // whether it still matches. Errors are left to the approval panel, which shows them next to the button.
+  async function acknowledgeEvaluation() {
+    if (!client || !run || busy || operation.current) throw new Error('Another operation is still running. Try again when it finishes.');
+    const evalRunId = approval?.evaluation?.runId ?? '';
+    operation.current = true;
+    setBusy('Recording your confirmation...');
+    try {
+      await withToken({}, (userToken) => client.functions.evalAcknowledge.invoke({ runId: run.id, evalRunId, userToken }, { timeoutMs: 60_000 }));
+      let refreshed: Record<string, unknown>;
+      try {
+        refreshed = object(functionOutput(await client.functions.approvalState.invoke({ runId: run.id }, { timeoutMs: 60_000 })));
+      } catch (failure) {
+        if (isSessionLost(failure)) throw failure;
+        throw new Error(`Your choice was saved, but the approval could not be read again. ${message(failure).replace(/[.\s]*$/, '.')} Try again, or reload the app.`);
+      }
+      const next = approvalFrom(refreshed.approval === undefined ? refreshed : refreshed.approval);
+      putApproval((previous) => carryEvaluation(next, previous));
+    } finally {
+      operation.current = false;
+      setBusy('');
+    }
+  }
+
+  // A page that says it is busy is only left once the person agreed: what it was asked to do afterwards waits for that answer.
+  function goToPage(next: Page, follow?: Follow) {
+    if (next !== page && reason) {
+      const active = document.activeElement;
+      leaveOpener.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      setLeaving({ next, follow, instance });
+      return;
+    }
+    showPage(next);
+    followUp(follow);
+  }
+  function followUp(follow?: Follow) {
+    if (!follow) return;
+    if ('rerun' in follow) {
+      void runItems(follow.rerun);
+      return;
+    }
+    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === follow.open);
+    if (item && results.some((result) => result.itemId === item.id)) void openDetails(item);
+  }
+  function leavePage() {
+    if (!leaving) return;
+    setLeaving(undefined);
+    showPage(leaving.next);
+    followUp(leaving.follow);
+  }
+  // The pages other than Review reach back into it through these: they open a finding's details, or run checks again after a change.
+  function openFinding(itemId: string) {
+    if (sections.some((section) => section.items.some((candidate) => candidate.id === itemId))) goToPage('review', { open: itemId });
+  }
+  function rerunItems(itemIds: string[]) {
+    goToPage('review', { rerun: itemIds });
+  }
+
   const total = sections.reduce((count, section) => count + section.items.length, 0);
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
   const failed = results.filter((result) => result.status === 'error').map((result) => result.itemId);
+  // A check whose latest run did not finish still shows the result of an earlier run, which counts as assessed: the page says so, and offers to run it again.
+  const kept = results.filter(keptAfterFailedRerun).map((result) => result.itemId);
+  // What Retry failed checks runs: the checks without a result, the ones that kept an earlier result, and the checks that wait for the questions of a failed i70.
+  const retryable = [...new Set([...failed, ...kept, ...(failed.includes('i70') ? missing.filter((id) => NEEDS_QUESTIONS.test(id)) : [])])];
+  // Results that finished but that the database did not accept: kept in this tab until they are saved. They are read at each render (a few
+  // kilobytes at most); changing them asks for a new render.
+  const pending = runId ? pendingSavesFor(runId) : [];
+  const pendingIds = [...new Set(pending.flatMap((entry) => entry.itemIds))];
   const unverifiedIds = new Set(approval?.unverified.map((entry) => entry.itemId) ?? []);
   const countOf = (status: string) => results.filter((result) => result.status === status).length;
   const percent = Math.round((assessed.length / (total || 1)) * 100);
@@ -579,11 +937,27 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     { title: 'Approve for Copilot', caption: settingsRecorded ? 'Recorded' : 'The final step', state: !everythingAssessed || !remediated ? 'todo' : settingsRecorded ? 'done' : 'current' },
   ];
   const detailFinding = detail && results.find((result) => result.itemId === detail.item.id);
+  // What the Preview button does depends on who can make the change: a definition edit is previewed as a diff, a setting the user configures is drafted.
+  const previewLabel = detailFinding?.fixable ? 'Preview fix' : detailFinding?.draftable ? 'Draft it' : undefined;
+  const pageProps: PageProps | undefined = client && run ? {
+    client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
+    withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy, refreshGate,
+  } : undefined;
+  const signInBar = (
+    <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
+      hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
+  );
+  // The sign-in bar sits on the Review page; the other pages show it too when the person has to act on it.
+  const signInNeeded = authSettings !== undefined && !session.restoring && (!account || session.expired || !!session.problem);
   return (
     <main className="min-h-screen bg-[#f3f5f9] text-slate-900">
       <Hero health={health} ready={foundryReady} total={total} />
-      <div className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
+      <div inert={detail || asking ? true : undefined} className="relative z-10 mx-auto -mt-[4.5rem] max-w-7xl space-y-5 px-4 pb-20 sm:px-8">
         <Stepper steps={steps} />
+        {pageProps && <PageTabs base={tabsBase} page={page} onSelect={(next) => goToPage(next)} assessed={assessed.length} total={total} evaluation={approval?.evaluation} improveCount={improveCount}
+          working={reason ? { page, reason } : undefined} modelName={pageProps.run.displayName} selectedRef={selectedTab} />}
+        <PageTabPanel base={tabsBase} page="review" active={page === 'review'} tabbed={!!pageProps} className="space-y-5">
+        {/* Down to the closing PageTabPanel is the Review page, as it was; its lines keep their old indentation so that the change stays readable. */}
         <section aria-labelledby={modelHeadingId} className={`${card} rise`}>
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4 border-b border-slate-100 px-6 py-5">
             <div className="flex items-start gap-3">
@@ -593,8 +967,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <p className="mt-0.5 text-sm text-slate-500">Only the workspaces and models your own account can open are listed.</p>
               </div>
             </div>
-            <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
-              hint={signInHint} disabled={!!busy} onSignIn={() => void session.signIn()} />
+            {signInBar}
           </div>
           <div className="space-y-5 px-6 py-5">
             {showPickers ? (
@@ -631,12 +1004,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           </div>
         )}
         {reconnected && !error && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Your Fabric session was reconnected and this review was restored where it stopped.</p>}
+        {capacityNote && capacityNote.runId === run?.id && <p className={callout.warn}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden /><span>{capacityNote.text}</span></p>}
         <section aria-label="Run the checks" className={`${card} rise space-y-4 p-5 sm:p-6`}>
           <div className="flex flex-wrap items-center gap-2.5">
             <button type="button" className={primary} disabled={!canRun} onClick={() => void runItems(sections.flatMap((section) => section.items.map((item) => item.id)))}><Play className="size-4" aria-hidden />Run full checklist</button>
             <button type="button" className={button} disabled={!canRun || !selected.size} onClick={() => void runItems([...selected])}><ListChecks className="size-4" aria-hidden />Run selected</button>
             {!!assessed.length && !!missing.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(missing)}>Resume remaining checks</button>}
-            {!!failed.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(failed)}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
+            {!!retryable.length && <button type="button" className={button} disabled={!canRun} onClick={() => void runItems(retryable, { retrying: true })}><RotateCw className="size-4" aria-hidden />Retry failed checks</button>}
             {!!total && !missing.length && run?.status !== 'complete' && <button type="button" className={button} disabled={!foundryReady || !!busy || staleInputs} onClick={() => void generateSummary()}><Sparkles className="size-4" aria-hidden />Generate summary</button>}
             {running && <button type="button" className={stop} onClick={() => { stopRequested.current = true; }}><Square className="size-3.5" aria-hidden />Stop after current batch</button>}
             <button type="button" className={button} disabled={!results.length || !!busy} onClick={() => void openReport()}><FileText className="size-4" aria-hidden />Open full report</button>
@@ -653,6 +1027,24 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
           </div>
           {!!run && !!authSettings && !account && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to run checks with your own access.</p>}
+          {!!pendingIds.length && (
+            <div role="group" aria-label="Results waiting to be saved" className={callout.warn}>
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span className="min-w-0 flex-1">
+                The results of {pendingIds.join(', ')} are finished but not saved yet: the database did not accept them. They are kept in this browser tab, so the checks do not run again.
+              </span>
+              <button type="button" className={button} disabled={!!busy || running || !client} onClick={() => void savePendingResults()}><Save className="size-4" aria-hidden />Save pending results</button>
+            </div>
+          )}
+          {!!kept.length && (
+            <p className={callout.warn}>
+              <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <span>
+                {kept.length === 1 ? '1 check' : `${kept.length} checks`} did not finish when run again, so {kept.length === 1 ? 'it keeps' : 'they keep'} the result of the earlier run on this model: {kept.join(', ')}.
+                {' '}Use Retry failed checks to run {kept.length === 1 ? 'it' : 'them'} again.
+              </span>
+            </p>
+          )}
           <div className="space-y-3 border-t border-slate-100 pt-4">
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-sm font-semibold text-slate-900">{assessed.length} / {total} checks assessed</span>
@@ -674,8 +1066,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             </div>
           </div>
         </section>
+        {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
-        {approval && !!results.length && <RemediationSummary approval={approval} />}
+        {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
         {sections.map((section) => (
           <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}
             busy={!!busy} staleInputs={staleInputs} canRun={canRun}
@@ -690,30 +1083,52 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
             extraPermissions={authSettings?.approvalScopes.map((scope) => scope.split('/').pop() ?? scope) ?? []}
             itemText={(itemId) => sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId}
-            onApply={applyApproval} />
+            onApply={applyApproval} onAcknowledgeEvaluation={acknowledgeEvaluation} onOpenEvaluate={() => showPage('evaluate')} onReconnect={reconnectAndResume} />
+        )}
+        </PageTabPanel>
+        {pageProps && page !== 'review' && (
+          <PageNotices busy={busy} error={error} signIn={signInNeeded ? signInBar : undefined} onShowReview={() => goToPage('review')} onReconnect={reconnectAndResume} />
+        )}
+        {pageProps && (
+          <>
+            <PageTabPanel base={tabsBase} page="improve" active={page === 'improve'}>
+              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} />}
+            </PageTabPanel>
+            <PageTabPanel base={tabsBase} page="evaluate" active={page === 'evaluate'}>
+              {page === 'evaluate' && <EvaluatePage key={pageProps.run.id} {...pageProps} />}
+            </PageTabPanel>
+          </>
         )}
       </div>
+      {asking && <LeavePageDialog reason={reason} onStay={() => setLeaving(undefined)} onLeave={leavePage} />}
       {detail && (
         <>
           <div aria-hidden className="fixed inset-0 z-20 bg-slate-950/35 backdrop-blur-[2px]" onClick={() => { if (!busy) { setDetail(undefined); setFix(undefined); } }} />
-          <aside role="dialog" aria-modal="true" aria-label="Finding details" className="rise fixed inset-y-0 right-0 z-30 flex w-full max-w-3xl flex-col bg-white shadow-2xl ring-1 ring-slate-900/10">
+          <aside ref={drawer} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Finding details" className="rise fixed inset-y-0 right-0 z-30 flex w-full max-w-3xl flex-col bg-white shadow-2xl ring-1 ring-slate-900/10 outline-none"
+            onKeyDown={(event) => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); setDetail(undefined); setFix(undefined); } }}>
             <div className="flex items-start gap-4 border-b border-slate-100 bg-slate-50/70 px-6 py-4">
               <div className="min-w-0 flex-1 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
                   {detailFinding && <StatusBadge status={detailFinding.status} />}
+                  {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <RouteBadge route={detailFinding.route} />}
                   {detail.item.critical && <span className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical check</span>}
                 </div>
                 <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
+                {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <p className="text-sm text-slate-600">{ROUTE_TONES[detailFinding.route].hint}</p>}
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
             </div>
             <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
               <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
-              {detailFinding?.fixable && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}><Sparkles className="size-4" aria-hidden />Preview fix</button>}
+              {previewLabel && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}>{detailFinding?.fixable ? <Sparkles className="size-4" aria-hidden /> : <PenLine className="size-4" aria-hidden />}{previewLabel}</button>}
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
               {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
-              {fix && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
-                <h3 className="font-semibold text-slate-900">{fix.summary || fix.noFix}</h3>
+              {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
+              {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
+                <h3 className="font-semibold text-slate-900">{fix.summary || (fix.noFix ? NO_AUTOMATIC_FIX : '')}</h3>
+                {!fix.summary && !!fix.noFix && <p className="text-sm text-slate-700">{fix.noFix}</p>}
+                {fix.grounding && <GroundingNote grounding={fix.grounding} />}
+                {fix.risk && fix.risk !== 'none' && <p className="text-sm text-slate-700">Risk: {fix.risk === 'safe' ? 'safe metadata change' : fix.risk === 'review' ? 'needs careful review' : 'blocked from automatic application'}</p>}
                 <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
                 <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>
                 <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
@@ -722,6 +1137,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                   <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}><Download className="size-4" aria-hidden />Download model copy ZIP</button>
                 </div>}
               </section>}
+              {fix?.proposalId && <div className="mt-4 flex flex-wrap items-center gap-3">
+                <p className="text-sm text-slate-600">{fix.reused ? 'Showing the saved proposal.' : 'This proposal is saved.'} Improve uses these exact changes.</p>
+                <button type="button" className={button} onClick={() => { setDetail(undefined); setFix(undefined); goToPage('improve'); }}>Open Improve</button>
+              </div>}
             </div>
           </aside>
         </>

@@ -1,11 +1,14 @@
 import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
 import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
+import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
+import { definitionPolling } from '../dist/fabricItems.js';
 import { setItemSignoff } from '../dist/remediation.js';
 import { checklist } from '../dist/runs.js';
 
@@ -22,15 +25,31 @@ const cases = Array.from({ length: 8 }, (_, index) => ({ id: `q${index + 1}`, qu
 let output;
 let requests;
 let modelAccess;
+/** What the Power BI query service answers to every query; a service that is not told to refuse answers nothing the tests need. */
+let queryRefusal;
 const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
+/** The Power BI MCP of the query service, as far as the app uses it: it connects to the model and refuses every query with `queryRefusal`. */
+function queryService(init) {
+  const reply = (result, id) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'Content-Type': 'application/json' } });
+  if (init.method === 'GET') return new Response(null, { status: 405 });
+  const body = JSON.parse(init.body);
+  if (String(body.method).startsWith('notifications/')) return new Response(null, { status: 202 });
+  if (body.method === 'initialize') return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }, body.id);
+  const { name } = body.params;
+  const failed = name === 'dax_query_operations';
+  const data = name === 'connection_operations' ? { connectionName: 'pinned' } : name === 'database_operations' ? [{ id: url.split('/').at(-1), name: 'Test model' }] : {};
+  return reply({ content: [{ type: 'text', text: JSON.stringify({ message: failed ? queryRefusal : 'OK', data }) }], isError: failed }, body.id);
+}
 beforeEach(() => {
   output = [];
   requests = [];
   modelAccess = 200;
+  queryRefusal = 'DAX query execution failed: Query (1, 2) The syntax is incorrect.';
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
     if (String(target).includes('api.powerbi.com')) return new Response(modelAccess === 200 ? '{}' : null, { status: modelAccess });
+    if (String(target).includes('/mcp/powerbi/authoring')) return queryService(init);
     if (String(target).includes('login.microsoftonline.com')) return json({ access_token: 'test-token', expires_in: 3600 });
     if (String(target).includes('/conversations?')) return json({ id: `conversation-${requests.length}` });
     if (String(target).includes('/responses?')) {
@@ -195,6 +214,99 @@ test('a failed agent becomes an execution error that survives reload and cannot 
   assert.equal(rows.ReviewRun[0].status, 'partial');
 });
 
+test('a re-run that does not finish keeps the verdict of the earlier run, says so, and keeps its tick', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await setItemSignoff(ctx, run.id, 'i01', true);
+  const stamp = rows.ReviewFinding[0].updatedAt;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  output = [];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  const [kept] = answer.results;
+  assert.equal(kept.status, 'warn', 'an execution error is not an assessment, so it never replaces one');
+  assert.equal(kept.headline, 'Finding i01');
+  assert.equal(kept.recommendation, '- Use none for ID summarization.');
+  assert.match(kept.evidence, /^- \*\*Re-run did not finish \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\):\*\* .*without recording.* The result below is from an earlier run on this model\.\n- \*\*Column:\*\* A\[ID\]$/);
+  assert.deepEqual(answer.kept, ['i01']);
+  assert.match(answer.errors.i01, /without recording/, 'the page still learns why the run did not finish');
+  assert.ok(rows.ReviewFinding[0].updatedAt > stamp, 'the stamp moves, which is how a page that lost the answer tells that the step saved it');
+  assert.equal(rows.ReviewSignoff[0].done, true, 'the tick stays: the verdict it was made against did not change');
+  assert.deepEqual(JSON.parse(await reviewState(ctx, run.id)).results, answer.results);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01')).events.join('\n'), /the earlier verdict of i01 was kept because this run did not finish/);
+  assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /Re-run did not finish/, 'the report says which results are from an earlier run');
+});
+
+test('the note about a re-run that did not finish is never stacked, and a run that finishes replaces both the result and the note', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'fail')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const original = rows.ReviewFinding[0].evidence;
+  output = [];
+  for (let attempt = 0; attempt < 3; attempt++) await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(rows.ReviewFinding[0].status, 'fail');
+  assert.equal(rows.ReviewFinding[0].evidence.split('Re-run did not finish').length, 2, 'one note however often it happens');
+  assert.ok(rows.ReviewFinding[0].evidence.endsWith(`\n${original}`), 'the earlier evidence is untouched below it');
+
+  output = [verdict('i01', 'pass')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.results[0].status, 'pass');
+  assert.equal(answer.results[0].evidence, '- **Column:** A[ID]');
+  assert.deepEqual(answer.kept, []);
+});
+
+test('a check that never had a verdict is still an execution error, and a later failure only replaces its reason', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [];
+  const first = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(first.results[0].status, 'error');
+  assert.deepEqual(first.kept, []);
+  rows.ReviewFinding[0].evidence = '- **Reason:** an older reason';
+  const second = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(second.results[0].status, 'error');
+  assert.match(second.results[0].evidence, /without recording/);
+  assert.deepEqual(second.kept, []);
+  assert.equal(rows.ReviewFinding.length, 1);
+});
+
+test('a question set that could not be prepared again leaves the earlier one, the verdict of i70 and the checks that use it as they were', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+  await runReviewItems(ctx, run.id, ['i70'], token);
+  output = [verdict('i71', 'warn')];
+  await runReviewItems(ctx, run.id, ['i71'], token);
+  const questions = await readArtifact(ctx, run.id, 'validation-questions');
+
+  output = [];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i70'], token));
+  assert.deepEqual(answer.kept, ['i70']);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i70:pass', 'i71:warn']);
+  assert.equal(answer.questionsReady, true);
+  assert.equal(await readArtifact(ctx, run.id, 'validation-questions'), questions);
+  assert.ok(!rows.ReviewFinding.find((finding) => finding.itemId === 'i71').evidence.includes('Re-run did not finish'), 'the dependent check was not touched');
+});
+
+test('verdicts that a step hands back are kept in front of an execution error the same way', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const sealed = sealVerdicts(ctx, run.id, [
+    { itemId: 'i01', status: 'error', headline: 'The agent could not complete this check.', evidence: '- **Reason:** the step ran out of time', recommendation: '- Run it again.', fixable: false },
+    { itemId: 'i02', status: 'error', headline: 'The agent could not complete this check.', evidence: '- **Reason:** the step ran out of time', recommendation: '- Run it again.', fixable: false },
+  ]);
+  const state = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  const byItem = Object.fromEntries(state.results.map((entry) => [entry.itemId, entry]));
+  assert.equal(byItem.i01.status, 'warn');
+  assert.match(byItem.i01.evidence, /^- \*\*Re-run did not finish \(.*\):\*\* the step ran out of time\. The result below is from an earlier run/);
+  assert.equal(byItem.i02.status, 'error', 'a check that never had a verdict stays an execution error');
+});
+
 test('re-running a check updates the same record and does not inflate counters or mutate source files', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -270,7 +382,8 @@ function failing(ctx, { onFindingSelect, onRunUpdate, onFullFindingSelect }) {
   ctx.getDataClient = () => ({
     ...data,
     ReviewFinding: { ...data.ReviewFinding, select: (fields) => {
-      const refusal = fields.length === 1 ? onFindingSelect?.() : onFullFindingSelect?.();
+      // The read of one verdict (before it is written) selects a few fields; the read of the whole review selects all of them.
+      const refusal = fields.length <= 5 ? onFindingSelect?.() : onFullFindingSelect?.();
       if (refusal) return refusal();
       return data.ReviewFinding.select(fields);
     } },
@@ -315,6 +428,46 @@ test('verdicts the database refuses after the agent finished travel back sealed,
   assert.equal(requests.length, asked, 'the check was not run again');
   await saveReviewFindings(ctx, run.id, answer.unsaved.payload, answer.unsaved.seal);
   assert.equal(rows.ReviewFinding.length, 1, 'saving the same verdicts again only replaces them');
+});
+
+const FABRIC_REFUSAL = "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+test('a step whose queries Fabric refuses because its capacity is over its limits answers with that, and the checks it could not do are errors to run again', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  queryRefusal = FABRIC_REFUSAL;
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' })];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i01', 'error']]);
+  assert.equal(answer.errors.i01, CAPACITY_LIMIT_TEXT);
+  assert.ok(answer.results[0].evidence.includes(CAPACITY_LIMIT_TEXT), 'the verdict itself says why, so that the page can tell the person when it reads it back');
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /Fabric refused a query because the capacity is over its limits: the step stops/);
+  assert.match(events, /the checks without a verdict are execution errors/);
+  assert.equal(requests.filter(({ target }) => target.includes('/responses?')).length, 1, 'the agent was not asked again');
+});
+
+test('a query that fails for another reason does not mark the step as refused by the capacity', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }), verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal('capacityLimited' in answer, false);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i01', 'warn']]);
+});
+
+test('verdicts that the database refuses are handed back with the news that the capacity refused the queries, so the page stops the run', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  failing(ctx, { onFindingSelect: () => refuses('HTTP Error 401')() });
+  queryRefusal = FABRIC_REFUSAL;
+  output = [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' })];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.match(answer.unsaved.seal, /^[0-9a-f]{64}$/);
+  assert.equal(answer.errors.i01, CAPACITY_LIMIT_TEXT);
+  assert.deepEqual(JSON.parse(answer.unsaved.payload).verdicts.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:error']);
 });
 
 test('verdicts that come back are saved only when this server sealed them for this run and this user, and only for checks of the review', async () => {
@@ -396,6 +549,129 @@ test('a step that cannot finish answers before the platform gives up: with its v
   assert.match(trace.events.at(-1), /failed: The step did not finish in time/);
 });
 
+test('a database call that fails for a moment is repeated, the step still finishes, and its trace says what had to be repeated', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  let refusals = 2;
+  failing(ctx, { onFullFindingSelect: () => (refusals-- > 0 ? refuses('HTTP Error 503')() : undefined) });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(answer.unsaved, undefined);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`), ['i01:warn']);
+  assert.equal(rows.ReviewFinding.length, 1);
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01'));
+  const events = kept.events.join('\n');
+  assert.match(events, /database call "read the findings" failed after 0s \(HTTP Error 503\); trying again/);
+  assert.match(events, /database calls: 2 repeated, 0 slow/);
+  assert.match(kept.events.at(-1), /answered$/);
+});
+
+test('the verdicts of a step are written side by side, not one after the other', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  let running = 0;
+  let peak = 0;
+  ctx.getDataClient = () => ({
+    ...data,
+    ReviewFinding: {
+      ...data.ReviewFinding,
+      select: (fields) => {
+        const query = data.ReviewFinding.select(fields);
+        // The read that comes before the write of one verdict selects four fields.
+        if (fields.length !== 4) return query;
+        const execute = query.execute.bind(query);
+        query.execute = async () => {
+          running++;
+          peak = Math.max(peak, running);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          running--;
+          return execute();
+        };
+        return query;
+      },
+    },
+  });
+  output = [verdict('i01', 'warn'), verdict('i02', 'fail'), verdict('i03', 'pass')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02', 'i03'], token));
+  assert.equal(peak, 3);
+  assert.deepEqual(answer.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:fail', 'i03:pass']);
+  assert.equal(rows.ReviewFinding.length, 3);
+});
+
+test('results that a step handed back never replace a verdict that was written after they were produced', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const result = (status, headline) => ({ itemId: 'i01', status, headline, evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true });
+  const older = sealVerdicts(ctx, run.id, [result('fail', 'Produced a minute ago')], {}, new Date(Date.now() - 60_000));
+  // A later run of the check finished and saved its verdict while the older results were still waiting to be saved.
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const skipped = JSON.parse(await saveReviewFindings(ctx, run.id, older.payload, older.seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'warn', 'the later verdict stays');
+  assert.deepEqual([skipped.saved, skipped.newer], [[], ['i01']]);
+  assert.equal(skipped.results.find((entry) => entry.itemId === 'i01').status, 'warn');
+
+  const fresh = sealVerdicts(ctx, run.id, [result('fail', 'Produced now')]);
+  const written = JSON.parse(await saveReviewFindings(ctx, run.id, fresh.payload, fresh.seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'fail');
+  assert.deepEqual([written.saved, written.newer], [['i01'], []]);
+
+  // Results sealed before they carried a time (by a server of an older version) are saved as they always were.
+  const payload = JSON.stringify({ verdicts: [result('pass', 'From an older server')], diagnostics: {} });
+  const key = createHmac('sha256', 'test-secret').update('smc.unsaved-verdicts.v1').digest();
+  const seal = createHmac('sha256', key).update(`${run.id}\ntest-owner\n${payload}`).digest('hex');
+  const legacy = JSON.parse(await saveReviewFindings(ctx, run.id, payload, seal));
+  assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').status, 'pass');
+  assert.deepEqual([legacy.saved, legacy.newer], [['i01'], []]);
+});
+
+test('saving the results that were handed back answers within its time even when the review cannot be read back, and says which results it saved', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const sealed = sealVerdicts(ctx, run.id, [{ itemId: 'i01', status: 'warn', headline: 'Finding', evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: true }]);
+  failing(ctx, { onFullFindingSelect: hangs });
+  const started = Date.now();
+  const answer = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal, { readBackMs: 300 }));
+  assert.ok(Date.now() - started < 3_000, 'it did not wait for the database that went quiet');
+  assert.equal(answer.stateUnavailable, true);
+  assert.deepEqual(answer.saved, ['i01']);
+  assert.equal(rows.ReviewFinding.length, 1);
+});
+
+test('once the verdicts are saved, a database that goes quiet does not turn the step into a failure or hand the saved verdicts back', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  // Everything about the sign-offs (withdrawing a tick, reading the review back) never answers.
+  ctx.getDataClient = () => ({ ...data, ReviewSignoff: { ...data.ReviewSignoff, select: () => chain(() => new Promise(() => undefined)) } });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { deadlineMs: 5_500 }));
+  assert.equal(answer.unsaved, undefined, 'the verdicts are in the database: nothing is handed back');
+  assert.equal(answer.stateUnavailable, true);
+  assert.equal(rows.ReviewFinding.length, 1);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /verdicts saved/);
+  assert.match(events, /the review was not read back in time/);
+
+  // A step that runs out of time during that tail is an ordinary timeout: the page finds the verdicts in the database.
+  const second = testStore();
+  const prepared = JSON.parse(await prepareReview(second.ctx, url, '', token));
+  const secondData = second.ctx.getDataClient();
+  second.ctx.getDataClient = () => ({ ...secondData, ReviewSignoff: { ...secondData.ReviewSignoff, select: () => chain(() => new Promise(() => undefined)) } });
+  await assert.rejects(runReviewItems(second.ctx, prepared.run.id, ['i01'], token, { deadlineMs: 3_000 }), new RegExp(`${STEP_TIMED_OUT} \\(.*verdicts saved\\)`));
+  assert.equal(second.rows.ReviewFinding.length, 1);
+});
+
+test('a database that cannot be read is not mistaken for a review that has no owner', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const data = ctx.getDataClient();
+  ctx.getDataClient = () => ({ ...data, AgentArtifact: { ...data.AgentArtifact, select: () => { throw new Error('HTTP Error 503'); } } });
+  await assert.rejects(runReviewItems(ctx, run.id, ['i01'], token), /HTTP Error 503/);
+  await assert.rejects(hostedState(ctx), /HTTP Error 503/);
+});
+
 test('the trace of a step that ended with an execution error is kept under a name of its own, and a clean step leaves none', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -406,7 +682,8 @@ test('the trace of a step that ended with an execution error is kept under a nam
 
   output = [];
   const failed = JSON.parse(await runReviewItems(ctx, run.id, ['i01', 'i02'], token));
-  assert.deepEqual(failed.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:error', 'i02:error']);
+  // i01 had a verdict, which an execution error does not replace (the next tests cover that); i02 never had one.
+  assert.deepEqual(failed.results.map((entry) => `${entry.itemId}:${entry.status}`).sort(), ['i01:warn', 'i02:error']);
   const kept = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i01-i02'));
   assert.deepEqual(kept.items, ['i01', 'i02']);
   assert.equal(kept.state, 'finished');
@@ -476,6 +753,47 @@ test('a complete summary requires all in-scope items and zero execution errors',
   assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /All recorded assessments/);
 });
 
+test('actionable findings carry the route of the change they ask for; a stale fixable flag on a user setting becomes a draft', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'pass'), verdict('i04', 'warn'), verdict('i13', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01', 'i04', 'i13'], token);
+  output = [verdict('i30', 'fail')];
+  await runReviewItems(ctx, run.id, ['i30'], token);
+  output = [verdict('i78', 'warn')];
+  await runReviewItems(ctx, run.id, ['i78'], token);
+  // A review saved before routes existed may have marked a setting fixable.
+  rows.ReviewFinding.find((row) => row.itemId === 'i30').fixable = true;
+  const results = JSON.parse(await reviewState(ctx, run.id)).results;
+  const shape = (id) => { const row = results.find((entry) => entry.itemId === id); return [row.route, row.fixable, row.draftable]; };
+  assert.deepEqual(shape('i01'), [undefined, false, undefined], 'a check that passed has no route');
+  assert.deepEqual(shape('i04'), ['process', false, false]);
+  assert.deepEqual(shape('i13'), ['agent-editable', true, false]);
+  assert.deepEqual(shape('i30'), ['user-config', false, true]);
+  assert.deepEqual(shape('i78'), ['service-only', false, false]);
+});
+
+test('a setting the user configures gets a paste-ready draft instead of a diff, and a finding nothing can change is refused', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i30'), /does not support a model-definition fix preview/, 'a check that was not run');
+  output = [verdict('i30', 'fail')];
+  await runReviewItems(ctx, run.id, ['i30'], token);
+  const draft = { target: 'AI instructions', title: 'Starter AI instructions', text: 'When users ask about margin, use [Standard Margin].', steps: ['Open Prep data for AI', 'Paste the text'], warnings: [] };
+  output = [tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }), tool('propose_draft', draft)];
+  const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i30'));
+  assert.deepEqual(preview.draft, draft);
+  assert.equal(preview.route, 'user-config');
+  assert.deepEqual([preview.html, preview.patch, preview.zip], ['', '', ''], 'no diff, patch or ZIP for a draft');
+  assert.equal(preview.noFix, '');
+  output = [verdict('i78', 'warn')];
+  await runReviewItems(ctx, run.id, ['i78'], token);
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i78'), /does not support a model-definition fix preview/);
+  output = [verdict('i01', 'pass')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  await assert.rejects(previewReviewFix(ctx, run.id, 'i01'), /does not support a model-definition fix preview/);
+});
+
 test('fix preview emits a real patch and ZIP from a copy, never a source write', async () => {
   const { ctx } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -483,10 +801,21 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   await runReviewItems(ctx, run.id, ['i13'], token);
   output = [
     tool('replace_in_model_file', { path: 'definition/tables/A.tmdl', old_str: 'summarizeBy: sum', new_str: 'summarizeBy: none' }),
-    tool('finish_fix', { summary: 'Do not sum IDs', warnings: [] }),
+    tool('finish_proposal', { summary: 'Do not sum IDs', warnings: [] }),
   ];
   const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
   assert.match(preview.patch, /\+\t\tsummarizeBy: none/);
+  assert.equal(preview.route, 'agent-editable');
+  assert.equal(preview.draft, undefined);
+  assert.ok(preview.proposalId);
+  assert.equal(preview.reused, false);
+  output = [];
+  const reused = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
+  assert.equal(reused.reused, true);
+  assert.equal(reused.proposalId, preview.proposalId);
+  assert.equal(reused.revision, preview.revision);
+  assert.equal(reused.patch, preview.patch);
+  assert.equal(reused.zip, preview.zip);
   const { unzipSync, strFromU8 } = await import('fflate');
   const zip = unzipSync(Buffer.from(preview.zip, 'base64'));
   assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);
@@ -519,6 +848,50 @@ test('the report-level measures of the connected reports are collected before th
   output = [verdict('i13', 'warn')];
   await runReviewItems(ctx, run.id, ['i13'], token);
   assert.ok(!lastPrompt().includes('Report Only Margin'), 'only the check that needs the scan carries it');
+});
+
+test('a step whose report exports Fabric refuses because its capacity is over its limits ends before the agent is asked, with execution errors and the news for the page', async (t) => {
+  definitionPolling.pauseMs = 1;
+  t.after(() => { definitionPolling.pauseMs = 1000; });
+  const { ctx } = testStore();
+  const reportId = '00000000-0000-0000-0000-0000000000aa';
+  const operation = 'https://wabi-west-us3-a-primary-redirect.analysis.windows.net/v1/operations/op-9';
+  const base = globalThis.fetch;
+  globalThis.fetch = async (target, init = {}) => {
+    const text = String(target);
+    if (text.includes('/items?type=Report')) return new Response(JSON.stringify({ value: [{ id: reportId, displayName: 'Plant dashboard' }] }));
+    if (text.endsWith(`/items/${reportId}/getDefinition`)) return new Response('', { status: 202, headers: { location: operation } });
+    if (text === operation) return new Response(JSON.stringify({ status: 'Failed', error: { errorCode: 'PFE_FABRIC_THROTTLED', message: FABRIC_REFUSAL } }));
+    return base(target, init);
+  };
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const before = requests.length;
+  // What the agent would record when it cannot read the reports, as its guidance tells it to.
+  output = [verdict('i14', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i14'], token));
+  assert.equal(answer.capacityLimited, true);
+  assert.deepEqual(answer.results.map((entry) => [entry.itemId, entry.status]), [['i14', 'error']], 'a warning that rests on nothing is not saved');
+  assert.equal(answer.errors.i14, CAPACITY_LIMIT_TEXT);
+  assert.equal(requests.slice(before).filter(({ target }) => target.includes('/responses?') || target.includes('/conversations?')).length, 0, 'the agent was not asked');
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /Fabric refused to export a report because the capacity is over its limits: the step stops/);
+  assert.match(events, /Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors/);
+});
+
+test('a Data Agent whose export Fabric refuses because its capacity is over its limits is told as that, not as a permission problem', async () => {
+  const { ctx } = testStore();
+  const agentId = '00000000-0000-0000-0000-0000000000dd';
+  const agentUrl = `https://app.fabric.microsoft.com/groups/00000000-0000-0000-0000-000000000001/aiskills/${agentId}`;
+  const base = globalThis.fetch;
+  const answers = (status, body) => { globalThis.fetch = async (target, init = {}) => (String(target).endsWith(`/items/${agentId}/getDefinition`) ? new Response(body, { status }) : base(target, init)); };
+  for (const status of [400, 429, 503]) {
+    answers(status, JSON.stringify({ errorCode: 'CapacityLimitExceeded', message: FABRIC_REFUSAL }));
+    await assert.rejects(prepareReview(ctx, url, agentUrl, token), { message: CAPACITY_LIMIT_TEXT }, String(status));
+  }
+  answers(403, '{}');
+  await assert.rejects(prepareReview(ctx, url, agentUrl, token), /Data Agent definition not readable \(403\)\. The signed-in user needs Read\+Write on the Data Agent\./);
+  answers(500, 'Internal error');
+  await assert.rejects(prepareReview(ctx, url, agentUrl, token), /Data Agent definition not readable \(500\)\./);
 });
 
 test('the Git connection and the findings recorded so far are collected for the Data Agent checks that need them', async () => {

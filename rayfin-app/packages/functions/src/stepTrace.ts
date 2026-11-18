@@ -55,7 +55,7 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
   const writeOnce = async () => {
     // The bound abandons the request without cancelling it; a late finish only rewrites the same record.
     const waited = options.writeMs ?? WRITE_MS;
-    const answered = await within(waited, writeArtifact(ctx, runId, STEP_TRACE_ARTIFACT, snapshot()).then(
+    const answered = await within(waited, writeArtifact(ctx, runId, STEP_TRACE_ARTIFACT, snapshot(), { tries: 1, quiet: true }).then(
       () => true,
       (error: unknown) => { fail(error instanceof Error ? error.message : 'write failed'); return true; },
     ), false);
@@ -106,7 +106,7 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
       const keep = finishing.problem === true || unusualEvent;
       await within(FINAL_WRITE_MS, (async () => {
         await write();
-        if (keep) await writeArtifact(ctx, runId, keptName, snapshot()).catch(() => undefined);
+        if (keep) await writeArtifact(ctx, runId, keptName, snapshot(), { tries: 1, quiet: true }).catch(() => undefined);
       })(), undefined);
     },
   };

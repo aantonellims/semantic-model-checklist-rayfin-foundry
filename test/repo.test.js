@@ -93,13 +93,83 @@ test('every option in the deployment guide table is accepted by the deployment s
 
 test('the Rayfin secrets in the guide are the ones the app declares and the deployment sets', () => {
   const declared = [...read('rayfin-app/rayfin/rayfin.yml').matchAll(/^\s*- name: ([A-Z_]+)$/gm)].map((match) => match[1]);
-  assert.deepEqual(declared, ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET', 'USER_AUTH_CLIENT_ID']);
+  assert.deepEqual(declared, ['FOUNDRY_PROJECT_ENDPOINT', 'FOUNDRY_MODEL_DEPLOYMENT', 'FOUNDRY_TENANT_ID', 'FOUNDRY_CLIENT_ID', 'FOUNDRY_CLIENT_SECRET', 'USER_AUTH_CLIENT_ID', 'MODEL_WRITES']);
   const guide = read('docs/deployment.md');
   const script = read('scripts/deploy.mjs');
   for (const name of declared) {
     assert.ok(guide.includes(name), `${name} is missing from docs/deployment.md`);
     assert.ok(script.includes(name), `${name} is not set by scripts/deploy.mjs`);
   }
+});
+
+test('the functions are typed with the secrets the app declares, no more and no fewer', () => {
+  const declared = [...read('rayfin-app/rayfin/rayfin.yml').matchAll(/^\s*- name: ([A-Z_]+)$/gm)].map((match) => match[1]);
+  const registry = /interface RayfinSecretRegistry \{([^}]*)\}/.exec(read(`${functions}/src/secrets.generated.ts`))?.[1] ?? '';
+  const typed = [...registry.matchAll(/^\s*([A-Z][A-Z0-9_]*): string;\s*$/gm)].map((match) => match[1]);
+  assert.deepEqual(typed, [...declared].sort(), 'the secrets of secrets.generated.ts are the ones of rayfin.yml, in alphabetical order');
+  assert.ok(typed.includes('MODEL_WRITES'));
+});
+
+test('the page recognises a result kept after a re-run that did not finish by the note the server writes in front of its evidence', () => {
+  const mark = (file) => /export const RERUN_FAILED_MARK = '([^']+)';/.exec(read(file))?.[1];
+  const server = mark(`${functions}/src/verdicts.ts`);
+  assert.ok(server, 'the server defines the note');
+  assert.equal(mark('rayfin-app/packages/frontend/src/review-data.ts'), server, 'the page looks for the very text the server writes');
+});
+
+test('the page words a capacity that is over its limits as the server does, and recognises it by the same pattern and tag', () => {
+  const server = `${functions}/src/core/capacity.js`;
+  const page = 'rayfin-app/packages/frontend/src/capacity.ts';
+  const text = (file) => /export const CAPACITY_LIMIT_TEXT = '([^']+)';/.exec(read(file))?.[1];
+  const pattern = (file) => /export const CAPACITY_LIMIT = (\/.+\/i);/.exec(read(file))?.[1];
+  const tag = (file) => /export const CAPACITY_TAG = '([^']+)';/.exec(read(file))?.[1];
+  assert.ok(text(server) && pattern(server) && tag(server), 'the server defines the text, the pattern and the tag');
+  assert.equal(text(page), text(server), 'the page says what the server says');
+  assert.equal(pattern(page), pattern(server), 'the page knows Fabric\'s words by the pattern that the server uses');
+  assert.equal(tag(page), tag(server), 'the page recognises the result of a question that the capacity refused by the tag the server gives it');
+});
+
+// The counts that the guides state in words, so that a guide cannot keep saying "five agents" when the manifest lists more, or "six secrets" when the app declares seven.
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
+function statedCounts(markdown, noun) {
+  const found = [];
+  for (const match of markdown.matchAll(new RegExp(`\\b(${NUMBER_WORDS.join('|')})\\s+(?:(?:Foundry|native|new|Copilot-harness|\`smc-native-\\*\`)\\s+)*${noun}\\b`, 'gi'))) found.push(NUMBER_WORDS.indexOf(match[1].toLowerCase()));
+  return found;
+}
+
+// The guides that state these counts in the present tense. docs/validation.md is left out on purpose: it records what past runs found, with the numbers of their day.
+// To check another guide, add its path to this list.
+const COUNTED_DOCS = [
+  'README.md',
+  'docs/deployment.md',
+  'docs/troubleshooting.md',
+  'docs/usage.md',
+  'docs/architecture.md',
+];
+
+test('the counting in the guide statements: a number in words before "agents" or "secrets" is found, and nothing else is', () => {
+  assert.deepEqual(statedCounts('five agents `smc-native-*`, the eight `smc-native-*` agents, nine versioned Skills and Eight Foundry agents', 'agents'), [5, 8, 8]);
+  assert.deepEqual(statedCounts('Nine versioned Skills, an authenticated Power BI MCP connection and five Copilot-harness agents, through `azd`', 'agents'), [5]);
+  assert.deepEqual(statedCounts('The seven secrets. Secrets `A`, `B`. Three secrets', 'secrets'), [7, 3]);
+  assert.deepEqual(statedCounts('agents and secrets without a number, 5 agents', 'agents'), []);
+});
+
+test('the guides state the number of agents the manifest lists and the number of secrets the app declares', () => {
+  const agents = JSON.parse(read('infra/foundry-native/agents.json')).agents.length;
+  const secrets = [...read('rayfin-app/rayfin/rayfin.yml').matchAll(/^\s*- name: ([A-Z_]+)$/gm)].length;
+  const problems = [];
+  for (const doc of COUNTED_DOCS) {
+    const text = read(doc);
+    for (const count of statedCounts(text, 'agents')) if (count !== agents) problems.push(`${doc} says ${NUMBER_WORDS[count]} agents; the manifest lists ${NUMBER_WORDS[agents]}`);
+    for (const count of statedCounts(text, 'secrets')) if (count !== secrets) problems.push(`${doc} says ${NUMBER_WORDS[count]} secrets; rayfin.yml declares ${NUMBER_WORDS[secrets]}`);
+  }
+  assert.deepEqual(problems, []);
+  // The guides that do state the count, so that the check above looks at something; the others may state none.
+  for (const [doc, least] of [['README.md', 2], ['docs/deployment.md', 4], ['docs/usage.md', 1], ['docs/architecture.md', 1]]) {
+    assert.ok(COUNTED_DOCS.includes(doc), `${doc} is checked`);
+    assert.ok(statedCounts(read(doc), 'agents').length >= least, `${doc} states the number of agents`);
+  }
+  assert.ok(statedCounts(read('docs/deployment.md'), 'secrets').length >= 1);
 });
 
 test('the README and the deployment guide give the two steps in order, and every npm script runs a script that exists', () => {

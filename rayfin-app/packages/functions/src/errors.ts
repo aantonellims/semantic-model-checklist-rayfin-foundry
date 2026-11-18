@@ -1,8 +1,12 @@
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from './core/capacity.js';
+
 // Fabric's own wording when the capacity behind a workspace is paused or unreachable. It is the most common reason a model cannot be read.
 const CAPACITY_UNAVAILABLE = /Premium capacity connection health issue|CapacityNotActive|capacity\b[^.]{0,40}\b(?:paused|suspended|not active|inactive)/i;
 
 export function publicError(error: unknown): string {
   const message = error instanceof Error ? error.message : 'The operation failed unexpectedly.';
+  // A capacity that is over its limits is not one that is paused: it needs another answer (wait, do not try again at once).
+  if (isCapacityLimit(message)) return CAPACITY_LIMIT_TEXT;
   if (CAPACITY_UNAVAILABLE.test(message)) {
     return 'The Fabric capacity that hosts this model is paused or not reachable, so Fabric could not read the model. Resume the capacity, or choose a model in a workspace on an active capacity.';
   }

@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildPlan, findTraces, formatReport, parseAcceptanceArgs, readmeCommands, runAcceptance, shown, tableCommand, tokenize } from '../scripts/acceptance.mjs';
+import { parseArgs as parseDeployArgs } from '../scripts/deploy.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const README = readFileSync(join(root, 'README.md'), 'utf8');
@@ -73,7 +74,8 @@ test('the plan is the README\'s commands with only names added, and the options 
   assert.equal(shown(plan.steps[5]), `node scripts/deploy-rayfin.mjs --environment ${ENV} --workspace-name "${WORKSPACE}"`, 'a name with spaces is shown quoted');
 
   const machine = buildPlan(README, { ...planOptions, azdPath: 'C:\\tools\\azd.exe', capacityId: CAP, location: 'westeurope', modelCapacity: '100' });
-  assert.deepEqual(argvOf(machine, 'preflight'), ['--subscription', SUB, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
+  assert.deepEqual(argvOf(machine, 'preflight'), ['--subscription', SUB, '--capacity-id', CAP, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100'],
+    'the preflight only reads and never asks which capacity, so it is given the one chosen, like step 2');
   assert.deepEqual(argvOf(machine, 'provision'), ['--subscription', SUB, '--environment', ENV, '--azd-path', 'C:\\tools\\azd.exe', '--location', 'westeurope', '--model-capacity', '100']);
   assert.deepEqual(argvOf(machine, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE, '--capacity-id', CAP], 'the options of step 1 never reach step 2, which refuses them');
   assert.deepEqual(machine.steps.find((step) => step.id === 'deploy-rayfin').added, [['--environment', ENV], ['--workspace-name', WORKSPACE], ['--capacity-id', CAP]]);
@@ -240,12 +242,180 @@ test('the options a machine needs reach only the commands that take them, and th
     const report = await h.run();
     assert.equal(report.result, 'PASS', formatReport(report));
     assert.deepEqual(ran(h.calls).slice(0, 3), [
-      'run preflight --subscription <id> --azd-path /tools/azd',
+      'run preflight --subscription <id> --capacity-id ' + CAP + ' --azd-path /tools/azd',
       'run provision --subscription <id> --environment team1 --azd-path /tools/azd',
       'run deploy-rayfin --environment team1 --workspace-name Acceptance team1 --capacity-id ' + CAP,
     ]);
-    assert.deepEqual(report.differences.slice(0, 4), ['--azd-path', '--environment', '--workspace-name', '--capacity-id']);
+    assert.deepEqual(report.differences.slice(0, 4), ['--capacity-id', '--azd-path', '--environment', '--workspace-name']);
   } finally { h.finish(); }
+});
+
+// A README of the shape the plan reads (the deploy section's commands and the three table rows), so that these tests do not depend on how the real README is worded.
+const SMALL_README = [
+  '## Deploy it in your tenant', '```powershell',
+  `git clone ${REPO_URL}`, 'cd semantic-model-checklist-rayfin-foundry', 'az login',
+  'node scripts/preflight.mjs --subscription <subscription-id>', 'node scripts/provision.mjs --subscription <subscription-id>', 'node scripts/deploy-rayfin.mjs', '```',
+  '## Later',
+  '| Check that a deployment still works | `node scripts/smoke.mjs --environment <environment>` |',
+  '| See what would be deleted | `node scripts/teardown.mjs --environment <environment>` |',
+  '| Delete everything the deployment created | `node scripts/teardown.mjs --environment <environment> --yes`, then add `--delete-workspace` to remove the workspace too |',
+].join('\n');
+const MODEL_WRITES_MESSAGE = (value) => `--model-writes must be "enabled" or "disabled" (it was "${value}").`;
+
+test('--model-writes is taken as "enabled" or "disabled", is absent unless it is given, and any other value is refused in the words of the deployment scripts', () => {
+  assert.deepEqual(parseAcceptanceArgs(['--subscription', SUB, '--model-writes', 'enabled']), { subscription: SUB, modelWrites: 'enabled' });
+  assert.deepEqual(parseAcceptanceArgs(['--model-writes', 'disabled', '--subscription', SUB, '--keep']), { modelWrites: 'disabled', subscription: SUB, keep: true });
+  assert.equal('modelWrites' in parseAcceptanceArgs(['--subscription', SUB, '--keep']), false, 'not given, so not passed on');
+  const deployMessage = (value) => { try { parseDeployArgs(['--model-writes', value], 'rayfin'); } catch (error) { return error.message; } return undefined; };
+  for (const value of ['', 'Enabled', 'ENABLED', 'enable', 'on', 'off', 'true', '1', 'enabled,disabled', ' disabled', 'disabled ']) {
+    assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--model-writes', value]), (error) => error.message === MODEL_WRITES_MESSAGE(value), JSON.stringify(value));
+    assert.equal(deployMessage(value), MODEL_WRITES_MESSAGE(value), 'the deployment script refuses it in the same words');
+  }
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--model-writes', 'x'.repeat(500)]), (error) => error.message.length < 120, 'a long value is cut in the message');
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--model-writes']), /Missing value for --model-writes/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--model-writes', '--keep']), /Missing value for --model-writes/);
+  assert.throws(() => parseAcceptanceArgs(['--subscription', SUB, '--model-write', 'enabled']), /Unknown option: --model-write/);
+});
+
+test('--help lists every option the parser takes, and says what --model-writes does', () => {
+  const help = spawnSync(process.execPath, [join(root, 'scripts', 'acceptance.mjs'), '--help'], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(help.status, 0, help.stderr);
+  const source = readFileSync(join(root, 'scripts', 'acceptance.mjs'), 'utf8');
+  const options = ['VALUE_OPTIONS', 'FLAG_OPTIONS'].flatMap((name) => [...new RegExp(`const ${name} = \\[([^\\]]*)\\]`).exec(source)[1].matchAll(/'([a-z-]+)'/g)].map((match) => match[1])).filter((name) => name !== 'help');
+  assert.ok(options.includes('model-writes') && options.length >= 13, options.join());
+  for (const name of options) assert.ok(help.stdout.includes(`--${name}`), `--${name} is in the help`);
+  assert.match(help.stdout, /\n {2}--model-writes <enabled\|disabled>\n {27}Passed on to step 2 \(the README's node scripts\/deploy-rayfin\.mjs\): whether the Improve page of the app it deploys may write to a\n {27}model\. Not passed unless you give it, so the deployment's own default \("disabled"\) applies\./);
+});
+
+test('a --model-writes choice is added to the commands of step 2 and deploy.mjs only, after the other options, and is listed as a difference; without it nothing is added', () => {
+  const plan = buildPlan(SMALL_README, { ...planOptions, modelWrites: 'enabled' });
+  assert.deepEqual(plan.problems, []);
+  assert.deepEqual(argvOf(plan, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE, '--model-writes', 'enabled']);
+  assert.deepEqual(plan.steps.find((step) => step.id === 'deploy-rayfin').added, [['--environment', ENV], ['--workspace-name', WORKSPACE], ['--model-writes', 'enabled']]);
+  for (const id of ['preflight', 'provision', 'smoke', 'teardown-preview', 'teardown']) assert.ok(!argvOf(plan, id).includes('--model-writes'), `${id} does not get it: step 1 refuses it`);
+  assert.equal(shown(plan.steps.find((step) => step.id === 'deploy-rayfin')), `node scripts/deploy-rayfin.mjs --environment ${ENV} --workspace-name "${WORKSPACE}" --model-writes enabled`);
+
+  // With the options a machine needs as well, it comes after them; the machine options of step 1 still stay with step 1.
+  const machine = buildPlan(SMALL_README, { ...planOptions, azdPath: 'azd', capacityId: CAP, modelWrites: 'disabled' });
+  assert.deepEqual(argvOf(machine, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE, '--capacity-id', CAP, '--model-writes', 'disabled']);
+  assert.deepEqual(argvOf(machine, 'provision'), ['--subscription', SUB, '--environment', ENV, '--azd-path', 'azd']);
+
+  // deploy.mjs, which runs both steps, takes it too.
+  const both = buildPlan(SMALL_README.replace('node scripts/deploy-rayfin.mjs', 'node scripts/deploy.mjs --subscription <subscription-id>'), { ...planOptions, modelWrites: 'enabled' });
+  assert.deepEqual(argvOf(both, 'deploy'), ['--subscription', SUB, '--environment', ENV, '--workspace-name', WORKSPACE, '--model-writes', 'enabled']);
+
+  // Not asked: not passed, so the deployment's own default applies.
+  for (const options of [planOptions, { ...planOptions, modelWrites: undefined }]) {
+    const none = buildPlan(SMALL_README, options);
+    assert.deepEqual(none.problems, []);
+    assert.deepEqual(argvOf(none, 'deploy-rayfin'), ['--environment', ENV, '--workspace-name', WORKSPACE]);
+    assert.ok(none.steps.every((step) => (step.argv ?? []).every((word) => word !== '--model-writes')));
+  }
+});
+
+test('a README command that already sets --model-writes is followed as written when nothing else was asked or when it agrees, and the run is refused when it disagrees', () => {
+  const sets = (value) => SMALL_README.replace('node scripts/deploy-rayfin.mjs', `node scripts/deploy-rayfin.mjs --model-writes ${value}`);
+  const asWritten = ['--model-writes', 'enabled', '--environment', ENV, '--workspace-name', WORKSPACE];
+  const nothing = buildPlan(sets('enabled'), planOptions);
+  assert.deepEqual(nothing.problems, []);
+  assert.deepEqual(argvOf(nothing, 'deploy-rayfin'), asWritten);
+  const same = buildPlan(sets('enabled'), { ...planOptions, modelWrites: 'enabled' });
+  assert.deepEqual(same.problems, []);
+  assert.deepEqual(argvOf(same, 'deploy-rayfin'), asWritten, 'not added twice');
+  assert.ok(!same.steps.find((step) => step.id === 'deploy-rayfin').added.some(([flag]) => flag === '--model-writes'), 'and not a difference from the README');
+
+  // The two words are never swapped for each other without a word, in either direction.
+  for (const [readme, asked] of [['disabled', 'enabled'], ['enabled', 'disabled']]) {
+    const clash = buildPlan(sets(readme), { ...planOptions, modelWrites: asked });
+    assert.equal(clash.problems.length, 1, `${readme} / ${asked}`);
+    assert.match(clash.problems[0], new RegExp(`^README line \\d+: the command sets --model-writes ${readme}, and --model-writes ${asked} was asked for\\. The README is followed as written, so make them the same, or leave the option out\\.$`));
+    assert.deepEqual(argvOf(clash, 'deploy-rayfin').slice(0, 2), ['--model-writes', readme], 'the command itself is left as written');
+  }
+  // Another script of the README that has the option is not the one that was asked about.
+  assert.deepEqual(buildPlan(SMALL_README.replace('node scripts/provision.mjs --subscription <subscription-id>', 'node scripts/provision.mjs --subscription <subscription-id> --model-writes disabled'), { ...planOptions, modelWrites: 'enabled' }).problems, []);
+});
+
+test('a run passes --model-writes to step 2 only, shows it in the plan and among the differences, and is otherwise the run it would be without it', async () => {
+  const asked = harness({ readme: SMALL_README, options: { modelWrites: 'enabled' } });
+  const quiet = harness({ readme: SMALL_README });
+  try {
+    const report = await asked.run();
+    assert.equal(report.result, 'PASS', formatReport(report));
+    assert.deepEqual(ran(asked.calls), [
+      'run preflight --subscription <id>',
+      `run provision --subscription <id> --environment ${ENV}`,
+      `run deploy-rayfin --environment ${ENV} --workspace-name ${WORKSPACE} --model-writes enabled`,
+      `run smoke --environment ${ENV}`,
+      `run teardown --environment ${ENV}`,
+      `run teardown --environment ${ENV} --yes --delete-workspace`,
+    ]);
+    assert.deepEqual(report.differences, ['--environment', '--workspace-name', '--model-writes', 'az login is not run (the signed-in account is used)']);
+    assert.match(formatReport(report), /Differences from the README: --environment, --workspace-name, --model-writes, az login is not run/);
+    assert.match(asked.printed.join('\n'), /run {2}node scripts\/deploy-rayfin\.mjs [^\n]*--model-writes enabled {4}\(added: [^\n]*--model-writes enabled\)/);
+
+    const without = await quiet.run();
+    assert.equal(without.result, 'PASS', formatReport(without));
+    assert.deepEqual(ran(quiet.calls), ran(asked.calls).map((call) => call.replace(' --model-writes enabled', '')), 'the same run, with nothing passed on');
+    assert.ok(!ran(quiet.calls).some((call) => call.includes('--model-writes')));
+    assert.deepEqual(without.differences, ['--environment', '--workspace-name', 'az login is not run (the signed-in account is used)']);
+  } finally { asked.finish(); quiet.finish(); }
+});
+
+test('a README command that disagrees with --model-writes stops the run before anything is run or created, and says why', async () => {
+  const h = harness({ readme: SMALL_README.replace('node scripts/deploy-rayfin.mjs', 'node scripts/deploy-rayfin.mjs --model-writes disabled'), options: { modelWrites: 'enabled' } });
+  try {
+    const report = await h.run();
+    assert.equal(report.result, 'FAIL');
+    assert.match(report.problems.join('\n'), /the command sets --model-writes disabled, and --model-writes enabled was asked for/);
+    assert.deepEqual(ran(h.calls), []);
+    assert.equal(h.calls.filter((call) => call.startsWith('validate ')).length, 0, 'not even checked against the scripts');
+    assert.equal(report.leftovers, undefined, 'nothing was created, so nothing is looked for afterwards');
+  } finally { h.finish(); }
+});
+
+test('a value that is not "enabled" or "disabled" is refused before anything is looked at, cloned or created: by the run itself, and at the command line', async () => {
+  const seen = [];
+  const watching = {
+    log: () => {}, readLocalReadme: () => { seen.push('readme'); return README; }, clone: async () => { seen.push('clone'); return { status: 1, output: '' }; },
+    az: (args) => { seen.push(`az ${args.join(' ')}`); return { status: 1, stdout: '', stderr: '' }; }, fabric: async () => { seen.push('fabric'); return { status: 500, json: {} }; },
+  };
+  for (const value of ['on', 'ENABLED', '']) await assert.rejects(runAcceptance({ subscription: SUB, modelWrites: value }, watching), (error) => error.message === MODEL_WRITES_MESSAGE(value), JSON.stringify(value));
+  assert.deepEqual(seen, [], 'no Azure CLI call, no Fabric call, no clone, no README');
+
+  // At the command line, with an Azure CLI that records every call it gets: it is never called.
+  const dir = mkdtempSync(join(tmpdir(), 'smc-acceptance-az-'));
+  try {
+    const log = join(dir, 'calls.log');
+    const fake = join(dir, 'fake-az.cjs');
+    writeFileSync(fake, `require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n'); process.exit(1);`);
+    const windows = process.platform === 'win32';
+    writeFileSync(join(dir, windows ? 'az.cmd' : 'az'), windows ? `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n` : `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+    const env = { ...process.env, [pathKey]: `${dir}${delimiter}${process.env[pathKey]}` };
+    spawnSync('az --probe', { shell: true, env, encoding: 'utf8' });
+    assert.ok(existsSync(log) && /--probe/.test(readFileSync(log, 'utf8')), 'the stand-in is the Azure CLI this process finds first');
+    rmSync(log);
+    const result = spawnSync(process.execPath, [join(root, 'scripts', 'acceptance.mjs'), '--subscription', SUB, '--model-writes', 'on'], { cwd: root, encoding: 'utf8', env, timeout: 60_000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--model-writes must be "enabled" or "disabled" \(it was "on"\)/);
+    assert.equal(existsSync(log), false, 'the Azure CLI was not called');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('what is passed on is accepted by the real step 2 and deploy.mjs, and step 1 refuses it, which is why it goes to step 2 only', () => {
+  const run = (script, argv) => spawnSync(process.execPath, [join(root, 'scripts', `${script}.mjs`), ...argv, '--help'], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+  for (const value of ['enabled', 'disabled']) {
+    const step2 = argvOf(buildPlan(SMALL_README, { ...planOptions, capacityId: CAP, modelWrites: value }), 'deploy-rayfin');
+    assert.deepEqual(step2.slice(-2), ['--model-writes', value]);
+    const result = run('deploy-rayfin', step2);
+    assert.equal(result.status, 0, `${step2.join(' ')}\n${result.stdout}${result.stderr}`);
+    assert.match(result.stdout, /--model-writes <enabled\|disabled>/);
+    const all = argvOf(buildPlan(SMALL_README.replace('node scripts/deploy-rayfin.mjs', 'node scripts/deploy.mjs --subscription <subscription-id>'), { ...planOptions, modelWrites: value }), 'deploy');
+    assert.equal(run('deploy', all).status, 0, all.join(' '));
+  }
+  const stepOne = run('provision', ['--subscription', SUB, '--environment', ENV, '--model-writes', 'enabled']);
+  assert.notEqual(stepOne.status, 0);
+  assert.match(stepOne.stderr, /--model-writes is not an option of scripts\/provision\.mjs \(step 1\)/);
 });
 
 test('--dry-run clones, shows the plan and checks every command against its script, and runs and creates nothing', async () => {

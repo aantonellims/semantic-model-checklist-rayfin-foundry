@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { CapacityLimitError, isCapacityLimit } from './core/capacity.js';
 import { SIGN_IN_AGAIN } from './userAuth.js';
 
 const FABRIC_API = 'https://api.fabric.microsoft.com/v1';
@@ -75,41 +76,78 @@ export const listReports = async (token: string, workspaceId: string, signal?: A
 /** Fabric answers long-running reads with a Location on its own hosts; the caller's token is never sent anywhere else. */
 const FABRIC_HOSTS = /(^|\.)(analysis\.windows\.net|fabric\.microsoft\.com|powerbi\.com)$/i;
 
-function definitionFailure(status: number): Error {
-  if (status === 401) return new Error(SIGN_IN_AGAIN);
-  if (status === 403) return new Error('no permission to read its definition (Read and Write are needed)');
-  if (status === 404) return new Error('it was not found or is not visible to you');
-  if (status === 429) return new Error('Fabric is throttling requests');
-  return new Error(`Fabric could not return its definition (HTTP ${status})`);
+/**
+ * What the reader of a definition says about a read that Fabric refused or could not do: Fabric's own words about the export. It is no failure of the
+ * connection to the query service, whatever words it uses ("Request timed out"), and the pages that classify failures by their words need to know.
+ */
+export class DefinitionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DefinitionError';
+  }
 }
+
+function definitionFailure(status: number): Error {
+  if (status === 401) return new DefinitionError(SIGN_IN_AGAIN);
+  if (status === 403) return new DefinitionError('no permission to read its definition (Read and Write are needed)');
+  if (status === 404) return new DefinitionError('it was not found or is not visible to you');
+  if (status === 429) return new DefinitionError('Fabric is throttling requests');
+  return new DefinitionError(`Fabric could not return its definition (HTTP ${status})`);
+}
+
+/**
+ * Why a call that did not succeed failed. A capacity that is over its limits says so in the body of the answer, whatever the status, and then nothing else
+ * about the answer matters: the call is refused until the capacity has recovered, which the page must be able to tell from a model that cannot be read.
+ */
+async function refusal(response: Response): Promise<Error> {
+  const body = await response.text().catch(() => '');
+  return isCapacityLimit(body.slice(0, 4_000)) ? new CapacityLimitError() : definitionFailure(response.status);
+}
+
+/**
+ * What Fabric said about an operation that ended as failed (the export of a definition, as seen on 2026-11-12: `PFE_FABRIC_THROTTLED` with the words of a
+ * capacity that is over its limits). A capacity that is over its limits is named as that; any other reason is kept in one line, without the token.
+ */
+function failedOperation(error: unknown, token: string): Error {
+  if (isCapacityLimit(JSON.stringify(error ?? ''))) return new CapacityLimitError();
+  const { errorCode, message } = (error && typeof error === 'object' ? error : {}) as { errorCode?: unknown; message?: unknown };
+  const line = (value: unknown, max: number) => (typeof value === 'string'
+    ? (token ? value.split(token).join('[redacted]') : value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '');
+  const reason = [line(errorCode, 64).replace(/[^\w.-]/g, ''), line(message, 240)].filter(Boolean).join(': ').replace(/[.\s]+$/, '');
+  return new DefinitionError(`Fabric could not produce its definition${reason ? `: ${reason}` : ''}`);
+}
+
+/** How long the reader of a definition waits before it looks at an operation again. An object, so that the tests can shorten it. */
+export const definitionPolling = { pauseMs: 1000 };
 
 /**
  * Reads an item definition with the caller's token. Fabric asks clients to wait 20 s before the first poll, but the operation is usually
  * finished within 2 s (measured on report definitions), so this polls every second instead of sleeping for the advertised delay.
+ * `format` names the definition format of an item that has several (a semantic model: TMDL).
  */
-export async function getItemDefinition(token: string, workspaceId: string, itemId: string, signal: AbortSignal): Promise<Map<string, string>> {
+export async function getItemDefinition(token: string, workspaceId: string, itemId: string, signal: AbortSignal, format?: 'TMDL'): Promise<Map<string, string>> {
   const base = `${FABRIC_API}/workspaces/${requireGuid(workspaceId, 'The workspace')}/items/${requireGuid(itemId, 'The item')}`;
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
-  let response = await fetch(`${base}/getDefinition`, { method: 'POST', headers, signal });
+  let response = await fetch(`${base}/getDefinition${format ? `?format=${format}` : ''}`, { method: 'POST', headers, signal });
   if (response.status === 202) {
     const location = response.headers.get('location') ?? '';
     let host = '';
     try { host = new URL(location).hostname; } catch { /* rejected below */ }
-    if (!FABRIC_HOSTS.test(host)) throw new Error('Fabric returned an unexpected operation location');
+    if (!FABRIC_HOSTS.test(host)) throw new DefinitionError('Fabric returned an unexpected operation location');
     for (let attempt = 0; attempt < 120; attempt++) {
-      await sleep(1000, undefined, { signal });
+      await sleep(definitionPolling.pauseMs, undefined, { signal });
       const poll = await fetch(location, { headers, signal });
-      if (!poll.ok) throw definitionFailure(poll.status);
-      const state = await poll.json().catch(() => ({})) as { status?: string; definition?: unknown };
+      if (!poll.ok) throw await refusal(poll);
+      const state = await poll.json().catch(() => ({})) as { status?: string; definition?: unknown; error?: unknown };
       if (state.definition) { response = new Response(JSON.stringify(state), { status: 200 }); break; }
-      if (state.status === 'Failed') throw new Error('Fabric could not produce its definition');
+      if (state.status === 'Failed') throw failedOperation(state.error, token);
       if (state.status === 'Succeeded') {
         response = await fetch(`${location}/result`, { headers, signal });
         break;
       }
     }
   }
-  if (!response.ok) throw definitionFailure(response.status);
+  if (!response.ok) throw await refusal(response);
   const body = await response.json().catch(() => undefined) as { definition?: { parts?: { path?: unknown; payload?: unknown; payloadType?: unknown }[] } } | undefined;
   const parts = Array.isArray(body?.definition?.parts) ? body.definition.parts : [];
   return new Map(parts.flatMap((part) => part.payloadType === 'InlineBase64' && typeof part.path === 'string' && typeof part.payload === 'string'

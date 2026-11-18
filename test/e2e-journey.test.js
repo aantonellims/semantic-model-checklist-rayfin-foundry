@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseE2eArgs } from '../scripts/e2e.mjs';
+import { refusalIn } from '../scripts/e2e/journey.mjs';
+import { clock, createReport } from '../scripts/e2e/report.mjs';
+import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
+import { groupBy } from '../scripts/e2e/ui.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const base = ['--workspace', 'LabDataAgent', '--model', 'ManufacturingOps'];
+
+test('the journey needs a workspace and a model, and takes its options as documented', () => {
+  assert.throws(() => parseE2eArgs([]), /--workspace and --model are required/);
+  assert.throws(() => parseE2eArgs(['--workspace', 'W']), /--workspace and --model are required/);
+  const options = parseE2eArgs(base);
+  assert.deepEqual([options.phases, options.proposals, options.reviewMinutes, options.evaluateMinutes, options.environment], [['review', 'improve', 'evaluate'], 3, 60, 45, 'smcfeatai']);
+  const custom = parseE2eArgs([...base, '--phases', 'evaluate,review', '--proposals', '5', '--review-minutes', '90', '--wait', '30', '--headed', '--no-build']);
+  assert.deepEqual([custom.phases, custom.proposals, custom.reviewMinutes, custom.wait, custom.headed, custom.noBuild], [['review', 'evaluate'], 5, 90, 30, true, true]);
+  assert.equal(options.wait, 0);
+  assert.equal(parseE2eArgs(['--help']).help, true);
+});
+
+test('a mistyped option or value is refused, with the usage', () => {
+  assert.throws(() => parseE2eArgs([...base, '--proposal', '2']), /Unknown option --proposal/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'review,deploy']), /--phases takes a list of review, improve, evaluate/);
+  assert.throws(() => parseE2eArgs([...base, '--proposals', '0']), /whole number of at least 1/);
+  assert.throws(() => parseE2eArgs([...base, '--proposals']), /--proposals needs a value/);
+  assert.throws(() => parseE2eArgs([...base, 'extra']), /Unexpected argument "extra"/);
+});
+
+test('writing to a model has to be asked for by repeating its exact name, and a deployed app needs a signed-in browser', () => {
+  assert.equal(parseE2eArgs([...base, '--apply', 'ManufacturingOps']).apply, 'ManufacturingOps');
+  assert.throws(() => parseE2eArgs([...base, '--apply', 'manufacturingops']), /must repeat the model's exact name/);
+  assert.throws(() => parseE2eArgs([...base, '--apply', 'ManufacturingOps', '--phases', 'review']), /belongs to the improve phase/);
+  // The findings of a Review are what Improve works on: a rig that starts with the command has none, a rig that is already running may.
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'improve']), /needs --url/);
+  assert.deepEqual(parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3110/']).phases, ['improve']);
+  assert.deepEqual(parseE2eArgs([...base, '--phases', 'evaluate']).phases, ['evaluate']);
+  assert.throws(() => parseE2eArgs([...base, '--url', 'https://app.example']), /--url needs --cdp/);
+  assert.equal(parseE2eArgs([...base, '--url', 'https://app.example', '--cdp', 'http://127.0.0.1:9333']).cdp, 'http://127.0.0.1:9333');
+  // A rig started by hand has no sign-in to pass.
+  assert.equal(parseE2eArgs([...base, '--url', 'http://127.0.0.1:3110/']).url, 'http://127.0.0.1:3110/');
+  assert.throws(() => parseE2eArgs([...base, '--url', 'http://127.0.0.1.evil.example/']), /--url needs --cdp/);
+});
+
+test('the journey knows both ways the app tells that Fabric refused a model because of its capacity, in the words the app really uses', () => {
+  const errors = readFileSync(join(root, 'rayfin-app', 'packages', 'functions', 'src', 'errors.ts'), 'utf8');
+  const capacity = readFileSync(join(root, 'rayfin-app', 'packages', 'frontend', 'src', 'capacity.ts'), 'utf8');
+  const paused = /'(The Fabric capacity that hosts this model is paused[^']*)'/.exec(errors)?.[1];
+  const over = /CAPACITY_LIMIT_TEXT = '([^']*)'/.exec(capacity)?.[1];
+  assert.ok(paused && over, 'both texts are still where the app keeps them');
+  assert.equal(refusalIn(paused)?.cause, 'its capacity is paused');
+  assert.equal(refusalIn(over)?.cause, 'its capacity is over its limits');
+  for (const text of [paused, over]) for (const advice of refusalIn(text).advice) assert.match(text, advice);
+  assert.equal(refusalIn('The model did not load: something else'), undefined);
+});
+
+test('the rig reads the parameters of the functions the way the Functions host names them, the context last', () => {
+  assert.deepEqual(parameterNames(async (modelUrl, userToken, ctx) => ctx), ['modelUrl', 'userToken', 'ctx']);
+  assert.deepEqual(parameterNames((ctx) => ctx), ['ctx']);
+  assert.deepEqual(parameterNames(async (runId, itemIds, flag = false, ctx) => [runId, itemIds, flag, ctx]), ['runId', 'itemIds', 'flag', 'ctx']);
+  assert.throws(() => parameterNames(function named(a) { return a; }), /not an arrow function/);
+});
+
+test('every function of the app is registered with parameters the rig can read, and its context is the last of them', () => {
+  const source = readFileSync(join(root, 'rayfin-app', 'packages', 'functions', 'src', 'function_app.ts'), 'utf8');
+  const registered = [...source.matchAll(/udf\.func\('(\w+)', async \(([^)]*)\)/g)];
+  assert.ok(registered.length >= 38, `the app registers its functions this way (found ${registered.length})`);
+  for (const [, name, params] of registered) {
+    const names = params.split(',').map((entry) => entry.split(':')[0].trim());
+    assert.equal(names.at(-1), 'ctx', `${name}: the context is the last parameter`);
+  }
+  const compiled = join(root, 'rayfin-app', 'packages', 'functions', 'dist', 'function_app.js');
+  if (existsSync(compiled)) {
+    const built = [...readFileSync(compiled, 'utf8').matchAll(/udf\.func\('(\w+)', async \(([^)]*)\)/g)];
+    assert.equal(built.length, registered.length, 'the build registers the same functions');
+    for (const [, name, params] of built) assert.equal(params.split(',').map((entry) => entry.trim()).at(-1), 'ctx', `${name} (built)`);
+  }
+});
+
+test('what the rig logs of a call never holds a token, a seal or a long text', () => {
+  const logged = preview({ runId: 'r1', userToken: 'eyJabc.def.ghi', seal: 'x'.repeat(40), payload: 'y'.repeat(500), itemIds: ['i01', 'i02'], batch: 2 });
+  assert.equal(logged.userToken, '[hidden]');
+  assert.equal(logged.seal, '[hidden]');
+  assert.match(logged.payload, /… \(500 characters\)$/);
+  assert.equal(logged.itemIds, '[2 items]');
+  assert.deepEqual([logged.runId, logged.batch], ['r1', 2]);
+  assert.ok(!JSON.stringify(logged).includes('eyJ'));
+});
+
+test('the answer of the rig is the envelope of the Functions host', () => {
+  const body = JSON.parse(envelope('capacityCheck', 'abc', 'BadRequest', '', [{ errorCode: 'UserThrown', message: 'No.', properties: {} }]));
+  assert.deepEqual(Object.keys(body), ['functionName', 'invocationId', 'status', 'output', 'errors']);
+  assert.equal(body.errors[0].errorCode, 'UserThrown');
+});
+
+test('a list is grouped by what is said of each entry, in the order they come', () => {
+  const groups = groupBy([{ a: 'x', n: 1 }, { a: 'y', n: 2 }, { a: 'x', n: 3 }], (entry) => entry.a);
+  assert.deepEqual(Object.keys(groups), ['x', 'y']);
+  assert.deepEqual(groups.x.map((entry) => entry.n), [1, 3]);
+  assert.deepEqual(groupBy([], (entry) => entry), {});
+});
+
+test('the report counts, keeps going after a failed step, stops at a fatal one, and says what it saw', async () => {
+  let time = 0;
+  const report = createReport({ title: 'Journey', target: 'W / M', mode: 'the local rig', now: () => (time += 1000) });
+  report.startPhase('1. Review');
+  await report.step('opens', async (entry) => { entry.detail = '8 agents'; });
+  await report.step('fails', async () => { throw new Error('Expected: 61 checks\nstack line'); }, { onFail: async (name) => `screenshots/fail-${name}.png` });
+  await report.step('goes on', async () => undefined);
+  report.skip('apply', 'the model is read-only');
+  report.metric('Review: pass / warn / fail', '6 / 30 / 5');
+  report.note('One check was retried.');
+  report.notVerified('The Rayfin host.');
+  await assert.rejects(report.step('fatal', async () => { throw new Error('no model'); }, { fatal: true }), (error) => error.reported === true && /cannot go on: no model/.test(error.message));
+  const totals = report.totals();
+  assert.deepEqual([totals.passed, totals.failed, totals.skipped, totals.total], [2, 2, 1, 5]);
+  const markdown = report.toMarkdown();
+  assert.match(markdown, /\*\*2 of 5 steps failed\*\*/);
+  assert.match(markdown, /\| PASS \| opens \| 1 s \| 8 agents \|/);
+  assert.match(markdown, /\| \*\*FAIL\*\* \| fails \| 1 s \| \*\*Expected: 61 checks\*\* \(\[screenshot\]\(screenshots\/fail-fails\.png\)\) \|/);
+  assert.match(markdown, /\| skip \| apply \| {2}\| the model is read-only \|/);
+  assert.match(markdown, /Review: pass \/ warn \/ fail \| 6 \/ 30 \/ 5/);
+  assert.match(markdown, /## Observations\n\n- One check was retried\./);
+  assert.match(markdown, /## Not verified\n\n- The Rayfin host\./);
+  assert.equal(clock(5), '5 s');
+  assert.equal(clock(125), '2 min 05 s');
+});
+
+test('a run that met a capacity that refuses is reported as blocked by the environment, not as failed, and a real failure still wins', async () => {
+  const report = createReport({ title: 'Journey', target: 'W / M', mode: 'the local rig' });
+  report.startPhase('1. Open');
+  await report.step('opens', async () => undefined);
+  const refusal = Object.assign(new Error('Fabric refused to read the model because its capacity is paused.'), { blocked: true });
+  await assert.rejects(report.step('loads the model', async () => { throw refusal; }, { fatal: true }), (error) => error.reported === true && error.blocked === true && /was blocked and the journey cannot go on/.test(error.message));
+  await report.step('the app says so', async () => undefined);
+  assert.deepEqual(['passed', 'failed', 'blocked'].map((key) => report.totals()[key]), [2, 0, 1]);
+  assert.match(report.toMarkdown(), /\*\*Blocked by the environment, not failed:\*\* Fabric refused to read the model because its capacity is paused\.\. 2 steps passed/);
+  assert.match(report.toMarkdown(), /\| \*\*BLOCKED\*\* \| loads the model \|/);
+  await report.step('a real failure', async () => { throw new Error('the page broke'); });
+  assert.match(report.toMarkdown(), /\*\*1 of 4 steps failed\*\* \(and 1 blocked by the environment\)/);
+});

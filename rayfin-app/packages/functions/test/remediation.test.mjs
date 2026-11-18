@@ -4,6 +4,7 @@ import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { scoped } from '../dist/runs.js';
 import { applyCopilotApproval, approvalState, invalidateStaleSignoff, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
+import { evalAcknowledge } from '../dist/eval.js';
 import { reviewReport, reviewState } from '../dist/review.js';
 import { validateUserToken } from '../dist/userAuth.js';
 import { TENANT, SIGN_IN_CLIENT, testStore, userToken } from './helpers/store.mjs';
@@ -28,6 +29,8 @@ const MODEL = '00000000-0000-4000-8000-000000000002';
 const modelUrl = `https://app.fabric.microsoft.com/groups/${WS}/semanticmodels/${MODEL}`;
 const token = userToken();
 const items = scoped('').flatMap((section) => section.items);
+/** The user's acceptance of "never evaluated", which the final approval asks for when the model was not evaluated, or not well enough. */
+const acceptEvaluation = async (ctx, runId) => await evalAcknowledge(ctx, runId, '', token);
 
 /** A loaded run whose findings are all "pass" except the given overrides. */
 async function seed(statuses = {}) {
@@ -123,21 +126,43 @@ test('final approval is refused until the gate is satisfied and the identity mat
 
 test('manual confirmation is recorded as attested with the signed-in identity, never as verified', async () => {
   const { ctx, rows, runId } = await seed();
+  await acceptEvaluation(ctx, runId);
   const result = JSON.parse(await applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token));
   assert.equal(result.approval.settings.approvedForCopilot.state, 'attested');
   assert.equal(result.approval.settings.approvedForCopilot.method, 'manual');
   assert.match(result.approval.settings.approvedForCopilot.message, /Confirmed manually by Test User/);
   assert.equal(result.approval.settings.copilotMcpAccess.state, 'not_requested');
-  assert.equal(rows.ReviewApproval.length, 1);
-  assert.equal(rows.ReviewApproval[0].actor, 'Test User');
-  assert.equal(rows.ReviewApproval[0].modelFingerprint, 'a'.repeat(64));
-  assert.equal(rows.ReviewApproval[0].owner_id, 'test-owner');
+  const trail = rows.ReviewApproval.filter((row) => row.setting !== 'evaluationAck');
+  assert.equal(trail.length, 1);
+  assert.equal(trail[0].actor, 'Test User');
+  assert.equal(trail[0].modelFingerprint, 'a'.repeat(64));
+  assert.equal(trail[0].owner_id, 'test-owner');
   assert.equal(JSON.stringify(rows).includes(token), false);
   assert.ok(calls.some((call) => call.includes(`/datasets/${MODEL}`)), 'the token was proven genuine before anything was recorded');
 });
 
+test('the final approval also needs the evaluation of the model to be looked at: not evaluated, out of date or low must be accepted first', async () => {
+  const { ctx, rows, runId } = await seed();
+  const before = (await remediationState(ctx, runId)).approval;
+  assert.deepEqual([before.ready, before.evaluation.state, before.evaluation.ackRequired, before.evaluation.acknowledged, before.evaluation.threshold], [true, 'none', true, false, 0.8]);
+  assert.equal(JSON.parse(await approvalState(ctx, runId)).evaluation.state, 'none', 'every approval payload carries the evaluation');
+  assert.equal(JSON.parse(await reviewState(ctx, runId)).approval.evaluation.ackRequired, true);
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /Look at the evaluation of this model first/);
+  assert.equal(rows.ReviewApproval.length, 0, 'nothing is recorded for a refused approval');
+  await acceptEvaluation(ctx, runId);
+  const after = (await remediationState(ctx, runId)).approval;
+  assert.deepEqual([after.evaluation.state, after.evaluation.acknowledged], ['none', true]);
+  assert.deepEqual(Object.keys(after.settings).sort(), ['approvedForCopilot', 'copilotMcpAccess'], 'the acknowledgment is not an approval setting');
+  const approved = JSON.parse(await applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token));
+  assert.equal(approved.approval.settings.approvedForCopilot.state, 'attested');
+  assert.equal(approved.approval.evaluation.acknowledged, true);
+  assert.deepEqual(rows.ReviewApproval.map((row) => row.setting).sort(), ['approvedForCopilot', 'evaluationAck']);
+});
+
 test('a token that passes the claim checks but is not genuine, or has lost access, never records an attestation', async () => {
   const { ctx, rows, runId } = await seed();
+  await acceptEvaluation(ctx, runId);
+  const acknowledged = rows.ReviewApproval.length;
   modelAccess = 401;
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', userToken({ name: 'Forged Approver' })), /Sign in again/);
   modelAccess = 403;
@@ -146,14 +171,16 @@ test('a token that passes the claim checks but is not genuine, or has lost acces
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /does not have access/);
   modelAccess = 500;
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /could not confirm your access/);
-  assert.equal(rows.ReviewApproval.length, 0);
+  assert.equal(rows.ReviewApproval.length, acknowledged);
 });
 
 test('Approved for Copilot has no API route, refused before any network call, and the MCP setting records what Power BI actually answered', async () => {
   const { ctx, rows, runId } = await seed();
+  await acceptEvaluation(ctx, runId);
+  const acknowledged = rows.ReviewApproval.length;
   calls.length = 0;
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'api', token), /no setting API for Approved for Copilot/);
-  assert.equal(rows.ReviewApproval.length, 0);
+  assert.equal(rows.ReviewApproval.length, acknowledged);
   assert.equal(calls.length, 0);
   const answers = [{ status: 204 }, { status: 403 }];
   globalThis.fetch = async (url, init) => {
@@ -169,11 +196,11 @@ test('Approved for Copilot has no API route, refused before any network call, an
   const refused = JSON.parse(await applyCopilotApproval(ctx, runId, 'copilotMcpAccess', 'api', token));
   assert.equal(refused.approval.settings.copilotMcpAccess.state, 'failed');
   assert.match(refused.approval.settings.copilotMcpAccess.message, /manual steps/);
-  assert.equal(rows.ReviewApproval.length, 2);
+  assert.equal(rows.ReviewApproval.length, acknowledged + 2);
   assert.equal(JSON.stringify(rows).includes(token), false);
 });
 
-test('the exported report lists what was remediated, what is pending and the approval trail', async () => {
+test('the exported report lists what was remediated, what is pending, the approval trail and the evaluation', async () => {
   const { ctx, runId } = await seed({ i01: 'warn', i02: 'manual' });
   await setItemSignoff(ctx, runId, 'i01', true);
   const report = JSON.parse(await reviewReport(ctx, runId));
@@ -182,6 +209,10 @@ test('the exported report lists what was remediated, what is pending and the app
   assert.match(report.markdown, /\| i01 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
   assert.match(report.markdown, /\| i02 .* \| manual \| Pending \|/);
   assert.match(report.markdown, /Approved for Copilot: not requested/);
+  assert.match(report.markdown, /- Evaluation of the model with a simulated AI assistant: not evaluated\n/);
+  assert.match(report.html, /Evaluation of the model with a simulated AI assistant: not evaluated/);
+  await acceptEvaluation(ctx, runId);
+  assert.match(JSON.parse(await reviewReport(ctx, runId)).markdown, /not evaluated, accepted by the reviewer/);
   assert.match(report.html, /Remediation sign-off/);
   assert.match(report.html, /<\/section>/);
   const { signoffs, approval } = await remediationState(ctx, runId);
@@ -189,4 +220,10 @@ test('the exported report lists what was remediated, what is pending and the app
   assert.equal(unsafe.html.includes('<img'), false);
   assert.match(unsafe.html, /&lt;img/);
   assert.match(unsafe.markdown, /\\\|/);
+  const withScores = (evaluation) => remediationReport([], {}, { signoffs: {}, approval: { ...approval, evaluation: { threshold: 0.8, ackRequired: true, acknowledged: false, ...evaluation } } }).markdown;
+  assert.match(withScores({ state: 'ok', score: 0.86, ackRequired: false }), /Evaluation of the model with a simulated AI assistant: 86 % on the current model/);
+  assert.match(withScores({ state: 'low', score: 0.62 }), /62 %, below the 80 % threshold\n/);
+  assert.match(withScores({ state: 'low', score: 0.62, acknowledged: true }), /below the 80 % threshold, accepted by the reviewer/);
+  assert.match(withScores({ state: 'stale', score: 0.9, acknowledged: true }), /90 % before the model changed, so out of date, accepted by the reviewer/);
+  assert.match(remediationReport([], {}, { signoffs: {}, approval: { ...approval, evaluation: undefined } }).markdown, /simulated AI assistant: not evaluated\n/, 'a review saved before evaluations existed');
 });

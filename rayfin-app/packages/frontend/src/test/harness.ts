@@ -1,7 +1,9 @@
 import { configure, fireEvent, screen } from '@testing-library/react';
+import { createElement, useEffect } from 'react';
 import { vi } from 'vitest';
 import type { AuthSettings, UserAccount } from '@/auth';
-import type { Approval, Choice, Finding, Run, Section, SettingKey, Signoffs } from '@/review-data';
+import type { PageProps } from '@/page-contracts';
+import type { Approval, Choice, EvaluationGate, Finding, Route, Run, Section, SettingKey, Signoffs } from '@/review-data';
 
 // Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
 configure({ asyncUtilTimeout: 5_000 });
@@ -10,6 +12,7 @@ configure({ asyncUtilTimeout: 5_000 });
 export const api = {
   getHostedState: { invoke: vi.fn() },
   foundryStatus: { invoke: vi.fn() },
+  capacityCheck: { invoke: vi.fn() },
   listWorkspaces: { invoke: vi.fn() },
   listSemanticModels: { invoke: vi.fn() },
   listDataAgents: { invoke: vi.fn() },
@@ -24,6 +27,7 @@ export const api = {
   setItemSignoff: { invoke: vi.fn() },
   approvalState: { invoke: vi.fn() },
   applyCopilotApproval: { invoke: vi.fn() },
+  evalAcknowledge: { invoke: vi.fn() },
 };
 export const getClient = vi.fn();
 export const createUserAuth = vi.fn();
@@ -62,14 +66,26 @@ export const sections: Section[] = [{
   items: [{ id: 'i01', text: 'Use a star schema', critical: true }],
 }];
 export const run: Run = { id: 'run-id', displayName: 'Sample model', modelUrl: legacyModelUrl, dataAgentUrl: '', agentModel: 'test-deployment', status: 'ready' };
-export const health = { ready: true, model: 'test-deployment', agents: ['model', 'dax', 'prepai', 'summary', 'fix'], missing: [], message: '' };
+export const health = { ready: true, model: 'test-deployment', agents: ['model', 'dax', 'prepai', 'summary', 'fix', 'improve', 'questions', 'evaluate'], missing: [], message: '' };
 export const finding = (itemId: string, status = 'warn'): Finding => ({
   itemId, status, headline: `Finding for ${itemId}`, evidence: '- Evidence',
   recommendation: '- Review this object.', fixable: true,
 });
+/** A finding that asks for action, as the server sends it: with its route, and `draftable` for a setting the user configures. */
+export const routed = (itemId: string, route: Route, status = 'warn'): Finding => ({
+  ...finding(itemId, status), fixable: route === 'agent-editable', route, ...(route === 'user-config' || route === 'data-agent' ? { draftable: true } : {}),
+});
+/** The evaluation gate the server reports: `state` decides the score and whether an acknowledgment is asked for, unless overridden. */
+export const evaluation = (state: EvaluationGate['state'], extra: Partial<EvaluationGate> = {}): EvaluationGate => ({
+  state, threshold: 0.8, ackRequired: state !== 'ok', acknowledged: false,
+  ...(state === 'none' ? {} : { score: state === 'low' ? 0.62 : 0.86, runId: 'eval-run-1', finishedAt: '2026-11-10T09:30:00.000Z' }),
+  ...extra,
+});
 
 export type Saved = {
   sections: Section[]; run: Run; results: Finding[]; questionsReady: boolean; signoffs: Signoffs; settings: Approval['settings'];
+  /** The evaluation gate the approval reports; none when the server does not report one. */
+  evaluation?: EvaluationGate;
 };
 const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
 export const store: { saved: Saved; tokens: number; user?: UserAccount } = {
@@ -94,6 +110,7 @@ export function gate(saved: Saved): Approval {
   return {
     ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, pendingItems: pending, unverified,
     settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`, settings: saved.settings,
+    ...(saved.evaluation ? { evaluation: saved.evaluation } : {}),
   };
 }
 export const reviewJson = (saved: Saved) => ({
@@ -107,6 +124,22 @@ export function seed(update: Partial<Saved> = {}) {
 export const userAuth = {
   restore: vi.fn(), signIn: vi.fn(), account: vi.fn(), getToken: vi.fn(),
 };
+
+/** The props the shell last handed to each page it hosts, so that a spec can call the shell back the way a page does. */
+export const pages: { improve?: PageProps; evaluate?: PageProps } = {};
+
+function pageDouble(name: 'Improve' | 'Evaluate', slot: 'improve' | 'evaluate') {
+  return function PageDouble(props: PageProps) {
+    useEffect(() => { pages[slot] = props; });
+    return createElement('section', { 'aria-label': `${name} page` },
+      createElement('p', null, `${name} page of ${props.run.displayName}`),
+      createElement('p', null, `${props.results.length} findings, shell busy: ${props.shellBusy}, signed in: ${props.signedIn} as ${props.accountName}`),
+      createElement('button', { type: 'button', onClick: () => props.goTo('review') }, `${name}: back to Review`));
+  };
+}
+/** Stand-ins for `@/ImprovePage` and `@/EvaluatePage`: `vi.mock('@/ImprovePage', async () => ({ default: (await import('@/test/harness')).ImprovePageDouble }))`. */
+export const ImprovePageDouble = pageDouble('Improve', 'improve');
+export const EvaluatePageDouble = pageDouble('Evaluate', 'evaluate');
 
 /** Tokens requested for anything except listing workspaces, which the pickers do as soon as a user is signed in. */
 export const tokensBeyondLists = () => userAuth.getToken.mock.calls.length - api.listWorkspaces.invoke.mock.calls.length;
@@ -143,6 +176,8 @@ export function resetHarness() {
   vi.resetAllMocks();
   store.tokens = 0;
   store.user = account;
+  pages.improve = undefined;
+  pages.evaluate = undefined;
   seed();
   getClient.mockResolvedValue({ functions: api });
   createUserAuth.mockReturnValue(userAuth);
@@ -154,6 +189,8 @@ export function resetHarness() {
 
   api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
   api.foundryStatus.invoke.mockResolvedValue(health);
+  // The capacity answers at once unless a test says otherwise.
+  api.capacityCheck.invoke.mockResolvedValue({ state: 'ok', ms: 400 });
   api.listWorkspaces.invoke.mockImplementation(async () => ({ items: workspaces, truncated: false }));
   api.listSemanticModels.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: models[workspaceId] ?? [], truncated: false }));
   api.listDataAgents.invoke.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({ items: agents[workspaceId] ?? [], truncated: false }));
@@ -191,5 +228,13 @@ export function resetHarness() {
       },
     };
     return { approval: gate(store.saved) };
+  });
+  // `approvalState` returns the approval itself, as the server does; accepting an evaluation records it for the gate that is saved.
+  api.approvalState.invoke.mockImplementation(async () => gate(store.saved));
+  api.evalAcknowledge.invoke.mockImplementation(async () => {
+    const current = store.saved.evaluation;
+    if (!current) throw new Error('There is no evaluation to accept.');
+    store.saved = { ...store.saved, evaluation: { ...current, acknowledged: true } };
+    return { gate: store.saved.evaluation };
   });
 }

@@ -108,9 +108,14 @@ export function buildNativeProject(skillVersions) {
   return { definitions, config: { name: 'semantic-model-checklist-native', infra: { provider: 'microsoft.foundry' }, services } };
 }
 
-export function verifyNativeDefinition(definition, agent, skillVersions) {
+export function verifyNativeDefinition(definition, agent, skillVersions, modelDeployment) {
   if (definition?.kind !== 'prompt' || definition.harness?.type !== 'microsoft_copilot_preview') {
     throw new Error(`Published ${agent.name} is missing the requested Copilot harness.`);
+  }
+  // The rendered definition only carries a placeholder for the model, so what an agent runs on is checked on what is published: an agent that
+  // stayed on the deployment of an earlier model would otherwise be reported as unchanged when the environment is moved to another model.
+  if (modelDeployment !== undefined && definition.model !== modelDeployment) {
+    throw new Error(`Published ${agent.name} runs on ${definition.model ?? 'no model deployment'}, not on ${modelDeployment}.`);
   }
   const expected = new Map(agent.skills.map((name) => [name, String(skillVersions[name]?.version)]));
   if (!Array.isArray(definition.skills) || definition.skills.length !== expected.size
@@ -268,6 +273,9 @@ export function deployNative(args = process.argv.slice(2)) {
     if (!fs.existsSync(path.join(project, '.azure', nativeEnvironment, '.env'))) {
       command(['env', 'new', nativeEnvironment, '--subscription', state.azure.subscription, '--no-prompt']);
     }
+    // The hooks of the azd extensions resolve azd's default environment, not the one --environment names. Without this, the last one that was created
+    // is used for every other, and one that teardown removed stops the deployment: "'smcbench-native': environment not found".
+    command(['env', 'select', nativeEnvironment]);
     for (const [name, value] of Object.entries({
       FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint,
       AZURE_AI_PROJECT_ENDPOINT: state.azure.projectEndpoint,
@@ -324,15 +332,15 @@ export function deployNative(args = process.argv.slice(2)) {
         // after checking that what is published still has the harness, the pinned Skills and the MCP policy.
         try {
           const current = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
-          verifyNativeDefinition(current.versions?.latest?.definition, agent, nativeState.skills);
+          verifyNativeDefinition(current.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName);
           console.log(`${agent.name}: unchanged (version ${current.versions?.latest?.version}), not published again.`);
           continue;
-        } catch { /* it is missing or no longer matches: publish it again below */ }
+        } catch { /* it is missing or no longer matches (another model deployment included): publish it again below */ }
       }
       console.log(`Deploying ${agent.name} with Copilot harness and ${agent.skills.length} native Skills...`);
       command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false);
       const published = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
-      verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills);
+      verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName);
       nativeState.agents[agent.key] = { name: agent.name, published, definitionHash: hash };
       save();
     }

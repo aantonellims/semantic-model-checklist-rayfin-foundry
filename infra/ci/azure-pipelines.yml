@@ -1,0 +1,192 @@
+# Semantic Model Checklist: applies a semantic model change from this repository to Fabric, with a backup, a check and an approval.
+#
+# Install: put this file in the repository (the script apply-bundle does it, as .smc/azure-pipelines/apply-semantic-model.yml), then create a pipeline from it
+# (Pipelines > New pipeline > Azure Repos Git > Existing Azure Pipelines YAML file) and follow .smc/README.md: a service connection that uses workload identity
+# federation, an environment called "fabric" with an approval, and the pipeline variables below. Nothing here needs a secret.
+#
+# Pipeline variables (set them in the pipeline settings, as plain variables):
+#   SMC_SERVICE_CONNECTION  name of the Azure service connection (workload identity federation) of the service principal   (required)
+#   FABRIC_WORKSPACE_ID     the one Fabric workspace this pipeline may change                                              (required)
+#   FABRIC_MODEL_ID         optional: the only semantic model this pipeline may change
+# If your default branch is not main, change it in the trigger below and in smcDefaultBranch.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - '**/*.SemanticModel/**'
+
+pr: none
+
+parameters:
+  - name: mode
+    displayName: 'What to do (a run started by a push always applies). verify compares, apply updates the live model, restore puts back the version in ref.'
+    type: string
+    default: verify
+    values:
+      - verify
+      - apply
+      - restore
+  - name: ref
+    displayName: 'restore: the commit, tag or branch that holds the version to put back. verify: optional.'
+    type: string
+    default: ''
+  - name: modelFolder
+    displayName: 'The model folder, for example Sales.SemanticModel. Needed when the repository has more than one.'
+    type: string
+    default: ''
+
+variables:
+  - name: smcDefaultBranch
+    value: main
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: SemanticModel
+    displayName: Semantic model
+    jobs:
+      # A deployment job is what lets the environment hold the approval: nothing below runs before the approvers agree.
+      - deployment: Fabric
+        displayName: Verify, apply or restore
+        environment: fabric
+        timeoutInMinutes: 60
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 0
+                  persistCredentials: false
+
+                - task: UseNode@1
+                  displayName: Set up Node.js
+                  inputs:
+                    version: '24.x'
+
+                - task: Bash@3
+                  displayName: Check the settings and find the model folder
+                  name: plan
+                  env:
+                    BUILD_REASON: $(Build.Reason)
+                    SOURCE_BRANCH: $(Build.SourceBranch)
+                    DEFAULT_BRANCH: $(smcDefaultBranch)
+                    WORKSPACE_ID: $(FABRIC_WORKSPACE_ID)
+                    MODEL_ID: $(FABRIC_MODEL_ID)
+                    SERVICE_CONNECTION: $(SMC_SERVICE_CONNECTION)
+                    PARAM_MODE: ${{ parameters.mode }}
+                    PARAM_REF: ${{ parameters.ref }}
+                    PARAM_FOLDER: ${{ parameters.modelFolder }}
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -euo pipefail
+                      fail() { echo "##vso[task.logissue type=error]$1"; exit 1; }
+                      guid='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+                      if [ "$BUILD_REASON" = Manual ]; then mode=$PARAM_MODE; else mode=apply; fi
+                      if [ -z "$SERVICE_CONNECTION" ] || [[ "$SERVICE_CONNECTION" == [$][\(]* ]]; then fail 'Set the pipeline variable SMC_SERVICE_CONNECTION to the name of the service connection (see .smc/README.md).'; fi
+                      [[ "$WORKSPACE_ID" =~ $guid ]] || fail 'Set the pipeline variable FABRIC_WORKSPACE_ID to the id of the one workspace this pipeline may change (see .smc/README.md).'
+                      if [[ "$MODEL_ID" == [$][\(]* ]]; then MODEL_ID=; fi
+                      if [ -n "$MODEL_ID" ] && ! [[ "$MODEL_ID" =~ $guid ]]; then fail 'The pipeline variable FABRIC_MODEL_ID must be the id of a semantic model (a GUID), or be left out.'; fi
+                      case "$mode" in verify|apply|restore) ;; *) fail 'The mode must be verify, apply or restore.' ;; esac
+                      if [ "$mode" != verify ] && [ "$SOURCE_BRANCH" != "refs/heads/$DEFAULT_BRANCH" ]; then fail 'Apply and restore run only from the default branch. Run this pipeline on that branch.'; fi
+                      if [ "$mode" = restore ] && [ -z "$PARAM_REF" ]; then fail 'Restore needs ref: the commit, tag or branch that holds the version to put back.'; fi
+                      if [ "$mode" = apply ] && [ -n "$PARAM_REF" ]; then fail 'ref is for restore and verify. Apply always uses the commit this run starts from.'; fi
+                      if [ -n "$PARAM_REF" ] && ! [[ "$PARAM_REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]]; then fail 'ref must be a branch, a tag or a commit id.'; fi
+                      [ -f .smc/model-ci.mjs ] || fail '.smc/model-ci.mjs is missing: add the pipeline kit to this repository (see .smc/README.md).'
+                      source_dir=.
+                      if [ -n "$PARAM_REF" ]; then
+                        resolved=
+                        for candidate in "$PARAM_REF" "origin/$PARAM_REF" "refs/tags/$PARAM_REF"; do
+                          if git rev-parse --verify --quiet "$candidate^{commit}" > /dev/null; then resolved=$candidate; break; fi
+                        done
+                        [ -n "$resolved" ] || fail "ref was not found in this repository."
+                        git worktree add --detach smc-source "$resolved" > /dev/null
+                        source_dir=smc-source
+                      fi
+                      # Exactly one model folder is allowed per run: more than one, or none, stops the run before anything is read from Fabric.
+                      args=(detect --source "$source_dir")
+                      if [ -n "$PARAM_FOLDER" ]; then
+                        args+=(--folder "$PARAM_FOLDER")
+                      elif [ "$BUILD_REASON" != Manual ] && [ -z "$PARAM_REF" ] && parent=$(git rev-parse --verify --quiet 'HEAD^1'); then
+                        args+=(--from "$parent" --to HEAD)
+                      fi
+                      folder=$(node .smc/model-ci.mjs "${args[@]}")
+                      echo "##vso[task.setvariable variable=smcMode;isOutput=true]$mode"
+                      echo "##vso[task.setvariable variable=smcFolder;isOutput=true]$folder"
+                      echo "##vso[task.setvariable variable=smcChangeSet;isOutput=true].smc/change-sets/$(basename "$folder").json"
+                      echo "##vso[task.setvariable variable=smcModelId;isOutput=true]$MODEL_ID"
+
+                - task: AzureCLI@2
+                  displayName: Back up, apply or restore, and verify
+                  env:
+                    WORKSPACE_ID: $(FABRIC_WORKSPACE_ID)
+                    MODE: $(plan.smcMode)
+                    FOLDER: $(plan.smcFolder)
+                    CHANGE_SET: $(plan.smcChangeSet)
+                    MODEL_ID: $(plan.smcModelId)
+                  inputs:
+                    azureSubscription: $(SMC_SERVICE_CONNECTION)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -uo pipefail
+                      mkdir -p backups smc-logs
+                      model=()
+                      if [[ "$MODEL_ID" == [$][\(]* ]]; then MODEL_ID=; fi
+                      if [ -n "$MODEL_ID" ]; then model=(--model "$MODEL_ID"); fi
+                      step() {
+                        local name=$1 rc=0
+                        shift
+                        "$@" 2>&1 | tee "smc-logs/$name.txt" || rc=$?
+                        return "$rc"
+                      }
+                      if [ "$MODE" = apply ] || [ "$MODE" = restore ]; then
+                        step backup node .smc/model-ci.mjs backup --workspace "$WORKSPACE_ID" --folder "$FOLDER" --out backups ${model[@]+"${model[@]}"} || exit $?
+                      fi
+                      if [ "$MODE" = apply ]; then
+                        extra=()
+                        if [ -f "$CHANGE_SET" ]; then extra=(--change-set "$CHANGE_SET"); fi
+                        step apply node .smc/model-ci.mjs apply --workspace "$WORKSPACE_ID" --folder "$FOLDER" --backup-dir backups ${model[@]+"${model[@]}"} ${extra[@]+"${extra[@]}"} || exit $?
+                      fi
+                      if [ "$MODE" = restore ]; then
+                        step restore node .smc/model-ci.mjs restore --workspace "$WORKSPACE_ID" --folder "$FOLDER" --backup-dir backups ${model[@]+"${model[@]}"} || exit $?
+                      fi
+                      step verify node .smc/model-ci.mjs verify --workspace "$WORKSPACE_ID" --folder "$FOLDER" ${model[@]+"${model[@]}"} || exit $?
+
+                - task: Bash@3
+                  displayName: Write the summary
+                  condition: always()
+                  env:
+                    MODE: $(plan.smcMode)
+                    FOLDER: $(plan.smcFolder)
+                  inputs:
+                    targetType: inline
+                    script: |
+                      {
+                        echo "## Semantic model: ${MODE:-unknown}"
+                        echo
+                        echo "- Folder: $(printf '%s' "${FOLDER:-none}" | tr '`' "'")"
+                        for step in backup apply restore verify; do
+                          if [ -f "smc-logs/$step.txt" ]; then
+                            echo
+                            echo "### $step"
+                            echo
+                            echo '````text'
+                            tr '`' "'" < "smc-logs/$step.txt"
+                            echo '````'
+                          fi
+                        done
+                      } > smc-summary.md
+                      echo "##vso[task.uploadsummary]$PWD/smc-summary.md"
+
+                # The backups hold model definitions: keep this project private. Set the retention of runs to 90 days in the project settings.
+                - task: PublishPipelineArtifact@1
+                  displayName: Keep the backups
+                  condition: always()
+                  inputs:
+                    targetPath: backups
+                    artifact: semantic-model-backup-$(Build.BuildId)-$(System.JobAttempt)
+                    publishLocation: pipeline

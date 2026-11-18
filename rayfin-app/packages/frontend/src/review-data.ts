@@ -1,5 +1,11 @@
 import type { AuthSettings } from '@/auth';
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from '@/capacity';
 import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
+
+/** Where the change a finding asks for has to be made, which decides who can make it. */
+export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
+export type Route = (typeof ROUTES)[number];
+export const isRoute = (value: unknown): value is Route => typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 
 export type Item = { id: string; text: string; critical: boolean; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
@@ -7,18 +13,39 @@ export type Finding = {
   itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean;
   /** When the server last saved this verdict: a changed stamp is how the page tells that a step wrote it, whatever the verdict was before. */
   updatedAt?: string;
+  /** Who can make the change this finding asks for. Only findings that ask for action have one. */
+  route?: Route;
+  /** A paste-ready draft can be prepared for it: a setting the user configures, not an edit of the model definition. */
+  draftable?: boolean;
 };
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
 export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
-export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string };
+/** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
+export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
+/** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
+export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
+/** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
+export type Grounding = { fixes: string; limit: string };
 
 export type Signoff = { done: boolean; updatedAt: string };
 export type Signoffs = Record<string, Signoff>;
 export type SettingKey = 'approvedForCopilot' | 'copilotMcpAccess';
 export type SettingState = { state: 'not_requested' | 'requested' | 'attested' | 'failed'; method?: 'api' | 'manual'; at?: string; message?: string };
+export const EVALUATION_STATES = ['none', 'stale', 'low', 'ok'] as const;
+/** none: never evaluated; stale: the model changed since the latest evaluation; low: below the threshold; ok. */
+export type EvaluationState = (typeof EVALUATION_STATES)[number];
+export type EvaluationGate = {
+  state: EvaluationState; score?: number; threshold: number; runId?: string; finishedAt?: string;
+  /** True unless the state is ok. */
+  ackRequired: boolean;
+  /** The user accepted this exact situation (this evaluation and this state). */
+  acknowledged: boolean;
+};
 export type Approval = {
   ready: boolean; reasons: string[]; actionable: number; done: number; pendingItems: string[];
   unverified: { itemId: string; status: string }[]; settingsUrl: string; settings: Record<SettingKey, SettingState>;
+  /** Absent when the server does not report an evaluation: nothing then asks for an acknowledgment. */
+  evaluation?: EvaluationGate;
 };
 export type Choice = { id: string; name: string };
 export type Listing = { items: Choice[]; truncated: boolean };
@@ -28,6 +55,18 @@ export const STATUSES = ['pass', 'warn', 'fail', 'manual', 'not_applicable', 'er
 export const ACTIONABLE = ['warn', 'fail', 'manual'];
 /** A critical check is shown with a badge, so the warning sign the checklist source puts in front of its text is dropped. */
 export const checkTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?)+/u, '');
+
+/**
+ * A verdict that stays although the latest run of its check did not finish starts its evidence with this note (the server writes it: RERUN_FAILED_MARK in
+ * the functions' verdicts.ts). The page tells such a verdict by the note, so it never depends on having seen the step that failed.
+ */
+export const RERUN_FAILED_MARK = '- **Re-run did not finish';
+/** The check keeps the result of an earlier run on this model, because the run that was meant to replace it did not finish. */
+export const keptAfterFailedRerun = (finding: Finding) => finding.status !== 'error' && finding.evidence.startsWith(RERUN_FAILED_MARK);
+/** The latest run of the check did not finish: it has no result at all, or only the one of an earlier run. */
+export const lastRunFailed = (finding: Finding) => finding.status === 'error' || keptAfterFailedRerun(finding);
+/** The checks that cannot run before the validation questions (i70) exist. */
+export const NEEDS_QUESTIONS = /^i7[1-5]$/;
 
 export function functionOutput(value: unknown): unknown {
   // Rayfin 1.36.2 decodes JSON-string outputs on the deployed transport.
@@ -53,10 +92,13 @@ function count(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error('The server returned an invalid count.');
   return value;
 }
-// The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it.
-export const message = (error: unknown) => isSessionLost(error)
-  ? SESSION_ENDED
-  : error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
+// The Rayfin client puts the class name of an error a function chose to show in front of its text; the user does not need it. Fabric's own words for a capacity
+// that is over its limits are replaced by the app's, which say what to do about it (a text that already has them is left as it is).
+export function message(error: unknown): string {
+  if (isSessionLost(error)) return SESSION_ENDED;
+  const text = error instanceof Error ? error.message.replace(/^UserThrown:\s*/, '') : 'Unexpected operation failure.';
+  return isCapacityLimit(text) && !text.includes(CAPACITY_LIMIT_TEXT) ? CAPACITY_LIMIT_TEXT : text;
+}
 
 export function sectionsFrom(value: unknown): Section[] {
   return array(value).map((entry) => {
@@ -78,16 +120,40 @@ export function planBatches(items: Item[], size: number): Item[][] {
   for (const item of items.filter((candidate) => candidate.heavy)) batches.push([item]);
   return batches;
 }
+
+/**
+ * The backend steps a run takes within one section, in order: the validation questions (i70) first and alone; then, when the run is a retry that the
+ * person asked for or holds nothing but checks that failed before, those checks one per step (sharing a step is what starved them); then every
+ * other check in shared steps. `alone` names the checks that got a step to themselves for that reason: they are not retried again on their own.
+ */
+export function planSection(items: Item[], options: { failedBefore: (itemId: string) => boolean; retrying: boolean; onlyFailed: boolean; size?: number }): { batches: Item[][]; alone: Set<string> } {
+  const preparation = items.filter((item) => item.id === 'i70');
+  const rest = items.filter((item) => item.id !== 'i70');
+  const alone = new Set(options.retrying || options.onlyFailed ? rest.filter((item) => options.failedBefore(item.id)).map((item) => item.id) : []);
+  return {
+    batches: [
+      ...(preparation.length ? [preparation] : []),
+      ...planBatches(rest.filter((item) => alone.has(item.id)), 1),
+      ...planBatches(rest.filter((item) => !alone.has(item.id)), options.size ?? 3),
+    ],
+    alone,
+  };
+}
 export function findingsFrom(value: unknown): Finding[] {
   return array(value).map((entry) => {
     const item = object(entry);
     if (!STATUSES.includes(string(item.status))) {
       throw new Error('The server returned an invalid finding status.');
     }
+    if (item.route !== undefined && item.route !== null && !isRoute(item.route)) {
+      throw new Error('The server returned an invalid finding route.');
+    }
     return {
       itemId: string(item.itemId), status: string(item.status), headline: string(item.headline),
       evidence: string(item.evidence), recommendation: string(item.recommendation), fixable: item.fixable === true,
       ...(typeof item.updatedAt === 'string' && item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+      ...(isRoute(item.route) ? { route: item.route } : {}),
+      ...(item.draftable === true ? { draftable: true } : {}),
     };
   });
 }
@@ -117,6 +183,54 @@ export function healthFrom(value: unknown): FoundryHealth {
   };
 }
 
+/** The text of a draft is what the user pastes, so it is never cut short: one that is too long to be real is refused instead. */
+const MAX_DRAFT_TEXT = 20_000;
+const shortText = (value: unknown, limit: number) => string(value).slice(0, limit);
+
+export function draftFrom(value: unknown): Draft {
+  const draft = object(value);
+  const text = string(draft.text);
+  if (!text.trim()) throw new Error('The server returned an empty draft.');
+  if (text.length > MAX_DRAFT_TEXT) throw new Error('The server returned a draft that is too long to show.');
+  return {
+    target: shortText(draft.target, 80), title: shortText(draft.title, 200), text,
+    steps: array(draft.steps).slice(0, 10).map((step) => shortText(step, 500)),
+    warnings: draft.warnings === undefined || draft.warnings === null ? [] : array(draft.warnings).slice(0, 10).map((warning) => shortText(warning, 500)),
+  };
+}
+
+const GROUNDING_MAX = 600;
+const clippedGrounding = (text: string) => (text.length > GROUNDING_MAX ? `${text.slice(0, GROUNDING_MAX - 1)}…` : text);
+
+/**
+ * The optional `grounding` of a proposal that edits the model. It only helps to read the proposal, so the page never fails for it: a value that is not what
+ * the server promises (an object whose `fixes` and `limit` are text, `limit` being empty when there is nothing to say) is left out, and the proposal is shown without it.
+ */
+export function groundingFrom(value: unknown): Grounding | undefined {
+  if (!isObject(value)) return undefined;
+  const { fixes } = value;
+  const limit = value.limit === undefined || value.limit === null ? '' : value.limit;
+  if (typeof fixes !== 'string' || typeof limit !== 'string') return undefined;
+  const grounding = { fixes: clippedGrounding(fixes), limit: clippedGrounding(limit) };
+  return grounding.fixes.trim() || grounding.limit.trim() ? grounding : undefined;
+}
+
+/** The output of `previewReviewFix`. A draft has no diff, patch or ZIP, whatever else the server sent with it. */
+export function fixFrom(value: unknown): Fix {
+  const fix = object(value);
+  const draft = fix.draft === undefined || fix.draft === null ? undefined : draftFrom(fix.draft);
+  const diffPart = (part: unknown) => (draft ? '' : string(part));
+  const grounding = groundingFrom(fix.grounding);
+  return {
+    summary: string(fix.summary), warnings: array(fix.warnings).map(string), noFix: string(fix.noFix),
+    html: diffPart(fix.html), patch: diffPart(fix.patch), zip: diffPart(fix.zip),
+    ...(draft ? { draft } : {}),
+    ...(typeof fix.proposalId === 'string' && fix.proposalId ? { proposalId: fix.proposalId, reused: fix.reused === true } : {}),
+    ...(typeof fix.risk === 'string' ? { risk: fix.risk } : {}),
+    ...(grounding ? { grounding } : {}),
+  };
+}
+
 export function signoffsFrom(value: unknown): Signoffs {
   if (value === undefined || value === null) return {};
   return Object.fromEntries(Object.entries(object(value)).map(([itemId, entry]) => {
@@ -140,13 +254,73 @@ function settingFrom(value: unknown): SettingState {
 }
 
 /** Only https links are rendered, so a server value can never become a script URL. */
-function httpsLink(value: unknown): string {
+export function httpsLink(value: unknown): string {
   if (typeof value !== 'string') return '';
   try {
     return new URL(value).protocol === 'https:' ? value : '';
   } catch {
     return '';
   }
+}
+
+function fraction(value: unknown, what: 'score' | 'threshold'): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new Error(`The server returned an invalid evaluation ${what}.`);
+  return value;
+}
+function flag(value: unknown): boolean {
+  if (typeof value !== 'boolean') throw new Error('The server returned an invalid evaluation flag.');
+  return value;
+}
+
+/** A gate that cannot be read is refused rather than ignored: ignoring it would quietly drop the acknowledgment it asks for. */
+export function evaluationFrom(value: unknown): EvaluationGate {
+  const gate = object(value);
+  const state = EVALUATION_STATES.find((known) => known === gate.state);
+  if (!state) throw new Error('The server returned an invalid evaluation state.');
+  if (gate.runId !== undefined && gate.runId !== null && typeof gate.runId !== 'string') throw new Error('The server returned an invalid evaluation run.');
+  return {
+    state,
+    ...(gate.score === undefined || gate.score === null ? {} : { score: fraction(gate.score, 'score') }),
+    threshold: fraction(gate.threshold, 'threshold'),
+    ...(typeof gate.runId === 'string' && gate.runId ? { runId: gate.runId } : {}),
+    ...(typeof gate.finishedAt === 'string' && gate.finishedAt ? { finishedAt: gate.finishedAt } : {}),
+    ackRequired: flag(gate.ackRequired),
+    acknowledged: flag(gate.acknowledged),
+  };
+}
+
+export type EvaluationLabel = 'high' | 'medium' | 'low';
+/** The same bands the evaluation itself reports: 80 % and above is high, 60 % and above is medium. */
+export const evaluationLabel = (score: number): EvaluationLabel => (score >= 0.8 ? 'high' : score >= 0.6 ? 'medium' : 'low');
+
+/** "86 %". A score under the threshold never rounds up to it: "80 %, below the 80 % threshold" would read as a mistake. */
+export function percentText(score: number, threshold?: number): string {
+  const whole = Math.round(score * 100);
+  if (threshold !== undefined && score < threshold && whole >= Math.round(threshold * 100)) return `${(Math.floor(score * 1000) / 10).toFixed(1)} %`;
+  return `${whole} %`;
+}
+
+/** The status line of the evaluation gate. */
+export function evaluationStatus(gate: EvaluationGate): string {
+  const { score, threshold } = gate;
+  switch (gate.state) {
+    case 'none': return 'Not evaluated';
+    case 'stale': return 'The model changed since the last evaluation';
+    case 'low': return score === undefined ? `Below the ${percentText(threshold)} threshold` : `${percentText(score, threshold)}, below the ${percentText(threshold)} threshold`;
+    case 'ok': return score === undefined ? 'Passed on the current model' : `${percentText(score)} (${evaluationLabel(score)}) on the current model`;
+  }
+}
+
+export type EvaluationChip = { text: string; tone: 'good' | 'fair' | 'poor' | 'old' | 'none'; description: string };
+/** What the Evaluate tab shows: the latest confidence, how good it is, and whether it still describes the model. Nothing when the server reports none. */
+export function evaluationChip(gate: EvaluationGate | undefined): EvaluationChip | undefined {
+  if (!gate) return undefined;
+  if (gate.state === 'none' || gate.score === undefined) return { text: 'Not run', tone: 'none', description: 'No evaluation has been run on this model yet.' };
+  const text = percentText(gate.score, gate.threshold);
+  if (gate.state === 'stale') return { text: `${text} · out of date`, tone: 'old', description: `The latest evaluation scored ${text}, but the model changed since.` };
+  const label = evaluationLabel(gate.score);
+  const below = gate.state === 'low' ? `, below the ${percentText(gate.threshold)} threshold` : '';
+  return { text, tone: label === 'high' ? 'good' : label === 'medium' ? 'fair' : 'poor', description: `Latest evaluation: ${text}, ${label} confidence${below}.` };
 }
 
 export function approvalFrom(value: unknown): Approval {
@@ -164,7 +338,13 @@ export function approvalFrom(value: unknown): Approval {
     }),
     settingsUrl: httpsLink(approval.settingsUrl),
     settings: { approvedForCopilot: settingFrom(settings.approvedForCopilot), copilotMcpAccess: settingFrom(settings.copilotMcpAccess) },
+    ...(approval.evaluation === undefined || approval.evaluation === null ? {} : { evaluation: evaluationFrom(approval.evaluation) }),
   };
+}
+
+/** A reply that does not mention the evaluation (a sign-off, say) must not make the gate disappear: the one the page already knows stays. */
+export function carryEvaluation(next: Approval, previous: Approval | undefined): Approval {
+  return next.evaluation || !previous?.evaluation ? next : { ...next, evaluation: previous.evaluation };
 }
 
 export function listingFrom(value: unknown): Listing {

@@ -20,10 +20,10 @@ function commandsIn(markdown) {
     if (/^```/.test(line)) { fence = !fence; continue; }
     if (fence) {
       const text = line.replace(/\s+#.*$/, '').trim();
-      if (/^node scripts[\\/][a-z-]+\.mjs\b/.test(text)) found.push({ line: index + 1, text });
+      if (/^node scripts[\\/][a-z0-9-]+\.mjs\b/.test(text)) found.push({ line: index + 1, text });
       continue;
     }
-    for (const match of line.matchAll(/`(node scripts[\\/][a-z-]+\.mjs[^`]*)`/g)) found.push({ line: index + 1, text: match[1].trim() });
+    for (const match of line.matchAll(/`(node scripts[\\/][a-z0-9-]+\.mjs[^`]*)`/g)) found.push({ line: index + 1, text: match[1].trim() });
   }
   return found;
 }
@@ -47,7 +47,7 @@ function words(text) {
   });
 }
 
-const SCRIPTS = new Set(['preflight', 'provision', 'deploy-rayfin', 'deploy', 'deploy-agents', 'teardown', 'smoke', 'acceptance', 'review', 'coverage', 'check-upstream']);
+const SCRIPTS = new Set(['preflight', 'provision', 'deploy-rayfin', 'deploy', 'deploy-agents', 'teardown', 'smoke', 'acceptance', 'review', 'coverage', 'check-upstream', 'e2e', 'e2e-sample']);
 
 test('every command of a script that the README and the guides show is accepted by that script', () => {
   const seen = new Map();
@@ -55,7 +55,7 @@ test('every command of a script that the README and the guides show is accepted 
     for (const { line, text } of commandsIn(read(doc))) {
       const parts = words(text);
       if (!parts) continue;
-      const script = /^scripts[\\/]([a-z-]+)\.mjs$/.exec(parts[1])?.[1];
+      const script = /^scripts[\\/]([a-z0-9-]+)\.mjs$/.exec(parts[1])?.[1];
       assert.ok(SCRIPTS.has(script), `${doc}:${line}: "${text}" names a script this test does not know`);
       const key = parts.join('\u0000');
       if (!seen.has(key)) seen.set(key, { doc, line, text, script, argv: parts.slice(2) });

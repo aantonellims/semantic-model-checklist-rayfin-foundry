@@ -7,8 +7,23 @@ import { fileURLToPath } from 'node:url';
 import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition, warmAzdToken, withAzdOnPath } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
+const root = fileURLToPath(new URL('..', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(base, 'agents.json'), 'utf8'));
 const skills = Object.fromEntries(manifest.skills.map((name) => [name, { version: '17' }]));
+const agentOf = (key) => manifest.agents.find((agent) => agent.key === key);
+const functionNames = (definition) => definition.tools.filter((tool) => tool.type === 'function').map((tool) => tool.name);
+// Only the reviewers read Microsoft Learn and the Power BI authoring MCP; no other agent has an MCP tool.
+const MCP_AGENTS = ['model', 'dax', 'prepai'];
+// The agents whose instructions do not start from native-common.md: the report writer, which has no tools, and the evaluator, which must not be told about model files.
+const OWN_INSTRUCTIONS = ['summary', 'evaluate'];
+
+// The names the app looks the agents up by: AGENT_NAMES in the functions' foundry.ts.
+function agentNamesOfTheApp() {
+  const source = fs.readFileSync(path.join(root, 'rayfin-app', 'packages', 'functions', 'src', 'foundry.ts'), 'utf8');
+  const block = /export const AGENT_NAMES = \{([^}]*)\} as const/.exec(source)?.[1];
+  assert.ok(block, 'AGENT_NAMES was not found in foundry.ts');
+  return Object.fromEntries([...block.matchAll(/(\w+):\s*'([^']+)'/g)].map((match) => [match[1], match[2]]));
+}
 
 test('native deployment rejects unknown options, absent values, invalid environments and unknown agents before any cloud work', () => {
   assert.throws(() => parseNativeArgs(['--skip-skill']), /Unknown option/);
@@ -16,12 +31,24 @@ test('native deployment rejects unknown options, absent values, invalid environm
   assert.throws(() => parseNativeArgs(['--environment', '..']), /Invalid deployment/);
   assert.throws(() => parseNativeArgs(['--agent', 'wrong-agent']), /Unknown native agent/);
   assert.equal(parseNativeArgs(['--agent', 'model', '--render-only']).renderOnly, true);
+  for (const agent of manifest.agents) {
+    assert.equal(parseNativeArgs(['--agent', agent.key]).agent, agent.key, 'an agent can be chosen by its key');
+    assert.equal(parseNativeArgs(['--agent', agent.name]).agent, agent.name, 'and by its name');
+  }
 });
 
-test('all five native agents pin registered Skills and restrict built-ins, with no function-based Skill impostors', () => {
+test('the manifest and the app list the same agents under the same names, so the number of agents follows the manifest', () => {
+  const listed = Object.fromEntries(manifest.agents.map((agent) => [agent.key, agent.name]));
+  assert.equal(Object.keys(listed).length, manifest.agents.length, 'agent keys are unique');
+  assert.equal(new Set(Object.values(listed)).size, manifest.agents.length, 'agent names are unique');
+  assert.deepEqual(listed, agentNamesOfTheApp(), 'a name that differs would leave the app saying "Missing Foundry agents" for good');
+  for (const agent of manifest.agents) assert.match(agent.name, /^smc-native-[a-z-]+$/, 'the agents are looked up and removed by this prefix');
+});
+
+test('every native agent of the manifest pins registered Skills and restricts built-ins, with no function-based Skill impostors', () => {
   const { config, definitions } = buildNativeProject(skills);
-  assert.equal(Object.keys(definitions).length, 5);
-  assert.equal(Object.keys(config.services).length, 6);
+  assert.equal(Object.keys(definitions).length, manifest.agents.length);
+  assert.equal(Object.keys(config.services).length, manifest.agents.length + 1, 'one service for each agent and one for the project');
   for (const agent of manifest.agents) {
     const definition = definitions[agent.name];
     verifyNativeDefinition(definition, agent, skills);
@@ -30,11 +57,15 @@ test('all five native agents pin registered Skills and restrict built-ins, with 
     assert.doesNotMatch(definition.instructions, /filesystem[- _]?read/i, 'instructions never invite file reads');
     assert.ok(definition.skills.every((skill) => skill.version === '17'));
     assert.ok(definition.tools.every((tool) => !['load_skill', 'read_skill_reference'].includes(tool.name)));
-    if (['summary', 'fix'].includes(agent.key)) assert.ok(definition.tools.every((tool) => tool.type !== 'mcp'));
+    assert.equal(definition.tools.some((tool) => tool.type === 'mcp'), MCP_AGENTS.includes(agent.key), `${agent.key}: only the reviewers have an MCP tool`);
     if (agent.key === 'summary') assert.ok(definition.tools.every((tool) => tool.type !== 'function'));
-    if (agent.key !== 'fix') assert.ok(definition.tools.every((tool) => !/replace|delete|update|refresh/i.test(tool.name ?? '')));
+    // The tools that can change a model copy: the fix author edits and deletes, the improver only replaces text, and nobody else has one.
+    const changing = functionNames(definition).filter((name) => /replace|delete|update|refresh/i.test(name));
+    if (agent.key === 'improve') assert.deepEqual(changing, ['replace_in_model_file'], 'the improver may only replace text in its working copy');
+    else if (agent.key !== 'fix') assert.deepEqual(changing, [], `${agent.key} has no tool that changes anything`);
+    assert.equal(new Set(functionNames(definition)).size, functionNames(definition).length, `${agent.key}: a tool is not offered twice`);
     const learn = definition.tools.find((tool) => tool.server_label === 'microsoft_learn');
-    if (['model', 'dax', 'prepai'].includes(agent.key)) {
+    if (MCP_AGENTS.includes(agent.key)) {
       assert.equal(learn.server_url, 'https://learn.microsoft.com/api/mcp');
       assert.equal(learn.require_approval, 'always');
       assert.equal('project_connection_id' in learn, false);
@@ -68,6 +99,25 @@ test('published verification rejects missing Skills, changed runtime, unrestrict
     mutate(changed);
     assert.throws(() => verifyNativeDefinition(changed, agent, skills));
   }
+});
+
+test('an agent published on another model deployment is not reported as unchanged when the environment moves to a new model', () => {
+  const agent = manifest.agents.find((agent) => agent.key === 'model');
+  const published = { ...buildNativeProject(skills).definitions[agent.name], model: 'checklist-gpt-54' };
+  // The rendered definition carries only a placeholder for the model, so its hash cannot tell; what is published can.
+  verifyNativeDefinition(published, agent, skills, 'checklist-gpt-54');
+  verifyNativeDefinition(published, agent, skills);
+  assert.throws(() => verifyNativeDefinition(published, agent, skills, 'checklist-gpt-61-terra'), /runs on checklist-gpt-54, not on checklist-gpt-61-terra/);
+  assert.throws(() => verifyNativeDefinition({ ...published, model: undefined }, agent, skills, 'checklist-gpt-54'), /runs on no model deployment/);
+});
+
+test('the deployment selects its own azd environment before it publishes, because the extensions resolve the default one', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts', 'deploy-agents.mjs'), 'utf8');
+  const created = source.indexOf("command(['env', 'new', nativeEnvironment");
+  const selected = source.indexOf("command(['env', 'select', nativeEnvironment])");
+  const published = source.indexOf("command(['deploy', agent.name");
+  assert.ok(created > 0 && selected > created && published > selected,
+    "without it, a deployment for one environment runs the hooks of another, or fails with \"'<environment>-native': environment not found\" once that one was torn down");
 });
 
 test('all nine native packages contain valid Skill manifests and self-contained Markdown references', () => {
@@ -108,10 +158,20 @@ test('no agent is offered the manual status: the record function lists the four 
   const { definitions } = buildNativeProject(skills);
   for (const agent of manifest.agents) {
     assert.doesNotMatch(definitions[agent.name].instructions, /record manual|answer manual|use `manual`|`manual` (means|=|stays)/i, agent.key);
-    if (agent.key !== 'summary') assert.match(definitions[agent.name].instructions, /There is no `manual` status: you execute every check yourself/, agent.key);
+    if (!OWN_INSTRUCTIONS.includes(agent.key)) assert.match(definitions[agent.name].instructions, /There is no `manual` status: you execute every check yourself/, agent.key);
   }
   for (const name of fs.readdirSync(path.join(base, '..', 'agents')).filter((file) => file.endsWith('.md'))) {
     assert.doesNotMatch(fs.readFileSync(path.join(base, '..', 'agents', name), 'utf8'), /record manual|answer manual|use `manual`|`manual` (means|=|stays)/i, name);
+  }
+});
+
+test('the agents that do not start from the common instructions are the report writer and the evaluator, and neither records a verdict or has an MCP tool', () => {
+  assert.deepEqual(manifest.agents.filter((agent) => !agent.instructions.includes('native-common.md')).map((agent) => agent.key).sort(), [...OWN_INSTRUCTIONS].sort(), 'another agent without the common instructions would miss the rules every other agent is told');
+  const { definitions } = buildNativeProject(skills);
+  for (const key of OWN_INSTRUCTIONS) {
+    const definition = definitions[agentOf(key).name];
+    assert.ok(!functionNames(definition).includes('record_item_result'), `${key} does not record checklist verdicts`);
+    assert.ok(definition.tools.every((tool) => tool.type !== 'mcp'), `${key} has no MCP tool, so the rule about mixing MCP and application tools does not concern it`);
   }
 });
 
@@ -125,7 +185,7 @@ test('the Learn Skill inlines the grounding policy the app enforces, and every a
   assert.doesNotMatch(skill, /Read \[the grounding policy\]/, 'the agent cannot open the reference file, so the Skill must not ask it to');
   assert.match(skill, /step of their own/);
   const { definitions } = buildNativeProject(skills);
-  for (const agent of manifest.agents.filter((candidate) => candidate.key !== 'summary')) {
+  for (const agent of manifest.agents.filter((candidate) => !OWN_INSTRUCTIONS.includes(candidate.key))) {
     assert.match(definitions[agent.name].instructions, /only in a step of their own, never in the same step as application tool calls/, agent.key);
   }
 });
@@ -149,6 +209,79 @@ test('the DAX reviewer can prepare the shared validation question set and no rev
   assert.ok(dax.tools.some((tool) => tool.name === 'record_validation_questions'));
   for (const agent of manifest.agents.filter((candidate) => /reviewer/.test(candidate.name))) {
     assert.ok(definitions[agent.name].tools.every((tool) => !/replace|delete|update|refresh/i.test(tool.name ?? '')), agent.name);
+  }
+});
+
+test('the evaluator is blind, the improver proposes without querying the model, and the question writer records questions it has run', () => {
+  const { definitions } = buildNativeProject(skills);
+  const evaluator = agentOf('evaluate');
+  const evaluatorTools = functionNames(definitions[evaluator.name]);
+  assert.ok(!evaluator.toolSets.includes('model'), 'the evaluator has no model tool set');
+  for (const name of ['list_model_files', 'read_model_file', 'search_model', 'record_item_result']) assert.ok(!evaluatorTools.includes(name), `the evaluator has no ${name}`);
+  for (const name of ['get_ai_context', 'run_dax', 'submit_answer']) assert.ok(evaluatorTools.includes(name), `the evaluator has ${name}`);
+
+  const improverTools = functionNames(definitions[agentOf('improve').name]);
+  assert.ok(!improverTools.includes('run_dax'), 'the improver never queries the model');
+  for (const name of ['list_model_files', 'read_model_file', 'search_model', 'replace_in_model_file', 'finish_proposal', 'propose_draft', 'no_change']) assert.ok(improverTools.includes(name), `the improver has ${name}`);
+
+  const writerTools = functionNames(definitions[agentOf('questions').name]);
+  for (const name of ['record_eval_questions', 'run_dax']) assert.ok(writerTools.includes(name), `the question writer has ${name}`);
+});
+
+test('a tool that belongs to one role is offered to that agent alone: drafts, proposals, questions, answers, verdicts', () => {
+  const only = {
+    finish_draft: ['fix'], finish_fix: ['fix'], no_fix: ['fix'], delete_model_file: ['fix'],
+    propose_draft: ['improve'], finish_proposal: ['improve'], no_change: ['improve'],
+    record_eval_questions: ['questions'], record_business_context: ['questions'],
+    get_ai_context: ['evaluate'], submit_answer: ['evaluate'],
+    record_item_result: ['model', 'dax', 'prepai'], record_validation_questions: ['dax'], read_data_agent_definition: ['prepai'],
+  };
+  const { definitions } = buildNativeProject(skills);
+  const offered = {};
+  for (const agent of manifest.agents) for (const name of functionNames(definitions[agent.name])) (offered[name] ??= []).push(agent.key);
+  for (const [name, keys] of Object.entries(only)) assert.deepEqual([...(offered[name] ?? [])].sort(), [...keys].sort(), `${name} is offered to ${keys.join(', ')} only`);
+});
+
+test('the evaluator, the question writer and the improver have no Learn or MCP tool, and the manifest says so', () => {
+  const { definitions } = buildNativeProject(skills);
+  for (const key of ['improve', 'questions', 'evaluate']) {
+    const agent = agentOf(key);
+    assert.ok(!agent.mcp && !agent.learn, `${key} is not marked for MCP or Learn in the manifest`);
+    assert.ok(definitions[agent.name].tools.every((tool) => tool.type !== 'mcp'), `${key} has no MCP tool`);
+    assert.ok(!definitions[agent.name].skills.some((skill) => skill.name === 'microsoft-learn-semantic-models'), `${key} has no Learn Skill`);
+  }
+});
+
+test('every tool set, instruction file and Skill that an agent of the manifest names exists, and only the reviewers are marked for MCP', () => {
+  const groups = JSON.parse(fs.readFileSync(path.join(base, '..', 'agents', 'tools.json'), 'utf8'));
+  for (const agent of manifest.agents) {
+    for (const name of agent.toolSets) assert.ok(Array.isArray(groups[name]) && groups[name].length, `${agent.key}: the tool set ${name} exists in tools.json`);
+    assert.ok(agent.instructions.length, `${agent.key} has instructions`);
+    for (const file of agent.instructions) assert.ok(fs.existsSync(path.join(base, '..', 'agents', file)) && fs.statSync(path.join(base, '..', 'agents', file)).size > 0, `${agent.key}: ${file} exists`);
+    assert.equal(new Set(agent.skills).size, agent.skills.length, `${agent.key}: a Skill is named once`);
+    for (const skill of agent.skills) assert.ok(manifest.skills.includes(skill), `${agent.key}: the Skill ${skill} is in the manifest's list of Skills`);
+    assert.equal(Boolean(agent.mcp || agent.learn), MCP_AGENTS.includes(agent.key), `${agent.key}: the manifest marks MCP and Learn for the reviewers only`);
+  }
+});
+
+test('published verification is as strict for the agents that have no MCP tool: one they must not have, a Skill that drifted or an enabled built-in is refused', () => {
+  const { definitions } = buildNativeProject(skills);
+  for (const key of ['improve', 'questions', 'evaluate']) {
+    const agent = agentOf(key);
+    verifyNativeDefinition(definitions[agent.name], agent, skills);
+    for (const mutate of [
+      (d) => { d.tools.push({ type: 'mcp', server_label: 'powerbi_modeling', server_url: 'https://example.invalid/mcp', require_approval: 'always', allowed_tools: ['dax_query_operations'] }); },
+      (d) => { d.tools.push({ type: 'function', name: 'load_skill' }); },
+      (d) => { d.skills.pop(); },
+      (d) => { d.skills[0].version = 'latest'; },
+      (d) => { d.tools[0].defaultConfig.enabled = true; },
+      (d) => { d.tools[0].configs = [{ name: 'filesystem_read', enabled: true }]; },
+      (d) => { delete d.harness; },
+    ]) {
+      const changed = structuredClone(definitions[agent.name]);
+      mutate(changed);
+      assert.throws(() => verifyNativeDefinition(changed, agent, skills), Error, key);
+    }
   }
 });
 

@@ -5,11 +5,11 @@
 //     0. Preflight: tools, sign-ins and quota are checked before anything is created (scripts/preflight.mjs)
 //     1. Azure: resource group, Microsoft Foundry account + project + model deployment (infra/main.bicep)
 //     2. Entra: service principal the Rayfin function uses to call the Foundry agents
-//     3. Foundry: versioned native Skills, authenticated MCP and five new Copilot-harness agents (scripts/deploy-agents.mjs)
+//     3. Foundry: versioned native Skills, authenticated MCP and the Copilot-harness agents that infra/foundry-native/agents.json lists (scripts/deploy-agents.mjs)
 //   Step 2, scripts/deploy-rayfin.mjs: the Fabric app, created and deployed with the Rayfin CLI
 //     4. Fabric: workspace on your capacity, then `rayfin up` creates and deploys the app (UI, database, functions)
 //     5. Entra: user sign-in (SPA) app registration for the deployed origin, so each user signs in with their own identity
-//     6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed)
+//     6. Rayfin secrets: Foundry endpoint, deployment name, service principal and sign-in client id (never printed), and MODEL_WRITES, whether the Improve page may write to a model (--model-writes)
 //   scripts/deploy.mjs (this file, run directly) does both steps in order.
 //
 // This file holds the implementation of all three; provision.mjs and deploy-rayfin.mjs only call runDeployment with their phase.
@@ -24,6 +24,11 @@ import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks,
 const appDir = path.join(root, 'rayfin-app');
 export const DEFAULT_ITEM_NAME = 'semantic-model-checklist-foundry';
 export const DEFAULT_ENVIRONMENT = 'smchecklist';
+// The MODEL_WRITES secret: whether the Improve page of the app may write approved changes to a semantic model. Only the exact word "enabled" turns it on.
+export const MODEL_WRITES_VALUES = ['enabled', 'disabled'];
+export const DEFAULT_MODEL_WRITES = 'disabled';
+// Why a value of --model-writes cannot be used, or undefined when it can. The parser of this script and scripts/acceptance.mjs, which passes the option on, ask it.
+export const modelWritesProblem = (value) => (MODEL_WRITES_VALUES.includes(value) ? undefined : `--model-writes must be "enabled" or "disabled" (it was "${String(value).slice(0, 40)}").`);
 
 // "all" is deploy.mjs, "provision" is step 1 (provision.mjs), "rayfin" is step 2 (deploy-rayfin.mjs).
 export const PHASES = {
@@ -34,7 +39,7 @@ export const PHASES = {
 
 // Options that belong to one step only. Each step refuses the other's and says which script takes it; deploy.mjs accepts both.
 export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
-export const STEP_TWO_OPTIONS = ['capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
+export const STEP_TWO_OPTIONS = ['capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
 
 const OPTION_HELP = {
   subscription: ['--subscription <id>', 'Azure subscription that will host the Foundry resources.'],
@@ -44,6 +49,7 @@ const OPTION_HELP = {
   'workspace-id': ['--workspace-id <guid>', 'Deploy into an existing Fabric workspace instead of creating one.'],
   'workspace-name': ['--workspace-name <name>', 'Name of the workspace to create/reuse (default "Semantic Model Checklist").'],
   'item-name': ['--item-name <name>', `Name of the Rayfin app item in the workspace (default "${DEFAULT_ITEM_NAME}", or the one recorded for the environment).`],
+  'model-writes': ['--model-writes <enabled|disabled>', 'Whether the Improve page may write approved changes to a semantic model, after a backup (the MODEL_WRITES secret).\n"disabled" still lets it propose changes and export them for your own pipeline. Default: what the\nenvironment already has, else "disabled". Turn it on for a development or demonstration environment.'],
   environment: ['--environment <name>', 'Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.'],
   location: ['--location <region>', 'Azure region (default "swedencentral").'],
   model: ['--model <name>', 'Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).'],
@@ -71,12 +77,12 @@ const HELP_LAYOUT = {
     sections: [
       ['Required', ['subscription']],
       ['Fabric target (one of; with none, the only active Fabric capacity you can use is picked, and with several a terminal asks which)', ['capacity-id', 'capacity-name', 'workspace-id']],
-      ['Options', ['workspace-name', 'item-name', 'environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
+      ['Options', ['workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
     ],
   },
   provision: {
     usage: 'Usage: node scripts/provision.mjs --subscription <id> [options]\n       npm run provision -- --subscription <id> [options]',
-    about: 'Step 1 of 2. Provisions everything outside Fabric: the Azure resource group with the Microsoft Foundry account, project and model\ndeployment, the Microsoft Entra service principal, and the Foundry Skills, Power BI MCP connection and five agents. It records what\nstep 2 needs in infra/.deployment/<environment>/state.json. Step 2 (scripts/deploy-rayfin.mjs) then creates and deploys the Fabric app.',
+    about: 'Step 1 of 2. Provisions everything outside Fabric: the Azure resource group with the Microsoft Foundry account, project and model\ndeployment, the Microsoft Entra service principal, and the Foundry Skills, Power BI MCP connection and the Copilot-harness agents\n(infra/foundry-native/agents.json lists them). It records what step 2 needs in infra/.deployment/<environment>/state.json.\nStep 2 (scripts/deploy-rayfin.mjs) then creates and deploys the Fabric app.',
     sections: [
       ['Required', ['subscription']],
       ['Options', ['environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
@@ -84,10 +90,10 @@ const HELP_LAYOUT = {
   },
   rayfin: {
     usage: 'Usage: node scripts/deploy-rayfin.mjs [--environment <name>] [--capacity-name <name> | --capacity-id <guid> | --workspace-id <guid>] [options]\n       npm run deploy:rayfin -- [options]',
-    about: 'Step 2 of 2. Creates and deploys the Fabric app with the Rayfin CLI (rayfin up): workspace, protected UI, database, authentication and\nfunctions. Then it registers the app\'s Microsoft sign-in and sets the Rayfin secrets (Foundry endpoint, model deployment, service\nprincipal, sign-in client id) from what step 1 (scripts/provision.mjs) recorded in infra/.deployment/<environment>/state.json, so use\nthe same --environment as in step 1.',
+    about: 'Step 2 of 2. Creates and deploys the Fabric app with the Rayfin CLI (rayfin up): workspace, protected UI, database, authentication and\nfunctions. Then it registers the app\'s Microsoft sign-in and sets the Rayfin secrets (Foundry endpoint, model deployment, service\nprincipal, sign-in client id, and whether the Improve page may write to a model) from what step 1 (scripts/provision.mjs) recorded in\ninfra/.deployment/<environment>/state.json, so use the same --environment as in step 1.',
     sections: [
       ['Fabric target (one of; with none, the workspace recorded for the environment, or else the only active capacity you can use, and with several a terminal asks which)', ['capacity-id', 'capacity-name', 'workspace-id']],
-      ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
+      ['Options', ['environment', 'subscription-step-two', 'workspace-name', 'item-name', 'model-writes', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight']],
     ],
   },
 };
@@ -97,8 +103,11 @@ export function helpText(phase = 'all') {
   const width = 27;
   const sections = layout.sections.map(([title, keys]) => `${title}\n${keys.map((key) => {
     const [name, text] = OPTION_HELP[key];
+    const indent = (line) => `${' '.repeat(width + 2)}${line}`;
+    // A name that does not fit in its column has the line to itself, and its text follows on the next lines.
+    if (name.length >= width) return [`  ${name}`, ...text.split('\n').map(indent)].join('\n');
     const [first, ...more] = text.split('\n');
-    return [`  ${name.padEnd(width - 1)} ${first}`, ...more.map((line) => `${' '.repeat(width + 2)}${line}`)].join('\n');
+    return [`  ${name.padEnd(width - 1)} ${first}`, ...more.map(indent)].join('\n');
   }).join('\n')}`);
   return `${layout.usage}\n\n${layout.about}\n\n${sections.join('\n\n')}\n`;
 }
@@ -115,7 +124,7 @@ export function parseArgs(argv, phase = 'all') {
   const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
-  const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
+  const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -127,6 +136,9 @@ export function parseArgs(argv, phase = 'all') {
       refuseOtherStep(key, phase);
       const value = argv[++i];
       if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${arg}`);
+      // The value of a switch that lets the app write to a model is never guessed at: anything but the two words is refused before any work is done.
+      const problem = key === 'model-writes' ? modelWritesProblem(value) : undefined;
+      if (problem) throw new Error(problem);
       options[camel] = value;
     }
   }
@@ -384,8 +396,35 @@ export async function resolveWorkspace(options, state, { assertTenant = () => {}
   return workspace;
 }
 
+// Whether the Improve page may write to a model: what --model-writes asked for, else what this environment already has, else "disabled". A value in the state that is not
+// one of the two words (a file edited by hand) never turns writing on.
+export function resolveModelWrites(options, state) {
+  if (options.modelWrites !== undefined) return options.modelWrites;
+  return MODEL_WRITES_VALUES.includes(state.modelWrites) ? state.modelWrites : DEFAULT_MODEL_WRITES;
+}
+
+// What the summary of step 2 says about it: what the app can do now, and the command that changes it.
+export function modelWritesSummary(modelWrites, environment = DEFAULT_ENVIRONMENT) {
+  const flag = environment === DEFAULT_ENVIRONMENT ? '' : ` --environment ${environment}`;
+  const change = (value) => `    node scripts/deploy-rayfin.mjs${flag} --model-writes ${value}`;
+  return modelWrites === 'enabled'
+    ? [
+      '\nModel writes: enabled (the MODEL_WRITES secret)',
+      '  The Improve page can apply approved changes to a semantic model: after a backup, with the signed-in user\'s own permissions, and only once the user has typed the model\'s name. It exports changes for a pipeline as well.',
+      '  To turn it off again:', change('disabled'),
+    ]
+    : [
+      '\nModel writes: disabled (the MODEL_WRITES secret)',
+      '  The app never writes to a semantic model. The Improve page proposes changes, shows them and exports them for your own pipeline (CI/CD).',
+      '  To let it apply approved changes itself, after a backup (for a development or demonstration environment):', change('enabled'),
+    ];
+}
+
 async function deployRayfin(options, state, assertTenant = () => {}) {
   if (!state.servicePrincipal?.clientSecret) throw new Error('No Foundry service-principal credentials are recorded for this environment. Run the Azure deployment first.');
+  // Chosen once and kept for the reruns, like a name, and recorded before any cloud call: a run that stops early leaves the choice where the next run finds it.
+  const modelWrites = resolveModelWrites(options, state);
+  if (state.modelWrites !== modelWrites) { state.modelWrites = modelWrites; saveState(options.environment, state); }
   const workspace = await resolveWorkspace(options, state, { assertTenant });
   const workspaceId = workspace.id;
   const itemName = options.itemName ?? state.rayfin?.itemName ?? DEFAULT_ITEM_NAME;
@@ -432,12 +471,13 @@ async function deployRayfin(options, state, assertTenant = () => {}) {
     FOUNDRY_PROJECT_ENDPOINT: state.azure.projectEndpoint, FOUNDRY_MODEL_DEPLOYMENT: state.azure.modelDeploymentName,
     FOUNDRY_TENANT_ID: state.servicePrincipal.tenantId, FOUNDRY_CLIENT_ID: state.servicePrincipal.clientId, FOUNDRY_CLIENT_SECRET: state.servicePrincipal.clientSecret,
     ...(signIn ? { USER_AUTH_CLIENT_ID: signIn.clientId } : {}),
+    MODEL_WRITES: modelWrites,
   };
   for (const [name, value] of Object.entries(secrets)) {
     exec(process.execPath, [cli, 'secret', 'set', name, '--stdin'], { cwd: appDir, env, input: value });
     log(`  ${name}: set`);
   }
-  return { ...state.rayfin, signIn };
+  return { ...state.rayfin, signIn, modelWrites };
 }
 
 // ---------- 4. Entra: user sign-in (SPA) app registration ----------
@@ -827,11 +867,13 @@ export async function runDeployment(argv, phase = 'all') {
     }
     log(`\nDone. Open the app in Fabric:\n${result.portalUrl}`);
     if (result.signIn) for (const line of signInInstructions(result.signIn)) log(line);
+    for (const line of modelWritesSummary(result.modelWrites, options.environment)) log(line);
     log(`\nTo remove everything this deployment created later:\n  node scripts/teardown.mjs --environment ${options.environment} --yes`);
   } else if (phase === 'provision') {
     for (const line of nextStepAfterProvision(options)) log(line);
   } else {
     if (!options.skipSignin) log('\nWARNING: the user sign-in app registration was skipped because the Rayfin deployment was skipped; its redirect URI is the hosting origin, which is only known after "rayfin up". Run again without --skip-rayfin to configure it.');
+    if (options.modelWrites) log(`\nWARNING: --model-writes ${options.modelWrites} was not applied: it is set by step 2, which was skipped (--skip-rayfin).`);
     log('\nDone (Rayfin deployment skipped).');
   }
 }

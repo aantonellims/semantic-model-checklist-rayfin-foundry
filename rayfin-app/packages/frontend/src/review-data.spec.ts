@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { approvalFrom, authSettingsFrom, checkTitle, dataAgentUrlOf, functionOutput, listingFrom, message, modelUrlOf, planBatches, sectionsFrom, signoffsFrom } from '@/review-data';
+import { CAPACITY_LIMIT_TEXT } from '@/capacity';
+import {
+  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
+} from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
 const approval = (overrides: Record<string, unknown> = {}) => ({
@@ -96,6 +100,14 @@ describe('server data decoding', () => {
     expect(message(new Error('HTTP Error 500'))).toBe('HTTP Error 500');
   });
 
+  it("puts the app's words on Fabric's own report that its capacity is over its limits, and leaves a text that already has them as it is", () => {
+    expect(message(new Error("UserThrown: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later."))).toBe(CAPACITY_LIMIT_TEXT);
+    expect(message(new Error('The workload failed: CapacityLimitExceeded'))).toBe(CAPACITY_LIMIT_TEXT);
+    expect(message(new Error(`Fabric refused the queries of i01, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept.`)))
+      .toBe(`Fabric refused the queries of i01, so the run stopped there. ${CAPACITY_LIMIT_TEXT} Everything saved so far is kept.`);
+    expect(message(new Error('The Fabric capacity that hosts this model is paused.'))).toBe('The Fabric capacity that hosts this model is paused.');
+  });
+
   it('keeps the heavy flag of a check only when the server set it', () => {
     const [section] = sectionsFrom([{ id: 's1', title: 'Model', scope: 'model', items: [
       { id: 'i01', text: 'Light', critical: false }, { id: 'i02', text: 'Heavy', critical: true, heavy: true }, { id: 'i03', text: 'Not really', critical: false, heavy: 'yes' },
@@ -115,11 +127,294 @@ describe('server data decoding', () => {
     expect(planBatches([], 3)).toEqual([]);
   });
 
+  it('plans a section: i70 first and alone, failed checks one per step when the run is a retry or holds nothing else, the rest in shared steps', () => {
+    const item = (id: string, heavy = false) => ({ id, text: id, critical: false, ...(heavy ? { heavy: true } : {}) });
+    const ids = (batches: { id: string }[][]) => batches.map((batch) => batch.map((entry) => entry.id));
+    const items = [item('i70'), item('i71'), item('i72'), item('i73'), item('i74', true)];
+    const failed = new Set(['i71', 'i72']);
+    const failedBefore = (id: string) => failed.has(id);
+    // An ordinary run: everything shares steps, whatever failed before.
+    expect(ids(planSection(items, { failedBefore, retrying: false, onlyFailed: false }).batches)).toEqual([['i70'], ['i71', 'i72', 'i73'], ['i74']]);
+    // A retry on request: the checks that failed run one per step, and what never ran (the checks that waited for i70) still shares steps.
+    const retry = planSection(items, { failedBefore, retrying: true, onlyFailed: false });
+    expect(ids(retry.batches)).toEqual([['i70'], ['i71'], ['i72'], ['i73'], ['i74']]);
+    expect([...retry.alone].sort()).toEqual(['i71', 'i72']);
+    // A run that holds nothing but failed checks does the same without being asked.
+    expect(ids(planSection([item('i01'), item('i02'), item('i03')], { failedBefore: () => true, retrying: false, onlyFailed: true }).batches)).toEqual([['i01'], ['i02'], ['i03']]);
+    // The checks that never ran are shared in threes, after the ones that run alone.
+    const mixed = planSection([item('i01'), item('i02'), item('i03'), item('i04'), item('i05')], { failedBefore: (id) => id === 'i02', retrying: true, onlyFailed: false });
+    expect(ids(mixed.batches)).toEqual([['i02'], ['i01', 'i03', 'i04'], ['i05']]);
+    expect(planSection([], { failedBefore, retrying: true, onlyFailed: false }).batches).toEqual([]);
+  });
+
   it('drops the warning sign the checklist source puts in front of a critical check, and nothing else', () => {
     expect(checkTitle('\u26A0\uFE0F Is the model a star schema?')).toBe('Is the model a star schema?');
     expect(checkTitle('\u26A0 Are relationships defined?')).toBe('Are relationships defined?');
     expect(checkTitle('  \u26A0\uFE0F  \u26A0\uFE0F Spaced out')).toBe('Spaced out');
     expect(checkTitle('Is a \u26A0\uFE0F inside kept?')).toBe('Is a \u26A0\uFE0F inside kept?');
     expect(checkTitle('A plain check')).toBe('A plain check');
+  });
+});
+
+const rawFinding = (overrides: Record<string, unknown> = {}) => ({
+  itemId: 'i01', status: 'warn', headline: 'Headline', evidence: 'Evidence', recommendation: 'Recommendation', fixable: true, ...overrides,
+});
+
+describe('a check whose latest run did not finish', () => {
+  const [kept] = findingsFrom([rawFinding({ status: 'fail', evidence: `${RERUN_FAILED_MARK} (2026-11-10 21:12 UTC):** ran out of time. The result below is from an earlier run on this model.\n- **Column:** A[ID]` })]);
+  const [plain] = findingsFrom([rawFinding()]);
+  const [failed] = findingsFrom([rawFinding({ status: 'error', evidence: '- **Reason:** ran out of time' })]);
+
+  it('is told by the note the server puts in front of the earlier result, and only when there is an earlier result', () => {
+    expect(keptAfterFailedRerun(kept)).toBe(true);
+    expect(keptAfterFailedRerun(plain)).toBe(false);
+    expect(keptAfterFailedRerun(failed)).toBe(false);
+    expect(keptAfterFailedRerun({ ...plain, evidence: `The agent wrote: ${RERUN_FAILED_MARK}` })).toBe(false);
+    expect(keptAfterFailedRerun({ ...failed, evidence: `${RERUN_FAILED_MARK} (2026-11-10 21:12 UTC):** a note over an error is no kept result` })).toBe(false);
+  });
+
+  it('has to be run again whether it has no result or only the earlier one', () => {
+    expect([kept, failed, plain].map(lastRunFailed)).toEqual([true, true, false]);
+  });
+
+  it('knows which checks cannot run before the validation questions exist', () => {
+    expect(['i70', 'i71', 'i75', 'i76', 'i06'].map((id) => NEEDS_QUESTIONS.test(id))).toEqual([false, true, true, false, false]);
+  });
+});
+
+describe('findings with a route', () => {
+  it('keeps a known route and the draftable flag of a finding that asks for action', () => {
+    expect(findingsFrom([rawFinding({ route: 'user-config', draftable: true, fixable: false })])).toEqual([
+      { itemId: 'i01', status: 'warn', headline: 'Headline', evidence: 'Evidence', recommendation: 'Recommendation', fixable: false, route: 'user-config', draftable: true },
+    ]);
+  });
+
+  it.each(ROUTES)('accepts the route %s', (route) => {
+    expect(findingsFrom([rawFinding({ route })])[0].route).toBe(route);
+    expect(isRoute(route)).toBe(true);
+  });
+
+  it('leaves the finding as it was when the server sends no route, a null route, or draftable that is not true', () => {
+    const [plain] = findingsFrom([rawFinding()]);
+    expect(plain).not.toHaveProperty('route');
+    expect(plain).not.toHaveProperty('draftable');
+    expect(findingsFrom([rawFinding({ route: null, draftable: false })])[0]).toEqual(plain);
+    expect(findingsFrom([rawFinding({ draftable: 'yes' })])[0]).not.toHaveProperty('draftable');
+  });
+
+  it.each(['elsewhere', '', 'Process', 7, true, {}])('rejects %j as a route', (route) => {
+    expect(() => findingsFrom([rawFinding({ route })])).toThrow('The server returned an invalid finding route.');
+    expect(isRoute(route)).toBe(false);
+  });
+
+  it('still rejects an unknown status before it looks at the route', () => {
+    expect(() => findingsFrom([rawFinding({ status: 'great', route: 'process' })])).toThrow(/invalid finding status/);
+  });
+});
+
+const rawDraft = (overrides: Record<string, unknown> = {}) => ({
+  target: 'AI instructions', title: 'Time periods', text: 'Fiscal year starts in July.', steps: ['Open Prep data for AI.', 'Paste the text.'], warnings: ['Check the dates first.'], ...overrides,
+});
+
+describe('drafts and fix previews', () => {
+  it('decodes a draft', () => {
+    expect(draftFrom(rawDraft())).toEqual(rawDraft());
+  });
+
+  it('treats missing warnings as none, and keeps the other fields strict', () => {
+    expect(draftFrom(rawDraft({ warnings: undefined })).warnings).toEqual([]);
+    expect(draftFrom(rawDraft({ warnings: null })).warnings).toEqual([]);
+    expect(() => draftFrom(rawDraft({ steps: 'Paste it.' }))).toThrow(/invalid collection/);
+    expect(() => draftFrom(rawDraft({ title: 4 }))).toThrow(/invalid text field/);
+    expect(() => draftFrom(rawDraft({ target: undefined }))).toThrow(/invalid text field/);
+    expect(() => draftFrom('text')).toThrow(/invalid response/);
+  });
+
+  it('cuts what is only displayed to a sensible length but never the text that is pasted', () => {
+    const draft = draftFrom(rawDraft({
+      target: 'T'.repeat(300), title: 'H'.repeat(900), steps: Array.from({ length: 14 }, (_, index) => `${index}${'s'.repeat(900)}`), warnings: Array.from({ length: 14 }, () => 'w'.repeat(900)),
+    }));
+    expect(draft.target).toHaveLength(80);
+    expect(draft.title).toHaveLength(200);
+    expect(draft.steps).toHaveLength(10);
+    expect(draft.steps.every((step) => step.length === 500)).toBe(true);
+    expect(draft.warnings).toHaveLength(10);
+    const text = 'x'.repeat(20_000);
+    expect(draftFrom(rawDraft({ text })).text).toBe(text);
+    expect(() => draftFrom(rawDraft({ text: `${text}x` }))).toThrow('The server returned a draft that is too long to show.');
+  });
+
+  it('refuses a draft with nothing to paste', () => {
+    expect(() => draftFrom(rawDraft({ text: '' }))).toThrow('The server returned an empty draft.');
+    expect(() => draftFrom(rawDraft({ text: ' \n\t ' }))).toThrow('The server returned an empty draft.');
+  });
+
+  const rawFix = (overrides: Record<string, unknown> = {}) => ({
+    summary: 'Proposed edit', warnings: ['Review it'], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', ...overrides,
+  });
+
+  it('keeps the shape of a fix preview that has no draft', () => {
+    expect(fixFrom(rawFix())).toEqual(rawFix());
+    expect(fixFrom(rawFix({ draft: null }))).toEqual(rawFix());
+    expect(() => fixFrom(rawFix({ html: undefined }))).toThrow(/invalid text field/);
+    expect(() => fixFrom(rawFix({ warnings: 'x' }))).toThrow(/invalid collection/);
+    expect(() => fixFrom(null)).toThrow(/invalid response/);
+  });
+
+  it('gives a draft no diff, patch or ZIP, whether or not the server sent them', () => {
+    const fix = fixFrom({ summary: 'Time periods', warnings: [], noFix: '', draft: rawDraft() });
+    expect(fix).toEqual({ summary: 'Time periods', warnings: [], noFix: '', html: '', patch: '', zip: '', draft: rawDraft() });
+    expect(fixFrom(rawFix({ draft: rawDraft() }))).toMatchObject({ html: '', patch: '', zip: '', draft: rawDraft() });
+  });
+
+  it('refuses a fix preview whose draft cannot be read', () => {
+    expect(() => fixFrom(rawFix({ draft: { target: 'AI instructions' } }))).toThrow(/invalid text field/);
+    expect(() => fixFrom(rawFix({ draft: 'paste this' }))).toThrow(/invalid response/);
+  });
+
+  const GROUNDING = { fixes: 'This check asks for descriptions. The proposal adds or changes 4 of them.', limit: 'Hiding a column does not remove it.' };
+
+  it('reads how a proposal answers the check: why it is a fix and what it does not do, which may be nothing', () => {
+    expect(groundingFrom(GROUNDING)).toEqual(GROUNDING);
+    expect(groundingFrom({ fixes: GROUNDING.fixes, limit: '' })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: GROUNDING.fixes })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: GROUNDING.fixes, limit: null })).toEqual({ fixes: GROUNDING.fixes, limit: '' });
+    expect(groundingFrom({ fixes: '', limit: GROUNDING.limit })).toEqual({ fixes: '', limit: GROUNDING.limit });
+  });
+
+  it('cuts each text of it to 600 characters, and leaves out what it cannot trust, never failing for it', () => {
+    const cut = groundingFrom({ fixes: 'f'.repeat(900), limit: 'l'.repeat(900) })!;
+    expect([cut.fixes.length, cut.limit.length]).toEqual([600, 600]);
+    expect(cut.fixes.endsWith('…')).toBe(true);
+    expect(groundingFrom({ fixes: 'f'.repeat(600), limit: 'l'.repeat(600) })).toEqual({ fixes: 'f'.repeat(600), limit: 'l'.repeat(600) });
+    for (const malformed of [undefined, null, 'text', 7, true, [], [GROUNDING], {}, { limit: 'x' }, { fixes: 5, limit: 'x' }, { fixes: 'x', limit: 5 }, { fixes: '', limit: '' }, { fixes: ' \n', limit: ' ' }]) {
+      expect(groundingFrom(malformed), JSON.stringify(malformed)).toBeUndefined();
+    }
+  });
+
+  it('keeps the grounding of a fix preview, and a malformed one does not fail the preview', () => {
+    expect(fixFrom(rawFix({ grounding: GROUNDING }))).toEqual(rawFix({ grounding: GROUNDING }));
+    expect(fixFrom(rawFix())).not.toHaveProperty('grounding');
+    expect(fixFrom(rawFix({ grounding: 'text' }))).toEqual(rawFix());
+    expect(fixFrom(rawFix({ grounding: { fixes: 5 } }))).toEqual(rawFix());
+  });
+});
+
+const rawGate = (overrides: Record<string, unknown> = {}) => ({
+  state: 'ok', score: 0.86, threshold: 0.8, runId: 'eval-run-1', finishedAt: '2026-11-10T09:30:00.000Z', ackRequired: false, acknowledged: false, ...overrides,
+});
+
+describe('the evaluation gate', () => {
+  it('decodes every state', () => {
+    expect(evaluationFrom(rawGate())).toEqual(rawGate());
+    expect(evaluationFrom(rawGate({ state: 'low', score: 0.62, ackRequired: true }))).toMatchObject({ state: 'low', score: 0.62, ackRequired: true, acknowledged: false });
+    expect(evaluationFrom(rawGate({ state: 'stale', ackRequired: true, acknowledged: true }))).toMatchObject({ state: 'stale', acknowledged: true });
+    expect(evaluationFrom({ state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false })).toEqual({ state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false });
+  });
+
+  it('keeps the run and the time only when the server sent them, and the score only when there is one', () => {
+    const gate = evaluationFrom(rawGate({ score: null, runId: '', finishedAt: 5 }));
+    expect(gate).not.toHaveProperty('score');
+    expect(gate).not.toHaveProperty('runId');
+    expect(gate).not.toHaveProperty('finishedAt');
+    expect(evaluationFrom(rawGate({ runId: null }))).not.toHaveProperty('runId');
+  });
+
+  it.each([
+    ['an unknown state', { state: 'fine' }, /invalid evaluation state/],
+    ['a missing state', { state: undefined }, /invalid evaluation state/],
+    ['a score above 1', { score: 1.2 }, /invalid evaluation score/],
+    ['a negative score', { score: -0.1 }, /invalid evaluation score/],
+    ['a score that is text', { score: '0.5' }, /invalid evaluation score/],
+    ['a score that is not a number', { score: Number.NaN }, /invalid evaluation score/],
+    ['a missing threshold', { threshold: undefined }, /invalid evaluation threshold/],
+    ['a threshold above 1', { threshold: 80 }, /invalid evaluation threshold/],
+    ['a run id that is not text', { runId: 12 }, /invalid evaluation run/],
+    ['a missing acknowledgment flag', { acknowledged: undefined }, /invalid evaluation flag/],
+    ['a flag that is text', { ackRequired: 'true' }, /invalid evaluation flag/],
+  ])('rejects %s', (_name, overrides, error) => {
+    expect(() => evaluationFrom(rawGate(overrides))).toThrow(error);
+  });
+
+  it('is rejected, not ignored, when the approval carries one that cannot be read', () => {
+    expect(() => approvalFrom(approval({ evaluation: { state: 'fine' } }))).toThrow(/invalid evaluation state/);
+    expect(() => approvalFrom(approval({ evaluation: 'ok' }))).toThrow(/invalid response/);
+  });
+
+  it('is part of the approval only when the server reports one', () => {
+    expect(approvalFrom(approval())).not.toHaveProperty('evaluation');
+    expect(approvalFrom(approval({ evaluation: null }))).not.toHaveProperty('evaluation');
+    expect(approvalFrom(approval({ evaluation: rawGate({ state: 'low', score: 0.5, ackRequired: true }) })).evaluation).toMatchObject({ state: 'low', score: 0.5 });
+  });
+
+  it.each([[1, 'high'], [0.8, 'high'], [0.799, 'medium'], [0.6, 'medium'], [0.599, 'low'], [0, 'low']] as const)('labels a score of %s as %s', (score, label) => {
+    expect(evaluationLabel(score)).toBe(label);
+  });
+
+  it.each([[0.86, undefined, '86 %'], [0.5, undefined, '50 %'], [1, 0.8, '100 %'], [0.62, 0.8, '62 %'], [0.8, 0.8, '80 %'], [0.7996, 0.8, '79.9 %'], [0.796, 0.8, '79.6 %'], [0.7949, 0.8, '79 %']] as const)(
+    'writes a score of %s against a threshold of %s as "%s"', (score, threshold, text) => {
+      expect(percentText(score, threshold)).toBe(text);
+    },
+  );
+
+  const gate = (overrides: Record<string, unknown> = {}) => evaluationFrom(rawGate(overrides));
+  it.each([
+    [{ state: 'ok', score: 0.86 }, '86 % (high) on the current model'],
+    [{ state: 'ok', score: 0.7 }, '70 % (medium) on the current model'],
+    [{ state: 'ok', score: null }, 'Passed on the current model'],
+    [{ state: 'low', score: 0.62 }, '62 %, below the 80 % threshold'],
+    [{ state: 'low', score: null }, 'Below the 80 % threshold'],
+    [{ state: 'stale' }, 'The model changed since the last evaluation'],
+    [{ state: 'none', score: null }, 'Not evaluated'],
+  ])('says %j as "%s"', (overrides, text) => {
+    expect(evaluationStatus(gate(overrides))).toBe(text);
+  });
+
+  it.each([
+    [{ state: 'none', score: null }, { text: 'Not run', tone: 'none' }],
+    [{ state: 'none', score: 0.9 }, { text: 'Not run', tone: 'none' }],
+    [{ state: 'ok', score: 0.86 }, { text: '86 %', tone: 'good' }],
+    [{ state: 'low', score: 0.7 }, { text: '70 %', tone: 'fair' }],
+    [{ state: 'low', score: 0.4 }, { text: '40 %', tone: 'poor' }],
+    [{ state: 'stale', score: 0.86 }, { text: '86 % · out of date', tone: 'old' }],
+    [{ state: 'ok', score: null }, { text: 'Not run', tone: 'none' }],
+  ])('shows %j on the Evaluate tab as %j', (overrides, expected) => {
+    expect(evaluationChip(gate(overrides))).toMatchObject(expected);
+  });
+
+  it('describes the chip in words, and shows nothing when the server reports no evaluation', () => {
+    expect(evaluationChip(undefined)).toBeUndefined();
+    expect(evaluationChip(gate({ state: 'ok', score: 0.86 }))?.description).toBe('Latest evaluation: 86 %, high confidence.');
+    expect(evaluationChip(gate({ state: 'low', score: 0.7 }))?.description).toBe('Latest evaluation: 70 %, medium confidence, below the 80 % threshold.');
+    expect(evaluationChip(gate({ state: 'stale', score: 0.86 }))?.description).toBe('The latest evaluation scored 86 %, but the model changed since.');
+    expect(evaluationChip(gate({ state: 'none', score: null }))?.description).toBe('No evaluation has been run on this model yet.');
+  });
+});
+
+describe('links', () => {
+  it('keeps only https links', () => {
+    expect(httpsLink('https://app.fabric.microsoft.com/groups/a')).toBe('https://app.fabric.microsoft.com/groups/a');
+    for (const value of ['http://app.fabric.microsoft.com', 'javascript:alert(1)', 'not a url', '', undefined, 7]) expect(httpsLink(value)).toBe('');
+  });
+});
+
+describe('an approval that does not mention the evaluation', () => {
+  const known = approvalFrom(approval({ evaluation: rawGate({ state: 'low', score: 0.5, ackRequired: true, acknowledged: true }) }));
+
+  it('keeps the evaluation the page already knows', () => {
+    const next = approvalFrom(approval({ done: 1 }));
+    expect(carryEvaluation(next, known)).toEqual({ ...next, evaluation: known.evaluation });
+    expect(carryEvaluation(next, known).done).toBe(1);
+  });
+
+  it('takes the evaluation the reply brings, whatever the page knew', () => {
+    const next = approvalFrom(approval({ evaluation: rawGate({ state: 'ok', score: 0.9 }) }));
+    expect(carryEvaluation(next, known)).toBe(next);
+  });
+
+  it('has nothing to keep when the page knew none, or knew no approval at all', () => {
+    const next = approvalFrom(approval());
+    expect(carryEvaluation(next, approvalFrom(approval()))).toBe(next);
+    expect(carryEvaluation(next, undefined)).toBe(next);
   });
 });

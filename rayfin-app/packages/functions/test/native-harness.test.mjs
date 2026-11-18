@@ -336,12 +336,14 @@ test('a service that asks to be left alone for longer than a step can spare is r
   assert.deepEqual(events.find(([event]) => /HTTP 429/.test(event)), ['round 1: Foundry answered HTTP 429, trying again in 0s', true]);
 });
 
-test('a request that was accepted slowly is reported, and one that was not is not', async () => {
+test('a request that was accepted slowly is reported, and one that was not is not', async (t) => {
   const events = [];
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   let delay = 60;
   globalThis.fetch = async (url) => {
     if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    now += delay;
     return reply(complete([message]));
   };
   const options = { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 60_000, slowRequestMs: 30, onProgress: (event, unusual) => events.push([event, unusual === true]) };
