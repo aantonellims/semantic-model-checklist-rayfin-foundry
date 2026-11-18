@@ -247,7 +247,16 @@ describe('the final approval with the readiness', () => {
     expect(screen.getByText(/Every check has a result and no showstopper stops the approval\./)).toBeVisible();
     expect(screen.getByText('74 % (medium), can be enabled, with caveats.')).toBeVisible();
     expect(screen.getByText(/The other open items only lower the score; none of them stops you\./)).toBeVisible();
+    expect(screen.queryByText(/The score is low/)).toBeNull();
     expect(screen.queryByText('Every check has a result and every item that needs action is marked done.')).toBeNull();
+    expectActions(true);
+  });
+
+  it('says that the score is low, and to read the caveats first, when nothing stops the approval but the readiness is low', () => {
+    setup({ evaluation: OK, readiness: readiness({ score: 32, band: 'low' }) });
+    expect(screen.getByText('32 % (low), can be enabled, with caveats.')).toBeVisible();
+    expect(screen.getByText(/The score is low, so read the caveats on the Review page before you continue\./)).toBeVisible();
+    expect(screen.getByText(/The other open items only lower the score; none of them stops you\./)).toBeVisible();
     expectActions(true);
   });
 

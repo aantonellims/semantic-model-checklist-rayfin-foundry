@@ -35,6 +35,13 @@ describe('the readiness card', () => {
     expect(card.getByText(/You do not need 100 %\. Only a failing showstopper stops the final approval/)).toBeVisible();
   });
 
+  it('says that the score is low, next to a verdict that nothing stops the model, so that the two never seem to disagree', () => {
+    const { card } = setup(readinessOf({ score: 32, band: 'low', caveats: ['The model has not been tested with questions yet. Evaluate it to earn up to 35 more points.'] }));
+    expect(screen.getByRole('heading', { name: 'Can be enabled, with caveats' })).toBeVisible();
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('32 %');
+    expect(card.getByText(/Nothing stops you from enabling this model, but the score is low: there is little evidence yet that Copilot will answer well\. Read the caveat below, then decide\./)).toBeVisible();
+  });
+
   it('reassures about a model that is ready, and has nothing to look at', () => {
     const { card } = setup(readinessOf({ verdict: 'ready', score: 92, band: 'high', caveats: [], evaluation: { state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 } }));
     expect(screen.getByRole('heading', { name: 'Ready to enable' })).toBeVisible();

@@ -34,9 +34,13 @@ const plural = (count: number, one: string, many = `${one}s`) => `${count} ${cou
 
 function lead(readiness: Readiness): string {
   const { verdict, blocking, missing, errored } = readiness;
+  const one = readiness.caveats.length === 1;
   switch (verdict) {
     case 'ready': return 'No showstopper is open and the model did well when it was tested. What is left would only make it better, and none of it stops you.';
-    case 'conditional': return `Nothing stops you from enabling this model. ${readiness.caveats.length === 1 ? 'There is one caveat' : 'There are some caveats'} below: read ${readiness.caveats.length === 1 ? 'it' : 'them'}, then decide.`;
+    // Nothing stops the model, but a low score says that there is little evidence yet: the card says both, so that the verdict and the number never seem to disagree.
+    case 'conditional': return readiness.band === 'low'
+      ? `Nothing stops you from enabling this model, but the score is low: there is little evidence yet that Copilot will answer well. Read ${one ? 'the caveat' : 'the caveats'} below, then decide.`
+      : `Nothing stops you from enabling this model. ${one ? 'There is one caveat' : 'There are some caveats'} below: read ${one ? 'it' : 'them'}, then decide.`;
     case 'blocked': return `${plural(blocking.length, 'showstopper')} must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval.`;
     case 'incomplete': return `${plural(missing + errored, 'check')} ${missing + errored === 1 ? 'has' : 'have'} no result yet, so the score is provisional.`;
   }

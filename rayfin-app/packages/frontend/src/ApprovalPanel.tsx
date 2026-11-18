@@ -308,7 +308,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
                 <CircleCheckBig className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />
                 <span>
                   {readiness ? 'Every check has a result and no showstopper stops the approval.' : 'Every check has a result and every item that needs action is marked done.'}
-                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.score} % ({readiness.band}), {READINESS_TITLES[readiness.verdict].toLowerCase()}.</strong> The other open items only lower the score; none of them stops you.</>}
+                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.score} % ({readiness.band}), {READINESS_TITLES[readiness.verdict].toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
                 </span>
               </p>
             )
