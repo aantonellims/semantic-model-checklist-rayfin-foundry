@@ -425,7 +425,7 @@ describe('an approval that does not mention the evaluation', () => {
 describe('the readiness', () => {
   const rawTier = (tier: string, over: Record<string, unknown> = {}) => ({ tier, total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15, ...over });
   const rawReadiness = (over: Record<string, unknown> = {}) => ({
-    verdict: 'conditional', score: 74, band: 'medium', capped: false,
+    verdict: 'conditional', score: 74, band: 'medium',
     tiers: { showstopper: rawTier('showstopper', { max: 45, points: 45 }), important: rawTier('important'), nice: rawTier('nice', { max: 5, points: 2.5 }) },
     evaluation: { state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 },
     showstoppers: [{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }],
@@ -434,7 +434,9 @@ describe('the readiness', () => {
 
   it('is read from the approval, with the score, the points of each part and the showstoppers', () => {
     const readiness = approvalFrom(approval({ readiness: rawReadiness() })).readiness;
-    expect(readiness).toMatchObject({ verdict: 'conditional', score: 74, band: 'medium', capped: false, blocking: [], confirmed: ['i57'], caveats: ['One thing.'] });
+    expect(readiness).toMatchObject({ verdict: 'conditional', score: 74, band: 'medium', blocking: [], confirmed: ['i57'], caveats: ['One thing.'] });
+    expect(readiness?.cap).toBeUndefined();
+    expect(approvalFrom(approval({ readiness: rawReadiness({ cap: { at: 79, reason: 'confirmed' } }) })).readiness?.cap).toEqual({ at: 79, reason: 'confirmed' });
     expect(readiness?.tiers.important).toEqual({ tier: 'important', total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15 });
     expect(readiness?.evaluation).toEqual({ state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 });
     expect(readiness?.showstoppers).toEqual([{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }]);
@@ -451,6 +453,7 @@ describe('the readiness', () => {
       rawReadiness({ tiers: { showstopper: rawTier('showstopper') } }), rawReadiness({ tiers: { showstopper: rawTier('showstopper'), important: rawTier('important'), nice: rawTier('nice', { points: 'many' }) } }),
       rawReadiness({ evaluation: { state: 'later', counted: false, points: 0, max: 35 } }), rawReadiness({ evaluation: { state: 'ok', score: 3, counted: true, points: 0, max: 35 } }),
       rawReadiness({ showstoppers: [{ itemId: 'i01', status: 'warn', state: 'worrying', why: 'x' }] }), rawReadiness({ blocking: 'i01' }), rawReadiness({ missing: -2 }),
+      rawReadiness({ cap: { at: 59, reason: 'because' } }), rawReadiness({ cap: { at: 'low', reason: 'blocked' } }),
     ];
     for (const readiness of broken) {
       const parsed = approvalFrom(approval({ readiness }));

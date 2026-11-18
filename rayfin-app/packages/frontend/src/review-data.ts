@@ -59,14 +59,16 @@ export const READINESS_TITLES: Record<ReadinessVerdict, string> = {
 };
 export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string };
 export type TierSummary = { tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number };
+/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval, or only the person's word clears one. */
+export type ScoreCap = { at: number; reason: 'blocked' | 'confirmed' };
+const CAP_REASONS = ['blocked', 'confirmed'] as const;
 /**
  * Whether the model can be enabled for Copilot and how much confidence the checks and the evaluation give: the server works it out (functions/src/readiness.ts),
  * so that the page and the final approval cannot disagree. The score has 100 points: 45 showstoppers, 35 evaluation, 15 important checks, 5 nice-to-have ones.
  */
 export type Readiness = {
   verdict: ReadinessVerdict; score: number; band: ReadinessBand;
-  /** The score is held below the medium band because a showstopper stops the approval. */
-  capped: boolean;
+  cap?: ScoreCap;
   tiers: Record<Tier, TierSummary>;
   evaluation: { state: EvaluationState; score?: number; counted: boolean; points: number; max: number };
   showstoppers: ShowstopperEntry[];
@@ -396,9 +398,11 @@ export function readinessFrom(value: unknown): Readiness | undefined {
     const readiness = object(value);
     const tiers = object(readiness.tiers);
     const evaluation = object(readiness.evaluation);
+    const cap = readiness.cap === undefined || readiness.cap === null ? undefined : object(readiness.cap);
     return {
       verdict: oneOf(readiness.verdict, READINESS_VERDICTS, 'readiness verdict'),
-      score: amount(readiness.score), band: oneOf(readiness.band, READINESS_BANDS, 'readiness band'), capped: readiness.capped === true,
+      score: amount(readiness.score), band: oneOf(readiness.band, READINESS_BANDS, 'readiness band'),
+      ...(cap ? { cap: { at: amount(cap.at), reason: oneOf(cap.reason, CAP_REASONS, 'readiness cap') } } : {}),
       tiers: { showstopper: tierSummaryFrom(tiers.showstopper, 'showstopper'), important: tierSummaryFrom(tiers.important, 'important'), nice: tierSummaryFrom(tiers.nice, 'nice') },
       evaluation: {
         state: oneOf(evaluation.state, EVALUATION_STATES, 'evaluation state'), ...(evaluation.score === undefined || evaluation.score === null ? {} : { score: fraction(evaluation.score, 'score') }),

@@ -45,22 +45,24 @@ The score has 100 points, earned in four parts:
 
 | Part | Points | What earns them |
 |---|---:|---|
-| **Showstoppers** | 45 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing. |
+| **Showstoppers** | 45 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing; a failure that you marked done earns half too, until a run confirms it. |
 | **Evaluation** | 35 | The confidence of the latest evaluation of the current model (a score of 90 % earns 31.5 points). An evaluation made before the model changed earns nothing. |
 | **Important checks** | 15 | The same share, over the important checks. |
 | **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
 
-A check that does not apply to the model is left out, and a check that has no result yet earns nothing. The bands are the ones of the Evaluate tab:
-**High** from 80, **Medium** from 60, **Low** below 60. Two rules keep the number honest:
+A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
+either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
 
 - While a showstopper stops the approval, the score is **held at 59** at most, so a high number never sits next to *Not ready yet*.
+- While a showstopper is cleared only because you marked it done, the score is **held at 79** at most: your word lets you go ahead, but it is not evidence, so it never takes the score into High.
 - A score below 100 is never rounded up to 100.
 
 Two examples, for a review of 61 checks without a Data Agent (five of the seven showstoppers apply):
 
 - All five showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
   as **87 % (High), Ready to enable**, although many items are still open. The open important and nice-to-have checks are worth 10 more points at most.
-- The same model with one failing showstopper: 36 + 31.5 + 7.5 + 2.5 = 77.5 points, shown as **59 % (Low), Not ready yet**, until the showstopper is fixed or marked done.
+- The same model with one failing showstopper: 36 + 31.5 + 7.5 + 2.5 = 77.5 points, shown as **59 % (Low), Not ready yet**. Marked done, the showstopper earns half
+  (40.5 + 31.5 + 7.5 + 2.5 = 82 points) and the model **can be enabled, with caveats**, shown as **79 % (Medium)**; once a run makes it pass, it is **87 % (High), Ready to enable**.
 
 Without an evaluation the most a model can earn is 65 points: the app says so, and **Evaluate** is the quickest way up. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.

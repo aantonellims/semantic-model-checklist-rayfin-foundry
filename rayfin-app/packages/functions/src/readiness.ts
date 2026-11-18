@@ -14,6 +14,8 @@ export const HIGH_AT = 80;
 export const MEDIUM_AT = 60;
 /** While a showstopper stops the approval the score stays below the medium band, so a number and a verdict never disagree. */
 export const BLOCKED_CAP = MEDIUM_AT - 1;
+/** A showstopper that still fails and was only marked done is the person's word, not evidence: it keeps the score out of the high band until a run confirms it. */
+export const CONFIRMED_CAP = HIGH_AT - 1;
 
 /**
  * The checks that are less mandatory: they raise the quality of the answers, but a model works without them. Each is matched by the words of its
@@ -94,13 +96,14 @@ export interface TierSummary {
 }
 export type ReadinessVerdict = 'incomplete' | 'blocked' | 'conditional' | 'ready';
 export type ReadinessBand = 'high' | 'medium' | 'low';
+/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval (`blocked`), or only the person's word clears one (`confirmed`). */
+export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' }
 export interface Readiness {
   verdict: ReadinessVerdict;
   /** 0 to 100, whole points. */
   score: number;
   band: ReadinessBand;
-  /** The score was held below the medium band because a showstopper stops the approval. */
-  capped: boolean;
+  cap?: ScoreCap;
   tiers: Record<Tier, TierSummary>;
   evaluation: { state: EvaluationGate['state']; score?: number; counted: boolean; points: number; max: number };
   showstoppers: ShowstopperEntry[];
@@ -134,7 +137,8 @@ const emptyTier = (tier: Tier, max: number): TierSummary => ({ tier, total: 0, a
  * Whether the model can be enabled for Copilot, and how confident the checks and the evaluation together make us (a guide, not a certificate).
  * A verdict is blocked while a showstopper fails (unless the person marked it done), incomplete while a check has no result, conditional when
  * something is still worth a look, and ready when nothing is. The score earns 45 points for the showstoppers, 35 for the evaluation of the model on
- * questions, 15 for the important checks and 5 for the nice-to-have ones; a warning earns half of a check's share.
+ * questions, 15 for the important checks and 5 for the nice-to-have ones; a warning earns half of a check's share, and so does a showstopper that
+ * still fails but was marked done (the person's word, until a run confirms it).
  */
 export function assessReadiness(input: ReadinessInput): Readiness {
   const items = input.sections.flatMap((section) => section.items);
@@ -157,7 +161,11 @@ export function assessReadiness(input: ReadinessInput): Readiness {
     else {
       summary.applicable += 1;
       if (status === 'pass') { summary.passed += 1; credit[tier] += 1; state = 'passed'; }
-      else if (status === 'fail') { summary.failed += 1; state = done.has(item.id) ? 'confirmed' : 'failing'; }
+      else if (status === 'fail') {
+        summary.failed += 1;
+        state = done.has(item.id) ? 'confirmed' : 'failing';
+        if (state === 'confirmed' && tier === 'showstopper') credit[tier] += 0.5;
+      }
       else if (status === 'warn' || status === 'manual') { summary.warned += 1; credit[tier] += 0.5; state = 'warning'; }
       else {
         summary.notAssessed += 1;
@@ -183,8 +191,10 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const warnings = showstoppers.filter((entry) => entry.state === 'warning').map((entry) => entry.itemId);
   const raw = tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points;
   const rounded = Math.min(Math.round(raw), raw < 100 ? 99 : 100);
-  const capped = blocking.length > 0 && rounded > BLOCKED_CAP;
-  const score = capped ? BLOCKED_CAP : rounded;
+  let cap: ScoreCap | undefined;
+  if (blocking.length && rounded > BLOCKED_CAP) cap = { at: BLOCKED_CAP, reason: 'blocked' };
+  else if (!blocking.length && confirmed.length && rounded > CONFIRMED_CAP) cap = { at: CONFIRMED_CAP, reason: 'confirmed' };
+  const score = cap ? cap.at : rounded;
   const band = bandOf(score);
 
   const caveats: string[] = [];
@@ -200,7 +210,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   else if (!items.length || missing || errored) verdict = 'incomplete';
   else if (!caveats.length) verdict = 'ready';
 
-  return { verdict, score, band, capped, tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats };
+  return { verdict, score, band, ...(cap ? { cap } : {}), tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats };
 }
 
 /** The verdict in a few words, as the page and the report say it. */

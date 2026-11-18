@@ -116,7 +116,10 @@ export function readinessReport(
   sections: { items: { id: string; text: string }[] }[], readiness: Readiness, evaluation: Awaited<ReturnType<typeof evaluationGate>> | undefined,
 ): { markdown: string; html: string } {
   const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
-  const headline = `${VERDICT_TITLES[readiness.verdict]}: ${readiness.score} % (${readiness.band}).${readiness.capped ? ' The score is held below 60 % while a showstopper stops the approval.' : ''}`;
+  const held = !readiness.cap ? '' : readiness.cap.reason === 'blocked'
+    ? ` The score is held at ${readiness.cap.at} while a showstopper stops the approval.`
+    : ` The score is held at ${readiness.cap.at} until the showstoppers that were marked done are checked again.`;
+  const headline = `${VERDICT_TITLES[readiness.verdict]}: ${readiness.score} % (${readiness.band}).${held}`;
   const parts = [
     { name: `${TIER_LABELS.showstopper}s`, result: tierResult(readiness.tiers.showstopper), points: `${readiness.tiers.showstopper.points} of ${readiness.tiers.showstopper.max}` },
     { name: 'Evaluation', result: evaluationText(evaluation), points: `${readiness.evaluation.points} of ${readiness.evaluation.max}` },

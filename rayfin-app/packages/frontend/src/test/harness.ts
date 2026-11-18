@@ -85,7 +85,7 @@ export const evaluation = (state: EvaluationGate['state'], extra: Partial<Evalua
 const tierSummary = (tier: Tier, over: Partial<TierSummary> = {}): TierSummary => ({ tier, total: 4, applicable: 4, passed: 4, warned: 0, failed: 0, notAssessed: 0, points: 10, max: 10, ...over });
 /** The readiness the server reports: a model that can be enabled with one caveat, unless overridden. */
 export const readiness = (over: Partial<Readiness> = {}): Readiness => ({
-  verdict: 'conditional', score: 74, band: 'medium', capped: false,
+  verdict: 'conditional', score: 74, band: 'medium',
   tiers: {
     showstopper: tierSummary('showstopper', { total: 2, applicable: 2, passed: 2, points: 45, max: 45 }),
     important: tierSummary('important', { total: 10, applicable: 10, passed: 6, warned: 2, failed: 2, points: 10.5, max: 15 }),

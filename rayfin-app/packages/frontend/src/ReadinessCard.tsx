@@ -112,7 +112,11 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               <li key={zone.label} className="flex items-center gap-1.5"><span className={`size-2.5 rounded-full ${zone.tone}`} aria-hidden /><span><strong className="font-semibold">{zone.label}:</strong> {zone.text}</span></li>
             ))}
           </ul>
-          {readiness.capped && <p className="text-sm text-slate-600">Held below the medium band while a showstopper stops the final approval.</p>}
+          {readiness.cap && (
+            <p className="text-sm text-slate-600">
+              Held at {readiness.cap.at} {readiness.cap.reason === 'blocked' ? 'while a showstopper stops the final approval.' : 'until the showstoppers you marked done are checked again.'}
+            </p>
+          )}
         </div>
         <div className="min-w-0 space-y-5">
           <div className="space-y-3">
@@ -162,8 +166,8 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the score worked out?</summary>
             <p className="mt-2 leading-relaxed">
               The score has 100 points: 45 for the showstoppers, 35 for the evaluation of the model on questions, 15 for the important checks and 5 for the nice-to-have ones.
-              A check that passes earns its whole share, a warning half of it and a failure nothing; a check that does not apply is left out, and a check without a result earns nothing.
-              An evaluation made before the model changed earns nothing. While a showstopper stops the approval, the score is held at {MEDIUM_AT - 1}. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
+              A check that passes earns its whole share, a warning half of it and a failure nothing (a showstopper that still fails but that you marked done also earns half, until a run confirms it); a check that does not apply is left out, and a check without a result earns nothing.
+              An evaluation made before the model changed earns nothing. While a showstopper stops the approval, the score is held at {MEDIUM_AT - 1}, and at {HIGH_AT - 1} while one is cleared only by your word. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
             </p>
           </details>
         </div>

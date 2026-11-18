@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { BLOCKED_CAP, NICE_TO_HAVE, POINTS, SHOWSTOPPER_WHY, VERDICT_TITLES, assessReadiness, tierOf } from '../dist/readiness.js';
+import { BLOCKED_CAP, CONFIRMED_CAP, NICE_TO_HAVE, POINTS, SHOWSTOPPER_WHY, VERDICT_TITLES, assessReadiness, tierOf } from '../dist/readiness.js';
 import { checklist, scoped } from '../dist/runs.js';
 import { resourceDir } from '../dist/resources.js';
 
@@ -77,14 +77,21 @@ test('the score is 100 points: 45 for the showstoppers, 35 for the evaluation, 1
 
 test('a showstopper that fails blocks the verdict and holds the score below the medium band, until the person marks it done', () => {
   const blocked = assess({ i01: 'fail' }, { evaluation: evaluated(0.8) });
-  assert.deepEqual([blocked.verdict, blocked.blocking, blocked.capped, blocked.score, blocked.band], ['blocked', ['i01'], true, BLOCKED_CAP, 'low']);
+  assert.deepEqual([blocked.verdict, blocked.blocking, blocked.cap, blocked.score, blocked.band], ['blocked', ['i01'], { at: BLOCKED_CAP, reason: 'blocked' }, BLOCKED_CAP, 'low']);
   assert.equal(points(blocked)[0], 22.5, 'the points are still earned honestly: only the number shown is held');
   assert.equal(blocked.showstoppers.find((entry) => entry.itemId === 'i01').state, 'failing');
 
   const done = assess({ i01: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i01', done: true }] });
-  assert.deepEqual([done.verdict, done.blocking, done.confirmed, done.capped, done.score, done.band], ['conditional', [], ['i01'], false, 71, 'medium']);
+  assert.equal(points(done)[0], 33.8, 'a showstopper that still fails but was marked done earns half, like a warning, until a run confirms it');
+  assert.deepEqual([done.verdict, done.blocking, done.confirmed, done.cap, done.score, done.band], ['conditional', [], ['i01'], { at: CONFIRMED_CAP, reason: 'confirmed' }, CONFIRMED_CAP, 'medium'], 'the person\'s word cannot take the score into the high band');
   assert.match(done.caveats.join(' '), /still reports a problem and is cleared only because you marked it done \(i01\)/);
   assert.equal(done.showstoppers.find((entry) => entry.itemId === 'i01').state, 'confirmed');
+
+  const low = assess({ i01: 'fail', i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }, { evaluation: evaluated(0.6, 'low'), signoffs: [{ itemId: 'i01', done: true }] });
+  assert.deepEqual([low.cap, low.score, low.band], [undefined, 60, 'medium'], 'a score that is under the cap anyway is shown as it is');
+
+  const others = assess({ i02: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i02', done: true }] });
+  assert.equal(others.tiers.important.points, 11.3, 'a tick on a check that is not a showstopper earns nothing: only results do');
 });
 
 test('a showstopper with a warning is a caveat, and so is a missing, old or low evaluation; none of them stops the approval', () => {
@@ -139,7 +146,9 @@ test('the verdicts have a title each, and the readiness is plain data that survi
   assert.deepEqual(Object.keys(VERDICT_TITLES).sort(), ['blocked', 'conditional', 'incomplete', 'ready']);
   const readiness = assess({ i01: 'fail', i05: 'warn' }, { evaluation: evaluated(0.7, 'low') });
   assert.deepEqual(JSON.parse(JSON.stringify(readiness)), readiness);
-  assert.deepEqual(Object.keys(readiness).sort(), ['band', 'blocking', 'capped', 'caveats', 'confirmed', 'errored', 'evaluation', 'missing', 'score', 'showstoppers', 'tiers', 'verdict']);
+  const keys = ['band', 'blocking', 'caveats', 'confirmed', 'errored', 'evaluation', 'missing', 'score', 'showstoppers', 'tiers', 'verdict'];
+  assert.deepEqual(Object.keys(readiness).sort(), [...keys, 'cap'].sort(), 'a score that was held says so');
+  assert.deepEqual(Object.keys(assess({}, { evaluation: evaluated(1) })).sort(), keys, 'and one that was not says nothing');
   assert.deepEqual(Object.keys(readiness.tiers), ['showstopper', 'important', 'nice']);
 });
 

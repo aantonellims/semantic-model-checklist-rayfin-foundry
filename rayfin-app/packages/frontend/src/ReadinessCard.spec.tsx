@@ -74,12 +74,12 @@ describe('the readiness card', () => {
 
   it('lists a showstopper that fails with why it matters, holds the score, and opens its finding', () => {
     const { card, onOpenItem } = setup(readinessOf({
-      verdict: 'blocked', score: 59, band: 'low', capped: true, blocking: ['i57'], caveats: [],
+      verdict: 'blocked', score: 59, band: 'low', cap: { at: 59, reason: 'blocked' }, blocking: ['i57'], caveats: [],
       showstoppers: [entry('i01', 'passed', 'pass'), entry('i57', 'failing', 'fail', 'If key measures return errors, every answer built on them is wrong.')],
     }));
     expect(screen.getByRole('heading', { name: 'Not ready yet' })).toBeVisible();
     expect(card.getByText(/1 showstopper must be fixed first, or checked and marked done by you\. Everything else can wait/)).toBeVisible();
-    expect(card.getByText(/Held below the medium band while a showstopper stops the final approval/)).toBeVisible();
+    expect(card.getByText('Held at 59 while a showstopper stops the final approval.')).toBeVisible();
     const list = card.getByRole('list', { name: 'Showstoppers' });
     const failing = within(list).getAllByRole('listitem').find((item) => item.getAttribute('data-state') === 'failing');
     expect(failing).toHaveTextContent('Measures return correct results');
@@ -90,6 +90,12 @@ describe('the readiness card', () => {
     const passed = within(list).getAllByRole('listitem').find((item) => item.getAttribute('data-state') === 'passed');
     expect(within(passed as HTMLElement).queryByRole('button')).toBeNull();
     expect(passed).not.toHaveTextContent('Why i01 matters');
+  });
+
+  it('says that a score is held until the showstoppers that were marked done are checked again', () => {
+    const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'confirmed' }, confirmed: ['i57'], showstoppers: [entry('i57', 'confirmed', 'fail')] }));
+    expect(card.getByText('Held at 79 until the showstoppers you marked done are checked again.')).toBeVisible();
+    expect(card.queryByText(/while a showstopper stops the final approval/)).toBeNull();
   });
 
   it('says in words, never only in colour, what each showstopper stands for', () => {

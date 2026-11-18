@@ -236,7 +236,7 @@ describe('the evaluation in the final approval', () => {
 describe('the final approval with the readiness', () => {
   const tier = (name: string, over: Record<string, unknown> = {}) => ({ tier: name, total: 2, applicable: 2, passed: 2, warned: 0, failed: 0, notAssessed: 0, points: 10, max: 10, ...over });
   const readiness = (over: Record<string, unknown> = {}) => ({
-    verdict: 'conditional', score: 74, band: 'medium', capped: false,
+    verdict: 'conditional', score: 74, band: 'medium',
     tiers: { showstopper: tier('showstopper', { points: 45, max: 45 }), important: tier('important', { max: 15 }), nice: tier('nice', { max: 5 }) },
     evaluation: { state: 'ok', score: 0.86, counted: true, points: 30.1, max: 35 },
     showstoppers: [], blocking: [], confirmed: [], missing: 0, errored: 0, caveats: [], ...over,

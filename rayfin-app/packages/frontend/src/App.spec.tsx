@@ -1541,7 +1541,7 @@ describe('the readiness on the Review page', () => {
 
   it('says in the rail that a showstopper has to be fixed, and that none stops the approval once none does', async () => {
     store.saved.results = [finding('i01', 'fail')];
-    store.saved.readiness = readiness({ verdict: 'blocked', score: 59, band: 'low', capped: true, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.' }] });
+    store.saved.readiness = readiness({ verdict: 'blocked', score: 59, band: 'low', cap: { at: 59, reason: 'blocked' }, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.' }] });
     await openSavedReview();
     expect(stepper().getByText('1 showstopper to fix')).toBeVisible();
     expect(approvalPanel().getByText('Final approval is not available yet:')).toBeVisible();
@@ -1557,7 +1557,7 @@ describe('the readiness on the Review page', () => {
     store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
     store.saved.results = [finding('i01', 'fail')];
     store.saved.readiness = readiness({
-      verdict: 'blocked', score: 59, band: 'low', capped: true, blocking: ['i01'], caveats: [],
+      verdict: 'blocked', score: 59, band: 'low', cap: { at: 59, reason: 'blocked' }, blocking: ['i01'], caveats: [],
       showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Copilot joins facts to dimensions through the relationships.' }],
     });
     api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
