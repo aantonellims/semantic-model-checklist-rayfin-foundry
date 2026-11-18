@@ -853,7 +853,9 @@ function cleanRelative(value, option) {
 }
 
 export async function detectFolder(options, io) {
-  const source = path.resolve(io.cwd, options.source ?? '.');
+  // A Windows-style checkout path (`.\smc-source`) is read the same way on every system: it is printed with forward slashes below, so it is resolved with them too
+  // (on Linux and macOS a backslash would otherwise be part of a folder's name, and the checkout would not be found).
+  const source = path.resolve(io.cwd, String(options.source ?? '.').replace(/\\/g, '/'));
   let info;
   try { info = fs.lstatSync(source); } catch { throw new CliError(`The checkout was not found: ${shown(options.source ?? '.')}`); }
   if (!info.isDirectory()) throw new CliError(`The checkout is not a folder: ${shown(options.source ?? '.')}`);
