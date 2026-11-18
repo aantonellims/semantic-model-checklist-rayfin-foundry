@@ -39,10 +39,6 @@ A failing showstopper is mentioned even while the review is still running, so yo
 statement that you fixed or checked it: the app counts it as cleared for the approval, keeps it as a caveat and says it was not re-verified. Run the check
 again to turn it into a pass.
 
-A model can be enabled and still score **Low**, when little has been tested yet (no evaluation, most of the important checks open): the card then says that the score is low
-and there is little evidence that Copilot will answer well, and the final approval says it too. The verdict is about what stops you, the score about how much evidence there is,
-and the decision stays yours.
-
 On the real review of the public `ManufacturingOps` sample model (61 checks without a Data Agent: 10 pass, 28 warn, 13 fail, 10 not applicable; an evaluation of 93 %),
 four of the five showstoppers that apply fail, so the card says **Not ready yet** and the score is 47 %:
 
@@ -54,6 +50,12 @@ cleared only by a tick earns half of its points, and the card says so:
 ![The same card after the four showstoppers were marked done: Can be enabled, with caveats, 65 % (Medium); each of them says that it fails, that it was marked done and that it was not re-verified](img/rayfin-17-readiness-with-caveats.png)
 
 <sub>Both pictures are of the real review, taken on 2026-11-18 in the deployed app. The marks that were made for the second one were taken back after the capture.</sub>
+
+A model can be enabled and still score **Low**, when little has been tested yet (no evaluation, most of the important checks open): the card then says that the score is low
+and there is little evidence that Copilot will answer well, and the final approval says it too. The verdict is about what stops you, the score about how much evidence there is,
+and the decision stays yours. This is the card of a self-contained copy of the same model, where no evaluation was run and the four showstoppers that fail were marked done:
+
+![The card of that copy: Can be enabled, with caveats, 32 % (Low); the lead says that the score is low and why, and the caveats list what is missing, first of all the evaluation](img/rayfin-20-readiness-low-score.png)
 
 ## The score
 
