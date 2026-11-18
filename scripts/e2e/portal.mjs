@@ -30,7 +30,7 @@ async function chooseAccount(page, account) {
 }
 
 /** Waits until `page` shows the settings of a model (after the Microsoft sign-in, if it asks); resolves with the address it ended on. */
-export async function waitForSettingsPage(page, { account, timeout = 120_000 } = {}) {
+export async function waitForSettingsPage(page, { account, timeout = 240_000 } = {}) {
   await waitFor(async () => {
     await chooseAccount(page, account);
     return !/login\.microsoftonline\.com/.test(page.url()) && await heading(page, SETTINGS.approvedForCopilot.section).count() > 0;
@@ -43,7 +43,7 @@ export async function waitForSettingsPage(page, { account, timeout = 120_000 } =
  * Opens the settings page of `target` in a new tab of `context` and returns what can be done there. `read` and `set` always look at the page as it is now in the portal: `read` loads it again
  * first, so that it shows what Power BI keeps and not what an earlier visit left on the screen.
  */
-export async function openSettings(context, target, { account, timeout = 120_000 } = {}) {
+export async function openSettings(context, target, { account, timeout = 240_000 } = {}) {
   const page = await context.newPage();
   await page.setViewportSize({ width: 1536, height: 1000 }).catch(() => undefined);
 

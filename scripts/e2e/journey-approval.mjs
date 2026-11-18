@@ -81,21 +81,38 @@ export async function approvalPhase(world) {
 
   try {
     // ------------------------------------------------------------------------------------------------------------------------------------------- the gates
-    await step('Final approval is locked while items that need action are not marked done, and says why', async (entry) => {
+    await step('Final approval is locked while a check or an item that needs action is open, and says why', async (entry) => {
       await view.tab('Review').click();
       await panel.waitFor({ timeout: 60_000 });
       await panel.scrollIntoViewIfNeeded();
       const counts = await remediation(page);
       expect(counts && counts.actionable > 0, 'the Review has items that need action (the Remediation summary says how many)');
-      state.actionable = counts.actionable;
-      const text = await panel.innerText();
-      report.metric('Approval: items that need action', counts.actionable);
-      if (counts.done === counts.actionable) { entry.detail = `every one of the ${counts.actionable} items is already marked done`; return; }
-      expect(text.includes('Final approval is not available yet:'), `the panel says that final approval is not available yet (it says: ${text.replace(/\s+/g, ' ').slice(0, 160)})`);
+      const text = (await panel.innerText()).replace(/\s+/g, ' ');
+      if (text.includes('Every check has a result and every item that needs action is marked done.')) { entry.detail = `already ready: every check has a result and the ${counts.actionable} items are marked done`; return; }
+      expect(text.includes('Final approval is not available yet:'), `the panel says that final approval is not available yet (it says: ${text.slice(0, 200)})`);
       expect(await allOff(), 'the three buttons that record an approval are off while the panel is locked');
-      entry.detail = `${counts.done} of ${counts.actionable} marked done; the panel says why and the three buttons are off`;
+      entry.detail = `${counts.done} of ${counts.actionable} marked done; ${(text.match(/Final approval is not available yet: (.*?) (Evaluation:|Approved for Copilot)/) ?? [, text.slice(0, 160)])[1]}`;
       entry.screenshot = await view.shot('60-approval-locked');
     }, { fatal: true });
+
+    // A restore puts the model back and, with it, leaves the checks that the change was about to be run again: the panel says "must be re-run" and a person chooses Retry failed checks.
+    await step('A check that must be run again (the restore leaves it so) is run again with Retry failed checks, as the panel says', async (entry) => {
+      const before = await view.reviewNumbers();
+      if (!before.error) { entry.detail = 'no check is waiting for a re-run'; return; }
+      expect(/must be re-run/.test(await panel.innerText()), 'the panel says that the check must be re-run');
+      const began = Date.now();
+      await page.getByRole('button', { name: /^Retry failed checks/ }).click();
+      let numbers = before;
+      await waitFor(async () => {
+        numbers = await view.reviewNumbers();
+        if (numbers.error === 0 && !numbers.running) return true;
+        expect(numbers.running || Date.now() - began < 60_000, `the re-run left ${numbers.error} checks in error (the page says: ${(numbers.alerts || numbers.status).slice(0, 200)})`);
+        return false;
+      }, { timeout: 15 * 60_000, every: 5_000, label: 'the re-run to finish' });
+      expect(numbers.assessed === numbers.total, `all ${numbers.total} checks have a result again (${numbers.assessed} have)`);
+      entry.detail = `${before.error} check re-run in ${Math.round((Date.now() - began) / 1000)} s: ${numbers.assessed}/${numbers.total} assessed, pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}`;
+      report.metric('Approval: checks re-run before the approval', before.error);
+    });
 
     await step('One item marked done is counted at once, and the panel stays locked while others wait', async (entry) => {
       const before = await remediation(page);
@@ -120,9 +137,10 @@ export async function approvalPhase(world) {
         if (ids.length) report.note(`${ids.length} sign-offs did not stay (${ids.slice(0, 6).join(', ')}); they were ticked again.`);
       }
       const counts = await remediation(page);
-      expect(counts?.done === counts?.actionable && counts.actionable === state.actionable, `all ${state.actionable} items that need action are marked done (the summary says ${counts?.done} of ${counts?.actionable})`);
+      expect(counts?.actionable > 0 && counts.done === counts.actionable, `every item that needs action is marked done (the summary says ${counts?.done} of ${counts?.actionable})`);
+      state.actionable = counts.actionable;
       await waitFor(async () => (await panel.innerText()).includes('Every check has a result and every item that needs action is marked done.'), { timeout: 30_000, every: 500, label: 'the panel to say that it is ready' });
-      report.metric('Approval: sign-offs', `${counts.done} of ${counts.actionable} in ${Math.round((Date.now() - began) / 1000)} s`);
+      report.metric('Approval: items that need action, all marked done', `${counts.done} of ${counts.actionable}`);
       entry.detail = `${counts.done} of ${counts.actionable} marked done in ${Math.round((Date.now() - began) / 1000)} s`;
       await panel.scrollIntoViewIfNeeded();
       entry.screenshot = await view.shot('61-approval-signed-off');
@@ -186,25 +204,48 @@ export async function approvalPhase(world) {
       entry.detail = describe(after);
     }, { fatal: true });
 
-    await step('Apply automatically asks Power BI, and the app says "requested", not "verified"', async (entry) => {
+    // The automatic request is the app's own claim about Power BI, so the portal decides whether it was true. Power BI accepts it from some sign-ins and refuses it from others (an app's own sign-in, HTTP 401):
+    // either answer is fine for the app as long as it says what happened and nothing more, and the setting in the portal is what it said.
+    await step('Apply automatically asks Power BI, and the app says what happened: "requested" (not "verified"), or why it failed', async (entry) => {
       await page.bringToFront();
       const said = await decide(buttons.apply, 'Confirm: Apply automatically (experimental)', { timeout: 180_000 });
       expect(/undocumented Power BI endpoint/.test(said) && /not verified/.test(said), 'the dialog warns that the endpoint is undocumented and that the result is recorded as requested, not verified');
       const text = (await card(MCP).innerText()).replace(/\s+/g, ' ');
-      expect(text.includes(REQUESTED), `the card says "${REQUESTED}" (it says: ${text.slice(-200)})`);
-      expect(/State: requested · Method: API/.test(text), `the card shows the state and the method (${text.slice(-120)})`);
-      entry.detail = 'requested via API';
-      entry.screenshot = await view.shot('63-approval-requested');
+      if (text.includes(REQUESTED)) {
+        expect(/State: requested · Method: API/.test(text), `the card shows the state and the method (${text.slice(-120)})`);
+        state.mcpRoute = 'requested';
+        entry.detail = 'requested via API';
+      } else {
+        expect(/State: failed · Method: API/.test(text), `the card says "${REQUESTED}" or that the request failed (it says: ${text.slice(-240)})`);
+        expect(/manual/i.test(text), `the card says what to do instead (${text.slice(-240)})`);
+        state.mcpRoute = 'failed';
+        const why = (text.match(/Power BI [^.]*?\(HTTP \d+\)[^.]*\./) ?? [text.slice(-160)])[0];
+        entry.detail = `failed, and the card says so: ${why}`;
+        report.note(`"Apply automatically" for "${MCP}" was refused by Power BI, and the app recorded it as failed and pointed to the manual steps (${why}). The portal showed the setting unchanged, as the next step checks; the manual route was used for that setting.`);
+        report.notVerified(`That "Apply automatically" turns "${MCP}" on was not verified: Power BI refused the request of the app. It is an undocumented endpoint that the portal's own sign-in is allowed to call; replaying it with the Azure CLI's token turned the setting on, with the token of the app's registration it answered 401.`);
+      }
+      entry.screenshot = await view.shot('63-approval-automatic-request');
     });
 
-    await step(`The portal shows that Power BI turned "${MCP}" on again`, async (entry) => {
+    await step(`The portal agrees with the app about the automatic request: "${MCP}" is on if it was requested, and still off if it failed`, async (entry) => {
       const after = await inPortal(async (settings, shot) => {
         const now = await settings.read();
         entry.screenshot = await shot('64-portal-after-request');
         return now;
       });
-      expect(after.copilotMcpAccess === true, `the app said it asked Power BI to turn "${MCP}" on; the portal still shows it off (${describe(after)})`);
+      if (state.mcpRoute === 'requested') expect(after.copilotMcpAccess === true, `the app said it asked Power BI to turn "${MCP}" on; the portal still shows it off (${describe(after)})`);
+      else expect(after.copilotMcpAccess === false, `the app said that the request failed; the portal shows "${MCP}" on (${describe(after)})`);
       entry.detail = describe(after);
+    });
+
+    await step(`When the automatic request failed, the manual steps work: "${MCP}" is turned on in the portal and "I enabled this setting" records it`, async (entry) => {
+      if (state.mcpRoute !== 'failed') { entry.detail = 'not needed: the automatic request was accepted'; return; }
+      const after = await inPortal((settings) => settings.set('copilotMcpAccess', true));
+      expect(after.copilotMcpAccess === true, `the portal shows "${MCP}" on after Apply (it shows ${describe(after)})`);
+      await decide(buttons.mcpAttest, `Confirm: ${MCP}`);
+      const text = (await card(MCP).innerText()).replace(/\s+/g, ' ');
+      expect(/Confirmed manually by \S/.test(text) && /State: attested · Method: Manual/.test(text), `the card says who confirmed it (${text.slice(-200)})`);
+      entry.detail = `${describe(after)}; ${(text.match(/Confirmed manually by .*?(?= State:|$)/) ?? [''])[0].trim()}`;
     });
 
     await step('"Open model settings" opens the settings page of this model, where the steps say to go', async (entry) => {
@@ -251,7 +292,8 @@ export async function approvalPhase(world) {
       expect(new RegExp(`${state.actionable} of ${state.actionable} actionable items marked done by the reviewer`).test(markdown), `the report says that ${state.actionable} of ${state.actionable} items are marked done`);
       expect(/## Final Copilot approval/.test(markdown), 'the report has the "Final Copilot approval" section');
       expect(new RegExp(`- ${APPROVED}: attested \\(manual\\)`).test(markdown), `the report says "${APPROVED}" was attested manually`);
-      expect(new RegExp(`- ${MCP}: requested \\(api\\)`).test(markdown), `the report says "${MCP}" was requested through the API`);
+      const mcpLine = state.mcpRoute === 'requested' ? 'requested \\(api\\)' : 'attested \\(manual\\)';
+      expect(new RegExp(`- ${MCP}: ${mcpLine}`).test(markdown), `the report says "${MCP}" was ${state.mcpRoute === 'requested' ? 'requested through the API' : 'confirmed manually (the last word on it, after the automatic request failed)'}`);
       expect(/- Evaluation of the model with a simulated AI assistant: /.test(markdown), 'the report says how the evaluation stands');
       expect(/neither is an independent verification/.test(markdown), 'the report says that neither is a verification');
       entry.detail = `${file.name}, ${file.bytes.length} bytes`;
@@ -267,7 +309,8 @@ export async function approvalPhase(world) {
       const counts = await remediation(page);
       expect(counts?.done === state.actionable && counts.actionable === state.actionable, `the sign-offs came back (${counts?.done} of ${counts?.actionable})`);
       expect((await card(APPROVED).innerText()).includes('Confirmed manually by'), `"${APPROVED}" is still confirmed`);
-      expect((await card(MCP).innerText()).includes(REQUESTED), `"${MCP}" is still requested`);
+      const mcpText = await card(MCP).innerText();
+      expect(state.mcpRoute === 'requested' ? mcpText.includes(REQUESTED) : mcpText.includes('Confirmed manually by'), `"${MCP}" is still ${state.mcpRoute === 'requested' ? 'requested' : 'confirmed'} (the card says: ${mcpText.replace(/\s+/g, ' ').slice(-200)})`);
       entry.detail = `${counts.done} of ${counts.actionable} marked done; both settings as they were`;
       entry.screenshot = await view.shot('67-approval-resumed');
     });

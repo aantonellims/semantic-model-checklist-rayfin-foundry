@@ -334,7 +334,8 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
           <SettingCard title={LABELS.copilotMcpAccess} who={who} setting={approval.settings.copilotMcpAccess} icon={ShieldCheck}
             description="Lets users with read-only access use this model with Copilot and Microsoft's MCP tools.">
             <p className="rounded-lg bg-white px-3 py-2 text-xs leading-relaxed text-slate-600 ring-1 ring-inset ring-slate-200">
-              Experimental: this uses an undocumented Power BI endpoint with your Microsoft sign-in. Power BI cannot confirm the result,
+              Experimental: this uses an undocumented Power BI endpoint with your Microsoft sign-in, and Power BI may refuse it (HTTP 401): then turn the setting on in the model settings
+              and confirm it here. Power BI cannot confirm the result,
               so check the model settings afterwards.
             </p>
             <div className="flex flex-wrap items-center gap-3">

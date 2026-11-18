@@ -101,8 +101,10 @@ export async function verifyModelAccess(token: string, workspaceId: string, mode
 /**
  * Asks Power BI to let read-only users use Copilot and Microsoft's MCP tools on the model. This is the same
  * request the portal's "Copilot and Microsoft's MCP tools" toggle sends, but it is NOT a documented public API:
- * it can change or reject the caller. Power BI gives no way to read the value back, so a success only means
- * the request was accepted and the user must confirm the setting in the portal.
+ * it can change or reject the caller. It is accepted (204, and the portal then shows the setting on) from the token
+ * of the Azure CLI, and refused with HTTP 401 from the token of an app registration such as this app's sign-in. The
+ * model metadata does not show the value, so a success only means the request was accepted and the user must
+ * confirm the setting on the model's settings page.
  */
 export async function requestCopilotMcpAccess(token: string, workspaceId: string, modelId: string, signal?: AbortSignal): Promise<{ ok: boolean; message: string }> {
   const workspace = requireGuid(workspaceId, 'The workspace');
@@ -111,10 +113,14 @@ export async function requestCopilotMcpAccess(token: string, workspaceId: string
     method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ?? AbortSignal.timeout(30_000),
   });
-  const refused = (status: number) => status === 401 || status === 403
-    ? `Power BI rejected the request (HTTP ${status}). Changing this setting needs write access to the model and consent for the app to change it. Use the manual steps instead.`
-    : status === 404 ? 'Power BI does not expose this setting API for this model. Use the manual steps instead.'
-      : `Power BI could not apply the setting (HTTP ${status}). Use the manual steps instead.`;
+  // The write is the call that an app's sign-in cannot make (verified in the portal on 2026-11-18: the same request with the Azure CLI's token answered 204 and turned the setting on, with the
+  // token of this app, consented for Dataset.ReadWrite.All, it answered 401 and changed nothing), so a 401 there must not send people to ask for permissions that they already have.
+  const refused = (status: number, write = false) => status === 401 && write
+    ? 'Power BI does not accept this request from the app (HTTP 401): the endpoint behind the portal\'s switch is not open to the sign-in of an app, whatever its consent. Turn the setting on in the model settings and confirm it here (the manual steps).'
+    : status === 401 || status === 403
+      ? `Power BI rejected the request (HTTP ${status}). Changing this setting needs write access to the model and consent for the app to change it. Use the manual steps instead.`
+      : status === 404 ? 'Power BI does not expose this setting API for this model. Use the manual steps instead.'
+        : `Power BI could not apply the setting (HTTP ${status}). Use the manual steps instead.`;
   const dataset = await call('GET', `${POWER_BI_API}/groups/${workspace}/datasets/${model}`);
   if (!dataset.ok) return { ok: false, message: refused(dataset.status) };
   const context = (await dataset.json().catch(() => undefined) as Record<string, unknown> | undefined)?.['@odata.context'];
@@ -137,5 +143,5 @@ export async function requestCopilotMcpAccess(token: string, workspaceId: string
   if (result.status === 200 || result.status === 204) {
     return { ok: true, message: 'Power BI accepted the request. Power BI cannot confirm the value, so verify it in the model settings.' };
   }
-  return { ok: false, message: refused(result.status) };
+  return { ok: false, message: refused(result.status, true) };
 }

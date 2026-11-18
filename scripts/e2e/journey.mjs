@@ -125,7 +125,17 @@ async function journeySteps(world) {
   report.startPhase('1. Open the app and load the model');
   await step('The app opens, signed in, with its Foundry agents ready', async (entry) => {
     await page.goto(appUrl, { waitUntil: 'load' });
-    await waitFor(async () => /agents ready/i.test(await view.bodyText()) || /agents are not ready/i.test(await view.bodyText()), { timeout: 150_000, every: 1_500, label: 'the agent status' });
+    // A browser that is not signed in to the deployed app only gets its sign-in page: that is for the person to do in that browser, not something the app got wrong.
+    let askedSince;
+    await waitFor(async () => {
+      const text = await view.bodyText();
+      if (/agents ready/i.test(text) || /agents are not ready/i.test(text)) return true;
+      if (/Sign in to continue/i.test(text)) {
+        askedSince ??= Date.now();
+        if (Date.now() - askedSince > 20_000) throw Object.assign(new Error('the browser is not signed in to the app: the page asks "Sign in to continue". Sign in to the app in that browser (a redeployment ends the sessions of the old one), then run the journey again'), { blocked: true });
+      } else askedSince = undefined;
+      return false;
+    }, { timeout: 150_000, every: 1_500, label: 'the agent status' });
     const text = await view.bodyText();
     const agents = Number((text.match(/(\d+) agents/) ?? [])[1] ?? 0);
     expect(/Microsoft Foundry agents ready/i.test(text), `the Foundry agents are ready (the page says: ${(text.match(/Microsoft Foundry agents[^\n]*/) ?? [''])[0]})`);

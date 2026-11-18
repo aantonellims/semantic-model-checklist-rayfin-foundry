@@ -101,6 +101,8 @@ test('a rejected, unavailable or suspicious Power BI response is a failure with 
     [{ metadata: { status: 401 } }, /rejected the request \(HTTP 401\)/, 2],
     [{ metadata: { status: 200, body: { model: { id: 'abc' } } } }, /internal identifier/, 2],
     [{ metadata: { status: 200, body: { model: { id: -4 } } } }, /internal identifier/, 2],
+    [{ write: { status: 401 } }, /does not accept this request from the app \(HTTP 401\)/, 3],
+    [{ write: { status: 403 } }, /rejected the request \(HTTP 403\)/, 3],
     [{ write: { status: 404 } }, /does not expose this setting API/, 3],
     [{ write: { status: 500 } }, /could not apply the setting \(HTTP 500\)/, 3],
     [{ dataset: { status: 200, body: { '@odata.context': 'https://evil.example.com/v1.0/myorg' } } }, /unexpected regional endpoint/, 1],
