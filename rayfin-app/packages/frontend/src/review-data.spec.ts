@@ -9,6 +9,7 @@ const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) =
 const approval = (overrides: Record<string, unknown> = {}) => ({
   ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
   settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
+  copilotSettingsUrl: 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi',
   settings: { approvedForCopilot: setting(), copilotMcpAccess: setting('requested', { method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' }) },
   ...overrides,
 });
@@ -27,6 +28,7 @@ describe('server data decoding', () => {
     expect(approvalFrom(approval())).toEqual({
       ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
       settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
+      copilotSettingsUrl: 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi',
       settings: {
         approvedForCopilot: { state: 'not_requested' },
         copilotMcpAccess: { state: 'requested', method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' },
@@ -44,8 +46,9 @@ describe('server data decoding', () => {
   });
 
   it.each(['javascript:alert(1)', 'http://app.fabric.microsoft.com/groups', 'data:text/html,hi', 'not a url', '', 42])(
-    'never keeps %s as the model settings link', (value) => {
+    'never keeps %s as a model settings link', (value) => {
       expect(approvalFrom(approval({ settingsUrl: value })).settingsUrl).toBe('');
+      expect(approvalFrom(approval({ copilotSettingsUrl: value })).copilotSettingsUrl).toBe('');
     },
   );
 

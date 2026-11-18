@@ -254,7 +254,7 @@ node scripts/e2e.mjs --workspace "<workspace name>" --model "<model name>"    # 
 Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)), except the last two, which need a cloud. It reads the
 commands from this README, so a README that no longer matches the scripts fails there first; see [docs/validation.md](docs/validation.md#following-the-readme-as-written).
 To run checks against a deployed environment from your machine without the browser, see `scripts/review.mjs` in the same guide; for the browser, the whole journey and what it needs, see
-[the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-three-pages).
+[the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
 
 ## Known limits
 
@@ -266,7 +266,7 @@ To run checks against a deployed environment from your machine without the brows
   documents the setting that replaces Q&A (it retires in December 2026).
 - The agents query a model through the Power BI MCP server. For a model in a workspace on a Premium per user capacity it answered "(401) Unauthorized" in the one test made, while the REST
   query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
-  capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-three-pages).
+  capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
 - The platform pieces are previews, so agent stalls and database or authentication failures can occur. The app retries and preserves
   received unsaved results in the current browser tab, but an extended outage or closing the tab can still require checks to be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from

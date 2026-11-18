@@ -51,7 +51,7 @@ export async function approvalPhase(world) {
   const inPortal = async (work) => {
     const settings = await openSettings(page.context(), target, { account: options.account });
     try {
-      return await work(settings, (name) => settings.shot(path.join(shotsDir, `${name}.png`)).then(() => `screenshots/${name}.png`));
+      return await work(settings, (name) => settings.shot(path.join(shotsDir, `${name}.png`)).then((taken) => (taken ? `screenshots/${name}.png` : undefined)));
     } finally {
       await settings.close();
       await page.bringToFront().catch(() => undefined);
@@ -174,11 +174,12 @@ export async function approvalPhase(world) {
     }, { fatal: true });
 
     await step('Cancelling the confirmation records nothing', async (entry) => {
+      const before = (await card(APPROVED).innerText()).replace(/\s+/g, ' ');
       const said = await decide(buttons.approved, `Confirm: ${APPROVED}`, { confirm: false });
       expect(/does not change the setting and cannot check it/.test(said), `the dialog says the app only records what the person did (it says: ${said.replace(/\s+/g, ' ').slice(0, 200)})`);
       expect(new RegExp(`in the settings of "${escapeRegExp(target.modelName)}"`).test(said), 'the dialog names the model');
-      expect((await card(APPROVED).innerText()).includes('Not requested yet'), 'after Cancel the setting is still "Not requested yet"');
-      entry.detail = 'the dialog named the model and said that the app cannot check the setting; Cancel left it "Not requested yet"';
+      expect((await card(APPROVED).innerText()).replace(/\s+/g, ' ') === before, `after Cancel the card is as it was (it said: ${before.slice(-120)})`);
+      entry.detail = `the dialog named the model and said that the app cannot check the setting; Cancel left the card as it was ("${before.match(/Not requested yet|Confirmed manually by[^S]*/)?.[0].trim() ?? before.slice(-40)}")`;
     });
 
     // ------------------------------------------------------------------------------------------------------------------------------------------- the settings
@@ -218,8 +219,10 @@ export async function approvalPhase(world) {
       } else {
         expect(/State: failed · Method: API/.test(text), `the card says "${REQUESTED}" or that the request failed (it says: ${text.slice(-240)})`);
         expect(/manual/i.test(text), `the card says what to do instead (${text.slice(-240)})`);
+        // A 401 on the write is the app's sign-in being refused, not the person lacking permissions: the text must not send them to ask for any.
+        if (/\(HTTP 401\)/.test(text)) expect(/does not accept this request from the app/.test(text) && !/needs write access to the model and consent/.test(text), `a 401 is explained as the app's sign-in being refused, not as missing permissions (the card says: ${text.slice(-300)})`);
         state.mcpRoute = 'failed';
-        const why = (text.match(/Power BI [^.]*?\(HTTP \d+\)[^.]*\./) ?? [text.slice(-160)])[0];
+        const why = (text.split('Open model settings to verify')[1] ?? text).split(' State:')[0].trim().slice(0, 260);
         entry.detail = `failed, and the card says so: ${why}`;
         report.note(`"Apply automatically" for "${MCP}" was refused by Power BI, and the app recorded it as failed and pointed to the manual steps (${why}). The portal showed the setting unchanged, as the next step checks; the manual route was used for that setting.`);
         report.notVerified(`That "Apply automatically" turns "${MCP}" on was not verified: Power BI refused the request of the app. It is an undocumented endpoint that the portal's own sign-in is allowed to call; replaying it with the Azure CLI's token turned the setting on, with the token of the app's registration it answered 401.`);

@@ -88,7 +88,7 @@ export async function openSettings(context, target, { account, timeout = 240_000
       }
       return this.read();
     },
-    shot: (file) => page.screenshot({ path: file, fullPage: true }),
+    shot: (file) => page.screenshot({ path: file, fullPage: true, timeout: 20_000 }).then(() => true, () => false),
     close: () => page.close().catch(() => undefined),
   };
 }

@@ -75,16 +75,18 @@ export function ui(page, { shotDir, downloadDir }) {
     });
   });
 
-  const shot = async (name) => {
+  // A screenshot is evidence, not a step: a page that cannot be captured for a moment (a window that does not render) must not fail the journey, so it gives none.
+  const capture = async (name, options) => {
     const file = path.join(shotDir, `${name}.png`);
-    await page.screenshot({ path: file });
+    try {
+      await page.screenshot({ path: file, timeout: 20_000, ...options });
+    } catch {
+      return undefined;
+    }
     return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
   };
-  const fullShot = async (name) => {
-    const file = path.join(shotDir, `${name}.png`);
-    await page.screenshot({ path: file, fullPage: true });
-    return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
-  };
+  const shot = (name) => capture(name);
+  const fullShot = (name) => capture(name, { fullPage: true });
 
   /** Starts a download with `trigger` and keeps the file; returns its name, path and bytes. */
   const saveDownload = async (trigger, { timeout = 120_000 } = {}) => {
