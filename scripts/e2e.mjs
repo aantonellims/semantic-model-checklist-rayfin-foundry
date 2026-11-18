@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// End-to-end journey through the three pages of the app, from the Review to Improve to Evaluate, on a semantic model you name, in a real browser:
+// End-to-end journey through the pages of the app, from the Review to Improve to Evaluate to the final approval for Copilot, on a semantic model you name, in a real browser:
 //   node scripts/e2e.mjs --workspace "LabDataAgent" --model "ManufacturingOps"
 // By default the app runs on this machine (scripts/e2e/rig.mjs): the real pages and functions, the real Foundry agents of a deployed environment, the real Fabric and
 // Power BI services with your Azure CLI sign-in, and an in-memory database. It writes REPORT.md, report.json and screenshots to reports/e2e/<time>-<model>/, and exits 1
 // when a step fails and 2 when the environment blocked the run (a capacity that refuses requests or is paused), which is not a failure of the app. Nothing is written to the model
-// unless you also give --apply "<the model's exact name>" (then a backup is taken first and put back at the end).
+// unless you also give --apply "<the model's exact name>" (then a backup is taken first and put back at the end; the approval phase changes the model's two Copilot settings and puts them back).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -22,9 +22,11 @@ Where it runs
   --no-build              do not build the functions and the pages first
 
 What it does
-  --phases <list>         review,improve,evaluate (default: all three). Improve works on the findings of a Review: without review it needs --url of a rig that already holds one
+  --phases <list>         review,improve,evaluate,approve (default: the first three). Improve works on the findings of a Review: without review it needs --url of a rig or an app that already holds one.
+                          approve is the final approval for Copilot: it signs off every item, turns the two Copilot settings on in the portal and puts them back, so it needs --apply
   --proposals <n>         findings the agent proposes a change for on the Improve page (default 3)
-  --apply "<model name>"  also back up, apply, check, re-run and restore: writes to the model, so give its exact name (use a copy you own)
+  --apply "<model name>"  also back up, apply, check, re-run and restore (Improve), and approve then put back the Copilot settings (Approve): writes to the model, so give its exact name (use a copy you own)
+  --account <user>        the account to choose when the Microsoft sign-in of the portal asks which one (Approve, with --cdp)
   --out <folder>          where the report goes (default reports/e2e/<time>-<model>)
   --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
   --min-questions <n>     how many answerable questions the assistant must have written for Evaluate to count as working (default 20; a tiny model supports fewer)
@@ -34,10 +36,11 @@ Exit code: 0 when every step passed, 1 when a step failed, 2 when the environmen
 `;
 
 const NUMBERS = { proposals: 3, 'review-minutes': 60, 'evaluate-minutes': 45, 'min-questions': 20, wait: 0 };
-const PHASES = ['review', 'improve', 'evaluate'];
+const PHASES = ['review', 'improve', 'evaluate', 'approve'];
+const DEFAULT_PHASES = ['review', 'improve', 'evaluate'];
 
 export function parseE2eArgs(argv) {
-  const options = { environment: 'smcfeatai', phases: [...PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait };
+  const options = { environment: 'smcfeatai', phases: [...DEFAULT_PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (!flag.startsWith('--')) throw new Error(`Unexpected argument "${flag}".\n${USAGE}`);
@@ -55,7 +58,7 @@ export function parseE2eArgs(argv) {
       const unknown = list.filter((entry) => !PHASES.includes(entry));
       if (!list.length || unknown.length) throw new Error(`--phases takes a list of ${PHASES.join(', ')} (got "${value}").`);
       options.phases = PHASES.filter((phase) => list.includes(phase));
-    } else if (['workspace', 'model', 'environment', 'url', 'cdp', 'out', 'apply'].includes(key)) {
+    } else if (['workspace', 'model', 'environment', 'url', 'cdp', 'out', 'apply', 'account'].includes(key)) {
       options[key] = value;
     } else {
       throw new Error(`Unknown option --${key}.\n${USAGE}`);
@@ -67,9 +70,11 @@ export function parseE2eArgs(argv) {
   const local = options.url && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(options.url);
   if (options.url && !options.cdp && !local) throw new Error(`--url needs --cdp: the deployed app asks for a Microsoft sign-in that only a signed-in browser can pass.\n${USAGE}`);
   if (options.apply !== undefined && options.apply !== options.model) throw new Error(`--apply writes to the model, so it must repeat the model's exact name: --apply "${options.model}" (got "${options.apply}").`);
-  if (options.apply !== undefined && !options.phases.includes('improve')) throw new Error('--apply belongs to the improve phase, which --phases leaves out.');
-  // The plan of the Improve page is made of the findings of a Review; a rig that starts with the journey has none to resume.
-  if (options.phases.includes('improve') && !options.phases.includes('review') && !options.url) throw new Error('--phases with improve and without review needs --url: the Improve page works on the findings of a Review, and the rig that starts with this command has none. Add review to --phases, or point --url at a rig that already holds the Review of this model (node scripts/e2e/rig.mjs).');
+  if (options.apply !== undefined && !options.phases.includes('improve') && !options.phases.includes('approve')) throw new Error('--apply belongs to the improve and approve phases, which --phases leaves out.');
+  // The approval turns the two Copilot settings of the model on and then puts them back: that is a write to the model, to be asked for as the apply of Improve is.
+  if (options.phases.includes('approve') && options.apply === undefined) throw new Error(`--phases with approve needs --apply "${options.model}": the approval changes the model's two Copilot settings (and puts them back), so name the model again, and use a copy you own.`);
+  // The plan of the Improve page and the sign-offs of the approval are made of the findings of a Review; a rig that starts with the journey has none to resume.
+  if ((options.phases.includes('improve') || options.phases.includes('approve')) && !options.phases.includes('review') && !options.url) throw new Error('--phases with improve or approve and without review needs --url: they work on the findings of a Review, and the rig that starts with this command has none. Add review to --phases, or point --url at an app or a rig that already holds the Review of this model (node scripts/e2e/rig.mjs).');
   return options;
 }
 

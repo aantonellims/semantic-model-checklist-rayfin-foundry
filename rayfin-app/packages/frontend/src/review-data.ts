@@ -43,7 +43,12 @@ export type EvaluationGate = {
 };
 export type Approval = {
   ready: boolean; reasons: string[]; actionable: number; done: number; pendingItems: string[];
-  unverified: { itemId: string; status: string }[]; settingsUrl: string; settings: Record<SettingKey, SettingState>;
+  unverified: { itemId: string; status: string }[];
+  /** The model's page in the portal, where "Prep data for AI" opens from. */
+  settingsUrl: string;
+  /** The model's settings page in the portal, where "Approved for Copilot" and "Copilot and Microsoft's MCP tools" are. */
+  copilotSettingsUrl: string;
+  settings: Record<SettingKey, SettingState>;
   /** Absent when the server does not report an evaluation: nothing then asks for an acknowledgment. */
   evaluation?: EvaluationGate;
 };
@@ -337,6 +342,7 @@ export function approvalFrom(value: unknown): Approval {
       return { itemId: string(item.itemId), status: string(item.status) };
     }),
     settingsUrl: httpsLink(approval.settingsUrl),
+    copilotSettingsUrl: httpsLink(approval.copilotSettingsUrl),
     settings: { approvedForCopilot: settingFrom(settings.approvedForCopilot), copilotMcpAccess: settingFrom(settings.copilotMcpAccess) },
     ...(approval.evaluation === undefined || approval.evaluation === null ? {} : { evaluation: evaluationFrom(approval.evaluation) }),
   };

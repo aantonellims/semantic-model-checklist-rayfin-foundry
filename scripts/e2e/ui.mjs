@@ -13,13 +13,23 @@ export function groupBy(list, key) {
 
 export async function waitFor(check, { timeout = 60_000, every = 1_000, label = 'the condition' } = {}) {
   const started = Date.now();
+  let transient = '';
   for (;;) {
-    const value = await check();
+    let value;
+    try {
+      value = await check();
+    } catch (error) {
+      // A browser that is busy for a moment (a call that times out, a page that is replaced) is not the end of a wait that may last an hour: the next turn asks again.
+      if (!TRANSIENT.test(String(error?.message ?? error))) throw error;
+      transient = String(error.message).split('\n')[0];
+    }
     if (value) return value;
-    if (Date.now() - started > timeout) throw new Error(`Timed out after ${Math.round(timeout / 1000)} s waiting for ${label}.`);
+    if (Date.now() - started > timeout) throw new Error(`Timed out after ${Math.round(timeout / 1000)} s waiting for ${label}.${transient ? ` The last read of the page failed with: ${transient}` : ''}`);
     await sleep(every);
   }
 }
+
+const TRANSIENT = /Timeout \d+ms exceeded|Execution context was destroyed|Target (page, context or browser has been )?closed|frame was detached|Navigation to .* interrupted/i;
 
 /** Fails the step, with the reason, when the condition does not hold. */
 export function expect(condition, message) {
@@ -65,16 +75,18 @@ export function ui(page, { shotDir, downloadDir }) {
     });
   });
 
-  const shot = async (name) => {
+  // A screenshot is evidence, not a step: a page that cannot be captured for a moment (a window that does not render) must not fail the journey, so it gives none.
+  const capture = async (name, options) => {
     const file = path.join(shotDir, `${name}.png`);
-    await page.screenshot({ path: file });
+    try {
+      await page.screenshot({ path: file, timeout: 20_000, ...options });
+    } catch {
+      return undefined;
+    }
     return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
   };
-  const fullShot = async (name) => {
-    const file = path.join(shotDir, `${name}.png`);
-    await page.screenshot({ path: file, fullPage: true });
-    return path.relative(path.dirname(shotDir), file).replaceAll('\\', '/');
-  };
+  const shot = (name) => capture(name);
+  const fullShot = (name) => capture(name, { fullPage: true });
 
   /** Starts a download with `trigger` and keeps the file; returns its name, path and bytes. */
   const saveDownload = async (trigger, { timeout = 120_000 } = {}) => {

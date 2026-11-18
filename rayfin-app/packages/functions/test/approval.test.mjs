@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl } from '../dist/approval.js';
+import { copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl } from '../dist/approval.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -59,10 +59,13 @@ test('only the latest outcome per setting is reported and unknown outcomes are i
   assert.deepEqual(settingStates([]), { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
 });
 
-test('the portal link is built only from validated identifiers', () => {
+test('the portal links are built only from validated identifiers', () => {
   assert.equal(settingsUrl(guid(1), guid(2).toUpperCase()), `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`);
-  assert.throws(() => settingsUrl('x', guid(2)), /not a valid identifier/);
-  assert.throws(() => settingsUrl(guid(1), `${guid(2)}/../x`), /not a valid identifier/);
+  assert.equal(copilotSettingsUrl(guid(1), guid(2).toUpperCase()), `https://app.fabric.microsoft.com/groups/${guid(1)}/settings/datasets/${guid(2)}?experience=power-bi`);
+  for (const link of [settingsUrl, copilotSettingsUrl]) {
+    assert.throws(() => link('x', guid(2)), /not a valid identifier/);
+    assert.throws(() => link(guid(1), `${guid(2)}/../x`), /not a valid identifier/);
+  }
 });
 
 function powerBi({ dataset = { status: 200, body: { '@odata.context': 'https://wabi-test-a-primary-redirect.analysis.windows.net/v1.0/myorg/groups/x/$metadata#datasets/$entity' } }, metadata = { status: 200, body: { model: { id: 5174368 } } }, write = { status: 204 } } = {}) {
@@ -98,6 +101,8 @@ test('a rejected, unavailable or suspicious Power BI response is a failure with 
     [{ metadata: { status: 401 } }, /rejected the request \(HTTP 401\)/, 2],
     [{ metadata: { status: 200, body: { model: { id: 'abc' } } } }, /internal identifier/, 2],
     [{ metadata: { status: 200, body: { model: { id: -4 } } } }, /internal identifier/, 2],
+    [{ write: { status: 401 } }, /does not accept this request from the app \(HTTP 401\)/, 3],
+    [{ write: { status: 403 } }, /rejected the request \(HTTP 403\)/, 3],
     [{ write: { status: 404 } }, /does not expose this setting API/, 3],
     [{ write: { status: 500 } }, /could not apply the setting \(HTTP 500\)/, 3],
     [{ dataset: { status: 200, body: { '@odata.context': 'https://evil.example.com/v1.0/myorg' } } }, /unexpected regional endpoint/, 1],

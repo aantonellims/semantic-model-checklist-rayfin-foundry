@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
-import { ACTIONABLE_STATUSES, SETTINGS, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
+import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
 import { findings, loadRun, scoped } from './runs.js';
 import { withRetry } from './resilience.js';
@@ -70,7 +70,7 @@ export async function approvalSummary(
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   return {
     ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current }),
-    evaluation, settingsUrl: settingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
+    evaluation, settingsUrl: settingsUrl(workspaceId, modelId), copilotSettingsUrl: copilotSettingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
   };
 }
 

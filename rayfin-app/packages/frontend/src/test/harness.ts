@@ -109,7 +109,8 @@ export function gate(saved: Saved): Approval {
   if (pending.length) reasons.push(`${pending.length} item${pending.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
   return {
     ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, pendingItems: pending, unverified,
-    settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`, settings: saved.settings,
+    settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`,
+    copilotSettingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/settings/datasets/${guid(2)}?experience=power-bi`, settings: saved.settings,
     ...(saved.evaluation ? { evaluation: saved.evaluation } : {}),
   };
 }
