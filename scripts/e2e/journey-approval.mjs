@@ -188,6 +188,9 @@ export async function approvalPhase(world) {
       if (kind === 'ok') {
         expect(await gate.getByRole('button', { name: 'I accept this evaluation result' }).count() === 0, 'a good evaluation asks for no acceptance');
         entry.detail = `ok: ${said.slice(0, 140)}`;
+      } else if (/You accepted this evaluation result\./.test(said) && !(await gate.getByRole('button', { name: 'I accept this evaluation result' }).count())) {
+        // A review that an earlier run of the journey already took to the approval keeps that acceptance (the records are append-only): there is nothing left to accept.
+        entry.detail = `${kind}: already accepted by an earlier run on this review (${said.slice(0, 120)})`;
       } else {
         expect(await allOff(), `the buttons stay off until the evaluation result (${kind}) is accepted`);
         await gate.getByRole('button', { name: 'I accept this evaluation result' }).click();
