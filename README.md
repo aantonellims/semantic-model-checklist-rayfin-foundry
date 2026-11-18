@@ -10,9 +10,9 @@ up to 25 generated business questions and scores the answers against reference q
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
 
-![A finished review of 79 checks: the verdict bar, the jump-to-a-section bar and the Done sign-off column](docs/img/rayfin-02-results-and-signoff.png)
+![A finished review of 61 checks in the deployed app: the Review, Improve and Evaluate tabs, the verdict bar, the Next steps card that opens Improve or Evaluate, the jump-to-a-section bar and the findings with who can act on each](docs/img/rayfin-02-results-and-signoff.png)
 
-<sub>Screenshot of the real interface with a stand-in backend and a fictitious sign-in; the findings are those of a real review of Microsoft's public `ManufacturingOpsAIReady` sample model. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>Screenshots of the deployed app, taken on 2026-11-18 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment uses the `gpt-6.1-terra` option of [docs/deployment.md](docs/deployment.md)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
 
 > **Preview services.** Rayfin (Fabric Apps) and the Foundry Microsoft Copilot harness are preview features. This repository pins the
 > versions it was built and verified with, and its deployment script checks what it publishes. Behavior can still change upstream.
@@ -44,21 +44,27 @@ see only the workspaces and models their own account can see, and need no local 
   Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
   the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
   stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
+- **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and every item that needs
+  action is marked done, and it shows the latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
+  settings of the model, each confirmed separately and recorded with who confirmed it and when: **Approved for Copilot** and **Copilot and
+  Microsoft's MCP tools**. Power BI offers no way to read either back, so the app links to the model's settings page, where you turn them
+  on, and never calls them verified. (The experimental *Apply automatically* for the second one is refused by Power BI when the app calls
+  it, so the manual route is the one to use; see [Known limits](#known-limits).)
 - **Your permissions, not the app's.** Every model read and query uses the signed-in user's own token. There is no shared service
   identity that can see customer models.
 - **Read-only unless you say otherwise.** The agents never write to a model. By default neither does the app: a change is prepared
   on a copy, shown as a diff, and exported. Only a deployment made with `--model-writes enabled` lets the Improve page apply a change
   itself, with the user's own token, after a verified backup and a typed confirmation.
 
-**Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with 25 business questions before the final approval.
+**Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with 25 business questions before the final approval. When the checks are done, the **Next steps** card offers **Open Improve** and **Open Evaluate**, and the results of an evaluation lead back to Improve with **What to fix first**.
 
-![The Improve page: a safe change with its diff, a rename that needs review, a draft to paste in Prep data for AI, and the Apply bar](docs/img/rayfin-07-improve-proposals.png)
+![The Improve page: a change that needs review with the exact diff and how it answers the check, the legend of the risks, and the Apply bar](docs/img/rayfin-07-improve-proposals.png)
 
-![The Evaluate page: confidence, what to fix first, the breakdown, and the questions that failed with the reason](docs/img/rayfin-15-evaluate-results.png)
+![The Evaluate page: confidence, what to fix first (with a button to Improve), the breakdown, and the questions that need attention with the reason](docs/img/rayfin-15-evaluate-results.png)
 
-![The final approval shows the evaluation first and asks for an explicit acceptance when the score is low](docs/img/rayfin-12-approval-evaluation.png)
+![The final approval: the evaluation first, then the two Copilot settings with the link to the model's settings page and the steps to follow; nothing can be recorded until every item that needs action is marked done](docs/img/rayfin-03-final-approval.png)
 
-<sub>The same stand-in backend and fictitious sign-in as above; the model and the workspace names are the public sample's. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The same real review as above. More in [docs/usage.md](docs/usage.md).</sub>
 
 How it fits together:
 
@@ -179,9 +185,9 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 ### 5. Open the app
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
-model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about an hour on a small model (68 minutes were measured for all 79 checks), longer on a large one, and
-needs the browser tab to stay open; **Resume** continues one that was interrupted. Then use the tabs: **Improve** to turn the findings into changes, **Evaluate** to test the model with business questions, and
-**Final approval** at the end of **Review** before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
+model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about half an hour to an hour on a small model (30 and 39 minutes were measured for the 61 checks of the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
+needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
+**Final approval** at the end of **Review**, before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 
 ## Update, move, remove
 
@@ -227,7 +233,7 @@ scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-r
                          preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
                          deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
                          model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore),
-                         e2e.mjs (the end-to-end journey through Review, Improve and Evaluate in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it)
+                         e2e.mjs (the end-to-end journey through Review, Improve, Evaluate and the final approval for Copilot in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),
                          ci/ (the pipeline templates that an Improve export carries)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared
@@ -248,7 +254,7 @@ cd rayfin-app; npm run typecheck; npm run lint; npm run build
 node scripts/coverage.mjs         # regenerates docs/task-coverage.md (needs npm run functions:build first; a test fails when it is out of date)
 node scripts/check-upstream.mjs   # compares the bundled checklist.md with Microsoft's (needs npm run functions:build first; item ids are positions in it)
 npm run acceptance -- --subscription <id>    # maintainers: follows this README from a fresh clone, checks, tears down (about 30 minutes, real resources)
-node scripts/e2e.mjs --workspace "<workspace name>" --model "<model name>"    # a person's whole journey (Review, Improve, Evaluate) on a real model, in a real browser (about an hour; real agents)
+node scripts/e2e.mjs --workspace "<workspace name>" --model "<model name>"    # a person's whole journey (Review, Improve, Evaluate) on a real model, in a real browser (about an hour; real agents); on a copy you own, --phases review,improve,evaluate,approve --apply "<model name>" adds the final approval, checked in the Fabric portal
 ```
 
 Continuous integration runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)), except the last two, which need a cloud. It reads the
@@ -267,6 +273,9 @@ To run checks against a deployed environment from your machine without the brows
 - The agents query a model through the Power BI MCP server. For a model in a workspace on a Premium per user capacity it answered "(401) Unauthorized" in the one test made, while the REST
   query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
   capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
+- The experimental **Apply automatically** of *Copilot and Microsoft's MCP tools* does not work from the deployed app: Power BI answers the app's own sign-in with HTTP 401 (on 2026-11-18 the same request was accepted
+  with the Azure CLI's token, and the portal then showed the setting on), so the app says so, and you turn the setting on in the model's settings page and confirm it in the app. See
+  [docs/architecture.md](docs/architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval).
 - The platform pieces are previews, so agent stalls and database or authentication failures can occur. The app retries and preserves
   received unsaved results in the current browser tab, but an extended outage or closing the tab can still require checks to be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from
