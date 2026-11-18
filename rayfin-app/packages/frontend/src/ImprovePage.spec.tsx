@@ -616,16 +616,16 @@ describe('step 2: the plan', () => {
     expect(within(legend).getByText('These need a decision or an owner, not a change to the model.')).toBeVisible();
   });
 
-  it('shows for each item its verdict, its title, a critical badge when it is critical, and what was found', async () => {
+  it('shows for each item its verdict, its title, a showstopper badge when it is critical, and what was found', async () => {
     await ready();
     const group = within(plan().getByRole('region', { name: GROUP_TITLES[0] }));
     const [first, second] = group.getAllByRole('listitem');
     expect(within(first).getByText('warn')).toBeVisible();
-    expect(within(first).getByText('Critical')).toBeVisible();
+    expect(within(first).getByText('Showstopper')).toBeVisible();
     expect(within(first).getByText('Measures have descriptions')).toBeVisible();
     expect(within(first).getByText('4 measures have no description')).toBeVisible();
     expect(within(second).getByText('fail')).toBeVisible();
-    expect(within(second).queryByText('Critical')).toBeNull();
+    expect(within(second).queryByText('Showstopper')).toBeNull();
   });
 
   it('turns the Propose button off, with the reason in words, for an item the agent cannot work on, and offers to open the finding', async () => {

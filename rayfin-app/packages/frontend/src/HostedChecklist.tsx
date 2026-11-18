@@ -16,13 +16,14 @@ import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
 import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
+import { ReadinessCard } from '@/ReadinessCard';
 import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
   ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
+  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -30,6 +31,7 @@ import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
 import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
+import { TierBadge } from '@/TierBadge';
 import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
 
@@ -902,6 +904,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   function rerunItems(itemIds: string[]) {
     goToPage('review', { rerun: itemIds });
   }
+  // The readiness card opens the finding of a showstopper where it stands.
+  function openItemById(itemId: string) {
+    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+    if (item && results.some((result) => result.itemId === itemId)) void openDetails(item);
+  }
 
   const total = sections.reduce((count, section) => count + section.items.length, 0);
   const assessed = results.filter((result) => result.status !== 'error');
@@ -919,8 +926,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const countOf = (status: string) => results.filter((result) => result.status === status).length;
   const percent = Math.round((assessed.length / (total || 1)) * 100);
   const everythingAssessed = !!run && total > 0 && !missing.length;
-  const remediated = !!approval && approval.pendingItems.length === 0;
+  const remediated = !!approval && (approval.readiness ? approval.readiness.blocking.length === 0 : approval.pendingItems.length === 0);
   const settingsRecorded = !!approval && Object.values(approval.settings).every((setting) => setting.state !== 'not_requested');
+  // What the step says: with the readiness, only the showstoppers have to be dealt with; a server that does not report it still counts every item.
+  const signoffCaption = !approval || !results.length ? 'After the checks'
+    : approval.readiness ? (approval.readiness.blocking.length ? `${approval.readiness.blocking.length} showstopper${approval.readiness.blocking.length === 1 ? '' : 's'} to fix` : 'No showstopper stops you')
+      : `${approval.done} of ${approval.actionable} done`;
   // A review restored after a lost session carries on with the checks it had not finished, as soon as the checks can run again.
   const continueReview = useEffectEvent(() => {
     carryOn.current = undefined;
@@ -933,7 +944,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const steps: Step[] = [
     { title: 'Choose a model', caption: run ? 'Model loaded' : 'From your own access', state: run ? 'done' : 'current' },
     { title: 'Run the checks', caption: run ? `${assessed.length} of ${total} assessed` : 'Needs a model first', state: !run ? 'todo' : everythingAssessed ? 'done' : 'current' },
-    { title: 'Fix and sign off', caption: approval && results.length ? `${approval.done} of ${approval.actionable} done` : 'After the checks', state: !everythingAssessed ? 'todo' : remediated ? 'done' : 'current' },
+    { title: 'Fix and sign off', caption: signoffCaption, state: !everythingAssessed ? 'todo' : remediated ? 'done' : 'current' },
     { title: 'Approve for Copilot', caption: settingsRecorded ? 'Recorded' : 'The final step', state: !everythingAssessed || !remediated ? 'todo' : settingsRecorded ? 'done' : 'current' },
   ];
   const detailFinding = detail && results.find((result) => result.itemId === detail.item.id);
@@ -1066,6 +1077,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             </div>
           </div>
         </section>
+        {approval?.readiness && !!results.length && (
+          <ReadinessCard readiness={approval.readiness} sections={sections} onOpenItem={openItemById} onOpenEvaluate={() => showPage('evaluate')} />
+        )}
         {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
         {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
@@ -1111,9 +1125,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <div className="flex flex-wrap items-center gap-2">
                   {detailFinding && <StatusBadge status={detailFinding.status} />}
                   {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <RouteBadge route={detailFinding.route} />}
-                  {detail.item.critical && <span className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical check</span>}
+                  <TierBadge tier={tierOf(detail.item)} />
                 </div>
                 <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
+                {tierOf(detail.item) === 'showstopper' && <p className="text-sm text-slate-600">{approval?.readiness?.showstoppers.find((entry) => entry.itemId === detail.item.id)?.why ?? 'The checklist marks this check as critical.'}</p>}
                 {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <p className="text-sm text-slate-600">{ROUTE_TONES[detailFinding.route].hint}</p>}
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>

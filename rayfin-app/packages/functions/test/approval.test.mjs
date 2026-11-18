@@ -5,10 +5,10 @@ import { copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingState
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 const guid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const sections = [{ items: [{ id: 'i01' }, { id: 'i02' }, { id: 'i03' }, { id: 'i04' }] }];
+const sections = [{ items: [{ id: 'i01', critical: true }, { id: 'i02' }, { id: 'i03' }, { id: 'i04' }] }];
 const finding = (itemId, status) => ({ itemId, status });
 
-test('the approval gate needs every check assessed, no execution errors and every actionable item marked done', () => {
+test('the approval gate needs every check assessed and no showstopper that fails; the other items that need action do not stop it', () => {
   const none = evaluateGate({ sections, findings: [], signoffs: [] });
   assert.equal(none.ready, false);
   assert.match(none.reasons.join(' '), /4 checks have not been run/);
@@ -23,17 +23,27 @@ test('the approval gate needs every check assessed, no execution errors and ever
   assert.equal(mixed.done, 1);
   assert.deepEqual(mixed.pendingItems, ['i03']);
   assert.match(mixed.reasons.join(' '), /1 check could not finish/);
-  assert.match(mixed.reasons.join(' '), /1 item still needs to be marked done/);
+  assert.doesNotMatch(mixed.reasons.join(' '), /marked done/, 'an item that is not a showstopper never asks for a tick');
 
-  const ready = evaluateGate({
-    sections,
-    findings: [finding('i01', 'pass'), finding('i02', 'fail'), finding('i03', 'manual'), finding('i04', 'not_applicable')],
-    signoffs: [{ itemId: 'i02', done: true }, { itemId: 'i03', done: true }],
-  });
-  assert.equal(ready.ready, true);
-  assert.deepEqual(ready.reasons, []);
-  assert.equal(ready.done, 2);
-  assert.deepEqual(ready.unverified, [{ itemId: 'i02', status: 'fail' }]);
+  const open = evaluateGate({ sections, findings: [finding('i01', 'fail'), finding('i02', 'warn'), finding('i03', 'pass'), finding('i04', 'pass')], signoffs: [] });
+  assert.equal(open.ready, false);
+  assert.deepEqual(open.readiness.blocking, ['i01']);
+  assert.deepEqual(open.reasons, ['1 showstopper still fails (i01). Fix it, or mark it done once you have checked it yourself.']);
+
+  const confirmed = evaluateGate({ sections, findings: [finding('i01', 'fail'), finding('i02', 'warn'), finding('i03', 'pass'), finding('i04', 'pass')], signoffs: [{ itemId: 'i01', done: true }] });
+  assert.equal(confirmed.ready, true, 'a showstopper that the person marked done no longer stops the approval');
+  assert.deepEqual(confirmed.unverified, [{ itemId: 'i01', status: 'fail' }]);
+  assert.deepEqual(confirmed.readiness.confirmed, ['i01']);
+
+  const others = evaluateGate({ sections, findings: [finding('i01', 'pass'), finding('i02', 'fail'), finding('i03', 'manual'), finding('i04', 'warn')], signoffs: [] });
+  assert.equal(others.ready, true, 'important and nice-to-have items that need action are not a reason to wait');
+  assert.deepEqual(others.reasons, []);
+  assert.equal(others.actionable, 3);
+  assert.equal(others.done, 0);
+  assert.deepEqual(others.pendingItems, ['i02', 'i03', 'i04']);
+
+  const warning = evaluateGate({ sections, findings: [finding('i01', 'warn'), finding('i02', 'pass'), finding('i03', 'pass'), finding('i04', 'pass')], signoffs: [] });
+  assert.equal(warning.ready, true, 'a showstopper with a warning is a caveat, not a stop');
 });
 
 test('a review with nothing to remediate is ready, an empty checklist is not, and stale ticks on resolved items are ignored', () => {

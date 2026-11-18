@@ -1,7 +1,7 @@
 import { ListChecks, LoaderCircle, Sparkles, Square } from 'lucide-react';
 import { useEffect, useId, useRef } from 'react';
 import { groupPlanBySection, hasNoFix, isQuickWin, proposalFor, QUICK_ROUTES, ROUTE_TEXT, ROUTES, type PlanItem, type Proposal } from '@/improve-data';
-import { CheckGroup, CriticalBadge, ErrorCallout, NoFixChip, NoteLine, RouteChip, StepCard } from '@/improve/parts';
+import { CheckGroup, ErrorCallout, NoFixChip, NoteLine, RouteChip, ShowstopperBadge, StepCard } from '@/improve/parts';
 import type { Progress } from '@/improve/use-improve';
 import { checkTitle, type Section } from '@/review-data';
 import { StatusBadge } from '@/status';
@@ -40,7 +40,7 @@ function Row({ item, proposal, working, disabled, canPropose, onPropose, onView,
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge status={item.status} />
           {hasNoFix(item, proposal) ? <NoFixChip /> : <RouteChip route={item.route} />}
-          {item.critical && <CriticalBadge />}
+          {item.critical && <ShowstopperBadge />}
           {proposal?.stale && <span className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 ring-1 ring-inset ring-amber-300">Proposal is out of date</span>}
         </div>
         <p className="break-words font-medium leading-snug text-slate-900">{title}</p>

@@ -14,6 +14,7 @@ import { AGENT_NAMES, runAgent, type AgentKey, type FoundryClient, type ToolHand
 import { readOnlyDax } from './powerbi.js';
 import { publicError } from './errors.js';
 import { ROUTE_LABELS, isDraftable, routeOf, type Route } from './routes.js';
+import { tierOf, type Tier } from './readiness.js';
 
 export const STATUSES = ['pass', 'warn', 'fail', 'manual', 'not_applicable'] as const;
 export type Status = (typeof STATUSES)[number];
@@ -23,7 +24,7 @@ export const NO_MANUAL_ANSWER = 'manual is not an option: you execute every chec
 export interface Finding {
   itemId: string; status: Status; headline: string; evidence: string; recommendation: string; fixable: boolean;
 }
-export interface Item { id: string; text: string; critical: boolean; /** Runs live queries and needs a backend step of its own. */ heavy?: boolean }
+export interface Item { id: string; text: string; critical: boolean; /** How much the check weighs on enabling the model for Copilot: see readiness.ts. */ tier?: Tier; /** Runs live queries and needs a backend step of its own. */ heavy?: boolean }
 export interface Section { id: string; title: string; scope: string; notes: string[]; items: Item[] }
 export interface QuestionCase { id: string; question: string; query: string }
 export interface ModelAccess {
@@ -395,14 +396,16 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
 export async function summarizeFindings(client: FoundryClient, options: {
   sections: Section[]; findings: Map<string, Finding>; info: { displayName: string }; timeoutMs: number;
 }): Promise<string> {
+  // The tier is what decides whether the model can be enabled for Copilot (see readiness.ts), so the agent is told it, and not only the critical mark.
+  const tierTag = (item: Item) => ({ showstopper: 'SHOWSTOPPER | ', nice: 'nice to have | ', important: '' })[tierOf(item)];
   const rows = options.sections.flatMap((section) => section.items.map((item) => {
     const finding = options.findings.get(item.id);
     const route = finding && ['warn', 'fail', 'manual'].includes(finding.status) ? routeOf(item.id, finding.fixable) : undefined;
-    return `${item.id} | ${section.title} | ${item.critical ? 'CRITICAL | ' : ''}${finding?.status ?? 'not run'} | ${route ? `route ${route} | ` : ''}${item.text.slice(0, 120)} | ${(finding?.evidence ?? '').slice(0, 700)} | ${finding?.recommendation ?? ''}`;
+    return `${item.id} | ${section.title} | ${tierTag(item)}${finding?.status ?? 'not run'} | ${route ? `route ${route} | ` : ''}${item.text.slice(0, 120)} | ${(finding?.evidence ?? '').slice(0, 700)} | ${finding?.recommendation ?? ''}`;
   }));
   const result = await runAgent(client, {
     agent: AGENT_NAMES.summary, timeoutMs: options.timeoutMs, maxRestarts: 3,
-    input: `Model: ${options.info.displayName}. Findings (id | section | [critical] | status | [route] | item | evidence | recommendation). The route says who can make the change: agent-editable (the app can fix it in the model definition), user-config (the user sets it in Power BI's Prep data for AI: AI instructions, AI data schema and synonyms, verified answers), data-agent (a Data Agent setting), service-only (only the Power BI or Fabric service or a report can change it), process (a step to carry out):\n${rows.join('\n')}\n\nWrite a SHORT, plain-language report for business end users (no jargon), using only ### headings (never # or ##): 1) "### Verdict" (2-3 sentences: is the model ready for a Fabric Data Agent, and why), 2) "### Top 5 actions" (a numbered list, most important first and foundation first: a weak star schema, wrong data types or missing measures come before names, descriptions and AI settings, because AI instructions cannot rescue a weak model; each one line: what to do and where, e.g. "Turn off auto date/time in Options > Data Load"), 3) "### Quick wins" (max 4 bullets, under 30 minutes each), 4) "### What the app can fix for you" (max 4 bullets: findings with the route agent-editable; add that the Improve tab prepares these changes for review; leave the section out when there are none), 5) "### What you set in Prep data for AI" (max 4 bullets: findings with the route user-config, such as AI instructions, AI data schema and synonyms, verified answers; add that the Improve tab drafts the text to paste; leave the section out when there are none), 6) "### Changes only the Power BI service can make" (max 4 bullets: changes that have to be made in the Power BI, Fabric or Data Agent interface because editing the definition cannot apply them, including Data Agent settings; leave this section out when there are none). Keep every bullet under 25 words. Do not repeat the item table.`,
+    input: `Model: ${options.info.displayName}. Findings (id | section | [tier] | status | [route] | item | evidence | recommendation). The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER (a showstopper that fails stops the approval), no tag (important: it improves the answers), nice to have (polish). The route says who can make the change: agent-editable (the app can fix it in the model definition), user-config (the user sets it in Power BI's Prep data for AI: AI instructions, AI data schema and synonyms, verified answers), data-agent (a Data Agent setting), service-only (only the Power BI or Fabric service or a report can change it), process (a step to carry out):\n${rows.join('\n')}\n\nWrite a SHORT, plain-language report for business end users (no jargon), using only ### headings (never # or ##): 1) "### Verdict" (2-3 sentences: can the model be enabled for Copilot now, and why. It can when no SHOWSTOPPER fails, even if other items still need work, and you say so to reassure the reader; when a SHOWSTOPPER fails, name it and say that it has to be fixed first), 2) "### Top 5 actions" (a numbered list, most important first and foundation first: a failing showstopper comes first, then a weak star schema, wrong data types or missing measures come before names, descriptions and AI settings, because AI instructions cannot rescue a weak model; each one line: what to do and where, e.g. "Turn off auto date/time in Options > Data Load"), 3) "### Quick wins" (max 4 bullets, under 30 minutes each), 4) "### What the app can fix for you" (max 4 bullets: findings with the route agent-editable; add that the Improve tab prepares these changes for review; leave the section out when there are none), 5) "### What you set in Prep data for AI" (max 4 bullets: findings with the route user-config, such as AI instructions, AI data schema and synonyms, verified answers; add that the Improve tab drafts the text to paste; leave the section out when there are none), 6) "### Changes only the Power BI service can make" (max 4 bullets: changes that have to be made in the Power BI, Fabric or Data Agent interface because editing the definition cannot apply them, including Data Agent settings; leave this section out when there are none). Keep every bullet under 25 words. Do not repeat the item table.`,
   });
   return result.text;
 }

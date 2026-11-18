@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { loadChecklist } from './core/checklist.js';
 import { HEAVY_ITEMS } from './foundryGuidance.js';
 import type { Item, Section } from './engine.js';
+import { tierOf } from './readiness.js';
 import { resourceDir } from './resources.js';
 import { withRetry } from './resilience.js';
 import type { StoreContext } from './store.js';
@@ -32,7 +33,11 @@ export const checklist = (): Section[] => {
   const sections = loadChecklist(join(dir, 'checklist.md'), join(dir, 'checklist-extra.md')) as Section[];
   // The app sizes its backend steps from this flag, so the knowledge of which checks are expensive stays next to their guidance.
   return sections.map((section) => ({
-    ...section, items: section.items.map((item) => withAgentWording(HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item)),
+    ...section,
+    items: section.items.map((item) => {
+      const worded = withAgentWording(HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item);
+      return { ...worded, tier: tierOf(worded) };
+    }),
   }));
 };
 /** Data Agent checks are only in scope when the review was started with a Data Agent. */

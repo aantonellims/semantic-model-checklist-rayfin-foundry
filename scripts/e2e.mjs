@@ -23,7 +23,7 @@ Where it runs
 
 What it does
   --phases <list>         review,improve,evaluate,approve (default: the first three). Improve works on the findings of a Review: without review it needs --url of a rig or an app that already holds one.
-                          approve is the final approval for Copilot: it signs off every item, turns the two Copilot settings on in the portal and puts them back, so it needs --apply
+                          approve is the final approval for Copilot: it reads the readiness card, marks the showstoppers that fail as done (the only items the approval waits for), turns the two Copilot settings on in the portal and puts them back, so it needs --apply
   --proposals <n>         findings the agent proposes a change for on the Improve page (default 3)
   --apply "<model name>"  also back up, apply, check, re-run and restore (Improve), and approve then put back the Copilot settings (Approve): writes to the model, so give its exact name (use a copy you own)
   --account <user>        the account to choose when the Microsoft sign-in of the portal asks which one (Approve, with --cdp)

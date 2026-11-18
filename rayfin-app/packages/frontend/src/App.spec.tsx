@@ -6,7 +6,7 @@ import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { ROUTE_TONES } from '@/status-tones';
 import {
-  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
+  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, readiness, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -1513,6 +1513,83 @@ describe('the evaluation gate, read again', () => {
       await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
       expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('the readiness on the Review page', () => {
+  const CARD = /Ready to enable|Can be enabled, with caveats|Not ready yet|Finish the review/;
+  const stepper = () => within(screen.getByRole('navigation', { name: 'Review progress' }));
+  const approvalPanel = () => within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
+
+  it('shows the readiness between the run bar and the next steps once the server reports one', async () => {
+    store.saved.results = [finding('i01', 'pass')];
+    store.saved.readiness = readiness({ verdict: 'ready', score: 91, band: 'high', caveats: [] });
+    await openSavedReview();
+    const card = screen.getByRole('region', { name: CARD });
+    expect(within(card).getByRole('heading', { name: 'Ready to enable' })).toBeVisible();
+    expect(within(card).getByText('Readiness score:').parentElement).toHaveTextContent('91 %');
+    const next = screen.getByRole('region', { name: 'Improve the model, then test it with questions' });
+    expect(card.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('shows nothing of it for a server that does not report it, and the review still works', async () => {
+    store.saved.results = [finding('i01', 'pass')];
+    await openSavedReview();
+    expect(screen.queryByRole('region', { name: CARD })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Final approval – Copilot readiness' })).toBeVisible();
+  });
+
+  it('says in the rail that a showstopper has to be fixed, and that none stops the approval once none does', async () => {
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.readiness = readiness({ verdict: 'blocked', score: 59, band: 'low', capped: true, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.' }] });
+    await openSavedReview();
+    expect(stepper().getByText('1 showstopper to fix')).toBeVisible();
+    expect(approvalPanel().getByText('Final approval is not available yet:')).toBeVisible();
+    expect(approvalPanel().getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
+    // What the server will say once the tick is saved.
+    store.saved.readiness = readiness({ verdict: 'conditional', blocking: [], confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.' }] });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    await waitFor(() => expect(stepper().getByText('No showstopper stops you')).toBeVisible());
+    expect(approvalPanel().getByText(/no showstopper stops the approval/)).toBeVisible();
+  });
+
+  it('opens the finding of a showstopper from the card, with the reason it stops the approval', async () => {
+    store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.readiness = readiness({
+      verdict: 'blocked', score: 59, band: 'low', capped: true, blocking: ['i01'], caveats: [],
+      showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Copilot joins facts to dimensions through the relationships.' }],
+    });
+    api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
+    await openSavedReview();
+    fireEvent.click(within(screen.getByRole('region', { name: CARD })).getByRole('button', { name: 'Open the finding of i01' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(drawer).getByText('Showstopper')).toBeVisible();
+    expect(within(drawer).getByText('Copilot joins facts to dimensions through the relationships.')).toBeVisible();
+    expect(api.itemDetails.invoke).toHaveBeenCalledWith({ runId: run.id, itemId: 'i01' });
+  });
+
+  it('marks a showstopper and a nice-to-have check on their rows, and an important one with nothing', async () => {
+    store.saved.sections = [{ ...sections[0], items: [
+      { id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }, { id: 'i02', text: 'Fix data types', critical: false, tier: 'important' },
+      { id: 'i03', text: 'Add synonyms', critical: false, tier: 'nice' },
+    ] }];
+    store.saved.results = [finding('i01', 'pass'), finding('i02', 'pass'), finding('i03', 'pass')];
+    await openSavedReview();
+    const row = (id: string) => screen.getByRole('checkbox', { name: `Select ${id}` }).closest('tr') as HTMLElement;
+    expect(within(row('i01')).getByText('Showstopper')).toBeVisible();
+    expect(within(row('i02')).queryByText(/Showstopper|Nice to have/)).toBeNull();
+    expect(within(row('i03')).getByText('Nice to have')).toBeVisible();
+    expect(within(row('i01')).queryByText('Critical')).toBeNull();
+  });
+
+  it('tells in the remediation summary that only a failing showstopper has to be marked done', async () => {
+    store.saved.results = [finding('i01', 'warn')];
+    store.saved.readiness = readiness();
+    await openSavedReview();
+    const summary = within(screen.getByRole('region', { name: 'Remediation' }));
+    expect(summary.getByText('Remediation: 0 of 1 actionable items marked done')).toBeVisible();
+    expect(summary.getByText(/Only a failing showstopper has to be marked done before the final approval/)).toBeVisible();
   });
 });
 

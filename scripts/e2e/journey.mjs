@@ -294,4 +294,25 @@ export async function reviewPhase(world) {
     expect(rows.length === state.reviewRows.length, `every check has a verdict (${state.reviewRows.length - rows.length} have none)`);
     expect(silent.length === 0, `every verdict has a headline (missing: ${silent.map((row) => row.id).join(', ')})`);
   });
+
+  // The server works the readiness out from the same findings the table shows, so the two have to agree: a showstopper that fails (and that nobody has marked done yet) is "Not ready yet", and the score is then held at 59.
+  await step('The readiness card agrees with the table: the showstoppers it lists, its verdict and its score', async (entry) => {
+    const card = page.getByRole('region', { name: /^(Ready to enable|Can be enabled, with caveats|Not ready yet|Finish the review)$/ });
+    expect((await card.count()) === 1, 'the Review page shows the readiness card once the checks have run');
+    const title = (await card.getByRole('heading', { level: 2 }).innerText()).trim();
+    const score = Number(/(\d+) %/.exec(await card.getByText('Readiness score:').locator('xpath=..').innerText())?.[1]);
+    const listed = await card.getByRole('list', { name: 'Showstoppers' }).locator('li').evaluateAll((items) => items.map((item) => ({ id: item.getAttribute('data-item'), state: item.getAttribute('data-state') })));
+    const showstoppers = state.reviewRows.filter((row) => row.critical && row.status !== 'not_applicable');
+    expect(JSON.stringify(listed.map((item) => item.id).sort()) === JSON.stringify(showstoppers.map((row) => row.id).sort()), `the card lists the showstoppers of the table that apply (the table has ${showstoppers.map((row) => row.id).join(', ')}; the card lists ${listed.map((item) => item.id).join(', ')})`);
+    const failing = showstoppers.filter((row) => row.status === 'fail').map((row) => row.id);
+    if (failing.length) {
+      expect(title === 'Not ready yet' && score <= 59, `a showstopper fails (${failing.join(', ')}), so the card says "Not ready yet" with a score of 59 or less (it says "${title}", ${score} %)`);
+      expect(listed.filter((item) => item.state === 'failing').map((item) => item.id).sort().join() === failing.sort().join(), `the card marks the showstoppers that fail (${failing.join(', ')})`);
+    } else {
+      expect(title !== 'Not ready yet', `no showstopper fails, so the card does not say "Not ready yet" (it says "${title}", ${score} %)`);
+    }
+    state.readiness = { title, score, failing };
+    report.metric('Readiness after the review: verdict and score', `${title}, ${score} %`);
+    entry.detail = `${title}, ${score} %; ${showstoppers.length} showstoppers apply, ${failing.length} fail${failing.length ? ` (${failing.join(', ')})` : ''}`;
+  });
 }

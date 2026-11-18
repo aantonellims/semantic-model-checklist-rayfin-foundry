@@ -2,6 +2,7 @@ import { foundryGuidance } from './foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS } from './prepForAi.js';
 import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS, type Item, type Section } from './engine.js';
 import { contractOf, wordsOf } from './core/fixContracts.js';
+import { TIER_LABELS, tierOf, type Tier } from './readiness.js';
 import { routeOf, type Route } from './routes.js';
 
 /**
@@ -50,7 +51,7 @@ export function evidenceSources(item: Pick<Item, 'id'>, section: Pick<Section, '
   ];
 }
 
-export interface CoverageRow { id: string; section: string; critical: boolean; text: string; how: string; sources: string[]; fix: string; limit: string }
+export interface CoverageRow { id: string; section: string; critical: boolean; tier: Tier; text: string; how: string; sources: string[]; fix: string; limit: string }
 
 const OTHER_FIXES: Record<Route, string> = {
   'agent-editable': '',
@@ -75,6 +76,7 @@ export function coverageRows(sections: Section[]): CoverageRow[] {
     id: item.id,
     section: section.title,
     critical: item.critical,
+    tier: tierOf(item),
     text: item.text,
     how: foundryGuidance(item.id).how,
     sources: evidenceSources(item, section),
@@ -127,9 +129,11 @@ export function renderCoverage(sections: Section[]): string {
     '',
     'The column *What the Improve page can propose* says which changes to the model definition count as a fix of the item (see [What counts as a fix of a check](architecture.md#what-counts-as-a-fix-of-a-check)): a proposal that changes anything else, or nothing of the kind, is not offered.',
     '',
-    '| Item | Section | Critical | Checklist item (as served) | How the agent verifies it | Evidence source | What the Improve page can propose | Limit stated in the finding |',
+    'The column *Tier* says how much the item weighs on enabling the model for Copilot: a **showstopper** (a check the checklist marks critical) stops the final approval while it fails, **important** and **nice to have** items only move the score. See [Copilot readiness](readiness.md).',
+    '',
+    '| Item | Section | Tier | Checklist item (as served) | How the agent verifies it | Evidence source | What the Improve page can propose | Limit stated in the finding |',
     '|---|---|:---:|---|---|---|---|---|',
-    ...rows.map((row) => `| ${row.id} | ${cell(row.section)} | ${row.critical ? 'yes' : ''} | ${cell(row.text)} | ${cell(excerpt(row.how))} | ${row.sources.join(', ')} | ${cell(row.fix)} | ${cell(row.limit)} |`),
+    ...rows.map((row) => `| ${row.id} | ${cell(row.section)} | ${TIER_LABELS[row.tier]} | ${cell(row.text)} | ${cell(excerpt(row.how))} | ${row.sources.join(', ')} | ${cell(row.fix)} | ${cell(row.limit)} |`),
     '',
   ].join('\n');
 }

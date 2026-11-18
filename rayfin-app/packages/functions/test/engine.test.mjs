@@ -782,7 +782,9 @@ test('the summary prompt gives the route of every finding that asks for action a
   assert.match(prompt, /i08 \| Model \| warn \| route agent-editable \| Names are business friendly/);
   assert.match(prompt, /i30 \| Model \| fail \| route user-config \| AI instructions exist/);
   assert.match(prompt, /i78 \| Model \| warn \| route service-only \| Q&A is on/);
-  assert.match(prompt, /i02 \| Model \| CRITICAL \| pass \| Best practices/, 'a check that passed has no route');
+  assert.match(prompt, /i02 \| Model \| SHOWSTOPPER \| pass \| Best practices/, 'a check that passed has no route');
+  assert.match(prompt, /The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER/);
+  assert.match(prompt, /It can when no SHOWSTOPPER fails, even if other items still need work/);
   for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);
   }

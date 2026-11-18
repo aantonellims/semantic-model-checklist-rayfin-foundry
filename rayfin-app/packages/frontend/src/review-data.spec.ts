@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
   approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
 } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
@@ -419,5 +419,61 @@ describe('an approval that does not mention the evaluation', () => {
     const next = approvalFrom(approval());
     expect(carryEvaluation(next, approvalFrom(approval()))).toBe(next);
     expect(carryEvaluation(next, undefined)).toBe(next);
+  });
+});
+
+describe('the readiness', () => {
+  const rawTier = (tier: string, over: Record<string, unknown> = {}) => ({ tier, total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15, ...over });
+  const rawReadiness = (over: Record<string, unknown> = {}) => ({
+    verdict: 'conditional', score: 74, band: 'medium', capped: false,
+    tiers: { showstopper: rawTier('showstopper', { max: 45, points: 45 }), important: rawTier('important'), nice: rawTier('nice', { max: 5, points: 2.5 }) },
+    evaluation: { state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 },
+    showstoppers: [{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }],
+    blocking: [], confirmed: ['i57'], missing: 0, errored: 0, caveats: ['One thing.'], ...over,
+  });
+
+  it('is read from the approval, with the score, the points of each part and the showstoppers', () => {
+    const readiness = approvalFrom(approval({ readiness: rawReadiness() })).readiness;
+    expect(readiness).toMatchObject({ verdict: 'conditional', score: 74, band: 'medium', capped: false, blocking: [], confirmed: ['i57'], caveats: ['One thing.'] });
+    expect(readiness?.tiers.important).toEqual({ tier: 'important', total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15 });
+    expect(readiness?.evaluation).toEqual({ state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 });
+    expect(readiness?.showstoppers).toEqual([{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }]);
+  });
+
+  it('is absent when the server does not report one, as with an older deployment', () => {
+    expect(approvalFrom(approval()).readiness).toBeUndefined();
+    expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('is left out when it cannot be read, and the gate that decides on its own stays', () => {
+    const broken = [
+      rawReadiness({ verdict: 'fine' }), rawReadiness({ band: 'great' }), rawReadiness({ score: -1 }), rawReadiness({ score: '74' }),
+      rawReadiness({ tiers: { showstopper: rawTier('showstopper') } }), rawReadiness({ tiers: { showstopper: rawTier('showstopper'), important: rawTier('important'), nice: rawTier('nice', { points: 'many' }) } }),
+      rawReadiness({ evaluation: { state: 'later', counted: false, points: 0, max: 35 } }), rawReadiness({ evaluation: { state: 'ok', score: 3, counted: true, points: 0, max: 35 } }),
+      rawReadiness({ showstoppers: [{ itemId: 'i01', status: 'warn', state: 'worrying', why: 'x' }] }), rawReadiness({ blocking: 'i01' }), rawReadiness({ missing: -2 }),
+    ];
+    for (const readiness of broken) {
+      const parsed = approvalFrom(approval({ readiness }));
+      expect(parsed.readiness).toBeUndefined();
+      expect(parsed.ready).toBe(true);
+    }
+  });
+
+  it('is carried along with the evaluation it was worked out from, when a reply mentions neither', () => {
+    const known = approvalFrom(approval({ evaluation: rawGate({ state: 'ok', score: 0.9 }), readiness: rawReadiness() }));
+    const next = approvalFrom(approval({ done: 1 }));
+    expect(carryEvaluation(next, known)).toEqual({ ...next, evaluation: known.evaluation, readiness: known.readiness });
+    const fresh = approvalFrom(approval({ readiness: rawReadiness({ score: 80 }) }));
+    expect(carryEvaluation(fresh, known)).toEqual({ ...fresh, evaluation: known.evaluation });
+    expect(carryEvaluation(fresh, known).readiness?.score).toBe(80);
+  });
+
+  it('reads the tier of a check, and lets the critical mark decide when the server says none', () => {
+    const [section] = sectionsFrom([{ id: 's1', title: 'T', scope: 'model', items: [
+      { id: 'i01', text: 'A', critical: true, tier: 'showstopper' }, { id: 'i02', text: 'B', critical: false, tier: 'nice' },
+      { id: 'i03', text: 'C', critical: true }, { id: 'i04', text: 'D', critical: false, tier: 'sometimes' },
+    ] }]);
+    expect(section.items.map((item) => item.tier)).toEqual(['showstopper', 'nice', undefined, undefined]);
+    expect(section.items.map(tierOf)).toEqual(['showstopper', 'nice', 'showstopper', 'important']);
   });
 });

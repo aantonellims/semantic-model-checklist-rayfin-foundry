@@ -44,8 +44,13 @@ see only the workspaces and models their own account can see, and need no local 
   Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
   the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
   stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
-- **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and every item that needs
-  action is marked done, and it shows the latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
+- **Copilot readiness: you do not need 100 %.** The review ends with a verdict and a score out of 100, so that a long list of findings does not worry anyone.
+  A few checks are **showstoppers** (the ones the checklist marks critical: a star schema, the AI data schema, correct measures, queries that run): while
+  one fails, the final approval stays locked, and you fix it or check it yourself and mark it done. Every other check is **important** or **nice to have**:
+  it moves the score but never stops you. The evaluation counts for 35 of the 100 points. *Ready to enable*, *Can be enabled, with caveats* and *Not ready yet*
+  say where you stand, and why. See [Copilot readiness](docs/readiness.md).
+- **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and no showstopper fails, and it shows the
+  latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
   settings of the model, each confirmed separately and recorded with who confirmed it and when: **Approved for Copilot** and **Copilot and
   Microsoft's MCP tools**. Power BI offers no way to read either back, so the app links to the model's settings page, where you turn them
   on, and never calls them verified. (The experimental *Apply automatically* for the second one is refused by Power BI when the app calls
@@ -62,7 +67,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![The Evaluate page: confidence, what to fix first (with a button to Improve), the breakdown, and the questions that need attention with the reason](docs/img/rayfin-15-evaluate-results.png)
 
-![The final approval: the evaluation first, then the two Copilot settings with the link to the model's settings page and the steps to follow; nothing can be recorded until every item that needs action is marked done](docs/img/rayfin-03-final-approval.png)
+![The final approval: the evaluation first, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
 
 <sub>The same real review as above. More in [docs/usage.md](docs/usage.md).</sub>
 
@@ -186,7 +191,7 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
 model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about half an hour to an hour on a small model (30 and 39 minutes were measured for the 61 checks of the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
-needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
+needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Copilot readiness** card says whether the model can be enabled, with a score and the showstoppers that decide it, and the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
 **Final approval** at the end of **Review**, before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 
 ## Update, move, remove
@@ -220,6 +225,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 |---|---|
 | [docs/deployment.md](docs/deployment.md) | Prerequisites in depth, every option, redeploying, environments, secrets, teardown |
 | [docs/usage.md](docs/usage.md) | Using the app: Review, Improve, Evaluate, the final approval, results, recovery from interruptions |
+| [docs/readiness.md](docs/readiness.md) | Copilot readiness: which checks are showstoppers, which are less mandatory, how the score and the verdict are worked out |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
 | [docs/architecture.md](docs/architecture.md) | Identities, agents and Skills, MCP, Prep for AI, routes, Improve and Evaluate, reliability |
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
