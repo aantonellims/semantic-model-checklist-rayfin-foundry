@@ -1583,6 +1583,16 @@ describe('the readiness on the Review page', () => {
     expect(within(row('i01')).queryByText('Critical')).toBeNull();
   });
 
+  it('lists a showstopper that was marked done by its title, without the warning sign of the checklist source', async () => {
+    store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.signoffs = { i01: { done: true, updatedAt: '2026-11-18T12:00:00.000Z' } };
+    store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.' }] });
+    await openSavedReview();
+    expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem:')).toBeVisible();
+    expect(approvalPanel().getByText('i01: Use a star schema (fail)')).toBeVisible();
+  });
+
   it('tells in the remediation summary that only a failing showstopper has to be marked done', async () => {
     store.saved.results = [finding('i01', 'warn')];
     store.saved.readiness = readiness();

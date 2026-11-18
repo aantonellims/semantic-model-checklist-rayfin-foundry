@@ -1096,7 +1096,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {run && approval && !!results.length && (
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
             extraPermissions={authSettings?.approvalScopes.map((scope) => scope.split('/').pop() ?? scope) ?? []}
-            itemText={(itemId) => sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId}
+            itemText={(itemId) => checkTitle(sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId)}
             onApply={applyApproval} onAcknowledgeEvaluation={acknowledgeEvaluation} onOpenEvaluate={() => showPage('evaluate')} onReconnect={reconnectAndResume} />
         )}
         </PageTabPanel>
