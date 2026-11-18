@@ -785,6 +785,7 @@ test('the summary prompt gives the route of every finding that asks for action a
   assert.match(prompt, /i02 \| Model \| SHOWSTOPPER \| pass \| Best practices/, 'a check that passed has no route');
   assert.match(prompt, /The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER/);
   assert.match(prompt, /It can when no SHOWSTOPPER fails, even if other items still need work/);
+  assert.match(prompt, /it has to be fixed first, or checked and marked done by the reviewer once they are sure of it/, 'a showstopper that fails can be fixed, or checked by the person: the summary says both');
   for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);
   }

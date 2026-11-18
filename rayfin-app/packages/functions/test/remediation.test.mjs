@@ -6,6 +6,7 @@ import { scoped } from '../dist/runs.js';
 import { applyCopilotApproval, approvalState, invalidateStaleSignoff, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
 import { evalAcknowledge } from '../dist/eval.js';
 import { reviewReport, reviewState } from '../dist/review.js';
+import { writeArtifact } from '../dist/store.js';
 import { validateUserToken } from '../dist/userAuth.js';
 import { TENANT, SIGN_IN_CLIENT, testStore, userToken } from './helpers/store.mjs';
 
@@ -232,6 +233,21 @@ test('Approved for Copilot has no API route, refused before any network call, an
   assert.equal(JSON.stringify(rows).includes(token), false);
 });
 
+test('a report that opens with the executive summary says that the summary is older than the readiness that follows it', async () => {
+  const { ctx, rows, runId } = await seed({ i01: 'fail' });
+  rows.ReviewRun[0].status = 'complete';
+  await writeArtifact(ctx, runId, 'summary', '### Verdict\n**The model should not be enabled for Copilot yet.** i01 has to be fixed first.');
+  const before = JSON.parse(await reviewReport(ctx, runId));
+  assert.match(before.markdown, /should not be enabled for Copilot yet/);
+  assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 59 % \(low\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
+  assert.match(before.html, /<p><em>The summary at the top of this report was written when the checks finished\. This section says where the model stands now/);
+
+  await setItemSignoff(ctx, runId, 'i01', true);
+  const after = JSON.parse(await reviewReport(ctx, runId));
+  assert.match(after.markdown, /should not be enabled for Copilot yet/, 'the summary is the one written when the checks finished');
+  assert.match(after.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: /, 'and the readiness is the one of now');
+});
+
 test('the exported report lists what was remediated, what is pending, the approval trail and the evaluation', async () => {
   const { ctx, runId } = await seed({ i01: 'warn', i02: 'manual' });
   await setItemSignoff(ctx, runId, 'i01', true);
@@ -243,6 +259,7 @@ test('the exported report lists what was remediated, what is pending, the approv
   assert.match(report.markdown, /\| i01 .* \| warn \| Warning: does not stop the approval \|/);
   assert.match(report.markdown, /- 1 showstopper has a warning \(i01\)/);
   assert.match(report.html, /<h2>Copilot readiness<\/h2>/);
+  assert.doesNotMatch(report.markdown, /written when the checks finished/, 'a partial review has no executive summary to set the readiness against');
   assert.match(report.markdown, /1 of 2 actionable items marked done/);
   assert.match(report.markdown, /\| i01 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
   assert.match(report.markdown, /\| i02 .* \| manual \| Pending \|/);
