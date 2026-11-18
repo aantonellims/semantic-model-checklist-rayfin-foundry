@@ -251,10 +251,10 @@ describe('final approval panel', () => {
     await openReview();
     const approved = card('Approved for Copilot');
     const link = approved.getByRole('link', { name: 'Open model settings' });
-    expect(link).toHaveAttribute('href', gate(store.saved).settingsUrl);
+    expect(link).toHaveAttribute('href', gate(store.saved).copilotSettingsUrl);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(approved.getByText('Steps: Settings → Approved for Copilot → tick the box → Apply')).toBeVisible();
+    expect(approved.getByText('Steps: open the Approved for Copilot section → tick the box → Apply')).toBeVisible();
     expect(approved.queryByRole('button', { name: 'Apply automatically (experimental)' })).toBeNull();
     expect(approved.getByRole('button', { name: 'I enabled this setting' })).toBeEnabled();
     expect(card("Copilot and Microsoft's MCP tools").getByRole('link', { name: 'Open model settings to verify' })).toHaveAttribute('rel', 'noopener noreferrer');
@@ -262,7 +262,7 @@ describe('final approval panel', () => {
 
   it('does not render a settings link that is not https', async () => {
     seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
-    api.reviewState.invoke.mockImplementation(async () => ({ ...reviewJson(store.saved), approval: { ...gate(store.saved), settingsUrl: 'javascript:alert(1)' } }));
+    api.reviewState.invoke.mockImplementation(async () => ({ ...reviewJson(store.saved), approval: { ...gate(store.saved), copilotSettingsUrl: 'javascript:alert(1)' } }));
     await openReview();
     expect(screen.queryByRole('link', { name: /Open model settings/ })).toBeNull();
     expect(card('Approved for Copilot').getByText('The model settings link is not available.')).toBeVisible();

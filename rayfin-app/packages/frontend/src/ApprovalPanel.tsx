@@ -279,8 +279,8 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
     }
   }
 
-  const settingsLink = (text: string) => approval.settingsUrl
-    ? <a href={approval.settingsUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary underline underline-offset-2 hover:brightness-90">{text}<ExternalLink className="size-3.5" aria-hidden /></a>
+  const settingsLink = (text: string) => approval.copilotSettingsUrl
+    ? <a href={approval.copilotSettingsUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary underline underline-offset-2 hover:brightness-90">{text}<ExternalLink className="size-3.5" aria-hidden /></a>
     : <p className="text-sm text-slate-600">The model settings link is not available.</p>;
   const actionButton = (setting: SettingKey, method: ApprovalMethod, text: string, tone: 'primary' | 'secondary' = 'secondary') => (
     <button type="button" className={tone === 'primary' ? primary : button} disabled={!canAct} aria-describedby={canAct ? undefined : gateId}
@@ -328,7 +328,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
           <SettingCard title={LABELS.approvedForCopilot} who={who} setting={approval.settings.approvedForCopilot} icon={BadgeCheck}
             description="Marks the model as approved for Copilot. Power BI has no API for this setting, so you change it in the model settings and confirm it here.">
             {settingsLink('Open model settings')}
-            <p className="rounded-lg bg-white px-3 py-2 text-xs text-slate-600 ring-1 ring-inset ring-slate-200">Steps: Settings → Approved for Copilot → tick the box → Apply</p>
+            <p className="rounded-lg bg-white px-3 py-2 text-xs text-slate-600 ring-1 ring-inset ring-slate-200">Steps: open the Approved for Copilot section → tick the box → Apply</p>
             <div>{actionButton('approvedForCopilot', 'attest', 'I enabled this setting', 'primary')}</div>
           </SettingCard>
           <SettingCard title={LABELS.copilotMcpAccess} who={who} setting={approval.settings.copilotMcpAccess} icon={ShieldCheck}

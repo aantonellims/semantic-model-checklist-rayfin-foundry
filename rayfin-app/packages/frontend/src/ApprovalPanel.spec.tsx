@@ -6,9 +6,10 @@ import { SESSION_ENDED } from '@/session-recovery';
 
 const settings = { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } };
 const SETTINGS_URL = 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi';
+const COPILOT_SETTINGS_URL = 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi';
 
 const approval = (overrides: Record<string, unknown> = {}) => approvalFrom({
-  ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [], settingsUrl: SETTINGS_URL, settings, ...overrides,
+  ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [], settingsUrl: SETTINGS_URL, copilotSettingsUrl: COPILOT_SETTINGS_URL, settings, ...overrides,
 });
 const gateOf = (overrides: Record<string, unknown> = {}) => ({ state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false, ...overrides });
 const NONE = gateOf();
@@ -227,5 +228,7 @@ describe('the evaluation in the final approval', () => {
     expect(screen.getByRole('heading', { name: 'Final approval – Copilot readiness' })).toBeVisible();
     expect(screen.getByText('Every check has a result and every item that needs action is marked done.')).toBeVisible();
     expect(screen.getByRole('link', { name: 'Open model settings to verify' })).toHaveAttribute('rel', 'noopener noreferrer');
+    // Both links of the panel lead to the settings page of the model (where the two settings are), not to its model page.
+    for (const link of screen.getAllByRole('link', { name: /^Open model settings/ })) expect(link).toHaveAttribute('href', COPILOT_SETTINGS_URL);
   });
 });

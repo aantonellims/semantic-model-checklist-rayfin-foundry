@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseE2eArgs } from '../scripts/e2e.mjs';
 import { refusalIn } from '../scripts/e2e/journey.mjs';
+import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
 import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
 import { groupBy } from '../scripts/e2e/ui.mjs';
@@ -34,7 +35,7 @@ test('a mistyped option or value is refused, with the usage', () => {
 test('writing to a model has to be asked for by repeating its exact name, and a deployed app needs a signed-in browser', () => {
   assert.equal(parseE2eArgs([...base, '--apply', 'ManufacturingOps']).apply, 'ManufacturingOps');
   assert.throws(() => parseE2eArgs([...base, '--apply', 'manufacturingops']), /must repeat the model's exact name/);
-  assert.throws(() => parseE2eArgs([...base, '--apply', 'ManufacturingOps', '--phases', 'review']), /belongs to the improve phase/);
+  assert.throws(() => parseE2eArgs([...base, '--apply', 'ManufacturingOps', '--phases', 'review']), /belongs to the improve and approve phases/);
   // The findings of a Review are what Improve works on: a rig that starts with the command has none, a rig that is already running may.
   assert.throws(() => parseE2eArgs([...base, '--phases', 'improve']), /needs --url/);
   assert.deepEqual(parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3110/']).phases, ['improve']);
@@ -44,6 +45,20 @@ test('writing to a model has to be asked for by repeating its exact name, and a 
   // A rig started by hand has no sign-in to pass.
   assert.equal(parseE2eArgs([...base, '--url', 'http://127.0.0.1:3110/']).url, 'http://127.0.0.1:3110/');
   assert.throws(() => parseE2eArgs([...base, '--url', 'http://127.0.0.1.evil.example/']), /--url needs --cdp/);
+});
+
+test('the final approval changes the two Copilot settings, so it is asked for with --apply, and it works on the findings of a Review', () => {
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'review,approve']), /needs --apply "ManufacturingOps"/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'approve', '--apply', 'ManufacturingOps']), /needs --url/);
+  const options = parseE2eArgs([...base, '--phases', 'approve,review,improve', '--apply', 'ManufacturingOps', '--account', 'me@example.com']);
+  assert.deepEqual([options.phases, options.account], [['review', 'improve', 'approve'], 'me@example.com']);
+  assert.deepEqual(parseE2eArgs([...base, '--phases', 'approve', '--apply', 'ManufacturingOps', '--url', 'https://app.example', '--cdp', 'http://127.0.0.1:9333']).phases, ['approve']);
+  // Without --apply the default journey stays read-only and does not include the approval.
+  assert.deepEqual(parseE2eArgs(base).phases, ['review', 'improve', 'evaluate']);
+});
+
+test('the portal address of a model’s settings is the page the portal itself opens from "Open settings page", not the model page that "details" leads to', () => {
+  assert.equal(settingsPageUrl({ workspaceId: 'w-1', modelId: 'm-2' }), 'https://app.fabric.microsoft.com/groups/w-1/settings/datasets/m-2?experience=power-bi');
 });
 
 test('the journey knows both ways the app tells that Fabric refused a model because of its capacity, in the words the app really uses', () => {

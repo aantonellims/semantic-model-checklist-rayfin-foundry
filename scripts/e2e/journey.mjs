@@ -1,11 +1,12 @@
-// The journey of scripts/e2e.mjs: a person opens the app, loads a semantic model, has it checked (Review), improves it (Improve) and tests it with questions (Evaluate),
-// each step in the roles and labels of the pages, with the model in Fabric as the witness of what really happened.
+// The journey of scripts/e2e.mjs: a person opens the app, loads a semantic model, has it checked (Review), improves it (Improve), tests it with questions (Evaluate) and approves it for Copilot (Approve),
+// each step in the roles and labels of the pages, with the model in Fabric (and its settings in the portal) as the witness of what really happened.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createReport } from './report.mjs';
 import { expect, groupBy, sleep, ui, waitFor } from './ui.mjs';
 import { improvePhase } from './journey-improve.mjs';
 import { evaluatePhase } from './journey-evaluate.mjs';
+import { approvalPhase } from './journey-approval.mjs';
 import { modelTruth } from './fabric.mjs';
 
 export const slug = (text) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
@@ -175,6 +176,7 @@ async function journeySteps(world) {
   if (loaded && phases.has('review')) await reviewPhase(world);
   if (loaded && phases.has('improve')) await improvePhase(world);
   if (loaded && phases.has('evaluate')) await evaluatePhase(world);
+  if (loaded && phases.has('approve')) await approvalPhase(world);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the end
@@ -243,10 +245,15 @@ export async function reviewPhase(world) {
     let retries = 0;
     for (;;) {
       await sleep(15_000);
-      const numbers = await view.reviewNumbers();
+      // A read that fails because the browser was busy for a moment is tried again at the next turn; a wait that lasts an hour does not end on it.
+      const numbers = await view.reviewNumbers().catch(() => undefined);
+      if (!numbers) {
+        expect(Date.now() - changedAt < 20 * 60_000, `progress: the page could not be read for 20 minutes (last state: ${last})`);
+        continue;
+      }
       const line = `${numbers.assessed}/${numbers.total} pass ${numbers.pass} warn ${numbers.warn} fail ${numbers.fail} n/a ${numbers.na} error ${numbers.error}`;
       if (line !== last) { last = line; changedAt = Date.now(); console.log(`    [${Math.round((Date.now() - started) / 1000)} s] ${line} — ${numbers.status.slice(0, 110)}`); }
-      const idle = !numbers.running && await page.getByRole('button', { name: /^Run full checklist/ }).isEnabled();
+      const idle = !numbers.running && await page.getByRole('button', { name: /^Run full checklist/ }).isEnabled({ timeout: 15_000 }).catch(() => false);
       if (idle && Date.now() - started > 20_000) {
         const retry = page.getByRole('button', { name: /^Retry failed checks/ });
         if (numbers.error > 0 && await retry.count() && retries < 2) {

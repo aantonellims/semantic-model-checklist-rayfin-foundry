@@ -72,9 +72,14 @@ export function settingStates(rows: { setting: string; outcome: string; method: 
   return result;
 }
 
-/** Portal page for the model; the Copilot settings are in the settings pane that opens from there. */
+/** Portal page of the model (its model view): "Prep data for Copilot AI" is in its ribbon. The Copilot settings are not here: see copilotSettingsUrl. */
 export function settingsUrl(workspaceId: string, modelId: string): string {
   return `https://app.fabric.microsoft.com/groups/${requireGuid(workspaceId, 'The workspace')}/datasets/${requireGuid(modelId, 'The model')}/details?experience=power-bi`;
+}
+
+/** The model's settings page in the portal, the one "Open settings page" leads to: "Approved for Copilot" and "Copilot and Microsoft's MCP tools" (under "Explore and AI access") are sections of it. */
+export function copilotSettingsUrl(workspaceId: string, modelId: string): string {
+  return `https://app.fabric.microsoft.com/groups/${requireGuid(workspaceId, 'The workspace')}/settings/datasets/${requireGuid(modelId, 'The model')}?experience=power-bi`;
 }
 
 const POWER_BI_API = 'https://api.powerbi.com/v1.0/myorg';

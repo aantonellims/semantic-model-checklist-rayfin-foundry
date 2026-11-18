@@ -81,6 +81,7 @@ test('review state carries the sign-offs and the approval gate so a reload resto
   assert.equal(before.approval.ready, false);
   assert.deepEqual(before.approval.settings, { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
   assert.equal(before.approval.settingsUrl, `https://app.fabric.microsoft.com/groups/${WS}/datasets/${MODEL}/details?experience=power-bi`);
+  assert.equal(before.approval.copilotSettingsUrl, `https://app.fabric.microsoft.com/groups/${WS}/settings/datasets/${MODEL}?experience=power-bi`);
   await setItemSignoff(ctx, runId, 'i01', true);
   const after = JSON.parse(await reviewState(ctx, runId));
   assert.equal(after.signoffs.i01.done, true);
