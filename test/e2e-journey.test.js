@@ -8,7 +8,7 @@ import { refusalIn } from '../scripts/e2e/journey.mjs';
 import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
 import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
-import { groupBy } from '../scripts/e2e/ui.mjs';
+import { groupBy, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const base = ['--workspace', 'LabDataAgent', '--model', 'ManufacturingOps'];
@@ -117,6 +117,21 @@ test('a list is grouped by what is said of each entry, in the order they come', 
   assert.deepEqual(Object.keys(groups), ['x', 'y']);
   assert.deepEqual(groups.x.map((entry) => entry.n), [1, 3]);
   assert.deepEqual(groupBy([], (entry) => entry), {});
+});
+
+test('a wait goes on when the page could not be read for a moment, and stops at any other error', async () => {
+  let calls = 0;
+  const value = await waitFor(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('locator.isEnabled: Timeout 30000ms exceeded.');
+    return calls === 3 ? 'ready' : false;
+  }, { timeout: 5_000, every: 1 });
+  assert.deepEqual([value, calls], ['ready', 3]);
+  await assert.rejects(waitFor(async () => { throw new Error('Expected: something'); }, { timeout: 5_000, every: 1 }), /Expected: something/);
+  await assert.rejects(
+    waitFor(async () => { throw new Error('page.evaluate: Execution context was destroyed'); }, { timeout: 30, every: 5, label: 'the page' }),
+    /waiting for the page\. The last read of the page failed with: page\.evaluate: Execution context was destroyed/,
+  );
 });
 
 test('the report counts, keeps going after a failed step, stops at a fatal one, and says what it saw', async () => {

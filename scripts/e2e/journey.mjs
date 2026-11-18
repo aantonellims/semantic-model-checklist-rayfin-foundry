@@ -132,7 +132,7 @@ async function journeySteps(world) {
       if (/agents ready/i.test(text) || /agents are not ready/i.test(text)) return true;
       if (/Sign in to continue/i.test(text)) {
         askedSince ??= Date.now();
-        if (Date.now() - askedSince > 20_000) throw Object.assign(new Error('the browser is not signed in to the app: the page asks "Sign in to continue". Sign in to the app in that browser (a redeployment ends the sessions of the old one), then run the journey again'), { blocked: true });
+        if (Date.now() - askedSince > 20_000) throw Object.assign(new Error('the browser is not signed in to the app: the page asks "Sign in to continue". Sign in to the app in that browser (a session lasts about an hour, and a redeployment ends it), then run the journey again'), { blocked: true });
       } else askedSince = undefined;
       return false;
     }, { timeout: 150_000, every: 1_500, label: 'the agent status' });
