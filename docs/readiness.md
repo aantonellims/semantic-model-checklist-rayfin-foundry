@@ -51,23 +51,24 @@ A failing showstopper is mentioned even while the review is still running, so yo
 statement that you fixed or checked it: the app counts it as cleared for the approval, keeps it as a caveat and says it was not re-verified. Run the check
 again to turn it into a pass.
 
-On the real review of the public `ManufacturingOps` sample model (61 checks without a Data Agent: 10 pass, 28 warn, 13 fail, 10 not applicable; an evaluation of 93 %),
-four of the five showstoppers that apply fail, so the card says **Not ready yet** and the score is 47 %:
+On the real review of the public `ManufacturingOps` sample model (61 checks without a Data Agent: 12 pass, 27 warn, 12 fail, 10 not applicable; an evaluation of 97 %),
+six showstoppers apply: three fail (`i17`, `i57` and `i71`) and three only have a warning (the names `i08`, the descriptions `i09` and `i70`). The star schema (`i01`) has a
+warning too, and it is only labelled *Strongly recommended*: it takes no part in the verdict. The card says **Not ready yet** and the score is 56 %:
 
-![The Copilot readiness card of that review: Not ready yet, 47 % (Low), how the points are earned, the warning of i70 and the four showstoppers that fail, each with why it matters and a button to open its finding](img/rayfin-16-readiness-not-ready.png)
+![The Copilot readiness card of that review: Not ready yet, 56 % (Low), how the points are earned, the warnings of i08, i09 and i70 and the three showstoppers that fail, each with why it matters and a button to open its finding](img/rayfin-16-readiness-not-ready.png)
 
-After those four were checked and marked done, the same card says **Can be enabled, with caveats**. The score is 65 % (Medium) and not more, because a showstopper that is
+After those three were checked and marked done, the same card says **Can be enabled, with caveats**. The score is 67 % (Medium), and could not be above 79 whatever the rest, because a showstopper that is
 cleared only by a tick earns half of its points, and the card says so:
 
-![The same card after the four showstoppers were marked done: Can be enabled, with caveats, 65 % (Medium); each of them says that it fails, that it was marked done and that it was not re-verified](img/rayfin-17-readiness-with-caveats.png)
+![The same card after the three showstoppers were marked done: Can be enabled, with caveats, 67 % (Medium); each of them says that it fails, that it was marked done and that it was not re-verified](img/rayfin-17-readiness-with-caveats.png)
 
-<sub>Both pictures are of the real review, taken on 2026-11-18 in the deployed app. The marks that were made for the second one were taken back after the capture.</sub>
+<sub>Both pictures are of the real review, taken on 2026-11-19 in the deployed app. The marks that were made for the second one were taken back after the capture.</sub>
 
 A model can be enabled and still score **Low**, when little has been tested yet (no evaluation, most of the important checks open): the card then says that the score is low
 and there is little evidence that Copilot will answer well, and the final approval says it too. The verdict is about what stops you, the score about how much evidence there is,
-and the decision stays yours. This is the card of a self-contained copy of the same model, where no evaluation was run and the four showstoppers that fail were marked done:
+and the decision stays yours. This is the card of the same review before its evaluation was run, with the three showstoppers that fail marked done:
 
-![The card of that copy: Can be enabled, with caveats, 32 % (Low); the lead says that the score is low and why, and the caveats list what is missing, first of all the evaluation](img/rayfin-20-readiness-low-score.png)
+![The card of that review before its evaluation: Can be enabled, with caveats, 33 % (Low); the lead says that the score is low and why, and the caveats list what is missing, first of all the evaluation](img/rayfin-20-readiness-low-score.png)
 
 ## The score
 

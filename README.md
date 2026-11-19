@@ -10,9 +10,9 @@ up to 25 generated business questions and scores the answers against reference q
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
 
-![A finished review of 61 checks in the deployed app: the four steps, the Review, Improve and Evaluate tabs, the verdict bar and the Copilot readiness card: the verdict (Not ready yet), the score and where its points come from, and the four showstoppers that fail, each with why it matters](docs/img/rayfin-02-results-and-signoff.png)
+![A finished review of 61 checks in the deployed app: the four steps, the Review, Improve and Evaluate tabs, the verdict bar and the Copilot readiness card: the verdict (Not ready yet, 56 %), where its points come from, and the six showstoppers that apply, three that fail and three that only have a warning, each with why it matters](docs/img/rayfin-02-results-and-signoff.png)
 
-<sub>Screenshots of the deployed app, taken on 2026-11-18 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment uses the `gpt-6.1-terra` option of [docs/deployment.md](docs/deployment.md)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>Screenshots of the deployed app, opened the way a person opens it (in its item page in Fabric), taken on 2026-11-19 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment uses the `gpt-6.1-terra` option of [docs/deployment.md](docs/deployment.md)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
 
 > **Preview services.** Rayfin (Fabric Apps) and the Foundry Microsoft Copilot harness are preview features. This repository pins the
 > versions it was built and verified with, and its deployment script checks what it publishes. Behavior can still change upstream.
@@ -67,15 +67,15 @@ see only the workspaces and models their own account can see, and need no local 
 
 **Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with 25 business questions before the final approval. When the checks are done, the **Next steps** card offers **Open Improve** and **Open Evaluate**, and the results of an evaluation lead back to Improve with **What to fix first**.
 
-![The Copilot readiness card after the four showstoppers that failed were checked and marked done: Can be enabled, with caveats, 65 % (Medium), what is worth a look, and each showstopper with the note that it was marked done and not re-verified](docs/img/rayfin-17-readiness-with-caveats.png)
+![The Copilot readiness card after the three showstoppers that failed were checked and marked done: Can be enabled, with caveats, 67 % (Medium), what is worth a look, and each showstopper with the note that it was marked done and not re-verified](docs/img/rayfin-17-readiness-with-caveats.png)
 
 ![The Improve page: a change that needs review with the exact diff and how it answers the check, the legend of the risks, and the Apply bar](docs/img/rayfin-07-improve-proposals.png)
 
-![The Evaluate page: confidence, what to fix first (with a button to Improve), the breakdown, and the questions that need attention with the reason](docs/img/rayfin-15-evaluate-results.png)
+![The Evaluate page: the confidence (97 %), the breakdown by difficulty, category and subject area, and the questions that need attention first, with the reason](docs/img/rayfin-15-evaluate-results.png)
 
-![The final approval once the four showstoppers were marked done: the readiness (65 %, can be enabled, with caveats) and the acknowledgement it asks for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
+![The final approval once the three showstoppers were marked done: the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asks for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
 
-<sub>The same real review as above. The readiness card and the final approval were taken after the review's four failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. More in [docs/usage.md](docs/usage.md).</sub>
 
 How it fits together:
 
