@@ -533,7 +533,7 @@ describe('the reports a change can reach', () => {
 
   it('says in the confirmation that none of the connected reports uses what the changes touch, and that others may', () => {
     expect(reportsCaution([review({ impact: impact({ reports: [] }) })], reportsSummary({ connected: 2 })))
-      .toBe('None of the 2 reports connected to this model in this workspace uses what these changes touch. Reports elsewhere may.');
+      .toBe('None of the 2 reports connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.');
   });
 
   it('admits in the confirmation that it could not tell, whenever one of the selected changes cannot be tied to the reports', () => {
@@ -580,7 +580,7 @@ describe('the reports a change can reach', () => {
     const gaps = reportsSummary({ unreadableCount: 2 });
     expect(reportsCaution([review()], gaps)).toBe('1 report in this workspace uses what these changes touch: Sales overview. 2 reports could not be read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace.');
     expect(reportsCaution([review({ impact: impact({ reports: [] }) })], gaps)).toBe(
-      'None of the 2 reports connected to this model that could be read uses what these changes touch. 2 reports could not be read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace. Reports elsewhere may too.',
+      'None of the 2 reports connected to this model that could be read uses a field that these changes can break or change. 2 reports could not be read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace. Reports elsewhere may too.',
     );
   });
 

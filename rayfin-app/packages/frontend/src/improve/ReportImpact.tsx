@@ -101,7 +101,7 @@ export function ReportImpact({ proposal, summary, canCheck, onCheck }: Props) {
           <span>
             <strong className="font-semibold">Reports that may be affected: none found.</strong>{' '}
             {summary.connected
-              ? `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses what this changes.`
+              ? `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses a field that this change can break or change.`
               : 'No report in this workspace is connected to this model.'}
             {' '}Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.
           </span>

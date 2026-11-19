@@ -317,7 +317,7 @@ test('a change that needs review says that the reports were not checked when the
 });
 
 test('it says that none of the connected reports uses what a change touches, and that it cannot tell when part of the change cannot be tied to a report', () => {
-  assert.match(bodyOf(withReports(REPORTS({ reports: [] }))), /\n {2}- None of the 2 reports connected to this model in the workspace uses what it changes \(read on 2026-11-19\)\. Reports elsewhere \(other workspaces, Excel, paginated reports\) are not covered\./);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [] }))), /\n {2}- None of the 2 reports connected to this model in the workspace uses a field that it can break or change \(read on 2026-11-19\)\. Reports elsewhere \(other workspaces, Excel, paginated reports\) are not covered\./);
   assert.match(bodyOf(withReports(REPORTS({ reports: [], connected: 0 }))), /\n {2}- No report in the workspace is connected to this model \(read on 2026-11-19\)\. Reports elsewhere/);
   assert.match(bodyOf(withReports(REPORTS({ reports: [], unmapped: 1 }))), /\n {2}- The app could not tell which reports use all of these changes/);
   assert.match(bodyOf(withReports(REPORTS({ reports: [], targets: 0 }))), /\n {2}- The app could not tell which reports use all of these changes/);
@@ -326,7 +326,7 @@ test('it says that none of the connected reports uses what a change touches, and
 
 test('reports that could not be read, or were not read in full, keep "none found" from being the whole truth, and a list that was cut says so', () => {
   const none = bodyOf(withReports(REPORTS({ reports: [], unread: 2 })));
-  assert.match(none, /\n {2}- None of the 2 reports connected to this model in the workspace uses what it changes \(read on 2026-11-19\)\. Reports elsewhere[^\n]*\n {2}- 2 other reports of the workspace could not be read in full, or were not read, so they may use what it changes: check them too\./);
+  assert.match(none, /\n {2}- None of the 2 reports connected to this model in the workspace uses a field that it can break or change \(read on 2026-11-19\)\. Reports elsewhere[^\n]*\n {2}- 2 other reports of the workspace could not be read in full, or were not read, so they may use what it changes: check them too\./);
   assert.match(bodyOf(withReports(REPORTS({ reports: [], connected: 0, unread: 1 }))), /\n {2}- No report that could be read in the workspace is connected to this model \(read on 2026-11-19\)\.[^\n]*\n {2}- 1 report of the workspace could not be read in full, or was not read, so it may use what it changes: check it too\./);
   assert.match(bodyOf(withReports(REPORTS({ reports: [], unmapped: 1, unread: 1 }))), /could not tell which reports use all of these changes[^\n]*\n {2}- 1 other report of the workspace could not be read/);
   const hit = bodyOf(withReports(REPORTS({ unread: 1, more: 3 })));

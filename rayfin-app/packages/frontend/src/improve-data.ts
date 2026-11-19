@@ -582,8 +582,8 @@ export function reportsCaution(proposals: readonly Proposal[], summary: ReportsS
   const unknown = gaps.total ? ` ${gapsAdvice(gaps)}` : '';
   if (names.length) return `${plural(names.length + more, 'report')} in this workspace ${names.length + more === 1 ? 'uses' : 'use'} what these changes touch: ${namesOf(names, 5)}.${unknown}`;
   return gaps.total
-    ? `None of the ${plural(summary.connected, 'report')} connected to this model that could be read uses what these changes touch.${unknown} Reports elsewhere may too.`
-    : `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses what these changes touch. Reports elsewhere may.`;
+    ? `None of the ${plural(summary.connected, 'report')} connected to this model that could be read uses a field that these changes can break or change.${unknown} Reports elsewhere may too.`
+    : `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.`;
 }
 
 const KIND_LABELS: Record<string, string> = {

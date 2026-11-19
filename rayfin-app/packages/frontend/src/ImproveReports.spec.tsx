@@ -112,7 +112,7 @@ describe('the reports that a change that needs review can break', () => {
 
   it('reads the reports with the identity of the person, and says that it is doing so', async () => {
     const gate = hold();
-    const { backend } = await ready(withProposals(proposal(), reviewProposal()), {}, (made) => {
+    const { backend, props } = await ready(withProposals(proposal(), reviewProposal()), {}, (made) => {
       made.before = async (name) => { if (name === 'improveReports') await gate.promise; };
     });
     click('Check which reports use this model', card());
@@ -123,6 +123,8 @@ describe('the reports that a change that needs review can break', () => {
     expect(await card().findByText('2 reports of this workspace are connected to this model.')).toBeVisible();
     expect(screen.queryByText('Reading the reports of this workspace...')).toBeNull();
     expect(backend.functions.improveReports.invoke).toHaveBeenCalledWith({ runId: 'run-1', userToken: 'test-token-1' }, { timeoutMs: 245_000 });
+    // Fabric exports a report definition only to the item read/write tier of the sign-in, which is asked for only when needed.
+    expect(props.withToken).toHaveBeenLastCalledWith({ dataAgent: true }, expect.any(Function));
     expect(backend.named('improveReports')).toHaveLength(1);
   });
 
@@ -182,7 +184,7 @@ describe('the reports that a change that needs review can break', () => {
     await readReports();
     const review = article('Rename 2 columns');
     expect(review.getByText('Reports that may be affected: none found.')).toBeVisible();
-    expect(review.getByText(/None of the 2 reports connected to this model in this workspace uses what this changes\./)).toBeVisible();
+    expect(review.getByText(/None of the 2 reports connected to this model in this workspace uses a field that this change can break or change\./)).toBeVisible();
     expect(review.getByText(/Reports elsewhere \(other workspaces, Excel, paginated reports\) are not covered\./)).toBeVisible();
     expect(review.getByRole('checkbox', { name: 'Include this change. No report in this workspace uses these names, and I understand that reports elsewhere may.' })).toBeVisible();
   });
@@ -233,7 +235,7 @@ describe('the reports that a change that needs review can break', () => {
     expect(review.getByRole('checkbox', { name: 'Include this change. I understand this can change numbers or break reports that use these names.' })).toBeVisible();
     fireEvent.click(review.getByRole('checkbox'));
     fireEvent.click(bar().getByRole('button', { name: 'Back up and apply 2 changes' }));
-    const caution = within(screen.getByRole('dialog')).getByText(/None of the 2 reports connected to this model that could be read uses what these changes touch\./);
+    const caution = within(screen.getByRole('dialog')).getByText(/None of the 2 reports connected to this model that could be read uses a field that these changes can break or change\./);
     expect(caution).toHaveTextContent('3 reports could not be read, 1 report was read in part only and 3 reports were not read, so they may use what this changes. Check them by hand');
     expect(caution).toHaveTextContent('Reports elsewhere may too.');
   });

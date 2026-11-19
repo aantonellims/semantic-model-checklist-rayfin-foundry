@@ -430,7 +430,7 @@ function reportsLines(change) {
   }
   if (found.unmapped || !found.targets) return `\n  - The app could not tell which reports use all of these changes: treat every report that uses the model as possibly affected.${unread}`;
   const head = found.connected
-    ? `None of the ${plural(found.connected, 'report')} connected to this model in the workspace uses what it changes (${read}).`
+    ? `None of the ${plural(found.connected, 'report')} connected to this model in the workspace uses a field that it can break or change (${read}).`
     : `No report${found.unread ? ' that could be read' : ''} in the workspace is connected to this model (${read}).`;
   return `\n  - ${head} Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.${unread}`;
 }

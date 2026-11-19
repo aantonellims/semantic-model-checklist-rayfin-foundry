@@ -526,11 +526,13 @@ export function useImprove(props: PageProps) {
   /**
    * Reads the reports of the model's workspace with the user's own sign-in, so that every change that needs review can say which reports use what it changes.
    * Nothing is written anywhere; the answer is the page's state again, with the reports in it.
+   * Fabric exports the definition of a report only to a token with the item read/write permission, which the sign-in asks for only when it is needed (`dataAgent`):
+   * without it every report would be "unreadable" on a deployment, although a broader token (the one of the test rig) reads them all.
    */
   function checkReports() {
     return act('reports', CHECKING_REPORTS, async () => {
       await renewSessionBeforeLongCall(latest.current.client.auth);
-      const answer = improveEnvelopeFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveReports.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
+      const answer = improveEnvelopeFrom(await latest.current.withToken({ dataAgent: true }, (userToken) => latest.current.client.functions.improveReports.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
       adopt(answer.state);
       const summary = answer.state.reports;
       say('reports', summary ? `${plural(summary.connected, 'report')} of this workspace ${summary.connected === 1 ? 'is' : 'are'} connected to this model.` : 'The reports were read.');
