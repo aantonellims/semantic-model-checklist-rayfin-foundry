@@ -10,7 +10,7 @@ import { fingerprintParts } from './fingerprint.js';
  * @typedef {{ path: string, kind: string, risk: 'safe' | 'review', object: string }} BundleOp
  * @typedef {{ field: string, effect: 'breaks' | 'numbers' | 'order' | 'other', change: string, via?: string, visuals: number }} BundleReportUse
  * @typedef {{ name: string, uses: BundleReportUse[], more: number }} BundleReport
- * @typedef {{ checkedAt: string, connected: number, targets: number, unmapped: number, reports: BundleReport[] }} BundleReports which of the reports of the workspace use what a change touches, once they were read
+ * @typedef {{ checkedAt: string, connected: number, targets: number, unmapped: number, unread: number, more: number, reports: BundleReport[] }} BundleReports which of the reports of the workspace use what a change touches, once they were read (`unread`: reports that could not be read, or not in full, or were not read; `more`: reports that use it and are not listed)
  * @typedef {{ proposalId: string, itemId: string, title: string, route: string, risk: 'safe' | 'review', summary: string, ops: BundleOp[], reports?: BundleReports }} BundleChange
  */
 
@@ -282,6 +282,8 @@ function checkReports(reports) {
     connected: count(reports.connected),
     targets: count(reports.targets),
     unmapped: count(reports.unmapped),
+    unread: count(reports.unread),
+    more: count(reports.more) + Math.max(0, list.length - LIMITS.reportsPerChange),
     reports: list.slice(0, LIMITS.reportsPerChange).map((report) => ({
       name: cleanLine(report?.name, 120),
       uses: (Array.isArray(report?.uses) ? report.uses : []).slice(0, LIMITS.usesPerReport).map((use) => ({
@@ -408,6 +410,11 @@ function reportsLines(change) {
   const found = change.reports;
   if (!found) return '\n  - Which reports use these names was **not checked**: the reports of the workspace had not been read when this was exported. Look at the lineage view of the workspace before you merge.';
   const read = found.checkedAt ? `read on ${found.checkedAt.slice(0, 10)}` : 'read earlier';
+  // "None found" never covers a report that could not be read, was read in part, or was not read at all.
+  const them = found.unread === 1 ? 'it' : 'they';
+  const unread = found.unread
+    ? `\n  - ${plural(found.unread, found.connected || found.reports.length ? 'other report' : 'report')} of the workspace could not be read in full, or ${found.unread === 1 ? 'was' : 'were'} not read, so ${them} may use what it changes: check ${found.unread === 1 ? 'it' : 'them'} too.`
+    : '';
   if (found.reports.length) {
     const rows = found.reports.map((report) => {
       const uses = report.uses.slice(0, 3).map((use) => {
@@ -417,12 +424,15 @@ function reportsLines(change) {
       const more = report.uses.length - uses.length + report.more;
       return `\n    - **${mdText(report.name, 80)}**: ${uses.join('; ')}${more > 0 ? `; and ${plural(more, 'more use')}` : ''}`;
     });
+    const cut = found.more ? `\n    - and ${plural(found.more, 'more report')} that use it, which this list leaves out` : '';
     const unknown = found.unmapped ? '\n  - Some of its changes could not be tied to a report, so others may be affected too.' : '';
-    return `\n  - Reports of the workspace that use what it changes (${read}; reports elsewhere are not covered). The pipeline cannot repair a report: edit them to use the new names, or merge when they are ready.${rows.join('')}${unknown}`;
+    return `\n  - Reports of the workspace that use what it changes (${read}; reports elsewhere are not covered). The pipeline cannot repair a report: when a name changes, the reports that use it have to be edited to use the new one.${rows.join('')}${cut}${unknown}${unread}`;
   }
-  if (found.unmapped || !found.targets) return '\n  - The app could not tell which reports use all of these changes: treat every report that uses the model as possibly affected.';
-  if (!found.connected) return `\n  - No report in the workspace is connected to this model (${read}). Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.`;
-  return `\n  - None of the ${plural(found.connected, 'report')} connected to this model in the workspace uses what it changes (${read}). Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.`;
+  if (found.unmapped || !found.targets) return `\n  - The app could not tell which reports use all of these changes: treat every report that uses the model as possibly affected.${unread}`;
+  const head = found.connected
+    ? `None of the ${plural(found.connected, 'report')} connected to this model in the workspace uses what it changes (${read}).`
+    : `No report${found.unread ? ' that could be read' : ''} in the workspace is connected to this model (${read}).`;
+  return `\n  - ${head} Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.${unread}`;
 }
 
 function reviewSection(changes) {

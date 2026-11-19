@@ -27,11 +27,17 @@ export type ReportUse = {
 };
 export type ReportHit = { id: string; name: string; uses: ReportUse[]; more: number };
 /** What a proposal that needs review changes in a way a report can notice, and which of the connected reports use it. */
-export type ReportImpact = { targets: { label: string; change: string; effect: Effect; via?: string }[]; unmapped: number; reports: ReportHit[] };
+export type ReportImpact = {
+  targets: { label: string; change: string; effect: Effect; via?: string }[]; unmapped: number; reports: ReportHit[];
+  /** Reports that use it and are not listed, and the worst that happens to any of them. */
+  moreReports: number; worst?: Effect;
+};
 /** What the last look at the reports of the workspace found. */
 export type ReportsSummary = {
   checkedAt: string; workspaceReports: number; inspected: number; connected: number; truncated: boolean; timedOut: boolean;
   unreadable: { name: string; reason: string }[];
+  /** How many reports could not be read (the list names the first of them), and how many connected ones were read in part only. */
+  unreadableCount: number; partial: number;
   list: { id: string; name: string; format: string; pages: number; visuals: number; fields: number }[];
 };
 export type Proposal = {
@@ -154,6 +160,7 @@ function hitFrom(value: unknown): ReportHit {
 
 function impactFrom(value: unknown): ReportImpact {
   const impact = object(value);
+  const worst = impact.worst === undefined || impact.worst === null ? undefined : pick(impact.worst, EFFECTS, 'effect');
   return {
     targets: entries(impact.targets, 60, (entry) => {
       const target = object(entry);
@@ -161,15 +168,18 @@ function impactFrom(value: unknown): ReportImpact {
       return { label: text(target.label, 200), change: text(target.change, 200), effect: pick(target.effect, EFFECTS, 'effect'), ...(via ? { via } : {}) };
     }, 'cut'),
     unmapped: whole(impact.unmapped), reports: entries(impact.reports, 50, hitFrom, 'cut'),
+    moreReports: impact.moreReports === undefined || impact.moreReports === null ? 0 : whole(impact.moreReports), ...(worst ? { worst } : {}),
   };
 }
 
 function reportsFrom(value: unknown): ReportsSummary {
   const summary = object(value);
+  const unreadable = entries(summary.unreadable, 12, (entry) => { const row = object(entry); return { name: text(row.name, 200), reason: optionalText(row.reason, 200) }; }, 'cut');
+  const count = (field: unknown, fallback: number) => (field === undefined || field === null ? fallback : whole(field));
   return {
     checkedAt: text(summary.checkedAt, 64), workspaceReports: whole(summary.workspaceReports), inspected: whole(summary.inspected), connected: whole(summary.connected),
     truncated: flag(summary.truncated), timedOut: flag(summary.timedOut),
-    unreadable: entries(summary.unreadable, 12, (entry) => { const row = object(entry); return { name: text(row.name, 200), reason: optionalText(row.reason, 200) }; }, 'cut'),
+    unreadable, unreadableCount: Math.max(count(summary.unreadableCount, 0), unreadable.length), partial: count(summary.partial, 0),
     list: entries(summary.list, 50, (entry) => {
       const row = object(entry);
       return { id: ident(row.id), name: text(row.name, 200), format: optionalText(row.format, 30), pages: whole(row.pages), visuals: whole(row.visuals), fields: whole(row.fields) };
@@ -511,6 +521,33 @@ export function namesOf(names: readonly string[], shown = 3): string {
   return first.length > 1 ? `${first.slice(0, -1).join(', ')} and ${first[first.length - 1]}` : (first[0] ?? '');
 }
 
+/** The reports of the workspace that nothing can be said about: they could not be read, were not read at all (too many, or the time ran out), or were read in part only. */
+export type Gaps = { unreadable: number; notRead: number; partial: number; total: number; /** More were left out than could be counted. */ more: boolean };
+export function scanGaps(summary: ReportsSummary | undefined): Gaps {
+  if (!summary) return { unreadable: 0, notRead: 0, partial: 0, total: 0, more: false };
+  const unreadable = Math.max(summary.unreadableCount, summary.unreadable.length);
+  const counted = Math.max(0, summary.workspaceReports - summary.inspected);
+  const more = (summary.truncated || summary.timedOut) && !counted;
+  const notRead = more ? 1 : counted;
+  return { unreadable, notRead, partial: summary.partial, total: unreadable + notRead + summary.partial, more };
+}
+
+/** What could not be read, in words: "2 reports could not be read and 1 report was not read". */
+export function gapsText(gaps: Gaps): string {
+  const parts: string[] = [];
+  if (gaps.unreadable) parts.push(`${plural(gaps.unreadable, 'report')} could not be read`);
+  if (gaps.partial) parts.push(`${plural(gaps.partial, 'report')} ${gaps.partial === 1 ? 'was' : 'were'} read in part only`);
+  if (gaps.notRead) parts.push(gaps.more ? 'some reports were not read' : `${plural(gaps.notRead, 'report')} ${gaps.notRead === 1 ? 'was' : 'were'} not read`);
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : (parts[0] ?? '');
+}
+
+/** The sentence that tells a person what to do about the reports that nothing is known about. */
+export function gapsAdvice(gaps: Gaps): string {
+  const text = gapsText(gaps);
+  const one = gaps.total === 1 && !gaps.more;
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}, so ${one ? 'it may' : 'they may'} use what this changes. Check ${one ? 'it' : 'them'} by hand, or in the lineage view of the workspace.`;
+}
+
 /** The reports that a proposal reaches are only known after they were read, and only for a change that needs review. */
 export function impactKnown(proposal: Pick<Proposal, 'risk' | 'impact'>): proposal is Pick<Proposal, 'risk'> & { impact: ReportImpact } {
   return proposal.risk === 'review' && !!proposal.impact;
@@ -518,15 +555,18 @@ export function impactKnown(proposal: Pick<Proposal, 'risk' | 'impact'>): propos
 
 /**
  * The words next to the box that includes a change. For a change that needs review they say which reports are at stake once the reports were looked at,
- * and keep to the general warning when nothing is known, or when some of what changes cannot be tied to a report.
+ * and keep to the general warning when nothing is known, when some of what changes cannot be tied to a report, or when some reports could not be read.
  */
-export function includeText(proposal: Pick<Proposal, 'risk' | 'impact'>): string {
+export function includeText(proposal: Pick<Proposal, 'risk' | 'impact'>, summary?: ReportsSummary): string {
   if (proposal.risk !== 'review') return 'Include this change';
   const general = 'Include this change. I understand this can change numbers or break reports that use these names.';
   if (!impactKnown(proposal)) return general;
-  const { reports, targets, unmapped } = proposal.impact;
-  if (reports.length) return `Include this change. I understand it can break or change ${plural(reports.length, 'report')} that ${reports.length === 1 ? 'uses' : 'use'} these names (${namesOf(reports.map((report) => report.name))}).`;
-  if (targets.length && !unmapped) return 'Include this change. No report in this workspace uses these names, and I understand that reports elsewhere may.';
+  const { reports, targets, unmapped, moreReports } = proposal.impact;
+  if (reports.length) {
+    const total = reports.length + moreReports;
+    return `Include this change. I understand it can break or change ${plural(total, 'report')} that ${total === 1 ? 'uses' : 'use'} these names (${namesOf(reports.map((report) => report.name))}).`;
+  }
+  if (targets.length && !unmapped && !scanGaps(summary).total) return 'Include this change. No report in this workspace uses these names, and I understand that reports elsewhere may.';
   return general;
 }
 
@@ -537,8 +577,12 @@ export function reportsCaution(proposals: readonly Proposal[], summary: ReportsS
   if (!summary) return 'You have not checked which reports use these names.';
   if (review.some((proposal) => !impactKnown(proposal) || proposal.impact.unmapped > 0)) return 'The app could not tell which reports use all of these changes.';
   const names = [...new Map(review.flatMap((proposal) => (impactKnown(proposal) ? proposal.impact.reports : [])).map((report) => [report.id, report.name])).values()];
-  return names.length
-    ? `${plural(names.length, 'report')} in this workspace ${names.length === 1 ? 'uses' : 'use'} what these changes touch: ${namesOf(names, 5)}.`
+  const more = review.reduce((sum, proposal) => sum + (impactKnown(proposal) ? proposal.impact.moreReports : 0), 0);
+  const gaps = scanGaps(summary);
+  const unknown = gaps.total ? ` ${gapsAdvice(gaps)}` : '';
+  if (names.length) return `${plural(names.length + more, 'report')} in this workspace ${names.length + more === 1 ? 'uses' : 'use'} what these changes touch: ${namesOf(names, 5)}.${unknown}`;
+  return gaps.total
+    ? `None of the ${plural(summary.connected, 'report')} connected to this model that could be read uses what these changes touch.${unknown} Reports elsewhere may too.`
     : `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses what these changes touch. Reports elsewhere may.`;
 }
 

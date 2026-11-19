@@ -1,5 +1,5 @@
 import { Ban, CircleCheck, LayoutDashboard, ScanSearch, TriangleAlert } from 'lucide-react';
-import { namesOf, plural, type Effect, type Proposal, type ReportHit, type ReportUse, type ReportsSummary } from '@/improve-data';
+import { gapsAdvice, namesOf, plural, scanGaps, type Effect, type Proposal, type ReportHit, type ReportUse, type ReportsSummary } from '@/improve-data';
 import { button, callout } from '@/ui';
 
 type Props = {
@@ -72,12 +72,25 @@ export function ReportImpact({ proposal, summary, canCheck, onCheck }: Props) {
   const unknown = impact.unmapped > 0
     ? <p className="text-xs leading-relaxed text-slate-700">The app cannot tell which reports use {plural(impact.unmapped, 'other change')}, so a report may be affected by those too.</p>
     : null;
+  // Reports that could not be read, or not in full, or were not read: whatever is said about the others, nothing is known about these.
+  const gaps = scanGaps(summary);
+  const missed = gaps.total > 0 ? <p className="text-xs leading-relaxed text-slate-700">{gapsAdvice(gaps)}</p> : null;
   if (!impact.reports.length) {
-    if (!impact.targets.length) {
+    if (!impact.targets.length || impact.unmapped > 0) {
       return (
         <div className={`${callout.warn} flex-col`}>
           <p className="flex items-start gap-2 font-semibold"><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />Reports that may be affected: the app cannot tell.</p>
+          {impact.targets.length > 0 && <p className="text-xs leading-relaxed text-slate-700">It found no report that uses the parts of this change it could place.</p>}
           {unknown}
+          {missed}
+        </div>
+      );
+    }
+    if (gaps.total > 0) {
+      return (
+        <div className={`${callout.warn} flex-col`}>
+          <p className="flex items-start gap-2 font-semibold"><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />Reports that may be affected: none found among the reports that could be read.</p>
+          {missed}
         </div>
       );
     }
@@ -93,20 +106,22 @@ export function ReportImpact({ proposal, summary, canCheck, onCheck }: Props) {
             {' '}Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.
           </span>
         </p>
-        {unknown}
       </div>
     );
   }
-  const breaks = impact.reports.some((report) => report.uses.some((use) => use.effect === 'breaks'));
+  const breaks = impact.worst === 'breaks' || impact.reports.some((report) => report.uses.some((use) => use.effect === 'breaks'));
+  const total = impact.reports.length + impact.moreReports;
   return (
     <div className={`${breaks ? callout.error : callout.warn} flex-col`}>
       <p className="flex items-start gap-2 font-semibold">
         {breaks ? <Ban className="mt-0.5 size-4 shrink-0" aria-hidden /> : <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />}
-        Reports that may be affected: {plural(impact.reports.length, 'report')} of {plural(summary.connected, 'connected report')}.
+        Reports that may be affected: {plural(total, 'report')} of {plural(summary.connected, 'connected report')}.
       </p>
-      <p>{breaks ? 'A renamed name stops working in the report that uses it, until the report is edited to use the new name.' : 'These reports keep working, and show other numbers or another order.'} The app cannot repair a report.</p>
+      <p>{breaks ? 'A renamed name stops working in the report that uses it, until the report is edited to use the new name.' : 'These reports can show other numbers, another order or an error where they use these names.'} The app cannot repair a report.</p>
       <ul aria-label="Reports that use what this changes" className="space-y-2.5">{impact.reports.map((hit) => <Hit key={hit.id} hit={hit} />)}</ul>
+      {impact.moreReports > 0 && <p className="text-xs leading-relaxed text-slate-700">And {plural(impact.moreReports, 'more report')} that use{impact.moreReports === 1 ? 's' : ''} it, which this list leaves out.</p>}
       {unknown}
+      {missed}
     </div>
   );
 }

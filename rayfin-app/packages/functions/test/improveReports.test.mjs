@@ -8,7 +8,7 @@ import { resourceDir } from '../dist/resources.js';
 import { deterministicId, readArtifact } from '../dist/store.js';
 import { prepareReview } from '../dist/review.js';
 import { improveExport, improvePropose, improveReports, improveSaveContext, improveState } from '../dist/improve.js';
-import { parseStoredUsage, scanReportUsage } from '../dist/improveReports.js';
+import { parseStoredUsage, readStoredUsage, scanReportUsage, summaryOf, bundleReportsOf } from '../dist/improveReports.js';
 
 const originalFetch = globalThis.fetch;
 const token = userToken();
@@ -140,6 +140,7 @@ test('the reports of the workspace are read with the user\'s token, and only the
   const answer = JSON.parse(await improveReports(ctx, runId, token)).state;
   const summary = answer.reports;
   assert.deepEqual([summary.workspaceReports, summary.inspected, summary.connected, summary.truncated, summary.timedOut], [4, 4, 2, false, false]);
+  assert.deepEqual([summary.unreadableCount, summary.partial], [1, 0]);
   assert.deepEqual(summary.list.map((report) => [report.name, report.format, report.pages, report.visuals, report.fields]), [['Plant dashboard', 'PBIR', 1, 1, 1], ['Sales overview', 'PBIR', 1, 2, 2]]);
   assert.equal(summary.unreadable.length, 1);
   assert.equal(summary.unreadable[0].name, 'Locked');
@@ -213,6 +214,7 @@ test('the pull request of an export says which reports use what a change touches
   const after = await exported(ctx, runId, made.rename);
   assert.match(after.body, /Reports of the workspace that use what it changes \(read on \d{4}-\d{2}-\d{2}; reports elsewhere are not covered\)/);
   assert.match(after.body, /\*\*Sales overview\*\*: `\[Total Sales\]` stops working \(renamed to \\\[Sales Total\\\]\) in 2 visuals/);
+  assert.match(after.body, /\n {2}- 1 other report of the workspace could not be read in full, or was not read, so it may use what it changes: check it too\./, 'the report that could not be read is not forgotten');
   assert.doesNotMatch(after.body, /not checked/);
   assert.deepEqual(after.changeSet.changes[0].reports.reports.map((report) => report.name), ['Sales overview']);
   assert.equal(after.changeSet.changes[0].reports.connected, 2);
@@ -233,9 +235,39 @@ test('an export with no connected report says so, and an export never waits for 
   reports.hide = [R_SALES, R_PLANTS];
   await improveReports(ctx, runId, token);
   const none = await exported(ctx, runId, made.rename);
-  assert.match(none.body, /No report in the workspace is connected to this model \(read on \d{4}-\d{2}-\d{2}\)\. Reports elsewhere/);
+  assert.match(none.body, /No report that could be read in the workspace is connected to this model \(read on \d{4}-\d{2}-\d{2}\)\. Reports elsewhere[^]*\n {2}- 1 report of the workspace could not be read in full, or was not read, so it may use what it changes/, 'a report that could not be read keeps "none" from being the whole truth');
   assert.equal(none.changeSet.changes[0].reports.connected, 0);
+  assert.equal(none.changeSet.changes[0].reports.unread, 1);
   assert.deepEqual(none.changeSet.changes[0].reports.reports, []);
+});
+
+test('a scan that could read no report says so and keeps the earlier reading: an empty result would turn "unknown" into "none found"', async () => {
+  const { ctx, runId } = await reviewed();
+  const first = JSON.parse(await improveReports(ctx, runId, token)).state.reports;
+  assert.equal(first.connected, 2);
+  reports.hide = [R_SALES, R_PLANTS, R_OTHER];
+  await assert.rejects(improveReports(ctx, runId, token), /The report of this workspace could not be read, so nothing is known about what it uses\. .*no permission to read its definition.*Read and Write permission.*An earlier reading, if there is one, was kept\./);
+  const kept = (await stateOf(ctx, runId)).reports;
+  assert.deepEqual([kept.checkedAt, kept.connected], [first.checkedAt, 2]);
+});
+
+test('what could not be said about is counted, so that "none found" is never the whole truth: reports not read, not readable, or read in part', () => {
+  const usage = {
+    version: 1, checkedAt: '2026-11-19T08:00:00.000Z', workspaceId: WORKSPACE, modelId: MODEL, total: 10, inspected: 6, truncated: true, timedOut: false,
+    unreadable: [{ name: 'A', reason: 'no permission' }], unreadableCount: 3,
+    reports: [{ id: 'r', name: 'R', format: 'PBIR', pages: 1, visuals: 1, fields: [], truncated: true }, { id: 's', name: 'S', format: 'PBIR', pages: 1, visuals: 1, fields: [], truncated: false }],
+  };
+  const summary = summaryOf(usage);
+  assert.deepEqual([summary.connected, summary.unreadableCount, summary.partial, summary.workspaceReports, summary.inspected], [2, 3, 1, 10, 6]);
+  const bundle = bundleReportsOf(undefined, usage);
+  assert.equal(bundle.unread, 4 + 3 + 1, 'four not read, three unreadable, one read in part');
+  assert.equal(bundleReportsOf(undefined, { ...usage, total: 6, truncated: false, unreadable: [], unreadableCount: 0, reports: [] }).unread, 0);
+  assert.equal(bundleReportsOf(undefined, { ...usage, total: 6, unreadable: [], unreadableCount: 0, reports: [] }).unread, 1, 'a list that was cut counts as at least one report that was not read');
+  assert.equal(parseStoredUsage({ ...usage, unreadableCount: undefined }).unreadableCount, 1, 'an older result is read with what it names');
+});
+
+test('a result that cannot be read back never stops the page: it is "not checked yet"', async () => {
+  assert.equal(await readStoredUsage({}, 'no-run'), undefined);
 });
 
 test('only the owner of the review can read its reports, and a scan that says nothing keeps the earlier result', async () => {

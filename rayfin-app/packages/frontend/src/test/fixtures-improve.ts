@@ -60,14 +60,16 @@ export const reportUse = (overrides: Partial<ReportUse> = {}): ReportUse => ({
 
 export const reportHit = (overrides: Partial<ReportHit> = {}): ReportHit => ({ id: 'r1', name: 'Sales overview', uses: [reportUse()], more: 0, ...overrides });
 
-/** What the server finds a change reaches: the renamed column, and the report that shows it. */
-export const impact = (overrides: Partial<ReportImpact> = {}): ReportImpact => ({
-  targets: [{ label: 'Sales[amt]', change: 'renamed to Sales[Amount]', effect: 'breaks' }], unmapped: 0, reports: [reportHit()], ...overrides,
-});
+/** What the server finds a change reaches: the renamed column, and the report that shows it (the worst effect is the first that any listed use has, as the server sorts them). */
+export const impact = (overrides: Partial<ReportImpact> = {}): ReportImpact => {
+  const made: ReportImpact = { targets: [{ label: 'Sales[amt]', change: 'renamed to Sales[Amount]', effect: 'breaks' }], unmapped: 0, reports: [reportHit()], moreReports: 0, ...overrides };
+  const worst = (['breaks', 'numbers', 'order', 'other'] as const).find((effect) => made.reports.some((hit) => hit.uses.some((use) => use.effect === effect)));
+  return worst && !('worst' in overrides) ? { ...made, worst } : made;
+};
 
 /** What the last reading of the workspace found: two reports use the model. */
 export const reportsSummary = (overrides: Partial<ReportsSummary> = {}): ReportsSummary => ({
-  checkedAt: '2026-11-11T09:45:00.000Z', workspaceReports: 3, inspected: 3, connected: 2, truncated: false, timedOut: false, unreadable: [],
+  checkedAt: '2026-11-11T09:45:00.000Z', workspaceReports: 3, inspected: 3, connected: 2, truncated: false, timedOut: false, unreadable: [], unreadableCount: 0, partial: 0,
   list: [
     { id: 'r1', name: 'Sales overview', format: 'PBIR', pages: 2, visuals: 6, fields: 9 },
     { id: 'r2', name: 'Store ranking', format: 'PBIR', pages: 1, visuals: 3, fields: 4 },

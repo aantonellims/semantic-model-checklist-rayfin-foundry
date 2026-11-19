@@ -126,7 +126,7 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
             <label className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-sm ${risk === 'review' && selectable ? 'border-amber-300 bg-amber-50 text-amber-950' : 'border-slate-200 bg-slate-50/70 text-slate-800'} ${selectable ? 'cursor-pointer' : 'cursor-not-allowed opacity-80'}`}>
               <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={selected} disabled={!selectable || locked} aria-describedby={reason || action ? reasonId : undefined}
                 onChange={(event) => onSelect(event.target.checked)} />
-              <span>{includeText(proposal)}</span>
+              <span>{includeText(proposal, reports)}</span>
             </label>
             {(reason || action) && <p id={reasonId} className="text-xs leading-relaxed text-slate-600">{reason || action}</p>}
           </div>

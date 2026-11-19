@@ -104,24 +104,27 @@ function tableOf(expression: unknown, aliases: ReadonlyMap<string, string>): str
   return text(source.Entity) || aliases.get(text(source.Source)) || '';
 }
 
-/** A string that holds a JSON object or array, as the older report layout keeps its visual settings, filters and queries. */
-function embedded(value: string): unknown {
-  if (value.length < 2 || value.length > MAX_EMBEDDED) return undefined;
+/** A string that holds a JSON object or array, as the older report layout keeps its visual settings, filters and queries. Too large to read is a report that was not read in full. */
+function embedded(value: string, budget: Budget): unknown {
+  if (value.length < 2) return undefined;
   const head = value.trimStart()[0];
   if (head !== '{' && head !== '[') return undefined;
+  if (value.length > MAX_EMBEDDED) { budget.exhausted = true; return undefined; }
   try { return JSON.parse(value); } catch { return undefined; }
 }
 
-interface Budget { nodes: number }
+/** `nodes` counts what was visited; `exhausted` is set when a limit stopped the reading, so that a report that was read in part is not taken for one that uses little. */
+interface Budget { nodes: number; exhausted: boolean }
 
 /**
  * Every field a piece of a report refers to, wherever it sits: projections, sort definitions, filters, conditional formatting, queries. A field is a
  * `Column`, `Measure` or `Hierarchy` with the table it belongs to (named, or given an alias by a `From`), and an aggregation or a hierarchy level only wraps one.
+ * The date hierarchy that Power BI makes by itself for a date column (`PropertyVariationSource`) names the column it is made from, and that column is used.
  */
 function walk(node: unknown, aliases: ReadonlyMap<string, string>, found: (kind: FieldKind, table: string, name: string) => void, budget: Budget, depth = 0): void {
-  if (depth > MAX_DEPTH || ++budget.nodes > MAX_NODES) return;
+  if (depth > MAX_DEPTH || ++budget.nodes > MAX_NODES) { budget.exhausted = true; return; }
   if (typeof node === 'string') {
-    const inner = embedded(node);
+    const inner = embedded(node, budget);
     if (inner !== undefined) walk(inner, aliases, found, budget, depth + 1);
     return;
   }
@@ -142,6 +145,10 @@ function walk(node: unknown, aliases: ReadonlyMap<string, string>, found: (kind:
       const table = tableOf(value.Expression, scope);
       const name = key === 'Hierarchy' ? text(value.Hierarchy) : text(value.Property);
       if (table && name) found(kind, table, name);
+    } else if (key === 'PropertyVariationSource' && isObject(value)) {
+      const table = tableOf(value.Expression, scope);
+      const column = text(value.Property);
+      if (table && column) found('column', table, column);
     }
     walk(value, scope, found, budget, depth + 1);
   }
@@ -236,7 +243,7 @@ export function readReportUsage(id: string, name: string, files: Map<string, str
   const parsed = parseReportDefinition(files);
   const parts = new Map([...files].map(([path, content]) => [path.replace(/\\/g, '/').toLowerCase(), content]));
   const uses = new Uses();
-  const budget: Budget = { nodes: 0 };
+  const budget: Budget = { nodes: 0, exhausted: false };
   const legacy = json(parts.get('report.json'));
   const hasPbir = [...parts.keys()].some((path) => PAGE_PART.test(path) || VISUAL_PART.test(path));
   let layout: Layout = { format: 'unknown', pages: 0, visuals: 0 };
@@ -245,7 +252,7 @@ export function readReportUsage(id: string, name: string, files: Map<string, str
   measureUses(parsed.measures, uses);
   const own = new Set(parsed.measures.map((measure) => lower(measure.name)));
   const { fields, truncated } = uses.finish(own);
-  return { id, name: clip(name, 200), format: layout.format, pages: layout.pages, visuals: layout.visuals, fields, truncated, ...(parsed.modelId ? { modelId: parsed.modelId } : {}) };
+  return { id, name: clip(name, 200), format: layout.format, pages: layout.pages, visuals: layout.visuals, fields, truncated: truncated || budget.exhausted, ...(parsed.modelId ? { modelId: parsed.modelId } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -367,7 +374,7 @@ export function targetsOf(entries: readonly ChangeEntry[], graph: ModelGraph): {
         const change = ({ dax: 'DAX changes', dataType: 'data type changes', sortByColumn: 'sort column changes', key: 'key changes', hierarchy: 'hierarchy changes' } as Record<string, string>)[entry.kind];
         const target: Target = { ...object, effect, label, change };
         add(target);
-        if (entry.kind === 'dax' && object.type === 'measure') dependents(target, { measure: object.name });
+        if (entry.kind === 'dax' && (object.type === 'measure' || object.type === 'column')) dependents(target, object.type === 'measure' ? { measure: object.name } : { table: object.table, column: object.name });
         if (entry.kind === 'dataType' && object.type === 'column') dependents(target, { table: object.table, column: object.name });
         break;
       }
@@ -409,12 +416,18 @@ export interface ProposalImpact {
   targets: { label: string; change: string; effect: Effect; via?: string }[];
   /** Changes that could not be tied to a part of the model: reports may use those too. */
   unmapped: number;
-  /** The connected reports that use at least one of the targets. */
+  /** The connected reports that use at least one of the targets: the first ones, those with the most visuals first. */
   reports: ReportHit[];
+  /** Reports that use a target and are not listed. */
+  moreReports: number;
+  /** The worst that happens to any of them, listed or not. */
+  worst?: Effect;
 }
 
 const MAX_HIT_REPORTS = 50;
 const MAX_HIT_USES = 8;
+/** What a use says first: a name that stops working before numbers that change, before a sort order, before the rest. */
+const SEVERITY: Record<Effect, number> = { breaks: 0, numbers: 1, order: 2, other: 3 };
 
 function matches(field: FieldUse, target: Target): boolean {
   switch (target.type) {
@@ -430,7 +443,7 @@ const fieldLabel = (field: FieldUse) => (field.kind === 'measure' ? `[${field.na
 /** Which of the connected reports use the parts of the model that a proposal changes. */
 export function impactOf(entries: readonly ChangeEntry[], graph: ModelGraph, reports: readonly ReportUsage[]): ProposalImpact {
   const { targets, unmapped } = targetsOf(entries, graph);
-  const hits: (ReportHit & { visuals: number })[] = [];
+  const hits: (ReportHit & { visuals: number; worst: Effect })[] = [];
   for (const report of reports) {
     const uses: ReportHitUse[] = [];
     for (const target of targets) {
@@ -442,11 +455,15 @@ export function impactOf(entries: readonly ChangeEntry[], graph: ModelGraph, rep
         });
       }
     }
-    if (uses.length) hits.push({ id: report.id, name: report.name, uses: uses.slice(0, MAX_HIT_USES), more: Math.max(0, uses.length - MAX_HIT_USES), visuals: uses.reduce((sum, use) => sum + use.visuals, 0) });
+    if (!uses.length) continue;
+    uses.sort((a, b) => SEVERITY[a.effect] - SEVERITY[b.effect] || b.visuals - a.visuals || a.field.localeCompare(b.field));
+    hits.push({ id: report.id, name: report.name, uses: uses.slice(0, MAX_HIT_USES), more: Math.max(0, uses.length - MAX_HIT_USES), visuals: uses.reduce((sum, use) => sum + use.visuals, 0), worst: uses[0].effect });
   }
   hits.sort((a, b) => b.visuals - a.visuals || a.name.localeCompare(b.name));
+  const worst = hits.reduce<Effect | undefined>((found, hit) => (found === undefined || SEVERITY[hit.worst] < SEVERITY[found] ? hit.worst : found), undefined);
   return {
     targets: targets.map(({ label, change, effect, via }) => ({ label, change, effect, ...(via ? { via } : {}) })), unmapped,
-    reports: hits.slice(0, MAX_HIT_REPORTS).map(({ visuals: _visuals, ...hit }) => hit),
+    reports: hits.slice(0, MAX_HIT_REPORTS).map(({ visuals: _visuals, worst: _worst, ...hit }) => hit), moreReports: Math.max(0, hits.length - MAX_HIT_REPORTS),
+    ...(worst ? { worst } : {}),
   };
 }

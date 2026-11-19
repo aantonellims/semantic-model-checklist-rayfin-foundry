@@ -324,6 +324,16 @@ test('it says that none of the connected reports uses what a change touches, and
   assert.match(bodyOf(withReports(REPORTS({ unmapped: 2 }))), /Sales overview[^]*\n {2}- Some of its changes could not be tied to a report, so others may be affected too\./);
 });
 
+test('reports that could not be read, or were not read in full, keep "none found" from being the whole truth, and a list that was cut says so', () => {
+  const none = bodyOf(withReports(REPORTS({ reports: [], unread: 2 })));
+  assert.match(none, /\n {2}- None of the 2 reports connected to this model in the workspace uses what it changes \(read on 2026-11-19\)\. Reports elsewhere[^\n]*\n {2}- 2 other reports of the workspace could not be read in full, or were not read, so they may use what it changes: check them too\./);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [], connected: 0, unread: 1 }))), /\n {2}- No report that could be read in the workspace is connected to this model \(read on 2026-11-19\)\.[^\n]*\n {2}- 1 report of the workspace could not be read in full, or was not read, so it may use what it changes: check it too\./);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [], unmapped: 1, unread: 1 }))), /could not tell which reports use all of these changes[^\n]*\n {2}- 1 other report of the workspace could not be read/);
+  const hit = bodyOf(withReports(REPORTS({ unread: 1, more: 3 })));
+  assert.match(hit, /\*\*Sales overview\*\*[^\n]*\n {4}- and 3 more reports that use it, which this list leaves out\n {2}- 1 other report of the workspace could not be read in full, or was not read, so it may use what it changes/);
+  assert.doesNotMatch(bodyOf(withReports(REPORTS())), /could not be read in full|leaves out/, 'nothing is said when nothing is missing');
+});
+
 test('the change set carries what was found about the reports, only for the change it was found for, bounded and stripped of whatever else it came with', () => {
   const crowd = REPORTS({
     reports: Array.from({ length: 30 }, (_, index) => ({
@@ -336,9 +346,10 @@ test('the change set carries what was found about the reports, only for the chan
   const [safe, review] = manifest.changes;
   assert.equal(safe.reports, undefined);
   assert.deepEqual(Object.keys(review), ['proposalId', 'itemId', 'title', 'route', 'risk', 'summary', 'ops', 'reports']);
-  assert.deepEqual(Object.keys(review.reports), ['checkedAt', 'connected', 'targets', 'unmapped', 'reports']);
+  assert.deepEqual(Object.keys(review.reports), ['checkedAt', 'connected', 'targets', 'unmapped', 'unread', 'more', 'reports']);
   assert.equal(review.reports.connected, 0);
   assert.equal(review.reports.reports.length, 20);
+  assert.equal(review.reports.more, 10, 'the reports that did not fit are counted');
   assert.equal(review.reports.reports[0].uses.length, 8);
   assert.equal(review.reports.reports[0].more, 1 + 4, 'the uses that did not fit are counted');
   assert.ok(review.reports.reports[0].name.length <= 120 && review.reports.reports[0].uses[0].field.length <= 120);

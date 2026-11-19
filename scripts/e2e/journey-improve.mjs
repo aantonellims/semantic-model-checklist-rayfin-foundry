@@ -171,7 +171,10 @@ export async function improvePhase(world) {
         return;
       }
       entry.detail = 'the page offers no "Back up and apply"';
-      expect(/Only when your administrator turned it on/i.test(await view.bodyText()), 'the page says that applying directly needs the administrator');
+      // Said in the Apply bar when a change is selected, and always in the disclosure that explains how a change is protected (closed until it is opened).
+      const toggle = page.getByRole('button', { name: 'How your changes are protected' });
+      if (await toggle.count() && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+      expect(/Only when your administrator turned it on|switched off for this deployment/i.test(await view.bodyText()), 'the page says that applying directly needs the administrator');
     });
     return;
   }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
-  isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, namesOf, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, reportsCaution, safeFilename, selectedProposals,
+  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, gapsAdvice, gapsText, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
+  isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, namesOf, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, reportsCaution, safeFilename, scanGaps, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
 import { MODEL_ID, SECTIONS, WORKSPACE_ID, backup, change, draftProposal, impact, operation, planItem, proposal, reportHit, reportUse, reportsSummary, reviewProposal, statePayload } from '@/test/fixtures-improve';
@@ -540,5 +540,56 @@ describe('the reports a change can reach', () => {
     const unknown = 'The app could not tell which reports use all of these changes.';
     expect(reportsCaution([review({ impact: impact({ reports: [], unmapped: 1 }) })], reportsSummary())).toBe(unknown);
     expect(reportsCaution([review(), parsed(reviewProposal({ id: 'p-no-impact', itemId: 'i77' }))], reportsSummary())).toBe(unknown);
+  });
+
+  it('counts the reports that nothing can be said about: unreadable, not read at all, read in part', () => {
+    expect(scanGaps(undefined)).toEqual({ unreadable: 0, notRead: 0, partial: 0, total: 0, more: false });
+    expect(scanGaps(reportsSummary())).toMatchObject({ total: 0 });
+    expect(scanGaps(reportsSummary({ unreadableCount: 3, workspaceReports: 9, inspected: 6, partial: 1 }))).toEqual({ unreadable: 3, notRead: 3, partial: 1, total: 7, more: false });
+    // The names that are listed count even when the server sent no total.
+    expect(scanGaps(reportsSummary({ unreadable: [{ name: 'A', reason: '' }, { name: 'B', reason: '' }] })).unreadable).toBe(2);
+    // A list that was cut with nothing left over to count is at least one report that was not read.
+    expect(scanGaps(reportsSummary({ truncated: true }))).toMatchObject({ notRead: 1, more: true, total: 1 });
+    expect(scanGaps(reportsSummary({ timedOut: true, workspaceReports: 10, inspected: 4 }))).toMatchObject({ notRead: 6, more: false });
+  });
+
+  it('says what could not be read in words, and what to do about it', () => {
+    expect(gapsText(scanGaps(reportsSummary({ unreadableCount: 1 })))).toBe('1 report could not be read');
+    expect(gapsText(scanGaps(reportsSummary({ unreadableCount: 2, partial: 1, workspaceReports: 5, inspected: 4 })))).toBe('2 reports could not be read, 1 report was read in part only and 1 report was not read');
+    expect(gapsText(scanGaps(reportsSummary({ truncated: true })))).toBe('some reports were not read');
+    expect(gapsAdvice(scanGaps(reportsSummary({ unreadableCount: 1 })))).toBe('1 report could not be read, so it may use what this changes. Check it by hand, or in the lineage view of the workspace.');
+    expect(gapsAdvice(scanGaps(reportsSummary({ truncated: true })))).toBe('Some reports were not read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace.');
+  });
+
+  it('keeps the general warning next to the box, and not "no report uses these names", when some reports could not be read', () => {
+    const general = 'Include this change. I understand this can change numbers or break reports that use these names.';
+    const none = review({ impact: impact({ reports: [] }) });
+    expect(includeText(none, reportsSummary())).toBe('Include this change. No report in this workspace uses these names, and I understand that reports elsewhere may.');
+    expect(includeText(none, reportsSummary({ unreadableCount: 1 }))).toBe(general);
+    expect(includeText(none, reportsSummary({ partial: 1 }))).toBe(general);
+    expect(includeText(none, reportsSummary({ truncated: true }))).toBe(general);
+  });
+
+  it('counts the reports that a list leaves out, next to the box and in the confirmation', () => {
+    const cut = review({ impact: impact({ moreReports: 4 }) });
+    expect(includeText(cut)).toBe('Include this change. I understand it can break or change 5 reports that use these names (Sales overview).');
+    expect(reportsCaution([cut], reportsSummary())).toBe('5 reports in this workspace use what these changes touch: Sales overview.');
+  });
+
+  it('adds to the confirmation that some reports could not be read, whether or not a report was found', () => {
+    const gaps = reportsSummary({ unreadableCount: 2 });
+    expect(reportsCaution([review()], gaps)).toBe('1 report in this workspace uses what these changes touch: Sales overview. 2 reports could not be read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace.');
+    expect(reportsCaution([review({ impact: impact({ reports: [] }) })], gaps)).toBe(
+      'None of the 2 reports connected to this model that could be read uses what these changes touch. 2 reports could not be read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace. Reports elsewhere may too.',
+    );
+  });
+
+  it('reads what an older server did not send: no count of unreadable reports, none read in part, no reports left out, no worst effect', () => {
+    const state = improveStateFrom({
+      ...statePayload({ proposals: [reviewProposal({ impact: { targets: [], unmapped: 0, reports: [] } as never })] }),
+      reports: { ...reportsSummary(), unreadable: [{ name: 'A', reason: 'no' }], unreadableCount: undefined, partial: undefined },
+    });
+    expect(state.reports).toMatchObject({ unreadableCount: 1, partial: 0 });
+    expect(state.proposals[0].impact).toEqual({ targets: [], unmapped: 0, reports: [], moreReports: 0 });
   });
 });

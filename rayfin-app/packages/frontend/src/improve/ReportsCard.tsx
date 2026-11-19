@@ -1,5 +1,5 @@
 import { LayoutDashboard, LoaderCircle, ScanSearch } from 'lucide-react';
-import { useId } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { formatWhen, plural, type ReportsSummary } from '@/improve-data';
 import { ErrorCallout, NoteLine } from '@/improve/parts';
 import { button, callout } from '@/ui';
@@ -21,17 +21,25 @@ export const NOT_SEEN = 'It reads the reports of this workspace that are connect
 /** The reports of the model's workspace that use this model, and a way to read them again: which reports a change can break is not a guess when it has been looked up. */
 export function ReportsCard({ summary, canCheck, checking, blockReason, error, note, runId, onCheck }: Props) {
   const headingId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const wasChecking = useRef(false);
+  // The button that was pressed can be gone when the reading ends (the one under a change is replaced by what was found): the focus must not fall to the page.
+  useEffect(() => {
+    if (wasChecking.current && !checking && (!document.activeElement || document.activeElement === document.body)) heading.current?.focus();
+    wasChecking.current = checking;
+  }, [checking]);
   const lead = !summary
     ? 'Reports keep the names of the tables, columns and measures they use: a rename breaks them, and a new calculation changes what they show. Read the reports of this workspace to see which ones use what the changes below touch.'
     : summary.connected
       ? `Read ${formatWhen(summary.checkedAt)}: ${plural(summary.connected, 'report')} in this workspace ${summary.connected === 1 ? 'uses' : 'use'} this model.`
       : `Read ${formatWhen(summary.checkedAt)}: no report in this workspace is connected to this model.`;
+  const unreadable = summary?.unreadableCount ?? 0;
   return (
     <section aria-labelledby={headingId} className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3.5">
       <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
         <LayoutDashboard className="mt-0.5 size-4 shrink-0 text-slate-500" aria-hidden />
         <div className="min-w-0 flex-1">
-          <h3 id={headingId} className="text-sm font-semibold text-slate-900">Reports that use this model</h3>
+          <h3 id={headingId} ref={heading} tabIndex={-1} className="text-sm font-semibold text-slate-900 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Reports that use this model</h3>
           <p className="mt-0.5 text-sm leading-relaxed text-slate-600">{lead}</p>
         </div>
         <button type="button" className={button} disabled={!canCheck || checking} onClick={onCheck}>
@@ -39,7 +47,7 @@ export function ReportsCard({ summary, canCheck, checking, blockReason, error, n
           {summary ? 'Check the reports again' : 'Check which reports use this model'}
         </button>
       </div>
-      {!!blockReason && !summary && <p className="text-xs leading-relaxed text-slate-600">{blockReason}</p>}
+      {!!blockReason && <p className="text-xs leading-relaxed text-slate-600">{blockReason}</p>}
       {!!summary?.list.length && (
         <ul aria-label="Reports connected to this model" className="space-y-1 text-sm text-slate-700">
           {summary.list.map((report) => (
@@ -50,14 +58,20 @@ export function ReportsCard({ summary, canCheck, checking, blockReason, error, n
           ))}
         </ul>
       )}
-      {!!summary?.unreadable.length && (
+      {unreadable > 0 && !!summary && (
         <div className={`${callout.warn} flex-col`}>
-          <p className="font-medium">{plural(summary.unreadable.length, 'report')} could not be read, so what {summary.unreadable.length === 1 ? 'it uses is' : 'they use is'} not known:</p>
+          <p className="font-medium">{plural(unreadable, 'report')} could not be read, so what {unreadable === 1 ? 'it uses is' : 'they use is'} not known:</p>
           <ul className="list-disc space-y-0.5 pl-5">
             {summary.unreadable.map((report, index) => <li key={`${index}-${report.name}`}><strong className="font-semibold">{report.name}</strong>{report.reason ? `: ${report.reason}` : ''}</li>)}
+            {unreadable > summary.unreadable.length && <li>and {plural(unreadable - summary.unreadable.length, 'other report')}</li>}
           </ul>
           <p>Reading a report needs Read and Write permission on it. Ask its owner, or check it by hand before you change what it may use.</p>
         </div>
+      )}
+      {!!summary && summary.partial > 0 && (
+        <p className={callout.warn}>
+          {plural(summary.partial, 'report')} {summary.partial === 1 ? 'was' : 'were'} read in part only ({summary.partial === 1 ? 'it is' : 'they are'} larger than the app reads): what {summary.partial === 1 ? 'it uses' : 'they use'} may be missing from what is said below.
+        </p>
       )}
       {!!summary && (summary.truncated || summary.timedOut) && (
         <p className={callout.warn}>

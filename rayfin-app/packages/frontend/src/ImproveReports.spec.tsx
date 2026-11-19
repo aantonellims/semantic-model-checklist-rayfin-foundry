@@ -208,6 +208,49 @@ describe('the reports that a change that needs review can break', () => {
     expect(review.getByRole('checkbox', { name: 'Include this change. I understand this can change numbers or break reports that use these names.' })).toBeVisible();
   });
 
+  it('does not say "none found" either when only part of a change could be tied to a report, and none of those is used', async () => {
+    await ready(withProposals(reviewProposal()), {}, (made) => { made.found.impactOf = () => impact({ reports: [], unmapped: 1 }); });
+    await readReports();
+    const review = article('Rename 2 columns');
+    expect(review.getByText('Reports that may be affected: the app cannot tell.')).toBeVisible();
+    expect(review.getByText('It found no report that uses the parts of this change it could place.')).toBeVisible();
+    expect(review.getByText('The app cannot tell which reports use 1 other change, so a report may be affected by those too.')).toBeVisible();
+    expect(review.queryByText(/none found/)).toBeNull();
+    expect(review.getByRole('checkbox', { name: 'Include this change. I understand this can change numbers or break reports that use these names.' })).toBeVisible();
+  });
+
+  it('says that "none found" holds only for the reports that could be read, in the block, next to the box and in the confirmation, when some could not be read', async () => {
+    const unreadable = [{ name: 'Locked report', reason: 'You have no Read and Write permission on it.' }];
+    await ready(withProposals(proposal(), reviewProposal()), {}, (made) => {
+      made.found.summary = reportsSummary({ unreadable, unreadableCount: 3, partial: 1, truncated: true, workspaceReports: 9, inspected: 6 });
+      made.found.impactOf = () => impact({ reports: [] });
+    });
+    await readReports();
+    const review = article('Rename 2 columns');
+    expect(review.getByText('Reports that may be affected: none found among the reports that could be read.')).toBeVisible();
+    expect(review.getByText('3 reports could not be read, 1 report was read in part only and 3 reports were not read, so they may use what this changes. Check them by hand, or in the lineage view of the workspace.')).toBeVisible();
+    expect(review.queryByText(/No report in this workspace is connected|None of the/)).toBeNull();
+    expect(review.getByRole('checkbox', { name: 'Include this change. I understand this can change numbers or break reports that use these names.' })).toBeVisible();
+    fireEvent.click(review.getByRole('checkbox'));
+    fireEvent.click(bar().getByRole('button', { name: 'Back up and apply 2 changes' }));
+    const caution = within(screen.getByRole('dialog')).getByText(/None of the 2 reports connected to this model that could be read uses what these changes touch\./);
+    expect(caution).toHaveTextContent('3 reports could not be read, 1 report was read in part only and 3 reports were not read, so they may use what this changes. Check them by hand');
+    expect(caution).toHaveTextContent('Reports elsewhere may too.');
+  });
+
+  it('says that the reports it found are not all of them, when some could not be read, and what could not be listed', async () => {
+    await ready(withProposals(reviewProposal()), {}, (made) => {
+      made.found.summary = reportsSummary({ unreadable: [{ name: 'Locked report', reason: '' }], unreadableCount: 1 });
+      made.found.impactOf = () => impact({ reports: [reportHit()], moreReports: 2 });
+    });
+    await readReports();
+    const review = article('Rename 2 columns');
+    expect(review.getByText(/Reports that may be affected: 3 reports of 2 connected reports\./)).toBeVisible();
+    expect(review.getByText('And 2 more reports that use it, which this list leaves out.')).toBeVisible();
+    expect(review.getByText(/1 report could not be read, so it may use what this changes\. Check it by hand/)).toBeVisible();
+    expect(review.getByRole('checkbox', { name: 'Include this change. I understand it can break or change 3 reports that use these names (Sales overview).' })).toBeVisible();
+  });
+
   it('adds that some other changes cannot be tied to a report to the reports that it did find', async () => {
     await ready(withProposals(reviewProposal()), {}, (made) => { made.found.impactOf = () => impact({ unmapped: 1 }); });
     await readReports();
@@ -229,7 +272,7 @@ describe('the reports that a change that needs review can break', () => {
     expect(review.getByText('Store ranking')).toBeVisible();
     expect(review.getByText('shows other numbers (it is made of [Total Sales])')).toBeVisible();
     expect(review.getByText(/, used in 1 visual on Ranking/)).toBeVisible();
-    expect(review.getByText(/These reports keep working, and show other numbers or another order\./)).toBeVisible();
+    expect(review.getByText(/These reports can show other numbers, another order or an error where they use these names\./)).toBeVisible();
     expect(review.queryByText(/stops working/)).toBeNull();
   });
 
@@ -324,6 +367,35 @@ describe('the reports that a change that needs review can break', () => {
     await ready({ ...withProposals(reviewProposal({ stale: true })), reports: reportsSummary() });
     expect(card().getByText(/Read .*: 2 reports in this workspace use this model\./)).toBeVisible();
     expect(article('Rename 2 columns').queryByText(/Reports that may be affected/)).toBeNull();
+  });
+
+  it('puts the focus on the card when the button that was pressed is replaced by what was found', async () => {
+    await ready(withProposals(reviewProposal()));
+    const pressed = article('Rename 2 columns').getByRole('button', { name: 'Check which reports use this model' });
+    pressed.focus();
+    fireEvent.click(pressed);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Reports that use this model' })).toHaveFocus());
+  });
+
+  it('keeps saying why the reports cannot be read again when the sign-in is lost after they were read', async () => {
+    await ready({ ...withProposals(reviewProposal()), reports: reportsSummary() }, { signedIn: false });
+    expect(card().getByText('Finish the Microsoft sign-in above to read the reports of this workspace.')).toBeVisible();
+    expect(card().getByRole('button', { name: 'Check the reports again' })).toBeDisabled();
+  });
+
+  it('shows the reports that could not be read, with their number when more are named than are listed', async () => {
+    const named = Array.from({ length: 12 }, (_, index) => ({ name: `Locked ${index + 1}`, reason: 'No permission.' }));
+    await ready(withProposals(reviewProposal()), {}, (made) => { made.found.summary = reportsSummary({ unreadable: named, unreadableCount: 15 }); });
+    await readReports();
+    expect(card().getByText('15 reports could not be read, so what they use is not known:')).toBeVisible();
+    expect(card().getByText('Locked 12')).toBeVisible();
+    expect(card().getByText('and 3 other reports')).toBeVisible();
+  });
+
+  it('says that a report was read in part only', async () => {
+    await ready(withProposals(reviewProposal()), {}, (made) => { made.found.summary = reportsSummary({ partial: 2 }); });
+    await readReports();
+    expect(card().getByText(/2 reports were read in part only \(they are larger than the app reads\): what they use may be missing from what is said below\./)).toBeVisible();
   });
 
   it('keeps working when the server sends what the reports hold in a shape the page cannot read', async () => {

@@ -22,7 +22,9 @@ export interface StoredUsage {
   /** There are more reports than were read, or the time limit ended the scan: some reports are not in this list. */
   truncated: boolean;
   timedOut: boolean;
+  /** The reports that could not be read (the first of them are named here), and how many there were in all. */
   unreadable: { name: string; reason: string }[];
+  unreadableCount: number;
   /** The reports connected to the model. */
   reports: ReportUsage[];
 }
@@ -35,6 +37,9 @@ export interface ReportsSummary {
   truncated: boolean;
   timedOut: boolean;
   unreadable: { name: string; reason: string }[];
+  unreadableCount: number;
+  /** Connected reports that were read in part only (they use more than could be kept, or are larger than can be read). */
+  partial: number;
   list: { id: string; name: string; format: ReportUsage['format']; pages: number; visuals: number; fields: number }[];
 }
 
@@ -74,7 +79,7 @@ export interface UsageScan {
 
 /** Reads the reports of a workspace and keeps what the ones that are connected to the model use. It never throws for a report: it is named as unreadable. */
 export async function scanReportUsage(options: ScanOptions): Promise<UsageScan> {
-  const { workspaceId, modelId, token, maxReports = MAX_REPORTS, concurrency = 4, deadlineMs = 150_000, perReportMs = 45_000, list = listReports, read = getItemDefinition } = options;
+  const { workspaceId, modelId, token, maxReports = MAX_REPORTS, concurrency = 4, deadlineMs = 110_000, perReportMs = 40_000, list = listReports, read = getItemDefinition } = options;
   const scan: UsageScan = { total: 0, inspected: 0, truncated: false, timedOut: false, unreadable: [], reports: [] };
   let listed;
   try {
@@ -141,22 +146,23 @@ function parseReport(value: unknown): ReportUsage[] {
 /** What was stored, read defensively: anything that does not look like a result of this code is "not checked yet". */
 export function parseStoredUsage(raw: unknown): StoredUsage | undefined {
   if (!isRecord(raw) || raw.version !== 1 || typeof raw.checkedAt !== 'string' || !Array.isArray(raw.reports)) return undefined;
+  const unreadable = Array.isArray(raw.unreadable) ? raw.unreadable.flatMap((entry) => (isRecord(entry) && typeof entry.name === 'string'
+    ? [{ name: entry.name.slice(0, 120), reason: text(entry.reason, 140) }] : [])).slice(0, MAX_UNREADABLE) : [];
   return {
     version: 1, checkedAt: text(raw.checkedAt, 40), workspaceId: text(raw.workspaceId, 64), modelId: text(raw.modelId, 64),
     total: whole(raw.total), inspected: whole(raw.inspected), truncated: raw.truncated === true, timedOut: raw.timedOut === true,
-    unreadable: Array.isArray(raw.unreadable) ? raw.unreadable.flatMap((entry) => (isRecord(entry) && typeof entry.name === 'string'
-      ? [{ name: entry.name.slice(0, 120), reason: text(entry.reason, 140) }] : [])).slice(0, MAX_UNREADABLE) : [],
+    unreadable, unreadableCount: Math.max(whole(raw.unreadableCount), unreadable.length),
     reports: raw.reports.flatMap(parseReport).slice(0, MAX_REPORTS),
   };
 }
 
+/** A result that cannot be read back (a store that answers badly, a result that was cut short) is "not checked yet": it must never stop the page from loading. */
 export async function readStoredUsage(ctx: StoreContext, runId: string): Promise<StoredUsage | undefined> {
   let raw: string;
   try {
     raw = await readArtifact(ctx, runId, ARTIFACT);
-  } catch (error) {
-    if (error instanceof Error && /artifact is not available/.test(error.message)) return undefined;
-    throw error;
+  } catch {
+    return undefined;
   }
   try {
     return parseStoredUsage(JSON.parse(raw));
@@ -175,7 +181,8 @@ export function toStoredUsage(scan: UsageScan, scanned: { workspaceId: string; m
   });
   return {
     version: 1, checkedAt: scanned.at, workspaceId: scanned.workspaceId, modelId: scanned.modelId, total: scan.total, inspected: scan.inspected,
-    truncated: scan.truncated || scan.reports.length > MAX_REPORTS, timedOut: scan.timedOut, unreadable: scan.unreadable.slice(0, MAX_UNREADABLE), reports,
+    truncated: scan.truncated || scan.reports.length > MAX_REPORTS, timedOut: scan.timedOut, unreadable: scan.unreadable.slice(0, MAX_UNREADABLE),
+    unreadableCount: scan.unreadable.length, reports,
   };
 }
 
@@ -183,21 +190,32 @@ export async function saveStoredUsage(ctx: StoreContext, runId: string, usage: S
   await writeArtifact(ctx, runId, ARTIFACT, JSON.stringify(usage));
 }
 
+/** Reports of the workspace that nobody can say anything about: not read at all (too many, or the time ran out), unreadable, or read in part. */
+const gapsOf = (usage: StoredUsage) => ({
+  notRead: Math.max(0, usage.total - usage.inspected),
+  unreadable: Math.max(usage.unreadableCount, usage.unreadable.length),
+  partial: usage.reports.filter((report) => report.truncated).length,
+});
+
 export function summaryOf(usage: StoredUsage): ReportsSummary {
   return {
     checkedAt: usage.checkedAt, workspaceReports: usage.total, inspected: usage.inspected, connected: usage.reports.length, truncated: usage.truncated, timedOut: usage.timedOut,
-    unreadable: usage.unreadable,
+    unreadable: usage.unreadable, unreadableCount: gapsOf(usage).unreadable, partial: gapsOf(usage).partial,
     list: usage.reports.map((report) => ({ id: report.id, name: report.name, format: report.format, pages: report.pages, visuals: report.visuals, fields: report.fields.length })),
   };
 }
 
 /** What the text of a pull request says about a change that needs review once the reports were read: which reports use what it changes, or that the app could not tell. */
 export function bundleReportsOf(impact: ProposalImpact | undefined, usage: StoredUsage) {
+  const gaps = gapsOf(usage);
   return {
     checkedAt: usage.checkedAt,
     connected: usage.reports.length,
     targets: impact?.targets.length ?? 0,
     unmapped: impact ? impact.unmapped : 1,
+    // Reports that nobody could say anything about: "none found" never covers them.
+    unread: gaps.notRead + gaps.unreadable + gaps.partial + (usage.truncated && !gaps.notRead ? 1 : 0),
+    more: impact?.moreReports ?? 0,
     reports: (impact?.reports ?? []).map((report) => ({
       name: report.name,
       uses: report.uses.map((use) => ({ field: use.field, effect: use.effect, change: use.change, ...(use.via ? { via: use.via } : {}), visuals: use.visuals })),

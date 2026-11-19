@@ -652,6 +652,11 @@ export async function improveReports(ctx: StoreContext, runId: string, userToken
   const scan = await scanReportUsage({ workspaceId, modelId, token: userToken });
   if (scan.capacityLimited) throw new Error(CAPACITY_LIMIT_TEXT);
   if (scan.error) throw new Error(`The reports of this workspace could not be listed: ${scan.error}`);
+  // A scan that could read nothing says nothing about what the reports use, and must not replace an earlier one that did: "none found" would be a lie.
+  if (scan.inspected > 0 && scan.unreadable.length >= scan.inspected) {
+    const which = scan.inspected === 1 ? 'The report of this workspace could not be read, so nothing is known about what it uses.' : `None of the ${scan.inspected} reports of this workspace could be read, so nothing is known about what they use.`;
+    throw new Error(`${which} ${scan.unreadable[0].reason} Reading a report needs Read and Write permission on it. An earlier reading, if there is one, was kept.`);
+  }
   await saveStoredUsage(ctx, runId, toStoredUsage(scan, { workspaceId, modelId, at: new Date(clock()).toISOString() }));
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }

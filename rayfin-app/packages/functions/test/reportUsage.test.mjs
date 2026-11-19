@@ -250,3 +250,62 @@ test('a relationship reaches every report that uses a field of either of its tab
   const none = impactOf([{ kind: 'rename', risk: 'review', object: '[Unrelated] -> [Other]' }], graph, reports());
   assert.deepEqual([none.reports, none.targets.length], [[], 1], 'a proposal can reach nothing: the answer is "no report uses it", not "unknown"');
 });
+
+// ---- What a report can use without naming it, and what must not be hidden ----
+
+const variation = (expression) => ({ HierarchyLevel: { Expression: { Hierarchy: { Expression: { PropertyVariationSource: expression }, Hierarchy: 'Date Hierarchy' } }, Level: 'Year' } });
+
+test('the date hierarchy that Power BI makes for a date column uses the date column, in both layouts, and a rename of that column reaches the report', () => {
+  const pbir = new Map([
+    ['definition.pbir', connection(MODEL)], ['definition/pages/p/page.json', json({ displayName: 'Dates' })],
+    ['definition/pages/p/visuals/v/visual.json', json({ visual: { query: { queryState: { Category: { projections: [projection(variation({ Expression: { SourceRef: { Entity: 'Sales' } }, Name: 'Variation', Property: 'OrderDate' }))] } } } } })],
+  ]);
+  const usage = readReportUsage('r', 'Dates', pbir);
+  assert.deepEqual(usage.fields.map((entry) => [entry.kind, entry.table, entry.name, entry.visuals, entry.pages]), [['column', 'Sales', 'OrderDate', 1, ['Dates']]]);
+  const query = { Version: 2, From: [{ Name: 's', Entity: 'Sales', Type: 0 }], Select: [{ ...variation({ Expression: { SourceRef: { Source: 's' } }, Name: 'Variation', Property: 'OrderDate' }), Name: 'Sales.Date Hierarchy' }] };
+  const legacy = readReportUsage('l', 'Old dates', new Map([
+    ['definition.pbir', connection(MODEL)],
+    ['report.json', json({ sections: [{ name: 's', displayName: 'Page', visualContainers: [{ config: json({ singleVisual: { prototypeQuery: query } }) }] }] })],
+  ]));
+  assert.deepEqual(legacy.fields.map((entry) => [entry.kind, entry.table, entry.name]), [['column', 'Sales', 'OrderDate']]);
+  const impact = impactOf([{ kind: 'rename', risk: 'review', object: 'Sales[OrderDate] -> Sales[Date]' }], graph, [usage, legacy]);
+  assert.deepEqual(impact.reports.map((report) => [report.name, report.uses[0].effect]), [['Dates', 'breaks'], ['Old dates', 'breaks']]);
+});
+
+test('a change of the DAX of a calculated column reaches the measures that are made of it, like a change of its data type', () => {
+  const withMargin = new Map([...before(), [SALES_FILE, `${TABLES[SALES_FILE]}\tmeasure 'Total Margin' = SUM(Sales[Margin])\n\t\tlineageTag: m5\n\n\tmeasure 'Margin Rank' = RANKX(ALL(Plants), [Total Margin])\n\t\tlineageTag: m6\n`]]);
+  const { targets } = targetsOf([{ kind: 'dax', risk: 'review', object: 'Sales[Margin]' }], modelGraphOf(withMargin));
+  assert.deepEqual(targets.map((target) => [target.label, target.via ?? '']), [['Sales[Margin]', ''], ['[Total Margin]', 'Sales[Margin]'], ['[Margin Rank]', 'Sales[Margin]']]);
+});
+
+const used = (kind, table, name, visuals) => ({ kind, table, name, visuals, pages: ['P'], shared: false, measures: [] });
+const reportOf = (id, fields, visuals = 10) => ({ id, name: `Report ${id}`, format: 'PBIR', pages: 1, visuals, truncated: false, fields });
+
+test('the worst thing that happens to a report is listed first however many uses there are, and is known for the reports that are not listed', () => {
+  const entries = [{ kind: 'rename', risk: 'review', object: 'Plants[Name] -> Plants[Plant]' }, { kind: 'relationship', risk: 'review', object: 'Sales[PlantID] -> Plants[ID]' }];
+  const busy = reportOf('busy', [used('column', 'Plants', 'Name', 1), ...Array.from({ length: 12 }, (_, index) => used('column', 'Sales', `C${index}`, 9))]);
+  const [hit] = impactOf(entries, graph, [busy]).reports;
+  assert.deepEqual([hit.uses.length, hit.more, hit.uses[0].effect, hit.uses[0].field], [8, 6, 'breaks', 'Plants[Name]'], 'a name that stops working is not buried under numbers that change');
+  assert.ok(hit.uses.slice(1).every((use) => use.effect === 'numbers'));
+
+  // Sixty reports use something that changes the numbers; the one that would stop working has the fewest visuals, so it is the one that is not listed.
+  const crowd = Array.from({ length: 59 }, (_, index) => reportOf(`r${String(index).padStart(2, '0')}`, [used('column', 'Sales', 'Amount', 10)]));
+  const impact = impactOf(entries, graph, [...crowd, reportOf('last', [used('column', 'Plants', 'Name', 1)])]);
+  assert.deepEqual([impact.reports.length, impact.moreReports, impact.worst], [50, 10, 'breaks']);
+  assert.equal(impact.reports.some((report) => report.id === 'last'), false);
+  assert.equal(impactOf(entries, graph, []).worst, undefined);
+});
+
+test('a report that was read in part says so: a limit that stopped the reading is not a report that uses little', () => {
+  let nested = field('Column', 'Deep', 'Field');
+  for (let level = 0; level < 200; level += 1) nested = { wrap: nested };
+  const deep = readReportUsage('d', 'Deep', new Map([
+    ['definition.pbir', connection(MODEL)], ['definition/pages/p/page.json', json({ displayName: 'P' })], ['definition/pages/p/visuals/v/visual.json', json({ visual: { query: nested } })],
+  ]));
+  assert.equal(deep.truncated, true, 'nesting that is cut');
+  const large = readReportUsage('b', 'Large', new Map([
+    ['definition.pbir', connection(MODEL)], ['report.json', json({ sections: [{ name: 's', visualContainers: [{ config: `{"note":"${'x'.repeat(1_600_000)}"}` }] }] })],
+  ]));
+  assert.equal(large.truncated, true, 'a string of settings that is too large to read');
+  assert.equal(readReportUsage('ok', 'Fine', pbirReport()).truncated, false);
+});
