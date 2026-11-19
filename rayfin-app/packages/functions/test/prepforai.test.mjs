@@ -430,7 +430,7 @@ test('the authoring workflow notes reach the checks they belong to: descriptions
   assert.match(foundryGuidance('i08').how, /most names follow a technical convention \(snake_case, a dim_ prefix\) although they are readable/);
   assert.match(foundryGuidance('i08').how, /fail = most of the in-scope tables, columns and measures carry names that are cryptic/);
   assert.match(foundryGuidance('i09').how, /pass = at least 90 % of the tables and measures and at least 80 % of the columns have a description/);
-  assert.match(foundryGuidance('i09').how, /fail = fewer than about a third of the tables and measures has a description/);
+  assert.match(foundryGuidance('i09').how, /fail = fewer than half of the tables and measures has a description/);
   assert.match(foundryGuidance('i34').how, /polarity .*clarification-asking rules.*prioritized tables.*visualization preferences/s);
   assert.match(foundryGuidance('i37').how, /not the place for rules the model itself should enforce/);
   assert.match(foundryGuidance('i17').how, /do not mirror the report visibility as an AI schema change/);

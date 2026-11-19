@@ -39,7 +39,8 @@ const MAX_ANSWERS = 50;
 const MAX_PROMPTS = 30;
 
 const lower = (value: string) => value.toLowerCase();
-const oneLine = (value: string, max: number) => {
+/** A name as the AI context shows it: control characters and runs of white space become one space, and a long name is cut. */
+export const oneLine = (value: string, max: number) => {
   const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 };
@@ -53,7 +54,7 @@ export interface Scanned {
   summarizeBy: string; isKey: boolean; isDefaultLabel: boolean;
 }
 export interface ScannedTable extends Scanned { columns: Scanned[]; measures: Scanned[] }
-export interface ScannedRelationship { from?: { table: string; column: string }; to?: { table: string; column: string }; active: boolean; crossFilter: string }
+export interface ScannedRelationship { from?: { table: string; column: string }; to?: { table: string; column: string }; active: boolean; crossFilter: string; fromCardinality?: string; toCardinality?: string }
 
 /** A TMDL name: bare, or in single quotes with '' standing for a quote. Everything after the name (an `=` and an expression) is ignored. */
 function tmdlName(raw: string): string {
@@ -191,6 +192,8 @@ export function scanDefinition(files: Map<string, string>): DefinitionScan {
         else if (key === 'tocolumn') relationship.to = qualified(value);
         else if (key === 'isactive') relationship.active = lower(value) !== 'false';
         else if (key === 'crossfilteringbehavior') relationship.crossFilter = value;
+        else if (key === 'fromcardinality') relationship.fromCardinality = lower(value);
+        else if (key === 'tocardinality') relationship.toCardinality = lower(value);
       } else if (level === 1 && table) {
         child = undefined;
         const declaration = /^(column|measure)\b\s*(.*)$/.exec(line);

@@ -226,8 +226,47 @@ test('the facts only cover the checks that are asked for, and never throw', () =
 
 test('the scope reaches the checks that judge the model, the facts only the checks that count', () => {
   for (const id of ['i01', 'i02', 'i08', 'i13', 'i15', 'i57', 'i65', 'i69', 'i70', 'i74', 'i77']) assert.ok(AI_SCOPE_ITEMS.has(id), id);
-  for (const id of ['i14', 'i16', 'i17', 'i21', 'i22', 'i30', 'i39', 'i78', 'i79']) assert.ok(!AI_SCOPE_ITEMS.has(id), `${id} judges the configuration or the reports, not the model`);
+  for (const id of ['i06', 'i14', 'i16', 'i17', 'i21', 'i22', 'i30', 'i39', 'i78', 'i79']) assert.ok(!AI_SCOPE_ITEMS.has(id), `${id} judges the configuration, the reports or objects that are out of scope by nature, not the model`);
   assert.deepEqual([...AI_FACT_ITEMS].sort(), ['i08', 'i09', 'i10', 'i11', 'i12', 'i13']);
+  assert.match(describeAiScope(prepared, info), /objects that nothing uses or that the tools generated, such as auto date\/time tables\) is judged on the whole model/);
+});
+
+test('the dimension tables are found from the relationships between tables, whatever the visibility of the key columns, and by their cardinality', () => {
+  const keyed = (relationship, schemaExcludesKeys = true) => new Map(Object.entries({
+    'definition/model.tmdl': 'model Model\n',
+    'definition/tables/Lines.tmdl': tmdl('table Lines', '\tcolumn LineID', '\t\tdataType: int64', '\t\tisHidden', '', '\tcolumn Name', '\t\tdataType: string', '\t\tisDefaultLabel', ''),
+    'definition/tables/Log.tmdl': tmdl('table Log', '\tcolumn LineID', '\t\tdataType: int64', '\t\tisHidden', '', '\tcolumn Qty', '\t\tdataType: int64', ''),
+    'definition/relationships.tmdl': relationship,
+    ...(schemaExcludesKeys ? { 'Copilot/schema.json': json({ tables: [
+      { id: 'a', name: 'Lines', visibility: 'Visible', columns: [{ name: 'LineID', visibility: 'Hidden' }, { name: 'Name', visibility: 'Visible' }], measures: [] },
+      { id: 'b', name: 'Log', visibility: 'Visible', columns: [{ name: 'LineID', visibility: 'Hidden' }, { name: 'Qty', visibility: 'Visible' }], measures: [] },
+    ] }) } : {}),
+  }));
+  const manyToOne = tmdl('relationship r1', '\tfromColumn: Log.LineID', '\ttoColumn: Lines.LineID', '');
+  // The keys are hidden in the model and excluded from the AI schema, as a lean schema has them: the evaluation's view has no relationship left, and the dimension is found all the same.
+  assert.deepEqual(buildAiContext(keyed(manyToOne), info).relationships, []);
+  assert.match(describeAiFacts(keyed(manyToOne), info, ['i11']), /1 dimension table in scope .*With a default label column \(isDefaultLabel\): Lines \(Name\)\. Without one: none\./);
+  assert.match(describeAiFacts(keyed(manyToOne, false), info, ['i11']), /Lines \(Name\)/);
+  // From the one side, written with its cardinalities, the one side is the dimension; one-to-one gives two, many-to-many none.
+  const fromOne = tmdl('relationship r1', '\tfromCardinality: one', '\ttoCardinality: many', '\tfromColumn: Lines.LineID', '\ttoColumn: Log.LineID', '');
+  assert.match(describeAiFacts(keyed(fromOne), info, ['i11']), /1 dimension table in scope .*Lines \(Name\)\. Without one: none\./);
+  const oneToOne = tmdl('relationship r1', '\tfromCardinality: one', '\ttoCardinality: one', '\tfromColumn: Log.LineID', '\ttoColumn: Lines.LineID', '');
+  assert.match(describeAiFacts(keyed(oneToOne), info, ['i11']), /2 dimension tables in scope .*Lines \(Name\).*Without one: Log\./);
+  const manyToMany = tmdl('relationship r1', '\tfromCardinality: many', '\ttoCardinality: many', '\tfromColumn: Log.LineID', '\ttoColumn: Lines.LineID', '');
+  assert.match(describeAiFacts(keyed(manyToMany), info, ['i11']), /no dimension table .* was found in scope/);
+  // A relationship with a table that is out of scope says nothing about the tables in scope.
+  const toExcluded = tmdl('relationship r1', '\tfromColumn: Log.LineID', '\ttoColumn: Sales.LineID', '');
+  assert.match(describeAiFacts(keyed(toExcluded), info, ['i11']), /no dimension table .* was found in scope/);
+});
+
+test('a name with extra white space is found in the definition by the name the AI context shows', () => {
+  const spaced = new Map(Object.entries({
+    'definition/model.tmdl': 'model Model\n',
+    'definition/tables/Orders.tmdl': tmdl("table 'Sales  Orders '", "\tcolumn 'Order  ID '", '\t\tdataType: int64', '\t\tisKey', '\t\tsummarizeBy: none', '', '\tcolumn Amount', '\t\tdataType: decimal', '\t\tsummarizeBy: sum', ''),
+  }));
+  const summarization = describeAiFacts(spaced, info, ['i13']);
+  assert.match(summarization, /of 2 in-scope numeric columns, 1 are summed .*, 1 set to none and 0 use another aggregation\./);
+  assert.match(summarization, /should not be added up .*: none\./, 'the key that is set to none is not reported as summed');
 });
 
 const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 'token', runtime: 'copilot' };
@@ -301,7 +340,7 @@ test('the hygiene checks that could never pass now say what a pass, a warn and a
   assert.match(how('i65'), /Whether a time-intelligence measure returns the right value belongs to the check of the key measures \(i57\)/);
   assert.match(how('i69'), /A measure that is wrong for another reason .* belongs to the check of the key measures \(i57\): do not repeat it here/);
   assert.match(how('i69'), /a Year or Month column next to the Date table\) that is in scope, that column too/);
-  assert.match(how('i72'), /A term that is ambiguous or undefined .* belongs to the checks about synonyms, questions the model answers poorly and business terms/);
+  assert.match(how('i72'), /a term that is ambiguous or undefined .* belongs to the checks about synonyms, questions the model answers poorly and business terms/);
   assert.match(how('i74'), /pass = every query returned in under 1 second on its second run/);
   assert.match(how('i74'), /The cold cache cannot be tested here: it is never a finding/);
 });
