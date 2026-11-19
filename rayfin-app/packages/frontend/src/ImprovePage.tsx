@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -13,6 +13,7 @@ import { CheckGroup, ErrorCallout, NoteLine, RiskBadge, StepCard } from '@/impro
 import { PlanList } from '@/improve/PlanList';
 import { ProposalCard } from '@/improve/ProposalCard';
 import { ReloadCard } from '@/improve/ReloadCard';
+import { ReportsCard } from '@/improve/ReportsCard';
 import { useImprove } from '@/improve/use-improve';
 import { lookingForText } from '@/improve/in-flight';
 import type { PageProps } from '@/page-contracts';
@@ -88,6 +89,7 @@ function ImproveContent(props: PageProps) {
   const showBar = selected.length > 0 || pendingOperation || !!improve.finished || !!improve.exported || !!improve.errors.apply;
   const titleOf = (proposalId: string) => state.proposals.find((proposal) => proposal.id === proposalId)?.title ?? proposalId;
   const blockReason = !signedIn ? 'Finish the Microsoft sign-in above to export or apply changes.' : shellBusy && !improve.busy ? 'The Review page is busy right now. These actions are available again when it finishes.' : '';
+  const reportsBlock = !signedIn ? 'Finish the Microsoft sign-in above to read the reports of this workspace.' : blockReason;
   const suggestBlock = !signedIn ? SIGN_IN_TO_SUGGEST : !foundryReady ? NOT_READY_TO_SUGGEST : '';
 
   function closeDialog(returnFocus: boolean) {
@@ -137,14 +139,17 @@ function ImproveContent(props: PageProps) {
         </ul>
         {state.proposals.length ? (
           <div className="space-y-6">
+            {(state.proposals.some((proposal) => proposal.risk === 'review') || !!state.reports) && (
+              <ReportsCard summary={state.reports} canCheck={canUseIdentity} checking={improve.checking} blockReason={reportsBlock} error={improve.errors.reports} note={improve.notes.reports} runId={run.id} onCheck={() => void improve.checkReports()} />
+            )}
             {proposalGroups.map(({ section, items }) => (
               <CheckGroup key={section.id} title={section.title} count={items.length}>
                 <div className="space-y-4">
                   {items.map((proposal) => (
                     <ProposalCard key={choiceKey(proposal)} proposal={proposal} selected={isSelected(proposal, kept)} disabled={working || pendingOperation} locked={pendingOperation || improve.driving}
-                      canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} onSelect={(on) => setChoices((previous) => ({ ...previous, [choiceKey(proposal)]: on }))}
+                      canPropose={foundryReady} settingsUrl={settingsUrl} dataAgentUrl={run.dataAgentUrl} reports={state.reports} canCheckReports={canUseIdentity} onSelect={(on) => setChoices((previous) => ({ ...previous, [choiceKey(proposal)]: on }))}
                       onDiscard={() => void improve.discard(proposal.id).then((done) => { if (done) document.getElementById(proposalsId)?.focus(); })} onProposeAgain={() => void improve.propose(proposal.itemId, proposal.title)}
-                      onOpenFinding={() => props.openFinding(proposal.itemId)} />
+                      onCheckReports={() => void improve.checkReports()} onOpenFinding={() => props.openFinding(proposal.itemId)} />
                   ))}
                 </div>
               </CheckGroup>
@@ -178,7 +183,7 @@ function ImproveContent(props: PageProps) {
           ]}
           items={dialog.proposals.map((proposal) => ({ label: proposal.title, risk: proposal.risk }))} itemsLabel="Changes that will be applied"
           caution={dialog.proposals.some((proposal) => proposal.risk === 'review')
-            ? 'Some of these can change numbers or break reports that use these names. You agreed to this when you selected them. A backup holds the definition only, not the data, permissions, role members or refresh schedules.'
+            ? `Some of these can change numbers or break reports that use these names. You agreed to this when you selected them. ${reportsCaution(dialog.proposals, state.reports)} A backup holds the definition only, not the data, permissions, role members or refresh schedules.`
             : 'A backup holds the definition of the model only, not the data, permissions, role members or refresh schedules.'}
           confirmLabel={`Back up and apply ${plural(dialog.proposals.length, 'change')}`}
           onConfirm={async () => { await improve.beginApply(dialog.proposals, dialogItems, run.displayName); closeDialog(false); setFocusBar((tick) => tick + 1); }}

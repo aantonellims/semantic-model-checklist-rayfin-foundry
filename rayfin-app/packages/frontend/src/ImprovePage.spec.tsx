@@ -816,7 +816,9 @@ describe('step 3: reviewing the proposals', () => {
     await ready(withProposals(stray, draftProposal(), reviewProposal(), proposal()));
     const review = within(screen.getByRole('region', { name: 'Review the proposals' }));
     const AI_INSTRUCTIONS = 'AI Instructions (Prep for AI > Add AI instructions) · 1';
-    expect(review.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(['Semantic Model Optimization · 2', AI_INSTRUCTIONS, 'Other checks · 1']);
+    expect(review.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual([
+      'Reports that use this model', 'Semantic Model Optimization · 2', AI_INSTRUCTIONS, 'Other checks · 1',
+    ]);
     const [measures, columns] = within(review.getByRole('region', { name: 'Semantic Model Optimization · 2' })).getAllByRole('article');
     expect(measures).toHaveAccessibleName('Describe 4 measures');
     expect(columns).toHaveAccessibleName('Rename 2 columns');

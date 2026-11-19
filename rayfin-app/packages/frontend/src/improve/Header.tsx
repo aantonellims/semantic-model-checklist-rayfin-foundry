@@ -1,15 +1,29 @@
 import { ChevronDown, GitBranch, Wrench } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import type { ImproveState } from '@/improve-data';
+import { ImproveGuide, LabelGuide } from '@/improve/Guide';
 import { card, iconTile } from '@/ui';
 
 type Props = { writes?: ImproveState['writes']; git?: ImproveState['git'] };
 
-/** What this page does, in two sentences, and how a change is kept safe. */
-export function ImproveHeader({ writes, git }: Props) {
-  const headingId = useId();
+/** A heading that opens and closes its text, the way the rest of the page does it. */
+function Disclosure({ title, children }: { title: string; children: ReactNode }) {
   const panelId = useId();
   const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)}
+        className="inline-flex items-center gap-2 rounded-md text-sm font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+        <ChevronDown className={`size-4 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />{title}
+      </button>
+      <div id={panelId} hidden={!open} className="mt-4 space-y-4 text-sm leading-relaxed text-slate-700">{children}</div>
+    </div>
+  );
+}
+
+/** What this page does, in two sentences; how to work with it, in four steps; what each label asks of you; and how a change is kept safe. */
+export function ImproveHeader({ writes, git }: Props) {
+  const headingId = useId();
   return (
     <section aria-labelledby={headingId} className={`${card} rise overflow-hidden`}>
       <div className="flex items-start gap-3 border-b border-slate-100 bg-gradient-to-r from-primary/8 via-transparent to-transparent px-6 py-5">
@@ -22,12 +36,12 @@ export function ImproveHeader({ writes, git }: Props) {
           </p>
         </div>
       </div>
-      <div className="px-6 py-4">
-        <button type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)}
-          className="inline-flex items-center gap-2 rounded-md text-sm font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-          <ChevronDown className={`size-4 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />How your changes are protected
-        </button>
-        <div id={panelId} hidden={!open} className="mt-4 space-y-4 text-sm leading-relaxed text-slate-700">
+      <div className="space-y-4 px-6 py-4">
+        <ImproveGuide />
+        <Disclosure title="What each label means, and what you do">
+          <LabelGuide />
+        </Disclosure>
+        <Disclosure title="How your changes are protected">
           <p className="font-medium text-slate-900">Three ways to apply a change. Whichever you use, you see the exact change first.</p>
           <ol className="list-decimal space-y-3 pl-5">
             <li>
@@ -60,7 +74,7 @@ export function ImproveHeader({ writes, git }: Props) {
               permissions, role members or refresh schedules.
             </p>
           </div>
-        </div>
+        </Disclosure>
       </div>
     </section>
   );

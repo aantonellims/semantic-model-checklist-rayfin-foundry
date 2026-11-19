@@ -2,9 +2,10 @@ import { ChevronDown, FileDiff, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DraftCard } from '@/DraftCard';
 import { GroundingNote } from '@/GroundingNote';
-import { isSelectable, kindLabel, plural, proposalAnchor, RISK_TEXT, type Proposal } from '@/improve-data';
+import { includeText, isSelectable, kindLabel, plural, proposalAnchor, RISK_ACTION, RISK_TEXT, type Proposal, type ReportsSummary } from '@/improve-data';
 import { DiffView } from '@/improve/DiffView';
 import { RiskBadge, RouteChip } from '@/improve/parts';
+import { ReportImpact } from '@/improve/ReportImpact';
 import { button, quiet } from '@/ui';
 
 type Props = {
@@ -15,19 +16,16 @@ type Props = {
   locked: boolean; canPropose: boolean;
   /** Where "Prep data for AI" opens for this model, and the Data Agent of the review, for a draft that goes there. */
   settingsUrl: string; dataAgentUrl: string;
-  onSelect: (on: boolean) => void; onDiscard: () => void; onProposeAgain: () => void;
+  /** What the last reading of the reports of the workspace found, and whether they can be read now. */
+  reports?: ReportsSummary; canCheckReports: boolean;
+  onSelect: (on: boolean) => void; onDiscard: () => void; onProposeAgain: () => void; onCheckReports: () => void;
   /** Opens the finding on the Review page, where it says what to do when the agent has no change to propose. */
   onOpenFinding: () => void;
 };
 
 const SHOWN_CHANGES = 8;
 
-const INCLUDE: Record<'safe' | 'review', string> = {
-  safe: 'Include this change',
-  review: 'Include this change. I understand this can change numbers or break reports that use these names.',
-};
-
-export function ProposalCard({ proposal, selected, disabled, locked, canPropose, settingsUrl, dataAgentUrl, onSelect, onDiscard, onProposeAgain, onOpenFinding }: Props) {
+export function ProposalCard({ proposal, selected, disabled, locked, canPropose, settingsUrl, dataAgentUrl, reports, canCheckReports, onSelect, onDiscard, onProposeAgain, onCheckReports, onOpenFinding }: Props) {
   const titleId = useId();
   const reasonId = useId();
   const diffId = useId();
@@ -55,6 +53,8 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
   const reason = stale
     ? 'This proposal is out of date or predates the current safeguards. The model, finding, or business context may have changed. Propose it again.'
     : risk === 'blocked' ? `${RISK_TEXT.blocked.note} Make this change yourself in Power BI, or through your own review process.` : '';
+  // What a person does with a change that can be applied: the same words as the guide at the top of the page.
+  const action = !reason && (risk === 'safe' || risk === 'review') ? RISK_ACTION[risk] : '';
   // The check still fails, so this is not "no change needed": the app just has no automatic fix for it.
   const badge = draft ? 'Draft' : noChange ? 'No automatic fix' : undefined;
 
@@ -119,15 +119,16 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
           </div>
         </div>
       )}
+      <ReportImpact proposal={proposal} summary={reports} canCheck={canCheckReports && !disabled} onCheck={onCheckReports} />
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-t border-slate-100 pt-3.5">
         {hasInclude && (
           <div className="min-w-0 flex-1 space-y-1.5">
             <label className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-sm ${risk === 'review' && selectable ? 'border-amber-300 bg-amber-50 text-amber-950' : 'border-slate-200 bg-slate-50/70 text-slate-800'} ${selectable ? 'cursor-pointer' : 'cursor-not-allowed opacity-80'}`}>
-              <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={selected} disabled={!selectable || locked} aria-describedby={reason ? reasonId : undefined}
+              <input type="checkbox" className="mt-0.5 size-4 accent-primary" checked={selected} disabled={!selectable || locked} aria-describedby={reason || action ? reasonId : undefined}
                 onChange={(event) => onSelect(event.target.checked)} />
-              <span>{INCLUDE[risk === 'review' ? 'review' : 'safe']}</span>
+              <span>{includeText(proposal)}</span>
             </label>
-            {reason && <p id={reasonId} className="text-xs leading-relaxed text-slate-600">{reason}</p>}
+            {(reason || action) && <p id={reasonId} className="text-xs leading-relaxed text-slate-600">{reason || action}</p>}
           </div>
         )}
         {!hasInclude && <span className="flex-1" />}
