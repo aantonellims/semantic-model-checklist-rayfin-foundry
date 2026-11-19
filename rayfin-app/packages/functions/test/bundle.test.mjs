@@ -284,6 +284,85 @@ test('the pull request text has no review section when every change is safe, and
   assert.match(body, /1 change \(1 safe, 0 to review\)/);
 });
 
+const REPORTS = (overrides = {}) => ({
+  checkedAt: '2026-11-19T08:15:00.000Z', connected: 2, targets: 1, unmapped: 0,
+  reports: [{
+    name: 'Sales overview',
+    uses: [{ field: '[Total Sales]', effect: 'numbers', change: 'its DAX changes', visuals: 3 }, { field: 'Sales[Amount]', effect: 'breaks', change: 'renamed to Sales[Value]', visuals: 0 }],
+    more: 2,
+  }],
+  ...overrides,
+});
+/** The two changes of the tests, the second of which needs review and carries what was found about the reports. */
+const withReports = (reports) => { const [safe, review] = CHANGES(); return [safe, reports === undefined ? review : { ...review, reports }]; };
+const bodyOf = (changes) => textOf(entriesOf(buildBundle(input({ changes }))), 'PR-BODY.md');
+
+test('a change that needs review says which reports of the workspace use what it changes, where, and that reports elsewhere are not covered', () => {
+  const body = bodyOf(withReports(REPORTS()));
+  assert.match(body, /## Please look closely at these[^]*Add a measure for active regions[^]*\n {2}- Reports of the workspace that use what it changes \(read on 2026-11-19; reports elsewhere are not covered\)\. The pipeline cannot repair a report/);
+  assert.match(body, /\n {4}- \*\*Sales overview\*\*: `\[Total Sales\]` shows other numbers \(its DAX changes\) in 3 visuals; `Sales\[Amount\]` stops working \(renamed to Sales\\\[Value\\\]\); and 2 more uses/);
+  assert.doesNotMatch(body, /not checked|could not tell/);
+  assert.match(body, /- \[ \] I know which reports use the names that change\./);
+});
+
+test('a measure that is made of the changed one is named through it', () => {
+  const via = REPORTS({ reports: [{ name: 'Plants', uses: [{ field: '[Sales per Plant]', effect: 'numbers', change: 'its DAX changes', via: '[Total Sales]', visuals: 1 }], more: 0 }] });
+  assert.match(bodyOf(withReports(via)), /\*\*Plants\*\*: `\[Sales per Plant\]` shows other numbers \(it is made of `\[Total Sales\]`\) in 1 visual$/m);
+});
+
+test('a change that needs review says that the reports were not checked when they were not read before the export, and the safe change says nothing', () => {
+  const body = bodyOf(CHANGES());
+  assert.match(body, /\n {2}- Which reports use these names was \*\*not checked\*\*: the reports of the workspace had not been read when this was exported\./);
+  assert.equal(body.match(/not checked/g).length, 1, 'only the change that needs review says it');
+});
+
+test('it says that none of the connected reports uses what a change touches, and that it cannot tell when part of the change cannot be tied to a report', () => {
+  assert.match(bodyOf(withReports(REPORTS({ reports: [] }))), /\n {2}- None of the 2 reports connected to this model in the workspace uses what it changes \(read on 2026-11-19\)\. Reports elsewhere \(other workspaces, Excel, paginated reports\) are not covered\./);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [], connected: 0 }))), /\n {2}- No report in the workspace is connected to this model \(read on 2026-11-19\)\. Reports elsewhere/);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [], unmapped: 1 }))), /\n {2}- The app could not tell which reports use all of these changes/);
+  assert.match(bodyOf(withReports(REPORTS({ reports: [], targets: 0 }))), /\n {2}- The app could not tell which reports use all of these changes/);
+  assert.match(bodyOf(withReports(REPORTS({ unmapped: 2 }))), /Sales overview[^]*\n {2}- Some of its changes could not be tied to a report, so others may be affected too\./);
+});
+
+test('the change set carries what was found about the reports, only for the change it was found for, bounded and stripped of whatever else it came with', () => {
+  const crowd = REPORTS({
+    reports: Array.from({ length: 30 }, (_, index) => ({
+      name: `R${index}${'x'.repeat(300)}`, token: 'secret-token',
+      uses: Array.from({ length: 12 }, () => ({ field: 'F'.repeat(300), effect: 'explodes', change: 'c', visuals: -4, password: 'secret' })), more: 1,
+    })),
+    connected: 'many', extra: 'x',
+  });
+  const { manifest } = buildBundle(input({ changes: withReports(crowd) }));
+  const [safe, review] = manifest.changes;
+  assert.equal(safe.reports, undefined);
+  assert.deepEqual(Object.keys(review), ['proposalId', 'itemId', 'title', 'route', 'risk', 'summary', 'ops', 'reports']);
+  assert.deepEqual(Object.keys(review.reports), ['checkedAt', 'connected', 'targets', 'unmapped', 'reports']);
+  assert.equal(review.reports.connected, 0);
+  assert.equal(review.reports.reports.length, 20);
+  assert.equal(review.reports.reports[0].uses.length, 8);
+  assert.equal(review.reports.reports[0].more, 1 + 4, 'the uses that did not fit are counted');
+  assert.ok(review.reports.reports[0].name.length <= 120 && review.reports.reports[0].uses[0].field.length <= 120);
+  assert.deepEqual([review.reports.reports[0].uses[0].effect, review.reports.reports[0].uses[0].visuals], ['other', 0]);
+  assert.ok(!JSON.stringify(manifest).includes('secret'));
+  assert.throws(() => buildBundle(input({ changes: withReports('many') })), /reports that a change reaches are not valid/);
+});
+
+test('the names of reports and fields cannot format, mention or link anything in the pull request text', () => {
+  const hostile = REPORTS({
+    reports: [{
+      name: '**bold** [link](http://evil.example/x) @octocat #123 <script>x</script>\nnext line',
+      uses: [{ field: 'T[`<x>`|x]', effect: 'breaks', change: '[a](http://evil.example) @all', via: '`v`', visuals: 1 }], more: 0,
+    }],
+  });
+  const body = bodyOf(withReports(hostile));
+  assert.doesNotMatch(body, /(?<!\\)<\/?(script|b)\b/i, 'no raw HTML tag survives');
+  assert.doesNotMatch(body, /@[A-Za-z0-9]/, 'no mention');
+  assert.doesNotMatch(body, /#\d/, 'no issue reference');
+  assert.doesNotMatch(body, /https?:\/\/evil/i, 'no autolink');
+  assert.doesNotMatch(body, /\]\(http/, 'no link');
+  assert.ok(!/\n\s*next line/.test(body), 'a line break in a name does not start a new line of Markdown');
+});
+
 test('what a model, an agent or a user wrote cannot format, mention, link or inject anything in the pull request text', () => {
   const hostile = {
     ...CHANGES()[0],

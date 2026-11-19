@@ -169,4 +169,8 @@ export type AppFunctionsSchema = {
     input: { runId: string; userToken: string };
     output: string;
   };
+  improveReports: {
+    input: { runId: string; userToken: string };
+    output: string;
+  };
 };
