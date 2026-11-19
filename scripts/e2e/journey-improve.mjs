@@ -110,6 +110,33 @@ export async function improvePhase(world) {
     }
   });
 
+  await step('Reports that use the model: the page reads them with your sign-in, lists the connected ones, and tells every change that needs review which of them it reaches', async (entry) => {
+    const card = page.getByRole('region', { name: 'Reports that use this model' });
+    if (!(await card.count())) {
+      entry.status = 'skip';
+      entry.detail = 'no proposal needs review, so the page does not ask about reports';
+      return;
+    }
+    expect(/Reports that may be affected:/.test(await page.locator('article').filter({ hasText: 'Needs review' }).first().innerText()), 'a change that needs review says whether the reports were looked at');
+    await card.getByRole('button', { name: /^(Check which reports use this model|Check the reports again)$/ }).click();
+    await waitFor(async () => /\bRead [^\n]*: (no report in this workspace|\d+ reports? in this workspace)/.test(await card.innerText()) || (await card.getByRole('alert').count()) > 0, { timeout: 5 * 60_000, every: 2_000, label: 'the reports to be read' });
+    const text = await card.innerText();
+    expect(!(await card.getByRole('alert').count()), `the reports could be read (the page says: ${(await card.getByRole('alert').allInnerTexts()).join(' ').replace(/\s+/g, ' ').slice(0, 240)})`);
+    expect(/What this does not see/.test(text), 'the card says what the reading does not see');
+    const connected = Number((text.match(/: (\d+) reports? in this workspace/) ?? [])[1] ?? 0);
+    const cards = page.locator('article').filter({ hasText: 'Needs review' });
+    const reached = [];
+    for (let index = 0, count = await cards.count(); index < count; index++) {
+      const own = (await cards.nth(index).innerText()).replace(/\s+/g, ' ');
+      const said = (own.match(/Reports that may be affected: (none found|the app cannot tell|\d+ reports? of \d+ connected reports?)/) ?? [])[1];
+      expect(!!said, `a change that needs review says which reports it reaches (it says: ${own.slice(0, 160)})`);
+      reached.push(said);
+    }
+    entry.detail = `${connected} report${connected === 1 ? '' : 's'} connected to the model; ${reached.length} change${reached.length === 1 ? '' : 's'} that need${reached.length === 1 ? 's' : ''} review: ${reached.join('; ')}`;
+    report.metric('Improve: reports that use the model', `${connected} connected; ${reached.join('; ')}`);
+    entry.screenshot = await view.shot('07b-improve-reports');
+  });
+
   await step('Nothing was written to the model by proposing', async () => {
     if (!state.before) return;
     expect(truth.fingerprint(await truth.parts(target.workspaceId, target.modelId)) === state.beforeFingerprint, 'the model is byte-identical to what it was');

@@ -39,7 +39,10 @@ see only the workspaces and models their own account can see, and need no local 
   card says *No automatic fix* and why, instead of offering a change that does not address the check. You can **export** the change for your own
   pipeline (a pull request and a GitHub Actions or Azure Pipelines workflow with approval, backup, drift check and restore), or, if the
   deployment allows it, **back up and apply** it directly and **restore** any backup afterwards. Review previews and Improve share the
-  same saved proposal; changes to its model, finding or business context require a new proposal.
+  same saved proposal; changes to its model, finding or business context require a new proposal. **A change that needs review can break
+  reports**, so the page reads the reports of the model's workspace on request, with your own sign-in and without writing to them, and says
+  under each such change which of them use what it changes (and what it cannot see: reports elsewhere). The top of the page explains,
+  in four steps, how to work with it: safe changes first, the others one at a time, and a test on a copy before you apply.
 - **Evaluate.** A question writer can suggest an editable business context from model metadata, then draft questions and reference DAX.
   Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
   the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
