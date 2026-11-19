@@ -47,11 +47,12 @@ see only the workspaces and models their own account can see, and need no local 
   Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
   the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
   stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
-- **Copilot readiness: you do not need 100 %.** The review ends with a verdict and a score out of 100, so that a long list of findings does not worry anyone.
-  A few checks are **showstoppers** (the ones the checklist marks critical: a star schema, the AI data schema, correct measures, queries that run): while
-  one fails, the final approval stays locked, and you fix it or check it yourself and mark it done. Every other check is **important** or **nice to have**:
-  it moves the score but never stops you. The evaluation counts for 35 of the 100 points. *Ready to enable*, *Can be enabled, with caveats* and *Not ready yet*
-  say where you stand, and why. See [Copilot readiness](docs/readiness.md).
+- **Copilot readiness: you do not need 100 %, and you do not need to restructure the model.** The review ends with a verdict and a score out of 100, so that a long
+  list of findings does not worry anyone. A few checks are **showstoppers**, and they are the basics: clear names and descriptions (what Copilot reads first), the AI data
+  schema, measures that return the right numbers, queries that run. While one fails, the final approval stays locked, and you fix it or check it yourself and mark it done.
+  A **star schema is strongly recommended, never required**: many models answer well without one, and the evaluation shows whether yours does. Every other check is
+  **important** or **nice to have**: it moves the score but never stops you. The evaluation counts for 35 of the 100 points. *Ready to enable*, *Can be enabled, with caveats*
+  and *Not ready yet* say where you stand, and why. See [Copilot readiness](docs/readiness.md).
 - **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and no showstopper fails, and it shows the
   latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
   settings of the model, each confirmed separately and recorded with who confirmed it and when: **Approved for Copilot** and **Copilot and

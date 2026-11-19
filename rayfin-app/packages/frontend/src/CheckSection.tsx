@@ -56,7 +56,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                   </td>
                   <td className="w-[45%] px-3 py-3.5">
                     <button type="button" className="text-left leading-snug text-slate-800 enabled:hover:text-primary enabled:hover:underline" disabled={!finding || busy} onClick={() => onOpen(item)}>
-                      <TierBadge tier={tierOf(item)} className="mr-2" />
+                      <TierBadge tier={tierOf(item)} recommended={!!item.recommended} className="mr-2" />
                       {checkTitle(item.text)}
                     </button>
                   </td>

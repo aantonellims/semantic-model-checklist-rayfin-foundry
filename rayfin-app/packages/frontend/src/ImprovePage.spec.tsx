@@ -628,6 +628,15 @@ describe('step 2: the plan', () => {
     expect(within(second).queryByText('Showstopper')).toBeNull();
   });
 
+  it('marks an item that is only strongly recommended in blue and in words, and never as a showstopper', async () => {
+    await ready({ plan: [planItem({ itemId: 'i17', title: 'Use a star schema', status: 'fail', headline: 'The model is a snowflake', recommended: true }), planItem({ itemId: 'i22', title: 'Fix data types' })] });
+    const group = within(plan().getByRole('region', { name: 'Semantic Model Optimization · 2' }));
+    const [star, other] = group.getAllByRole('listitem');
+    expect(within(star).getByText('Strongly recommended')).toBeVisible();
+    expect(within(star).queryByText('Showstopper')).toBeNull();
+    expect(within(other).queryByText(/Strongly recommended|Showstopper/)).toBeNull();
+  });
+
   it('turns the Propose button off, with the reason in words, for an item the agent cannot work on, and offers to open the finding', async () => {
     const { props } = await ready();
     const propose = screen.getByRole('button', { name: 'Propose: Sensitivity labels are set' });

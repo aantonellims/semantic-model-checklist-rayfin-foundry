@@ -106,7 +106,7 @@ const titleOf = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+
 // ---- State ----
 
 interface PlanItem {
-  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; proposable: boolean; proposalId?: string;
+  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; /** Strongly recommended, never required: see readiness.ts. */ recommended?: boolean; proposable: boolean; proposalId?: string;
 }
 
 type ProposalFinding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean; route?: Route };
@@ -157,7 +157,7 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
       const proposal = proposalOf.get(item.id);
       plan.push({
         itemId: item.id, title: titleOf(item.text), status: finding.status as PlanItem['status'], headline: finding.headline.slice(0, 256), route: finding.route,
-        critical: item.critical, proposable: isProposable(finding.route, finding.fixable), ...(proposal ? { proposalId: proposal.id } : {}),
+        critical: item.critical, ...(item.recommended ? { recommended: true } : {}), proposable: isProposable(finding.route, finding.fixable), ...(proposal ? { proposalId: proposal.id } : {}),
       });
     }
   }

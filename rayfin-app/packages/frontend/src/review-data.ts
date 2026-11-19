@@ -7,7 +7,7 @@ export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-o
 export type Route = (typeof ROUTES)[number];
 export const isRoute = (value: unknown): value is Route => typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 
-export type Item = { id: string; text: string; critical: boolean; /** How much the check weighs on enabling the model for Copilot (the server says; older replies leave it to the critical mark). */ tier?: Tier; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
+export type Item = { id: string; text: string; critical: boolean; /** How much the check weighs on enabling the model for Copilot (the server says; older replies leave it to the critical mark). */ tier?: Tier; /** Why this important check is strongly recommended, when it is: it never stops the final approval. */ recommended?: string; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
 export type Finding = {
   itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean;
@@ -152,7 +152,10 @@ export function sectionsFrom(value: unknown): Section[] {
       id: string(section.id), title: string(section.title), scope: string(section.scope),
       items: array(section.items).map((entry) => {
         const item = object(entry);
-        return { id: string(item.id), text: string(item.text), critical: item.critical === true, ...(isTier(item.tier) ? { tier: item.tier } : {}), ...(item.heavy === true ? { heavy: true } : {}) };
+        return {
+          id: string(item.id), text: string(item.text), critical: item.critical === true, ...(isTier(item.tier) ? { tier: item.tier } : {}),
+          ...(typeof item.recommended === 'string' && item.recommended ? { recommended: item.recommended.slice(0, 500) } : {}), ...(item.heavy === true ? { heavy: true } : {}),
+        };
       }),
     };
   });

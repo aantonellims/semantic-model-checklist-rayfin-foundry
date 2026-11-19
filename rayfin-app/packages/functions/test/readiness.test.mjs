@@ -1,8 +1,10 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BLOCKED_CAP, CONFIRMED_CAP, NICE_TO_HAVE, POINTS, SHOWSTOPPER_WHY, VERDICT_TITLES, assessReadiness, tierOf } from '../dist/readiness.js';
+import { BLOCKED_CAP, CONFIRMED_CAP, NICE_TO_HAVE, POINTS, REQUIRED, SHOWSTOPPER_WHY, STRONGLY_RECOMMENDED, VERDICT_TITLES, assessReadiness, recommendedWhy, tierOf } from '../dist/readiness.js';
+import { loadChecklist } from '../dist/core/checklist.js';
 import { checklist, scoped } from '../dist/runs.js';
 import { resourceDir } from '../dist/resources.js';
 
@@ -11,27 +13,56 @@ after(() => rmSync(resourceDir(), { recursive: true, force: true }));
 const served = () => checklist().flatMap((section) => section.items);
 const idsOf = (tier, items = served()) => items.filter((item) => item.tier === tier).map((item) => item.id).sort();
 
-const SHOWSTOPPERS = ['i01', 'i17', 'i22', 'i25', 'i39', 'i44', 'i57', 'i70', 'i71'];
+const SHOWSTOPPERS = ['i08', 'i09', 'i17', 'i22', 'i25', 'i39', 'i44', 'i57', 'i70', 'i71'];
 const NICE = [
   'i03', 'i04', 'i10', 'i11', 'i23', 'i24', 'i26', 'i27', 'i34', 'i35', 'i40', 'i45', 'i47', 'i48', 'i51', 'i52', 'i53', 'i54', 'i55', 'i56',
   'i59', 'i61', 'i63', 'i64', 'i66', 'i67', 'i68', 'i79',
 ];
 
-test('the checklist has nine showstoppers (its critical checks), 28 nice-to-have checks and 42 important ones, and every row carries its tier', () => {
+test('the checklist has ten showstoppers, 28 nice-to-have checks and 41 important ones, and every row carries its tier', () => {
   const items = served();
   assert.equal(items.length, 79);
   assert.deepEqual(idsOf('showstopper', items), SHOWSTOPPERS);
   assert.deepEqual(idsOf('nice', items), NICE);
-  assert.equal(idsOf('important', items).length, 42);
+  assert.equal(idsOf('important', items).length, 41);
   assert.ok(items.every((item) => item.tier === tierOf(item)));
-  assert.deepEqual(items.filter((item) => item.critical).map((item) => item.id).sort(), SHOWSTOPPERS, 'a showstopper is a check the checklist marks critical, and nothing else');
+  assert.deepEqual(items.filter((item) => item.critical).map((item) => item.id).sort(), SHOWSTOPPERS, 'once the checklist is served, critical says showstopper and nothing else');
   const model = scoped('').flatMap((section) => section.items);
-  assert.deepEqual(['showstopper', 'important', 'nice'].map((tier) => idsOf(tier, model).length), [7, 36, 18], 'without a Data Agent: 61 checks');
+  assert.deepEqual(['showstopper', 'important', 'nice'].map((tier) => idsOf(tier, model).length), [8, 35, 18], 'without a Data Agent: 61 checks');
 });
 
-test('every showstopper says why, and a nice-to-have is recognised by the words of its row and by no other row', () => {
+test('the names and the descriptions are required although the checklist does not mark them, and a star schema is strongly recommended although it does', () => {
+  const published = loadChecklist(join(resourceDir(), 'checklist.md'), join(resourceDir(), 'checklist-extra.md')).flatMap((section) => section.items);
+  const marked = published.filter((item) => item.critical).map((item) => item.id).sort();
+  assert.deepEqual(marked, ['i01', 'i17', 'i22', 'i25', 'i39', 'i44', 'i57', 'i70', 'i71'], 'the checklist file is untouched: its own marks are the nine of Microsoft and of the extra sections');
+
+  const items = served();
+  const of = (id) => items.find((item) => item.id === id);
+  assert.deepEqual([of('i08').tier, of('i08').critical, of('i09').tier, of('i09').critical], ['showstopper', true, 'showstopper', true]);
+  assert.match(of('i08').text, /clear, business-friendly names/);
+  assert.match(of('i09').text, /Add descriptions to tables, columns, and measures/);
+  assert.deepEqual([of('i01').tier, of('i01').critical], ['important', false], 'a star schema never stops the approval');
+  assert.ok(!/^\W*\u26A0/u.test(of('i01').text), 'it loses the warning sign that marks a critical row, so that the reports do not print it');
+  assert.match(of('i01').text, /^Use star schema with clear fact and dimension tables/);
+  assert.ok(of('i17').critical && /^\u26A0/u.test(of('i17').text), 'the other critical rows keep theirs');
+
+  assert.deepEqual(items.filter((item) => item.recommended).map((item) => item.id), ['i01'], 'strongly recommended is the label of one check');
+  assert.equal(of('i01').recommended, STRONGLY_RECOMMENDED.i01.why);
+  assert.match(of('i01').recommended, /never stops you/);
+  assert.equal(items.filter((item) => item.recommended && item.tier !== 'important').length, 0, 'and it is always an important check');
+});
+
+test('every showstopper says why, and a required, a strongly recommended and a nice-to-have check is recognised by the words of its row and by no other row', () => {
   const items = served();
   assert.deepEqual(Object.keys(SHOWSTOPPER_WHY).sort(), SHOWSTOPPERS, 'a reason for each showstopper and for nothing else');
+  for (const [id, published] of Object.entries(REQUIRED)) {
+    assert.deepEqual(items.filter((item) => published.test(item.text)).map((item) => item.id), [id], `${id}: its words match its own row only`);
+  }
+  assert.deepEqual(Object.keys(REQUIRED).sort(), ['i08', 'i09']);
+  for (const [id, { published, why }] of Object.entries(STRONGLY_RECOMMENDED)) {
+    assert.ok(why.length > 20, id);
+    assert.deepEqual(items.filter((item) => published.test(item.text)).map((item) => item.id), [id], `${id}: its words match its own row only`);
+  }
   for (const [id, { published, why }] of Object.entries(NICE_TO_HAVE)) {
     assert.ok(why.length > 4, id);
     assert.deepEqual(items.filter((item) => published.test(item.text)).map((item) => item.id), [id], `${id}: its words match its own row only`);
@@ -46,6 +77,16 @@ test('a row whose words changed is never given a tier by its id alone: it stays 
   assert.equal(tierOf({ id: 'i77', text: 'whatever', critical: true }), 'showstopper');
   assert.equal(tierOf({ id: 'i01', critical: true, tier: 'important' }), 'important', 'a tier that is given is kept');
   assert.equal(tierOf({ id: 'i12' }), 'important');
+  // What this edition decided is decided by the words of the row: another row at the same id is judged by the checklist's own mark.
+  assert.equal(tierOf({ id: 'i08', text: 'Use clear, business-friendly names for tables, columns, and measures (not TR_AMT, CustName)', critical: false }), 'showstopper');
+  assert.equal(tierOf({ id: 'i08', text: 'Something else entirely', critical: false }), 'important');
+  assert.equal(tierOf({ id: 'i09', critical: false }), 'important');
+  assert.equal(tierOf({ id: 'i01', text: '\u26A0\uFE0FUse star schema with clear fact and dimension tables', critical: true }), 'important');
+  assert.equal(tierOf({ id: 'i01', text: '\u26A0\uFE0FSomething else entirely', critical: true }), 'showstopper', 'a critical mark on a row this edition did not decide stands');
+  assert.equal(tierOf({ id: 'i01', critical: true }), 'showstopper');
+  assert.equal(recommendedWhy({ id: 'i01', text: 'Use star schema with clear fact and dimension tables' }), STRONGLY_RECOMMENDED.i01.why);
+  assert.equal(recommendedWhy({ id: 'i01', text: 'Something else entirely' }), undefined);
+  assert.equal(recommendedWhy({ id: 'i02', text: 'Use star schema' }), undefined);
 });
 
 // Two showstoppers (22.5 points each at best), four important checks (3.75 each) and two nice-to-have ones (2.5 each).
@@ -158,10 +199,12 @@ const idsIn = (markdown, heading) => {
   return [...section.matchAll(/^\| (i\d\d) /gm)].map((match) => match[1]).sort();
 };
 
-test('docs/readiness.md lists exactly the showstoppers and the nice-to-have checks of the app, each with its reason', () => {
+test('docs/readiness.md lists exactly the showstoppers, the strongly recommended and the nice-to-have checks of the app, each with its reason', () => {
   const markdown = readFileSync(guide, 'utf8').replace(/\r\n/g, '\n');
   assert.deepEqual(idsIn(markdown, 'The showstoppers'), SHOWSTOPPERS);
+  assert.deepEqual(idsIn(markdown, 'Strongly recommended'), Object.keys(STRONGLY_RECOMMENDED).sort());
   assert.deepEqual(idsIn(markdown, 'The nice-to-have checks'), NICE);
   for (const [id, { why }] of Object.entries(NICE_TO_HAVE)) assert.ok(markdown.includes(why), `${id}: the guide gives the reason the app has`);
   for (const [id, why] of Object.entries(SHOWSTOPPER_WHY)) assert.ok(markdown.includes(why), `${id}: the guide gives the reason the app has`);
+  for (const [id, { why }] of Object.entries(STRONGLY_RECOMMENDED)) assert.ok(markdown.includes(why), `${id}: the guide gives the reason the app has`);
 });

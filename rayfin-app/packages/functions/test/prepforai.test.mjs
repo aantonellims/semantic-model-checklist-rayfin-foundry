@@ -404,6 +404,10 @@ test('the authoring workflow notes reach the checks they belong to: descriptions
   assert.match(foundryGuidance('i09').how, /only the first 200 characters of a description are read/);
   assert.match(foundryGuidance('i09').how, /calculation group column should list its calculation items/);
   assert.match(foundryGuidance('i08').how, /Copilot reads names literally \(AMT is not Sales Amount\)/);
+  // The names and the descriptions are showstoppers: a fail stops the approval, so the guidance says when a model fails them, and when it only warns.
+  assert.match(foundryGuidance('i08').how, /fail = most of the visible tables, columns and measures carry technical names/);
+  assert.match(foundryGuidance('i08').how, /A naming convention alone \(snake_case, a dim_ prefix\) is a warn at most/);
+  assert.match(foundryGuidance('i09').how, /fail = almost none of the tables and measures has a description/);
   assert.match(foundryGuidance('i34').how, /polarity .*clarification-asking rules.*prioritized tables.*visualization preferences/s);
   assert.match(foundryGuidance('i37').how, /not the place for rules the model itself should enforce/);
   assert.match(foundryGuidance('i17').how, /do not mirror the report visibility as an AI schema change/);

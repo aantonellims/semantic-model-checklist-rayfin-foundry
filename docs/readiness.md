@@ -1,30 +1,42 @@
 # Copilot readiness: what must be right, and what only makes it better
 
-A review ends with dozens of findings, and most real models start with many of them open. **You do not need 100 % to enable a model for Copilot.**
-The app separates the few checks that must be right from the many that only make the answers better, and turns everything it knows into one
-number, the **readiness score**, with a verdict next to it. This page explains the three kinds of checks, the four verdicts and how the score is
-worked out, and lists every check that is a showstopper or a nice-to-have, with the reason.
+A review ends with dozens of findings, and most real models start with many of them open. **You do not need 100 % to enable a model for Copilot, and you do not
+need to restructure it.** The app separates the few checks that must be right from the many that only make the answers better, and turns everything it knows into
+one number, the **readiness score**, with a verdict next to it. This page explains the kinds of checks, the four verdicts and how the score is worked out, and lists
+every check that is a showstopper, strongly recommended or nice to have, with the reason.
 
 ## In short
 
-- A **showstopper** is a check that, when it fails, makes Copilot give wrong or misleading answers without any warning. There are nine in the
-  checklist (seven when no Data Agent is chosen). While one fails, the final approval stays locked. You fix it, or you check it yourself and mark it done.
+- A **showstopper** is a check that, when it fails, makes Copilot give wrong or misleading answers without any warning. There are ten in the checklist (eight when
+  no Data Agent is chosen), and they are the basics: **clear names and descriptions** (what Copilot reads first), the **AI data schema**, **measures and queries that
+  work**, and, when you use a Data Agent or verified answers, that these agree with the model. While one fails, the final approval stays locked. You fix it, or you
+  check it yourself and mark it done.
+- A **star schema is strongly recommended, never required.** It gives the most reliable numbers, but many models answer well without one and restructuring a model
+  takes time: it never stops the approval, and the evaluation shows whether your model needs it.
 - Every other check is **important** (it improves accuracy, speed or trust) or **nice to have** (polish, or only useful in some setups). They never
   stop the approval: they move the score, and you improve them in the order that suits you.
 - The **evaluation** (the Evaluate tab) is the other half of the confidence: it shows how a simulated assistant answers real questions on your model.
   Not having run it never blocks you either, but it caps the score, because nothing has been tested yet.
 - The score is **a guide, not a certificate**. It says how much evidence there is that the model will do well; the judgement stays with the person who owns it.
 
-## The three kinds of checks
+## Why so few must-haves
+
+A review should never feel like an exam: a long list of red items before a person has even started is how a good initiative dies. So a check is a showstopper only when
+two things are true: Copilot cannot be trusted while it fails, and a person can put it right without rebuilding anything. The names and the descriptions are the model:
+they are what Copilot reads, they are quick to write, and the **Improve** tab proposes the descriptions for you (a safe change) and better names (a change that needs review,
+because a rename can break a report: the page says which reports use the old name). A star schema is the opposite: it is the most reliable structure, but turning a
+model into one can take days, and a model that is not one can still answer well, as the evaluation shows. So it is **strongly recommended** and nothing more.
+
+## The kinds of checks
 
 | Kind | What it means | Stops the final approval? | Where it counts |
 |---|---|---|---|
-| **Showstopper** | If it fails, answers are wrong or misleading and nobody notices. These are the checks the checklist marks critical. | Yes, while it fails (until fixed, or marked done by you) | 45 points |
-| **Important** | Improves how accurate, fast and trustworthy the answers are. | No | 15 points |
+| **Showstopper** | If it fails, answers are wrong or misleading and nobody notices. Most are the checks the checklist marks critical; this edition also requires the names and the descriptions of the model. | Yes, while it fails (until fixed, or marked done by you) | 45 points |
+| **Important** | Improves how accurate, fast and trustworthy the answers are. A few are **strongly recommended**: worth doing early, never required. | No | 15 points |
 | **Nice to have** | Polish, a way of working, or only useful in some setups. | No | 5 points |
 
-Every row of the Review page shows its kind: *Showstopper* in red, *Nice to have* in grey, nothing for *important*. The tier of each of the 79 checks is
-in the *Tier* column of [the task coverage](task-coverage.md#items).
+Every row of the Review page shows its kind: *Showstopper* in red, *Strongly recommended* in blue, *Nice to have* in grey, nothing for the other *important* checks. The tier of each of
+the 79 checks is in the *Tier* column of [the task coverage](task-coverage.md#items).
 
 ## The four verdicts
 
@@ -75,25 +87,27 @@ either: only results earn points. The bands are the ones of the Evaluate tab: **
 - While a showstopper is cleared only because you marked it done, the score is **held at 79** at most: your word lets you go ahead, but it is not evidence, so it never takes the score into High.
 - A score below 100 is never rounded up to 100.
 
-Two examples, for a review of 61 checks without a Data Agent (five of the seven showstoppers apply):
+Two examples, for a review of 61 checks without a Data Agent (six of the eight showstoppers apply: a model without verified answers or a Data Agent has nothing for `i22` and `i25` to compare):
 
-- All five showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
+- All six showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
   as **87 % (High), Ready to enable**, although many items are still open. The open important and nice-to-have checks are worth 10 more points at most.
-- The same model with one failing showstopper: 36 + 31.5 + 7.5 + 2.5 = 77.5 points, shown as **59 % (Low), Not ready yet**. Marked done, the showstopper earns half
-  (40.5 + 31.5 + 7.5 + 2.5 = 82 points) and the model **can be enabled, with caveats**, shown as **79 % (Medium)**; once a run makes it pass, it is **87 % (High), Ready to enable**.
+- The same model with one failing showstopper: 37.5 + 31.5 + 7.5 + 2.5 = 79 points, shown as **59 % (Low), Not ready yet**. Marked done, the showstopper earns half
+  (41.3 + 31.5 + 7.5 + 2.5 = 82.8 points) and the model **can be enabled, with caveats**, shown as **79 % (Medium)**; once a run makes it pass, it is **87 % (High), Ready to enable**.
 
 Without an evaluation the most a model can earn is 65 points: the app says so, and **Evaluate** is the quickest way up. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
 
 ## The showstoppers
 
-Each of these is marked critical in the checklist (Microsoft's own markers, plus three this edition added), and each is shown with its reason on the
-Review page and in the report. The checks about a Data Agent (`i22`, `i39`, `i44`) only apply when a Data Agent was chosen, and `i22` and `i25` are
-not applicable when there is nothing to compare or no verified answer.
+Eight of these are marked critical in the checklist: five by Microsoft's own markers (`i17`, `i22`, `i25`, `i39`, `i44`) and three in the extra sections this edition adds
+(`i57`, `i70`, `i71`). This edition also requires the names (`i08`) and the descriptions (`i09`) of the model, which the checklist does not mark, because they are what
+Copilot reads first and the quickest things to put right. Each is shown with its reason on the Review page and in the report. The checks about a Data Agent (`i22`, `i39`, `i44`)
+only apply when a Data Agent was chosen, and `i22` and `i25` are not applicable when there is nothing to compare or no verified answer.
 
 | Check | Why it stops the approval |
 |---|---|
-| i01 Use a star schema with clear fact and dimension tables | Copilot joins facts to dimensions through the relationships. A flat, pivoted or tangled structure gives wrong numbers without any error. |
+| i08 Use clear, business-friendly names for tables, columns and measures | Copilot reads names literally. It cannot tell what TR_AMT or CustName stand for, so it picks the wrong field, or none. |
+| i09 Add descriptions to tables, columns and measures | Descriptions are what Copilot reads to tell similar fields apart and to know what a measure means. Without them it guesses from the name. |
 | i17 Select only relevant tables, columns and measures (AI data schema) | It decides which tables, columns and measures Copilot can use. Technical, duplicate or irrelevant fields in it make wrong picks likely. |
 | i22 The tables selected in the Data Agent match the AI data schema | The Data Agent and Prep for AI must expose the same tables, or the agent answers from objects the model owner left out. |
 | i25 Verified answers have 5 to 7 complete trigger questions | A verified answer returns a fixed answer when a question matches. Weak trigger questions bring back the wrong answer, or none. |
@@ -103,8 +117,23 @@ not applicable when there is nothing to compare or no verified answer.
 | i70 Realistic business questions can be written from the model | If realistic business questions cannot even be written from the model, Copilot will not be able to answer them either. |
 | i71 The queries behind those questions run and return plausible values | The queries behind realistic questions have to run and return plausible values; errors and empty results are what people would see. |
 
-Two checks that earlier editions marked critical are **important** now: the speed pattern *Avoid FILTER over entire tables* (`i58`), which is a performance
-rule, and *The Q&A setting is on* (`i78`), a service setting that Microsoft is retiring in December 2026 and that the app often cannot read.
+Three checks that the checklist or earlier editions marked critical are **not** showstoppers now: the speed pattern *Avoid FILTER over entire tables* (`i58`), which is a
+performance rule, *The Q&A setting is on* (`i78`), a service setting that Microsoft is retiring in December 2026 and that the app often cannot read, and the star schema
+(`i01`), which is strongly recommended.
+
+## Strongly recommended, never required
+
+An **important** check can be strongly recommended: it is worth doing early, it has a blue label of its own, and it never stops the approval or holds the verdict back.
+There is one today. The checklist marks it critical; this edition does not, because many models answer well without it, restructuring a model is the one change that cannot
+be made in an afternoon, and the evaluation says whether yours needs it.
+
+| Check | Why it is strongly recommended, and not required |
+|---|---|
+| i01 Use a star schema with clear fact and dimension tables | Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you. |
+
+It counts like any other important check, in the 15 points of that tier. If your model is not a star schema and its evaluation is good, nothing more is asked of you; if the
+evaluation shows wrong numbers on questions that join several tables, the structure is the first place to look, and the Improve tab says what it can and cannot change
+(flattening a snowflake needs Power Query or the source).
 
 ## The nice-to-have checks
 
@@ -143,10 +172,10 @@ These improve a model at the margin, or only matter in some setups. A model work
 
 ## Everything else is important
 
-The other 42 checks (36 of them apply without a Data Agent) are the ones that make answers accurate, fast and easy to trust: data types, names,
-descriptions, explicit measures, the default summarization, duplicate measures, what the AI data schema leaves out, the AI instructions that define
-terms, periods and preferred measures, the DAX that decides correct totals and time intelligence, and the checks that run realistic questions. They are 15
-points of the score. Fix them in the order that helps most; the Improve tab prepares the changes the app can propose.
+The other 41 checks (35 of them apply without a Data Agent) are the ones that make answers accurate, fast and easy to trust: the star schema (strongly recommended), data
+types, explicit measures, the default summarization, duplicate measures, what the AI data schema leaves out, the AI instructions that define terms, periods and preferred
+measures, the DAX that decides correct totals and time intelligence, and the checks that run realistic questions. They are 15 points of the score. Fix them in the order
+that helps most; the Improve tab prepares the changes the app can propose.
 
 ## What this does not tell you
 
@@ -159,5 +188,7 @@ Copilot, and an agent can judge a check wrongly: that is why the sign-off is you
 
 The tiers, the points and the verdicts are in [`rayfin-app/packages/functions/src/readiness.ts`](../rayfin-app/packages/functions/src/readiness.ts), computed on the
 server with the findings, your sign-offs and the evaluation, so the page and the final approval always agree. The final approval is refused by the
-server as well while a showstopper stops it. Tests pin the list of showstoppers and nice-to-have checks and this page. See
+server as well while a showstopper stops it. The two decisions of this edition (the names and descriptions are required, a star schema is only strongly recommended)
+are two short lists in that file, matched by the words of each row like the nice-to-have checks, so the checklist file itself stays as Microsoft publishes it. Tests pin the
+lists of showstoppers, strongly recommended and nice-to-have checks and this page. See
 [Final approval](architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval) for how the approval is recorded.

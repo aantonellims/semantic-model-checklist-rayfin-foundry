@@ -1583,6 +1583,25 @@ describe('the readiness on the Review page', () => {
     expect(within(row('i01')).queryByText('Critical')).toBeNull();
   });
 
+  it('marks a strongly recommended check on its row and in its drawer, with the reason, and never as a showstopper', async () => {
+    const why = 'A clear star schema gives the most reliable numbers. It never stops you.';
+    store.saved.sections = [{ ...sections[0], items: [
+      { id: 'i01', text: 'Use a star schema', critical: false, tier: 'important', recommended: why }, { id: 'i02', text: 'Fix data types', critical: false, tier: 'important' },
+    ] }];
+    store.saved.results = [finding('i01', 'fail'), finding('i02', 'pass')];
+    api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
+    await openSavedReview();
+    const row = (id: string) => screen.getByRole('checkbox', { name: `Select ${id}` }).closest('tr') as HTMLElement;
+    expect(within(row('i01')).getByText('Strongly recommended')).toBeVisible();
+    expect(within(row('i01')).queryByText('Showstopper')).toBeNull();
+    expect(within(row('i02')).queryByText(/Strongly recommended|Showstopper|Nice to have/)).toBeNull();
+    fireEvent.click(within(row('i01')).getByRole('button', { name: /Use a star schema/ }));
+    const drawer = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(drawer).getByText('Strongly recommended')).toBeVisible();
+    expect(within(drawer).getByText(why)).toBeVisible();
+    expect(within(drawer).queryByText('Showstopper')).toBeNull();
+  });
+
   it('lists a showstopper that was marked done by its title, without the warning sign of the checklist source', async () => {
     store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
     store.saved.results = [finding('i01', 'fail')];
