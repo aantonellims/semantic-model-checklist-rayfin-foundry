@@ -64,7 +64,7 @@ test('every checklist item is restated for this runtime: queries use run_dax, no
       assert.ok(foundryGuidance(id).how.includes(to), `${id}: rewrite not applied`);
     }
   }
-  assert.equal(foundryGuidance('i13').how, `${guidanceFor('i13').how}${describeFixable('i13')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
+  assert.equal(foundryGuidance('i60').how, `${guidanceFor('i60').how}${describeFixable('i60')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
   assert.match(foundryGuidance('i74').how, /twice with run_dax/);
   // The prompt the agent actually receives uses the restated guidance, not the shared local-edition text.
   const dax = { id: 's8', title: 'DAX', scope: 'model', notes: [], items: [{ id: 'i74', text: 'Query speed', critical: false }, { id: 'i04', text: 'Partitions', critical: false }] };

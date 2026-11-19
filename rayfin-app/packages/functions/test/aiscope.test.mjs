@@ -1,0 +1,305 @@
+import { after, afterEach, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, describeAiFacts, describeAiScope, technicalReasons } from '../dist/aiScope.js';
+import { buildAiContext, scanDefinition } from '../dist/aiContext.js';
+import { VERDICT_RULES, reviewPrompt, reviewSection } from '../dist/engine.js';
+import { foundryGuidance } from '../dist/foundryGuidance.js';
+import { resourceDir } from '../dist/resources.js';
+
+const json = (value) => JSON.stringify(value);
+const tmdl = (...lines) => lines.join('\n');
+const info = { displayName: 'Plant ops' };
+
+// A small model prepared for AI on purpose: the sales side is kept away from the AI, so its cryptic names, bare columns and wrong defaults must not count.
+const model = tmdl('model Model', '\tculture: en-US', '\tdiscourageImplicitMeasures', '', 'annotation PBI_ProTooling = ["CopilotTooling_PrepDataForAI"]', '');
+const lines = tmdl(
+  '/// Production lines of the plants.',
+  'table Lines',
+  '\tlineageTag: t-lines',
+  '',
+  '\t/// The line name shown to people.',
+  '\tcolumn Name',
+  '\t\tdataType: string',
+  '\t\tisDefaultLabel',
+  '\t\tlineageTag: c-name',
+  '',
+  '\t/// Key of the line.',
+  '\tcolumn LineID',
+  '\t\tdataType: int64',
+  '\t\tisKey',
+  '\t\tsummarizeBy: sum',
+  '',
+  '\tcolumn line_code',
+  '\t\tdataType: string',
+  '',
+);
+const log = tmdl(
+  '/// One row per line and day.',
+  'table ProductionLog',
+  '\tcolumn Day',
+  '\t\tdataType: dateTime',
+  '\t\tsummarizeBy: none',
+  '',
+  '\t/// Units made.',
+  '\tcolumn Qty',
+  '\t\tdataType: int64',
+  '\t\tsummarizeBy: sum',
+  '',
+  '\t/// Scrap rate of the row.',
+  '\tcolumn ScrapRate',
+  '\t\tdataType: double',
+  '',
+  '\t/// Calendar year.',
+  '\tcolumn Year',
+  '\t\tdataType: int64',
+  '\t\tsummarizeBy: sum',
+  '',
+  '\tcolumn Shift',
+  '\t\tdataType: int64',
+  '\t\tsummarizeBy: none',
+  '',
+);
+const sales = tmdl(
+  'table Sales',
+  '\tcolumn sls_amt',
+  '\t\tdataType: decimal',
+  '\t\tsummarizeBy: sum',
+  '',
+  '\tcolumn CustKey',
+  '\t\tdataType: int64',
+  '',
+);
+const measures = tmdl(
+  "table 'Business Measures'",
+  '',
+  '\t/// Units made in the period.',
+  "\tmeasure 'Production Qty' = SUM(ProductionLog[Qty])",
+  '\t\tformatString: #,##0',
+  '',
+  "\tmeasure 'Scrap Units' = 1",
+  '\t\tformatString: #,##0',
+  '',
+  '\tmeasure sls_amt_x = SUM(Sales[sls_amt])',
+  '',
+);
+const relationships = tmdl(
+  'relationship r1', '\tfromColumn: ProductionLog.Day', '\ttoColumn: Lines.Name', '',
+  'relationship r2', '\tfromColumn: Sales.CustKey', '\ttoColumn: ProductionLog.Qty', '',
+);
+const schema = (overrides = {}) => ({
+  tables: [
+    { id: 't1', name: 'Lines', visibility: 'Visible', synonyms: ['production line'], columns: [{ name: 'Name', visibility: 'Visible', synonyms: ['line'] }, { name: 'LineID', visibility: 'Visible' }, { name: 'line_code', visibility: 'Hidden' }], measures: [] },
+    { id: 't2', name: 'ProductionLog', visibility: 'Visible', columns: [{ name: 'Day', visibility: 'Visible' }, { name: 'Qty', visibility: 'Visible' }, { name: 'ScrapRate', visibility: 'Visible' }, { name: 'Year', visibility: 'Visible' }, { name: 'Shift', visibility: 'Visible' }], measures: [] },
+    { id: 't3', name: 'Sales', visibility: 'Hidden', columns: [{ name: 'sls_amt', visibility: 'Hidden' }, { name: 'CustKey', visibility: 'Hidden' }], measures: [] },
+    { id: 't4', name: 'Business Measures', visibility: 'Visible', columns: [], measures: [{ name: 'Production Qty', visibility: 'Visible', synonyms: ['units made'] }, { name: 'Scrap Units', visibility: 'Visible' }, { name: 'sls_amt_x', visibility: 'Hidden' }] },
+  ],
+  ...overrides,
+});
+const parts = {
+  'definition/model.tmdl': model,
+  'definition/tables/Lines.tmdl': lines,
+  'definition/tables/ProductionLog.tmdl': log,
+  'definition/tables/Sales.tmdl': sales,
+  'definition/tables/Business Measures.tmdl': measures,
+  'definition/relationships.tmdl': relationships,
+  'definition/cultures/en-US.tmdl': 'cultureInfo en-US\n',
+};
+const prepared = new Map(Object.entries({ ...parts, 'Copilot/schema.json': json(schema()) }));
+const unrestricted = new Map(Object.entries(parts));
+
+const names = (context) => ({
+  tables: context.tables.map((table) => table.name).sort(),
+  columns: context.tables.flatMap((table) => table.columns.map((column) => `${table.name}[${column.name}]`)).sort(),
+  measures: context.tables.flatMap((table) => table.measures.map((measure) => `${table.name}[${measure.name}]`)).sort(),
+});
+
+test('the scope lists what the AI data schema leaves out, from the same view the evaluation of the model uses', () => {
+  const text = describeAiScope(prepared, info);
+  assert.match(text, /^AI scope of this model \(what the AI assistants/);
+  assert.match(text, /- AI data schema: saved by the model owner \(Copilot\/schema\.json\)\./);
+  assert.match(text, /- In scope: 3 of 4 tables, 7 of 10 columns and 2 of 3 measures\./);
+  assert.match(text, /- Excluded tables \(1, with all their columns and measures\): Sales\./);
+  assert.match(text, /- Excluded columns of the tables that stay in scope \(1\): Lines\[line_code\]\./);
+  assert.match(text, /- Excluded measures of the tables that stay in scope \(1\): Business Measures\[sls_amt_x\]\./);
+  assert.match(text, /An excluded object cannot mislead an AI assistant: never count it in a total, never list it as a finding and never let it lower a verdict/);
+  assert.match(text, /relationships between in-scope tables and the objects that an in-scope measure calls/);
+  assert.match(text, /answerable with in-scope objects only/);
+  // The same objects the simulated assistant of the evaluation sees: the review and the evaluation cannot disagree about what is in scope.
+  const context = buildAiContext(prepared, info);
+  assert.deepEqual(names(context), {
+    tables: ['Business Measures', 'Lines', 'ProductionLog'],
+    columns: ['Lines[LineID]', 'Lines[Name]', 'ProductionLog[Day]', 'ProductionLog[Qty]', 'ProductionLog[ScrapRate]', 'ProductionLog[Shift]', 'ProductionLog[Year]'].sort(),
+    measures: ['Business Measures[Production Qty]', 'Business Measures[Scrap Units]'],
+  });
+});
+
+test('with no saved schema the objects hidden in the model are the ones left out, and a model that excludes nothing says so in one line', () => {
+  const hidden = new Map([...unrestricted, ['definition/tables/Sales.tmdl', tmdl('table Sales', '\tisHidden', '\tcolumn sls_amt', '\t\tdataType: decimal', '')]]);
+  const text = describeAiScope(hidden, info);
+  assert.match(text, /not saved, so the objects hidden in the model are the ones left out/);
+  assert.match(text, /Excluded tables \(1, with all their columns and measures\): Sales\./);
+  const all = describeAiScope(unrestricted, info);
+  assert.match(all, /Nothing is excluded: every table, column and measure of the model is in scope \(4 tables, 10 columns, 3 measures\)\./);
+  assert.doesNotMatch(all, /never let it lower a verdict/);
+});
+
+test('the scanner reads the properties the facts need and the model flag, with bare flags and quoted values', () => {
+  const scan = scanDefinition(prepared);
+  assert.equal(scan.discourageImplicitMeasures, true);
+  assert.equal(scanDefinition(unrestricted).discourageImplicitMeasures, true);
+  assert.equal(scanDefinition(new Map([['definition/model.tmdl', 'model Model\n\tculture: en-US\n']])).discourageImplicitMeasures, false);
+  assert.equal(scanDefinition(new Map([['definition/model.tmdl', 'model Model\n\tdiscourageImplicitMeasures: false\n']])).discourageImplicitMeasures, false);
+  const column = (table, name) => scan.tables.get(table.toLowerCase()).columns.find((entry) => entry.name === name);
+  assert.deepEqual([column('Lines', 'Name').isDefaultLabel, column('Lines', 'LineID').isKey, column('Lines', 'LineID').summarizeBy, column('ProductionLog', 'ScrapRate').summarizeBy], [true, true, 'sum', '']);
+  assert.equal(column('ProductionLog', 'Day').summarizeBy, 'none');
+});
+
+test('descriptions are counted over what is in scope, so the bare objects of an excluded table never count', () => {
+  const facts = describeAiFacts(prepared, info, ['i09']);
+  assert.match(facts, /^Facts about the objects in scope, counted from the definition/);
+  assert.match(facts, /- i09 descriptions: tables 2 of 3 \(67 %\) have one; columns 5 of 7 \(71 %\); measures 1 of 2 \(50 %\)\./);
+  assert.match(facts, /Without a description: tables Business Measures; columns ProductionLog\[Day\], ProductionLog\[Shift\]; measures \[Scrap Units\]\./);
+  assert.doesNotMatch(facts, /sls_amt|CustKey|Sales/, 'the excluded sales side is not counted');
+  // Without the schema the whole model counts: the same objects are then bare.
+  assert.match(describeAiFacts(unrestricted, info, ['i09']), /measures 1 of 3 \(33 %\)/);
+});
+
+test('names that look technical are candidates by their form, and business names are not flagged', () => {
+  assert.deepEqual(technicalReasons('Customer Name'), []);
+  assert.deepEqual(technicalReasons('Sales Amount'), []);
+  assert.deepEqual(technicalReasons('Q1 Sales'), []);
+  assert.deepEqual(technicalReasons('FY24 Plan'), []);
+  assert.deepEqual(technicalReasons('OEE %'), []);
+  assert.deepEqual(technicalReasons('line_name'), ['underscore']);
+  assert.deepEqual(technicalReasons('dim_Product'), ['underscore', 'technical prefix']);
+  assert.deepEqual(technicalReasons('DimProduct'), ['technical prefix', 'joined words']);
+  assert.deepEqual(technicalReasons('Factory Output'), []);
+  assert.deepEqual(technicalReasons('Dimension'), []);
+  assert.deepEqual(technicalReasons('gm2 pct'), ['digits inside a word']);
+  assert.deepEqual(technicalReasons('CustName'), ['joined words']);
+  const facts = describeAiFacts(prepared, info, ['i08']);
+  assert.match(facts, /- i08 names: 3 of 12 \(25 %\) of the in-scope table, column and measure names look technical by their form: ProductionLog \(joined words\), Lines\[LineID\] \(joined words\), ProductionLog\[ScrapRate\] \(joined words\)\./);
+  assert.doesNotMatch(facts, /sls_amt|line_code/, 'excluded objects are not candidates');
+  assert.match(facts, /a naming convention alone .* is readable, an abbreviation that its description or synonyms explain is not cryptic/);
+  assert.match(describeAiFacts(unrestricted, info, ['i08']), /Sales\[sls_amt\] \(underscore\)/);
+});
+
+test('synonyms, row labels and summarization are counted for the objects in scope', () => {
+  const synonyms = describeAiFacts(prepared, info, ['i10']);
+  assert.match(synonyms, /- i10 synonyms in the AI data schema: tables 1 of 3 \(33 %\); columns 1 of 7 \(14 %\); measures 1 of 2 \(50 %\) have at least one\./);
+  assert.match(synonyms, /linguistic metadata \(cultures\/\*\.tmdl\): synonyms stored there are not counted above, read them/);
+  assert.match(describeAiFacts(new Map([...prepared].filter(([path]) => !path.includes('cultures'))), info, ['i10']), /The definition has no linguistic metadata/);
+
+  const labels = describeAiFacts(prepared, info, ['i11']);
+  assert.match(labels, /- i11 row labels: 1 dimension table in scope .*With a default label column \(isDefaultLabel\): Lines \(Name\)\. Without one: none\./);
+  const none = describeAiFacts(new Map([...prepared].filter(([path]) => !path.includes('relationships'))), info, ['i11']);
+  assert.match(none, /no dimension table .* was found in scope/);
+
+  const implicit = describeAiFacts(prepared, info, ['i12']);
+  assert.match(implicit, /the model sets discourageImplicitMeasures/);
+  assert.match(implicit, /In-scope numeric columns: 5, of which 4 are summed .* and 3 of those are neither hidden in the model nor keys: ProductionLog\[Qty\], ProductionLog\[ScrapRate\], ProductionLog\[Year\]/);
+  assert.match(implicit, /In-scope measures without a format string: 0 of 2 \(0 %\): none\./);
+  assert.match(describeAiFacts(unrestricted, info, ['i12']), /\[sls_amt_x\]/, 'a measure without a format string is named');
+
+  const summarization = describeAiFacts(prepared, info, ['i13']);
+  assert.match(summarization, /of 5 in-scope numeric columns, 4 are summed .*, 1 set to none and 0 use another aggregation\./);
+  assert.match(summarization, /name or the key flag says they should not be added up .*: Lines\[LineID\] \(sum\), ProductionLog\[ScrapRate\] \(default\), ProductionLog\[Year\] \(sum\)\./);
+  assert.match(summarization, /The model discourages implicit measures, so a wrong default matters less/);
+  assert.doesNotMatch(summarization, /sls_amt|CustKey/);
+});
+
+test('the facts only cover the checks that are asked for, and never throw', () => {
+  assert.equal(describeAiFacts(prepared, info, ['i05', 'i57']), '');
+  const some = describeAiFacts(prepared, info, ['i09', 'i13', 'i57']);
+  assert.match(some, /- i09 descriptions/);
+  assert.match(some, /- i13 default summarization/);
+  assert.doesNotMatch(some, /- i08 names|- i10 synonyms/);
+  assert.equal(describeAiFacts(new Map(), info, ['i09']).includes('i09 descriptions: tables 0 of 0'), true);
+  const broken = new Map([['Copilot/schema.json', '{not json'], ['definition/tables/A.tmdl', 'table A\n\tcolumn X\n']]);
+  assert.doesNotThrow(() => describeAiScope(broken, info));
+  assert.doesNotThrow(() => describeAiFacts(broken, info, [...AI_FACT_ITEMS]));
+  assert.equal(describeAiScope(null, info), '', 'a definition that cannot be read gives no block rather than an error');
+  assert.equal(describeAiFacts(null, info, ['i09']), '');
+});
+
+test('the scope reaches the checks that judge the model, the facts only the checks that count', () => {
+  for (const id of ['i01', 'i02', 'i08', 'i13', 'i15', 'i57', 'i65', 'i69', 'i70', 'i74', 'i77']) assert.ok(AI_SCOPE_ITEMS.has(id), id);
+  for (const id of ['i14', 'i16', 'i17', 'i21', 'i22', 'i30', 'i39', 'i78', 'i79']) assert.ok(!AI_SCOPE_ITEMS.has(id), `${id} judges the configuration or the reports, not the model`);
+  assert.deepEqual([...AI_FACT_ITEMS].sort(), ['i08', 'i09', 'i10', 'i11', 'i12', 'i13']);
+});
+
+const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 'token', runtime: 'copilot' };
+const access = (files) => ({ workspaceId: 'workspace', modelId: 'model', loadDefinition: async () => files, executeDax: async () => ({ rowCount: 0, rows: [] }) });
+const verdict = (itemId) => ({ item_id: itemId, status: 'pass', headline: 'Fine', evidence: '- **Rule:** met', recommendation: '', fixable: false });
+const originalFetch = globalThis.fetch;
+beforeEach(() => { globalThis.fetch = async () => new Response(JSON.stringify({ id: 'r', status: 'completed', output: [] })); });
+afterEach(() => { globalThis.fetch = originalFetch; });
+after(() => rmSync(resourceDir(), { recursive: true, force: true }));
+
+test('a review step gets the scope for the checks that judge the model and the facts for the checks that count, and every step gets the rules for deciding a status', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
+    const body = JSON.parse(init.body);
+    requests.push(String(body.input));
+    const ids = [...String(body.input).matchAll(/^- (i\d+)[ :]/gm)].map((match) => match[1]);
+    return new Response(JSON.stringify({ id: 'r', status: 'completed', output: ids.map((id) => ({ type: 'function_call', name: 'record_item_result', arguments: JSON.stringify(verdict(id)), call_id: id })) }));
+  };
+  const run = (section, itemIds, files = prepared) => reviewSection(client, { section, itemIds, model: access(files), info: { id: 'model', ...info }, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000 });
+  const section = (id, scope, ids) => ({ id, title: id, scope, notes: [], items: ids.map((item) => ({ id: item, text: item, critical: false })) });
+
+  await run(section('s1', 'model', ['i08', 'i09', 'i05']), ['i08', 'i09', 'i05']);
+  assert.match(requests[0], /AI scope of this model \(what the AI assistants/);
+  assert.match(requests[0], /- i08 names: /);
+  assert.match(requests[0], /- i09 descriptions: /);
+  assert.doesNotMatch(requests[0], /- i10 synonyms|- i13 default/, 'only the facts of the checks in this step');
+  assert.ok(requests[0].includes(VERDICT_RULES));
+
+  await run(section('s1', 'model', ['i05']), ['i05']);
+  assert.match(requests[1], /AI scope of this model/);
+  assert.doesNotMatch(requests[1], /Facts about the objects in scope/, 'no fact check in this step, no facts');
+
+  await run(section('s4', 'model', ['i30']), ['i30']);
+  assert.doesNotMatch(requests[2], /AI scope of this model/, 'the Prep for AI checks judge the configuration, which has its own digest');
+  assert.ok(requests[2].includes(VERDICT_RULES));
+
+  await run(section('s7', 'model', ['i60', 'i65']), ['i60', 'i65']);
+  assert.match(requests[3], /AI scope of this model/);
+
+  await run(section('s6', 'dataagent', ['i45']), ['i45']);
+  assert.doesNotMatch(requests[4], /AI scope of this model/);
+  assert.ok(requests[4].includes(VERDICT_RULES));
+});
+
+test('the rules for deciding a status make pass reachable, keep the item\'s own rule first and never allow a recommendation the service refuses', () => {
+  assert.match(VERDICT_RULES, /where the item's own text gives a pass, warn or fail rule, that rule prevails/);
+  assert.match(VERDICT_RULES, /Judge only the criterion of the item\. A problem that belongs to another item/);
+  assert.match(VERDICT_RULES, /pass = the criterion is met in practice: the exceptions are few \(about one object in ten at most\)/);
+  assert.match(VERDICT_RULES, /never turn a pass into a warn/);
+  assert.match(VERDICT_RULES, /fail = the criterion is largely unmet \(most objects\), or the model gives wrong or impossible answers because of it/);
+  assert.match(VERDICT_RULES, /one wrong result of a measure or question that people would ask about is enough; a secondary measure or an edge case is a warn/);
+  assert.match(VERDICT_RULES, /What cannot be verified from here by design .* is not a gap/);
+  assert.match(VERDICT_RULES, /turning on Q&A in a model prepared with the Copilot tooling experience/);
+  const section = { id: 's1', title: 'Model', scope: 'model', notes: [], items: [{ id: 'i05', text: 'Fix data types', critical: false }] };
+  const prompt = reviewPrompt(section, access(prepared), { id: 'model', ...info }, 'Workspace');
+  assert.ok(prompt.indexOf(VERDICT_RULES) < prompt.indexOf('Assess every item below'));
+});
+
+test('the hygiene checks that could never pass now say what a pass, a warn and a fail are, in scope and with reference points', () => {
+  const how = (id) => foundryGuidance(id).how;
+  assert.match(how('i01'), /A model that is not a strict star schema but answers correctly is a warn at most/);
+  assert.match(how('i03'), /pass = the model is small for its content/);
+  assert.match(how('i05'), /How the source system formats a value cannot be seen from here: that is not a gap/);
+  assert.match(how('i11'), /pass or warn only/);
+  assert.match(how('i12'), /discourageImplicitMeasures/);
+  assert.match(how('i13'), /When the model sets discourageImplicitMeasures a wrong default matters less: a warn at most/);
+  assert.match(how('i17'), /Judge what is SELECTED: whether an object that people need is missing from the selection belongs to the check about fields needed by the questions \(i21\)/);
+  assert.match(how('i17'), /roughly a third or more of the selected columns and measures are technical or helper objects/);
+  assert.match(how('i21'), /Judge it by the questions that can no longer be answered/);
+  assert.match(how('i65'), /Whether a time-intelligence measure returns the right value belongs to the check of the key measures \(i57\)/);
+  assert.match(how('i69'), /A measure that is wrong for another reason .* belongs to the check of the key measures \(i57\): do not repeat it here/);
+  assert.match(how('i74'), /pass = every query returned in under 1 second on its second run/);
+  assert.match(how('i74'), /The cold cache cannot be tested here: it is never a finding/);
+});

@@ -119,7 +119,7 @@ only apply when a Data Agent was chosen, and `i22` and `i25` are not applicable 
 | i71 The queries behind those questions run and return plausible values | The queries behind realistic questions have to run and return plausible values; errors and empty results are what people would see. |
 
 Three checks that the checklist or earlier editions marked critical are **not** showstoppers now: the speed pattern *Avoid FILTER over entire tables* (`i58`), which is a
-performance rule, *The Q&A setting is on* (`i78`), a service setting that Microsoft is retiring in December 2026 and that the app often cannot read, and the star schema
+performance rule, *The Q&A setting is on* (`i78`), a setting that does not apply to a model prepared with the Copilot tooling experience (the service makes the switch unavailable), that Microsoft is retiring (announced for February 2027) and that the app often cannot read, and the star schema
 (`i01`), which is strongly recommended.
 
 ## Strongly recommended, never required

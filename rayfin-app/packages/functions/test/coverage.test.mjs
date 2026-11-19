@@ -6,6 +6,7 @@ import { LIMITS, SIMULATED_ITEMS, coverageRows, evidenceSources, fixOf, renderCo
 import { checklist } from '../dist/runs.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS } from '../dist/prepForAi.js';
+import { AI_FACT_ITEMS, AI_SCOPE_ITEMS } from '../dist/aiScope.js';
 import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS } from '../dist/engine.js';
 import { resourceDir } from '../dist/resources.js';
 
@@ -31,7 +32,8 @@ test('the coverage lists every item once, each with the evidence it gets, and no
   assert.match(text, /\| i14 \|.*\| TMDL, report scan \|/);
   assert.match(text, /\| i79 \|.*\| TMDL, report scan \|/);
   assert.match(text, /\| i54 \|.*\| TMDL, Data Agent digest, Git \|/);
-  assert.match(text, /\| i76 \|.*\| TMDL, live DAX, Prep for AI digest, simulation \|/);
+  assert.match(text, /\| i76 \|.*\| TMDL, live DAX, Prep for AI digest, AI scope, simulation \|/);
+  assert.match(text, /\| i08 \|.*\| TMDL, AI scope, Computed facts \|/);
   assert.match(text, new RegExp(`Every one of the ${total} items is executed by an agent`));
 });
 
@@ -55,6 +57,8 @@ test('the evidence of each item follows the sets the engine uses to build the ta
     for (const item of section.items) {
       const sources = evidenceSources(item, section);
       assert.equal(sources.includes('Prep for AI digest'), PREP_FOR_AI_ITEMS.has(item.id), item.id);
+      assert.equal(sources.includes('AI scope'), AI_SCOPE_ITEMS.has(item.id), item.id);
+      assert.equal(sources.includes('Computed facts'), AI_FACT_ITEMS.has(item.id), item.id);
       assert.equal(sources.includes('report scan'), REPORT_ITEMS.has(item.id) || VISUAL_ITEMS.has(item.id), item.id);
       assert.equal(sources.includes('Git'), GIT_ITEMS.has(item.id), item.id);
       assert.equal(sources.includes('earlier findings'), FINDINGS_ITEMS.has(item.id), item.id);

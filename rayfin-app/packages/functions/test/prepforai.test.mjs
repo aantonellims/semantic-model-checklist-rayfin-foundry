@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects, triggerOverlaps } from '../dist/prepForAi.js';
+import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects, triggerOverlaps, usesCopilotTooling } from '../dist/prepForAi.js';
 import { FOUNDRY_OVERRIDES, foundryGuidance } from '../dist/foundryGuidance.js';
 import { reviewPrompt, reviewSection } from '../dist/engine.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -125,11 +125,32 @@ test('the case of the real ManufacturingOps model: Q&A off, no AI instructions, 
     ['Copilot/examplePrompts.json', json({ prompts: ['What are sales by product?'] })],
   ]);
   const digest = describePrepForAi(files);
-  assert.match(digest, /settings\.qnaEnabled\): OFF\. Q&A must be on to author verified answers and AI instructions/);
+  // The model is prepared with the Copilot tooling experience: the service shows its Q&A switch as unavailable, so Q&A being off is not a gap and never a recommendation.
+  assert.match(digest, /settings\.qnaEnabled\): OFF\. This model is prepared with the Copilot tooling experience/);
+  assert.match(digest, /"Q&A is unavailable when using the Copilot tooling experience"/);
+  assert.match(digest, /Q&A being off is the normal state of this model: it is not a gap, it is not a prerequisite of anything in this checklist, and it can never be recommended/);
+  assert.doesNotMatch(digest, /Q&A must be on/);
   assert.match(digest, /AI instructions: NOT configured/);
   assert.match(digest, /Verified answers: NONE configured/);
   assert.match(digest, /Example prompts \(Copilot\/examplePrompts\.json\): 1: "What are sales by product\?"/);
   assert.doesNotMatch(digest, /has no Copilot\/ part at all/);
+});
+
+test('a model is on the Copilot tooling experience when it has Copilot parts or the tooling annotation, and only then is Q&A off a normal state', () => {
+  const annotated = new Map([['definition/model.tmdl', 'model Model\n\tculture: en-US\n\nannotation PBI_ProTooling = ["DevMode","CopilotTooling_PrepDataForAI"]\n']]);
+  const plain = new Map([['definition/model.tmdl', 'model Model\n\tculture: en-US\n\nannotation PBI_ProTooling = ["DevMode"]\n']]);
+  assert.equal(usesCopilotTooling(annotated), true);
+  assert.equal(usesCopilotTooling(plain), false);
+  assert.equal(usesCopilotTooling(new Map([['Copilot/settings.json', '{}']])), true);
+  assert.equal(usesCopilotTooling(bare), false);
+  assert.equal(readPrepForAi(annotated).copilotTooling, true);
+  const off = new Map([...plain, ['definition.pbism', json({ settings: { qnaEnabled: false } })]]);
+  assert.match(describePrepForAi(off), /OFF\. This model does not use the Copilot tooling experience, and Microsoft documents Q&A as required there/);
+  assert.doesNotMatch(describePrepForAi(off), /normal state of this model/);
+  assert.match(describePrepForAi(new Map([...annotated, ['definition.pbism', json({ settings: { qnaEnabled: false } })]])), /normal state of this model/);
+  assert.match(foundryGuidance('i78').how, /When the model uses the Copilot tooling experience, Q&A does not apply[\s\S]*Record not_applicable[\s\S]*never recommend turning Q&A on/);
+  assert.match(foundryGuidance('i78').how, /February 2027/);
+  assert.doesNotMatch(foundryGuidance('i78').how, /December 2026/);
 });
 
 test('the digest shows the AI instructions as data, line by line, so nothing in them can pass for the prompt', () => {
@@ -176,7 +197,7 @@ test('the digest says how the tables are stored, from the partitions of the TMDL
   assert.match(describePrepForAi(files), /- Storage modes \(the mode of each table's partitions, from the TMDL files\): import 3 tables; directLake 1 table \(Sales\); directQuery 1 table \(Orders\); not stated 1 table \(Plain\)\./);
   assert.match(describePrepForAi(new Map([['definition/tables/Bare.tmdl', 'table Bare\n\tcolumn A\n']])), /- Storage modes: no table partition was found in the TMDL files\./);
   assert.match(describePrepForAi(bare), /settings\.qnaEnabled\): not set in the definition \(Microsoft documents it as on by default for Import and Direct Lake models\)/);
-  assert.match(describePrepForAi(new Map([['definition.pbism', json({ settings: { qnaEnabled: false } })]])), /OFF\. Q&A must be on .* and for instance value indexing/);
+  assert.match(describePrepForAi(new Map([['definition.pbism', json({ settings: { qnaEnabled: false } })]])), /OFF\. This model does not use the Copilot tooling experience, and Microsoft documents Q&A as required there .* and for instance value indexing/);
   assert.match(describePrepForAi(configured), /Copilot\/settings\.json indexingEnabled: true \(informational: Microsoft's documentation does not describe this flag\)/);
 });
 
@@ -307,7 +328,7 @@ test('the review prompt carries the Prep for AI configuration only when it was s
   const without = reviewPrompt(section, model(configured), info, 'Workspace');
   assert.doesNotMatch(without, /Prep for AI configuration of this model/);
   const withDigest = reviewPrompt(section, model(configured), info, 'Workspace', undefined, 'DIGEST-TEXT');
-  assert.match(withDigest, /Prep for AI configuration of this model \(assess it; the checks below refer to it\):\nDIGEST-TEXT\nAssess every item below/);
+  assert.match(withDigest, /Prep for AI configuration of this model \(assess it; the checks below refer to it\):\nDIGEST-TEXT\nHow to decide the status of each item[\s\S]*\nAssess every item below/);
   assert.match(withDigest, /- i30: Define business terminology\n {4}How to assess: Assess the AI instructions in the Prep for AI configuration/);
   assert.doesNotMatch(withDigest, /not in TMDL|invisible/);
 });
@@ -405,9 +426,11 @@ test('the authoring workflow notes reach the checks they belong to: descriptions
   assert.match(foundryGuidance('i09').how, /calculation group column should list its calculation items/);
   assert.match(foundryGuidance('i08').how, /Copilot reads names literally \(AMT is not Sales Amount\)/);
   // The names and the descriptions are showstoppers: a fail stops the approval, so the guidance says when a model fails them, and when it only warns.
-  assert.match(foundryGuidance('i08').how, /fail = most of the visible tables, columns and measures carry technical names/);
-  assert.match(foundryGuidance('i08').how, /A naming convention alone \(snake_case, a dim_ prefix\) is a warn at most/);
-  assert.match(foundryGuidance('i09').how, /fail = almost none of the tables and measures has a description/);
+  assert.match(foundryGuidance('i08').how, /pass = no more than about one name in ten is cryptic and none of them is a main table or a headline measure/);
+  assert.match(foundryGuidance('i08').how, /most names follow a technical convention \(snake_case, a dim_ prefix\) although they are readable/);
+  assert.match(foundryGuidance('i08').how, /fail = most of the in-scope tables, columns and measures carry names that are cryptic/);
+  assert.match(foundryGuidance('i09').how, /pass = at least 90 % of the tables and measures and at least 80 % of the columns have a description/);
+  assert.match(foundryGuidance('i09').how, /fail = fewer than about a third of the tables and measures has a description/);
   assert.match(foundryGuidance('i34').how, /polarity .*clarification-asking rules.*prioritized tables.*visualization preferences/s);
   assert.match(foundryGuidance('i37').how, /not the place for rules the model itself should enforce/);
   assert.match(foundryGuidance('i17').how, /do not mirror the report visibility as an AI schema change/);
