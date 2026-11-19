@@ -300,6 +300,8 @@ test('the hygiene checks that could never pass now say what a pass, a warn and a
   assert.match(how('i21'), /Judge it by the questions that can no longer be answered/);
   assert.match(how('i65'), /Whether a time-intelligence measure returns the right value belongs to the check of the key measures \(i57\)/);
   assert.match(how('i69'), /A measure that is wrong for another reason .* belongs to the check of the key measures \(i57\): do not repeat it here/);
+  assert.match(how('i69'), /a Year or Month column next to the Date table\) that is in scope, that column too/);
+  assert.match(how('i72'), /A term that is ambiguous or undefined .* belongs to the checks about synonyms, questions the model answers poorly and business terms/);
   assert.match(how('i74'), /pass = every query returned in under 1 second on its second run/);
   assert.match(how('i74'), /The cold cache cannot be tested here: it is never a finding/);
 });

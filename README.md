@@ -75,7 +75,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![The final approval once the three showstoppers were marked done: the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asks for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
 
-<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. More in [docs/usage.md](docs/usage.md).</sub>
 
 How it fits together:
 
