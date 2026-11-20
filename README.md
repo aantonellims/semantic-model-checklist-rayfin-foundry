@@ -107,6 +107,26 @@ Two commands, in this order. Both are safe to run again: every step is idempoten
 
 `node scripts/deploy.mjs --subscription <id>` runs both steps in one command.
 
+### The deployment plan
+
+One phase at a time, from a clean machine to a working app. Every phase is safe to repeat: the scripts find what exists and continue.
+
+| # | Phase | What happens | Who can do it | About | Safe to repeat |
+|---|---|---|---|---|---|
+| 0 | **Get ready** | The tools, an Azure subscription you own, a Fabric capacity that is running, permission to create Microsoft Entra app registrations ([what you need](#1-what-you-need)) | You | 10 min | n/a |
+| 1 | **Check** | `node scripts/preflight.mjs --subscription <id>` reads only and says what to fix, for both steps | Anyone who can sign in | 1 min | yes |
+| 2 | **Provision** | `node scripts/provision.mjs --subscription <id>`: the Microsoft Foundry account, project and model deployment, the Entra service principal that calls the agents, the Skills and the eight agents | Owner of the subscription; can create app registrations | 12 to 16 min | yes |
+| 3 | **Deploy the app** | `node scripts/deploy-rayfin.mjs`: the Fabric workspace and the Rayfin app (UI, database, authentication, functions), the sign-in app registration, the secrets, and a check of the result | Can create a workspace and a Rayfin app on the capacity | 7 to 8 min | yes |
+| 4 | **Approve the sign-in** | A tenant administrator approves the delegated Power BI scopes once, so that nobody sees Microsoft's consent screen ([step 4](#4-approve-the-sign-in-once-a-tenant-administrator)) | Global, Privileged Role or Cloud Application Administrator | 2 min | n/a |
+| 5 | **Open and verify** | Open the link the script printed and wait for *Microsoft Foundry agents ready*; `node scripts/smoke.mjs` checks the deployment again | Anyone with access to the app | 5 min | yes |
+| 6 | **Try it** | Two demo semantic models of the same business, one generic and one prepared for AI, to see what the app says about each ([Try it on the demo models](#try-it-on-the-demo-models)) | Can create a workspace on the capacity | 25 min, then the reviews | yes |
+
+**Two ways to run phases 1 to 3.** From a terminal, with the commands below, on a machine that has Node.js, the Azure CLI and azd. Or from a **Fabric notebook** that installs them in its own session, downloads this repository, signs you in with a device code and runs the same two scripts ([Deploy from a Fabric notebook](#deploy-from-a-fabric-notebook)). The notebook is for someone who has a browser and a Fabric workspace and no machine to install anything on; the terminal is for deploying often, several environments, your own names for the Azure resources, or removing a deployment later (the notebook keeps no state between sessions).
+
+**What it costs.** The Fabric capacity (keep it running while people use the app), and the Foundry model usage: a review of a model makes several hundred model calls, an evaluation of 25 questions some dozens ([Costs](docs/deployment.md#costs)). Set Azure budgets: model capacity is a rate limit, not a spending limit.
+
+**Run one review and one evaluation at a time with an account.** Power BI blocks a caller that asks too often, for about two minutes; two reviews or two evaluations of one account at once can trigger it ([Troubleshooting](docs/troubleshooting.md)).
+
 ### 1. What you need
 
 | | Requirement |
@@ -205,6 +225,21 @@ model (and optionally a Data Agent), then **Load model** and **Run full checklis
 needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Copilot readiness** card says whether the model can be enabled, with a score and the showstoppers that decide it, and the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
 **Final approval** at the end of **Review**, before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 
+### Deploy from a Fabric notebook
+
+If you have a browser and a Fabric workspace but no machine to install tools on, import [`deploy/Deploy_Semantic_Model_Checklist.ipynb`](deploy/Deploy_Semantic_Model_Checklist.ipynb) into a Fabric workspace, fill the parameter cell and select **Run all**. It installs Node.js, the Azure CLI and azd in its own session, downloads this repository, signs you in to Azure with a device code and runs `provision.mjs` and `deploy-rayfin.mjs`, the same two scripts as above. Start with `mode = "check"` (it creates nothing), then set `mode = "deploy"`. The guide has the parameters, what each mode does, the permissions, the addresses to allow when your tenant restricts outbound traffic, and what was and was not tested: [Deploy from a Fabric notebook](docs/deploy-from-notebook.md).
+
+## Try it on the demo models
+
+Two semantic models of the same made-up retailer, built from the same synthetic data, show what the app says about a model that has grown on its own and about one that was prepared for AI:
+
+```powershell
+node scripts/demo-models.mjs --dry-run                              # reads only: says what a real run would do
+node scripts/demo-models.mjs --capacity "<your capacity name>"      # creates a workspace "SMC Demo - Aurora Retail" and both models
+```
+
+Open the app, choose that workspace and **Aurora Retail - Generic**, **Load model** and **Run full checklist** (about 25 minutes), then the same for **Aurora Retail - AI Ready**. On the generic one, open **Improve**, propose the quick wins and apply what fits, then **Evaluate** it again: the score moves with the model, and each step says why. What to expect, and how it was measured on the deployed app, is in [Demo models](docs/demo-models.md) and in [the validation notes](docs/validation.md). The script never resumes, pauses or changes a capacity, and creates nothing outside the workspace it makes.
+
 ## Update, move, remove
 
 | I want to | Run |
@@ -235,6 +270,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | | |
 |---|---|
 | [docs/deployment.md](docs/deployment.md) | Prerequisites in depth, every option, redeploying, environments, secrets, teardown |
+| [docs/deploy-from-notebook.md](docs/deploy-from-notebook.md) | The same deployment from a Fabric notebook, for someone with a browser and no machine to install tools on: parameters, modes, permissions, what was tested |
 | [docs/usage.md](docs/usage.md) | Using the app: Review, Improve, Evaluate, the final approval, results, recovery from interruptions |
 | [docs/readiness.md](docs/readiness.md) | Copilot readiness: which checks are showstoppers, which are less mandatory, how the score and the verdict are worked out |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
@@ -252,7 +288,9 @@ scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-r
                          deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
                          model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore),
                          e2e.mjs (the end-to-end journey through Review, Improve, Evaluate and the final approval for Copilot in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it),
-                         demo-models.mjs (two demo semantic models from the same synthetic data, one generic and one prepared for AI; its parts are in demo/)
+                         demo-models.mjs (two demo semantic models from the same synthetic data, one generic and one prepared for AI; its parts are in demo/),
+                         build-deploy-notebook.mjs (generates the notebook of deploy/ from deploy/notebook/deploy.cells.py)
+deploy/                  Deploy_Semantic_Model_Checklist.ipynb (the deployment from a Fabric notebook; generated, see docs/deploy-from-notebook.md), notebook/deploy.cells.py (its source)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),
                          ci/ (the pipeline templates that an Improve export carries)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared

@@ -1,6 +1,6 @@
 # Deployment guide
 
-The [README](../README.md) has the short path. This page is the reference: what is created, every option, how to redeploy, and how to remove it.
+The [README](../README.md) has the short path and [the deployment plan](../README.md#the-deployment-plan), phase by phase. This page is the reference: what is created, every option, how to redeploy, and how to remove it. To deploy without installing anything on a machine, use [a Fabric notebook](deploy-from-notebook.md); to see the app on two models of the same business, build [the demo models](demo-models.md).
 
 ## What the deployment creates
 
@@ -78,6 +78,13 @@ prints the command that fixes it. `--what-if` previews the Azure part only (no E
 Step 2 takes the Foundry endpoint, the model deployment and the service principal from what step 1 recorded for the same `--environment` in
 `infra/.deployment/<environment>/state.json`, so it needs no subscription. Run on its own for an environment that step 1 has not provisioned, it stops
 at once, says so, and lists the environments that are recorded. Each script refuses the other step's options and names the script that takes them.
+
+### The plan at a glance, and the two ways to run it
+
+[The deployment plan](../README.md#the-deployment-plan) in the README lists the phases in order (get ready, check, provision, deploy the app, approve the sign-in, open and verify, try it), who can do each and how long it takes.
+Phases 1 to 3 can be run from a terminal, as above, or from a **Fabric notebook** that installs Node.js, the Azure CLI and azd in its own session, downloads this repository, signs you in with a device code and runs the same scripts.
+The notebook has a mode that creates nothing (`check`), one that deploys, one that brings only the Foundry Skills and agents up to date and a self-test, and it can build the demo models at the end; it never removes anything:
+[Deploy from a Fabric notebook](deploy-from-notebook.md). It keeps no state between sessions, so use the terminal when you deploy often, run several environments or want to remove a deployment later.
 
 ### Options
 
@@ -284,6 +291,7 @@ After step 2: the [check above](#check-a-deployment) has already looked at every
 1. Open the link the script printed. You should see **Microsoft Foundry agents ready**, the model deployment name and eight agents. (A brand-new app can need several minutes before its address answers, and the page does not load until it does:
    wait, then run the [check](#check-a-deployment) again.)
 2. Pick a model you can edit, **Load model**, and run a few checks (select rows, then **Run selected**). Findings should appear within a couple of minutes.
+3. To see what the app says about a model that has grown on its own and about one that was prepared for AI, build [the demo models](demo-models.md) (`node scripts/demo-models.mjs --capacity "<your capacity>"`, or `build_demo_models` in the notebook) and review both. Run one review and one evaluation at a time with an account: two at once can make Power BI block the caller for a couple of minutes ([troubleshooting](troubleshooting.md)).
 
 To prove that this guide and the README work as written, from nothing, see [Following the README as written](validation.md#following-the-readme-as-written).
 
