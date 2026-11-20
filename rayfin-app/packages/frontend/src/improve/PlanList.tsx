@@ -137,8 +137,8 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
       {!!blockers.length && (
         <p className={callout.info}>
           {blockers.length === 1
-            ? `Start with the showstopper that fails (${blockers[0]}): it is a check that must be right before the model is enabled, and it is marked below. Everything else can wait.`
-            : `Start with the ${blockers.length} showstoppers that fail (${blockers.join(', ')}): they are the checks that must be right before the model is enabled, and they are marked below. Everything else can wait.`}
+            ? `Start with the showstopper that fails (${blockers[0]}): it is a check worth getting right before the model is enabled, and it is marked below. Everything else can wait.`
+            : `Start with the ${blockers.length} showstoppers that fail (${blockers.join(', ')}): they are the checks worth getting right before the model is enabled, and they are marked below. Everything else can wait.`}
         </p>
       )}
       {!!plan.length && <RouteLegend />}

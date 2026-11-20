@@ -642,10 +642,10 @@ describe('step 2: the plan', () => {
     expect(plan().queryByText(/Start with the/)).toBeNull();
     cleanup();
     await ready({ plan: [planItem({ itemId: 'i57', title: 'Measures return correct results', status: 'fail', critical: true }), planItem({ itemId: 'i17', title: 'Select only relevant fields', status: 'fail', critical: true }), planItem({ itemId: 'i22', title: 'Fix data types' })] });
-    expect(plan().getByText('Start with the 2 showstoppers that fail (i57, i17): they are the checks that must be right before the model is enabled, and they are marked below. Everything else can wait.')).toBeVisible();
+    expect(plan().getByText('Start with the 2 showstoppers that fail (i57, i17): they are the checks worth getting right before the model is enabled, and they are marked below. Everything else can wait.')).toBeVisible();
     cleanup();
     await ready({ plan: [planItem({ itemId: 'i57', title: 'Measures return correct results', status: 'fail', critical: true }), planItem({ itemId: 'i17', title: 'Select only relevant fields', status: 'warn', critical: true })] });
-    expect(plan().getByText('Start with the showstopper that fails (i57): it is a check that must be right before the model is enabled, and it is marked below. Everything else can wait.')).toBeVisible();
+    expect(plan().getByText('Start with the showstopper that fails (i57): it is a check worth getting right before the model is enabled, and it is marked below. Everything else can wait.')).toBeVisible();
   });
 
   it('turns the Propose button off, with the reason in words, for an item the agent cannot work on, and offers to open the finding', async () => {

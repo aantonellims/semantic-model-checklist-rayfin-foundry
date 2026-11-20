@@ -9,7 +9,7 @@ import { cleanColumnName, formatCell } from './questions.js';
 export const DEFAULT_REL_TOL = 1e-6;
 export const DEFAULT_ABS_TOL = 1e-9;
 /** How a difficulty counts in the confidence: a complex question is worth three simple ones. */
-export const WEIGHTS = { simple: 1, medium: 2, complex: 3 };
+export const WEIGHTS = { simple: 1, medium: 2, complex: 3, 'very-complex': 4 };
 export const HIGH_CONFIDENCE = 0.8;
 export const MEDIUM_CONFIDENCE = 0.6;
 export const VERDICTS = ['pass', 'partial', 'fail', 'error', 'abstained'];

@@ -36,7 +36,7 @@ function Progress({ state, view, onStop }: { state: EvalState; view: RunView; on
   const text = new Map(state.questions.map((question) => [question.id, question.text]));
   // The button that started the run is disabled now, so the reader's place moves here: a screen reader says where the run stands, and Tab reaches Stop next.
   const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => { panel.current?.focus(); }, []);
+  useEffect(() => { panel.current?.focus({ preventScroll: true }); }, []);
   return (
     <div ref={panel} tabIndex={-1} className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/70 p-4 outline-none">
       <div role="status" aria-live="polite" className="space-y-1">

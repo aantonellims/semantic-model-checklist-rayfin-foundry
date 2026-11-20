@@ -71,10 +71,12 @@ export type ScoreCap = { at: number; reason: 'blocked' | 'confirmed' | 'evaluati
 const CAP_REASONS = ['blocked', 'confirmed', 'evaluation'] as const;
 /**
  * Whether the model can be enabled for Copilot and how much confidence the checks and the evaluation give: the server works it out (functions/src/readiness.ts),
- * so that the page and the final approval cannot disagree. The score has 100 points: 45 showstoppers, 35 evaluation, 15 important checks, 5 nice-to-have ones.
+ * so that the page and the final approval cannot disagree. The score has 100 points: the checks earn up to 50 (30 showstoppers, 15 important, 5 nice to have), the evaluation the other 50.
  */
 export type Readiness = {
   verdict: ReadinessVerdict; score: number; band: ReadinessBand;
+  /** Only when true: no evaluation counts yet, so the score is what the checks earned out of `checksMax`, and the band judges it against that. */
+  checksOnly?: true; checksMax?: number;
   cap?: ScoreCap;
   /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes. */
   potential?: number;
@@ -419,6 +421,7 @@ export function readinessFrom(value: unknown): Readiness | undefined {
       score: amount(readiness.score), band: oneOf(readiness.band, READINESS_BANDS, 'readiness band'),
       ...(cap ? { cap: { at: amount(cap.at), reason: oneOf(cap.reason, CAP_REASONS, 'readiness cap') } } : {}),
       ...(potential !== undefined ? { potential } : {}),
+      ...(readiness.checksOnly === true ? { checksOnly: true as const, checksMax: amount(readiness.checksMax ?? 50) } : {}),
       ...(readiness.close === true ? { close: true as const } : {}),
       tiers: { showstopper: tierSummaryFrom(tiers.showstopper, 'showstopper'), important: tierSummaryFrom(tiers.important, 'important'), nice: tierSummaryFrom(tiers.nice, 'nice') },
       evaluation: {

@@ -99,8 +99,8 @@ function evaluationText(gate: Awaited<ReturnType<typeof evaluationGate>> | undef
 }
 
 const STATE_TEXT: Record<ShowstopperState, string> = {
-  passed: 'Passed', not_applicable: 'Not applicable', not_assessed: 'Not assessed', warning: 'Warning: does not stop the approval',
-  failing: 'Fails: stops the approval', confirmed: 'Fails, marked done by the reviewer (not re-verified)',
+  passed: 'Passed', not_applicable: 'Not applicable', not_assessed: 'Not assessed', warning: 'Warning: worth a look', 
+  failing: 'Fails: worth fixing first', confirmed: 'Fails, marked done by the reviewer (not re-verified)',
 };
 const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '');
 
@@ -112,7 +112,7 @@ function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string 
 }
 
 const HELD_TEXT: Record<NonNullable<Readiness['cap']>['reason'], string> = {
-  blocked: 'while a showstopper stops the approval',
+  blocked: 'while a showstopper still fails',
   confirmed: 'until the showstoppers that were marked done are checked again',
   evaluation: 'while the last evaluation is below its threshold',
 };
@@ -133,7 +133,7 @@ export function readinessReport(
     { name: `${TIER_LABELS.nice} checks`, result: tierResult(readiness.tiers.nice), points: `${readiness.tiers.nice.points} of ${readiness.tiers.nice.max}` },
   ];
   const rows = readiness.showstoppers.map((entry) => ({ title: `${entry.itemId} ${text.get(entry.itemId) ?? ''}`.trim(), status: entry.status, state: STATE_TEXT[entry.state] }));
-  const note = 'The score is a guide, not a certification: a showstopper that fails stops the final approval, every other open item only lowers the score, and the evaluation is a simulation of an AI assistant.';
+  const note = 'The score is a guide, not a certification: a showstopper that fails is worth fixing first but never blocks the final approval, every other open item only lowers the score, and the evaluation is a simulation of an AI assistant.';
   // The executive summary is written once, when the checks finish; sign-offs and evaluations come later, so the report says which of the two verdicts is the current one.
   const dated = summarised ? 'The summary at the top of this report was written when the checks finished. This section says where the model stands now, with your sign-offs and the evaluation.' : '';
   const markdown = [
@@ -223,11 +223,6 @@ export async function applyCopilotApproval(ctx: StoreContext, runId: string, set
   const identity = validateUserToken(userToken, requiredUserAuth(ctx));
   const stored = await requireRunIdentity(ctx, runId, identity);
   const run = await loadRun(ctx, runId);
-  const approval = (await remediationState(ctx, runId)).approval;
-  if (!approval.ready) throw new Error(`Final approval is not available yet. ${approval.reasons.join(' ')}`);
-  if (approval.evaluation.ackRequired && !approval.evaluation.acknowledged) {
-    throw new Error('Look at the evaluation of this model first: it is missing, out of date or below the threshold. Accept its result on the approval panel (or run the evaluation again) before you approve.');
-  }
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   // The claims were not signature-checked here, so prove the token is genuine (and still has access) before recording who acted.
   await verifyModelAccess(userToken, workspaceId, modelId);

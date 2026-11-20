@@ -1,9 +1,9 @@
 import { ArrowDown, LoaderCircle, Plus, Sparkles, Square, TriangleAlert, Upload } from 'lucide-react';
 import { useEffect, useId, useRef, type ChangeEvent } from 'react';
 import { ContextSuggestionCard } from '@/context-suggestion';
-import { MAX_CONTEXT, plural, type ContextSuggestion, type EvalState } from '@/eval-data';
+import { DIFFICULTIES, MAX_CONTEXT, SIZES, plural, type ContextSuggestion, type EvalSettings, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
-import { GENERATE_REST_LABEL } from '@/evaluate/labels';
+import { GENERATE_REST_LABEL, difficultyLabel } from '@/evaluate/labels';
 import type { GenerationView, ImportReport, Problem, WriteReport } from '@/evaluate/use-evaluation';
 import { button, callout, field, primary, stop } from '@/ui';
 
@@ -24,6 +24,8 @@ type Props = {
   /** Adding and importing need the sign-in and nothing else running. */
   canEdit: boolean;
   onGenerate: () => void;
+  settings: EvalSettings;
+  onSettings: (settings: EvalSettings) => void;
   /** Asks before the whole set is replaced, which is the only way to write the batches again once they are all written. */
   onReplace: (opener: HTMLElement) => void;
   onStop: () => void;
@@ -41,7 +43,7 @@ const CSV_EXAMPLE = ['question,difficulty,category,reference_dax', '"What is the
 function useFocusWhenShown<T extends HTMLElement>(shown: unknown) {
   const element = useRef<T>(null);
   useEffect(() => {
-    if (shown) element.current?.focus();
+    if (shown) element.current?.focus({ preventScroll: true });
   }, [shown]);
   return element;
 }
@@ -110,15 +112,16 @@ function ImportSummary({ report, onReview }: { report: ImportReport; onReview: (
 }
 
 /** Step 1: the business context, and the three ways to get questions: written by the assistant, typed by hand, or imported. */
-export function WriteStep({ state, context, onContext, suggestion, contextNotice, onSuggest, onSaveContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, onReplace, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
+export function WriteStep({ state, context, onContext, suggestion, contextNotice, onSuggest, onSaveContext, generation, report, importReport, problem, canWrite, canEdit, onGenerate, settings, onSettings, onReplace, onStop, onAdd, onImport, onReview, onReconnect }: Props) {
   const contextId = useId();
   const hintId = useId();
   const counterId = useId();
+  const sizeId = useId();
   const fileInput = useRef<HTMLInputElement>(null);
   const panel = useFocusWhenShown<HTMLDivElement>(generation !== undefined);
   const batches = state.limits.batches;
   const written = state.set.batchesDone.length;
-  const target = state.set.targetCount || 25;
+  const target = settings.size;
   const full = state.questions.length >= state.limits.maxQuestions;
   const replacing = written >= batches && state.questions.length > 0;
   const label = replacing ? 'Write a new set of questions' : written > 0 && written < batches ? GENERATE_REST_LABEL : `Generate ${target} questions`;
@@ -149,6 +152,32 @@ export function WriteStep({ state, context, onContext, suggestion, contextNotice
         {contextNotice && context === state.sharedContext && <p role="status" className="text-sm text-emerald-700">{contextNotice}</p>}
       </div>
       {suggestion && <ContextSuggestionCard suggestion={suggestion} context={context} limit={MAX_CONTEXT} canUse={canEdit} onUse={onContext} />}
+      {!generation && written === 0 && (
+        <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3">
+          <legend className="px-1 text-sm font-medium text-slate-900">Test settings</legend>
+          <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+            <label htmlFor={sizeId}>Number of questions</label>
+            <select id={sizeId} className={field + ' w-auto'} value={settings.size} disabled={!canWrite} onChange={(event) => onSettings({ ...settings, size: Number(event.target.value) })}>
+              {SIZES.map((size) => <option key={size} value={size}>{size}</option>)}
+            </select>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-700" role="group" aria-label="Complexity levels">
+            <span>Complexity:</span>
+            {DIFFICULTIES.map((level) => {
+              const on = settings.levels.includes(level);
+              const onlyOne = on && settings.levels.length === 1;
+              return (
+                <label key={level} className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={on} disabled={!canWrite || onlyOne}
+                    onChange={() => onSettings({ ...settings, levels: DIFFICULTIES.filter((entry) => (entry === level ? !on : settings.levels.includes(entry))) })} />
+                  {difficultyLabel(level)}
+                </label>
+              );
+            })}
+          </div>
+          <p className="text-xs text-slate-500">Keep at least one level. The questions are spread across the levels you keep, with a few ambiguous and unanswerable ones to test how the assistant refuses.</p>
+        </fieldset>
+      )}
       <div className="flex flex-wrap items-center gap-2.5">
         <button type="button" className={replacing ? button : primary} disabled={!canWrite || (full && !replacing)} onClick={(event) => (replacing ? onReplace(event.currentTarget) : onGenerate())}>
           <Sparkles className="size-4" aria-hidden />{label}

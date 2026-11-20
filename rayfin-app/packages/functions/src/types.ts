@@ -94,7 +94,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   evalGenerate: {
-    input: { runId: string; batch: number; businessContext: string; userToken: string };
+    input: { runId: string; batch: number; businessContext: string; userToken: string; settings: string };
     output: string;
   };
   evalSaveQuestions: {

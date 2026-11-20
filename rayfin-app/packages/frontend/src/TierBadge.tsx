@@ -6,7 +6,7 @@ const LOOK: Partial<Record<Tier, string>> = {
 };
 
 const HINTS: Record<Tier, string> = {
-  showstopper: 'While this fails, the final approval stays locked: fix it, or check it yourself and mark it done.',
+  showstopper: 'Worth fixing before the model goes to Copilot users: it has the most effect on how reliable the answers are. It never stops you from enabling the model.',
   important: 'Improves how accurate, fast and trustworthy the answers are. It never stops the final approval.',
   nice: 'Raises the quality of the answers a little, and a model works without it. It never stops the final approval.',
 };

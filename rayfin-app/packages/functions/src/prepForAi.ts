@@ -413,7 +413,7 @@ function fieldProblems(field: FieldRef, objects: ModelObjects, schema: SchemaInd
 }
 
 function describeAnswers(config: PrepForAiConfig, objects: ModelObjects, schema: SchemaIndex | undefined): string[] {
-  if (!config.verifiedAnswers.length) return ['- Verified answers: NONE configured (Copilot/VerifiedAnswers/definitions has no entry).'];
+  if (!config.verifiedAnswers.length) return ['- Verified answers: none found in the model\'s exported definition (Copilot/VerifiedAnswers/definitions has no entry). Answers created in the Power BI service may not be exported by the definition API, so say "none found in the exported definition" and never state that none exist.'];
   const lines = [`- Verified answers: ${config.verifiedAnswers.length} configured.`];
   config.verifiedAnswers.slice(0, 12).forEach((answer, index) => {
     const problems = [...answer.problems, ...answer.fields.flatMap((field) => fieldProblems(field, objects, schema))];

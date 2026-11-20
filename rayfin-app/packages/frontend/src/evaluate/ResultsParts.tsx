@@ -110,7 +110,7 @@ function Bars({ title, entries }: { title: string; entries: [string, Tally][] })
   );
 }
 
-const DIFFICULTY_ORDER = ['simple', 'medium', 'complex'];
+const DIFFICULTY_ORDER = ['simple', 'medium', 'complex', 'very-complex'];
 
 /** How the questions fared by difficulty, by category and by subject area: where the model is strong, and where it is not. */
 export function Breakdown({ run }: { run: EvalRunSummary }) {
