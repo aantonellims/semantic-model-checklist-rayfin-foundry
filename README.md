@@ -242,6 +242,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
+| [docs/demo-models.md](docs/demo-models.md) | The two demo semantic models of Aurora Retail (one generic, one prepared for AI), their data, what each is meant to show, and how to rebuild them |
 
 ## Repository layout
 
@@ -250,7 +251,8 @@ scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-r
                          preflight.mjs, smoke.mjs (checks a deployment), acceptance.mjs (follows this README from a fresh clone), teardown.mjs,
                          deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
                          model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore),
-                         e2e.mjs (the end-to-end journey through Review, Improve, Evaluate and the final approval for Copilot in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it)
+                         e2e.mjs (the end-to-end journey through Review, Improve, Evaluate and the final approval for Copilot in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it),
+                         demo-models.mjs (two demo semantic models from the same synthetic data, one generic and one prepared for AI; its parts are in demo/)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),
                          ci/ (the pipeline templates that an Improve export carries)
 rayfin-app/              the Rayfin app: packages/frontend (React), functions (engine, agents client), data, shared

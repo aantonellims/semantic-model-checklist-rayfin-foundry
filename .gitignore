@@ -30,3 +30,6 @@ reports/
 
 # The pages built for the local end-to-end rig, and the CSV files and manifest of scripts/e2e-sample.mjs (scripts/e2e.mjs)
 .e2e/
+
+# The definitions and the manifest that scripts/demo-models.mjs writes
+.demo/
