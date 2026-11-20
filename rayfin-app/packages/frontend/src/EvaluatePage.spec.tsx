@@ -1692,7 +1692,7 @@ describe('running the evaluation', () => {
 
   it('asks again the questions that ended in an error, and only those', async () => {
     const { fake } = await open(finishedState(['pass', 'error', 'fail', 'error']));
-    expect(screen.getByText('2 questions ended in an error. That usually means the assistant could not finish, not that the model is wrong.')).toBeVisible();
+    expect(screen.getByText('2 questions ended in an error and are not in the score. That usually means the assistant could not finish, not that the model is wrong.')).toBeVisible();
     press('Run them again');
     await waitFor(() => expect(screen.queryByText(/ended in an error/)).toBeNull());
     expect(fake.asked()).toEqual(['q02', 'q04']);
@@ -2096,6 +2096,17 @@ describe('reading the results', () => {
     expect(within(card).getByText(/This run did not finish: 2 of 3 questions have an answer\. The score covers only those, and the approval does not use it until a run has finished\./)).toBeVisible();
     fireEvent.click(within(card).getByRole('button', { name: 'Go to step 3' }));
     expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
+  });
+
+  it('says that a run in which most questions ended in an error has no score, instead of saying that it did not finish', async () => {
+    const state = finishedState(['pass', 'error', 'error']);
+    Object.assign(state.runs[0], { status: 'stopped', answered: 3, questionCount: 3 });
+    for (const key of ['confidence', 'label', 'passRate'] as const) delete state.runs[0][key];
+    await open(state);
+    const card = resultsStep();
+    expect(within(card).getByText('Not scored yet')).toBeVisible();
+    expect(within(card).getByText(/Only 1 of 3 questions could be scored: the others ended in an error, which usually means that the query service did not answer\. There is no score, and the approval does not use this run\./)).toBeVisible();
+    expect(within(card).queryByText(/did not finish/)).toBeNull();
   });
 
   it('says that every question ended in an error when that is what happened, instead of saying the run did not finish', async () => {

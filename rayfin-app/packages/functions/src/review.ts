@@ -9,8 +9,9 @@ import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './fo
 import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
-import { PowerBiQueries, readServiceCopilot } from './powerbi.js';
-import { decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
+import { PowerBiQueries, readServiceCopilotAfterBlock } from './powerbi.js';
+import { VERIFIED_ANSWER_ITEMS } from './prepForAi.js';
+import { blockedUntil, decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
 import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
 import { within } from './deadline.js';
 import { observeData, pool, withRetry, type DataObserver } from './resilience.js';
@@ -39,6 +40,12 @@ export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
 /** The checks that run queries and use the saved question set when there is one: the Data Agent testing checks, and the phrasing stability check (i76). */
 const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52|76)$/;
 const SUMMARY_TIMEOUT_MS = 150_000;
+/**
+ * Power BI refuses the export of the verified answers for a minute or two when it is asked too often, and says until when. A block that ends within this long is waited for
+ * while the model loads (a person is waiting), and within the second one when a step that needs the verified answers runs; a longer block is left to the steps, which ask again.
+ */
+const LOAD_BLOCK_WAIT_MS = 20_000;
+const STEP_BLOCK_WAIT_MS = 45_000;
 
 function decodeFiles(value: unknown): Map<string, string> {
   if (!Array.isArray(value) || value.length > 2000) throw new Error('Stored definition file list is invalid.');
@@ -136,19 +143,15 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   const info = await model.getInfo();
   if (!isRecord(info) || typeof info.id !== 'string' || typeof info.displayName !== 'string') throw new Error('Fabric returned invalid model metadata.');
   // The definition API does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked at the same
-  // time as the definition is downloaded. It never fails the step: when Power BI cannot answer, the review records that the answers could not be read.
+  // time as the definition is downloaded. It never fails the step: when Power BI cannot answer, the review records that the answers could not be read,
+  // and the checks that need them ask again when they run.
   boundWorkspaceName(model);
-  const exporter = new PowerBiQueries({
-    workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+  const modelName = info.displayName;
+  const exporter = () => new PowerBiQueries({
+    workspaceId: model.workspaceId, modelId: model.modelId, modelName,
     getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
   });
-  let files: Map<string, string>;
-  let service: ServiceCopilot;
-  try {
-    [files, service] = await Promise.all([model.loadDefinition(), readServiceCopilot(exporter)]);
-  } finally {
-    await exporter.close().catch(() => undefined);
-  }
+  const [files, service] = await Promise.all([model.loadDefinition(), readServiceCopilotAfterBlock(exporter, { waitUpToMs: LOAD_BLOCK_WAIT_MS, ms: 60_000 })]);
   const id = randomUUID();
   await ctx.getDataClient().ReviewRun.create({
     id, owner_id: ownerId(ctx), modelUrl, dataAgentUrl, agentModel: configuredModel(ctx).slice(0, 128),
@@ -393,9 +396,26 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     const workspaces = [...(agentWorkspace ? [{ id: agentWorkspace, label: 'Data Agent' }] : []), ...(agentWorkspace?.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [{ id: model.workspaceId, label: 'Semantic model' }])];
     return await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
   };
+  // A first reading of the verified answers that Power BI refused (it blocks a caller that asks too often, for a minute or two) is asked again by a step that needs them, so that one
+  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow.
+  const renewService = async (): Promise<void> => {
+    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+    const again = await readServiceCopilotAfterBlock(() => new PowerBiQueries({
+      workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+      getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
+    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service.reason });
+    if (again.state !== 'read') {
+      const until = blockedUntil(again.reason);
+      note(`the verified answers could still not be read: ${until === undefined ? (again.reason ?? 'Power BI did not answer') : `Power BI blocks the export until ${new Date(until).toISOString().slice(11, 19)} UTC`}`.slice(0, 220), true);
+      return;
+    }
+    model.service = again;
+    note(`the verified answers, which could not be read when the model was loaded, were read now (${again.verifiedAnswers.length})`);
+    await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(again)).catch(() => console.error('Could not save the verified answers that were read again.'));
+  };
   const [, reportScan, git] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
-    scanReports(), readGit(),
+    scanReports(), readGit(), renewService(),
   ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);

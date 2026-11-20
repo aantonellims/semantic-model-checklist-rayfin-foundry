@@ -61,6 +61,22 @@ function filterLine(filter: unknown): string {
 
 export const unavailable = (reason: string, at: string): ServiceCopilot => ({ state: 'unavailable', reason: line(reason, 300) || 'it did not answer', verifiedAnswers: [], at });
 
+/**
+ * Power BI blocks a caller that asks too often for a minute or two and says until when: "Request is blocked by the upstream service until: 11/20/2026 8:20:58 PM (UTC)".
+ * The moment the block ends, as milliseconds since 1970, or undefined when the text says nothing of the kind. A refusal for another reason is not a block that will end.
+ */
+export function blockedUntil(reason: string | undefined): number | undefined {
+  const match = /\bblocked by the upstream service until:?\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\s*(AM|PM))?/i.exec(typeof reason === 'string' ? reason : '');
+  if (!match) return undefined;
+  const [first, second, year, clock, minute, secondOfMinute] = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6])];
+  // The date is written the way a United States locale writes it (month first); a first number that cannot be a month says that the day comes first.
+  const [month, day] = first > 12 ? [second, first] : [first, second];
+  const meridiem = match[7]?.toUpperCase();
+  const hour = meridiem ? (clock % 12) + (meridiem === 'PM' ? 12 : 0) : clock;
+  const moment = Date.UTC(year, month - 1, day, hour, minute, secondOfMinute);
+  return Number.isNaN(moment) || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 ? undefined : moment;
+}
+
 /** Reads the text that ExportVerifiedAnswers returns. Anything that is not the export, a refusal included, is an error with words fit to show. */
 export function parseVerifiedAnswersExport(raw: string, at: string): ServiceCopilot {
   let body: unknown;

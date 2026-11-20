@@ -744,7 +744,8 @@ const round3 = (value) => Math.round(value * 1000) / 1000;
 
 /**
  * The score of a run: the confidence (difficulty-weighted average of the scores), the weighted share of passed questions, how the verdicts split
- * and how each difficulty, category and subject area did.
+ * and how each difficulty, category and subject area did. A question that ended in an error says nothing about the model (its reference query did not run,
+ * Power BI did not answer): it is counted as an error and is in no score and no group.
  * @param {{ difficulty: string, category: string, area?: string, verdict: string, score: number }[]} items one entry per question that was run
  */
 export function summarizeRun(items) {
@@ -760,12 +761,13 @@ export function summarizeRun(items) {
   let weights = 0;
   let passedWeight = 0;
   for (const item of items) {
+    if (item.verdict in counts) counts[/** @type {keyof typeof counts} */ (item.verdict)] += 1;
+    if (item.verdict === 'error') continue;
     const weight = /** @type {Record<string, number>} */ (WEIGHTS)[item.difficulty] ?? 1;
     const passed = item.verdict === 'pass';
     weighted += weight * item.score;
     weights += weight;
     if (passed) passedWeight += weight;
-    if (item.verdict in counts) counts[/** @type {keyof typeof counts} */ (item.verdict)] += 1;
     // A question that no subject area owns (it names no measure or table, or the model cannot answer it) is not counted in any area.
     for (const [group, key] of /** @type {[Tallies, string][]} */ ([[byDifficulty, item.difficulty], [byCategory, item.category], [byArea, item.area ?? '']])) {
       if (!key) continue;

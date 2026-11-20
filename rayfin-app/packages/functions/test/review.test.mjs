@@ -29,11 +29,21 @@ let modelAccess;
 let queryRefusal;
 /** What Power BI's export of the verified answers returns; undefined means that Power BI refuses it. */
 let verifiedExport;
+/** When set, the Power BI MCP refuses every request until that moment (in milliseconds), the way Power BI blocks a caller that asks too often. */
+let mcpBlockedUntil;
+const blockedWords = (moment) => {
+  const date = new Date(moment);
+  const hours = date.getUTCHours();
+  return `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${date.getUTCFullYear()} ${hours % 12 || 12}:${String(date.getUTCMinutes()).padStart(2, '0')}:${String(date.getUTCSeconds()).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
+};
 const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
 /** The Power BI MCP of the query service, as far as the app uses it: it connects to the model and refuses every query with `queryRefusal`. */
 function queryService(init) {
   const reply = (result, id) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'Content-Type': 'application/json' } });
   if (init.method === 'GET') return new Response(null, { status: 405 });
+  if (mcpBlockedUntil && Date.now() < mcpBlockedUntil) {
+    return new Response(JSON.stringify({ error: { code: -32002, message: `Request is blocked by the upstream service until: ${blockedWords(mcpBlockedUntil)} (UTC)`, data: { errorCode: 'RequestBlocked' } }, jsonrpc: '2.0', id: 0 }), { status: 429 });
+  }
   const body = JSON.parse(init.body);
   if (String(body.method).startsWith('notifications/')) return new Response(null, { status: 202 });
   if (body.method === 'initialize') return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }, body.id);
@@ -53,6 +63,7 @@ beforeEach(() => {
   modelAccess = 200;
   queryRefusal = 'DAX query execution failed: Query (1, 2) The syntax is incorrect.';
   verifiedExport = undefined;
+  mcpBlockedUntil = undefined;
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
@@ -982,6 +993,64 @@ test('a Power BI that cannot export the verified answers does not stop the model
   await runReviewItems(ctx, run.id, ['i24'], token);
   assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*could not be read \(Power BI MCP: The export of the verified answers is not available in this test\.\)/);
   assert.ok(!/- Verified answers: none/.test(lastPrompt()));
+});
+
+test('a block of two minutes on Power BI is not waited for by the page: the step that needs the verified answers asks again, and keeps the answers for the next one', async () => {
+  const { ctx } = testStore();
+  mcpBlockedUntil = Date.now() + 120_000;
+  const started = Date.now();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  assert.ok(Date.now() - started < 10_000, 'the page does not wait for a block of two minutes');
+  const first = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.equal(first.state, 'unavailable');
+  assert.match(first.reason, /blocked by the upstream service until/);
+
+  // A minute or two later: the block is over (the moment it named has passed), and Power BI has one answer.
+  mcpBlockedUntil = undefined;
+  await writeArtifact(ctx, run.id, 'copilot-service', JSON.stringify({ ...first, reason: first.reason.replace(/until: .*? \(UTC\)/, `until: ${blockedWords(Date.now() - 60_000)} (UTC)`) }));
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?'], status: 'translated', error: null, filters: [] }],
+  });
+  const exports = () => requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i01', 'pass')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'copilot-service')).state, 'unavailable', 'a check that does not read the verified answers does not ask for them');
+  assert.equal(exports(), 0);
+
+  output = [verdict('i24', 'pass')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: 1 configured \(0 read from the definition, 1 from Power BI's own export/, 'the agent is told the truth, not that they could not be read');
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length], ['read', 1]);
+  assert.equal(exports(), 1);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the verified answers, which could not be read when the model was loaded, were read now \(1\)/);
+
+  output = [verdict('i25', 'warn')];
+  await runReviewItems(ctx, run.id, ['i25'], token);
+  assert.equal(exports(), 1, 'the next step uses what was kept and does not ask again');
+  assert.match(lastPrompt(), /- Verified answers: 1 configured/);
+});
+
+test('a block that ends within seconds is waited for while the model loads, and a block that is still on is not asked about by a step', async () => {
+  const { ctx } = testStore();
+  verifiedExport = JSON.stringify({ contractVersion: 1, verifiedAnswers: [] });
+  mcpBlockedUntil = Date.now() + 1_000;
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers], ['read', []], 'a few seconds of block do not leave the model without an answer');
+
+  // A review whose stored reading says that Power BI is blocked for two minutes: a step that needs the answers leaves Power BI alone and says so.
+  const second = testStore();
+  const loaded = JSON.parse(await prepareReview(second.ctx, url, '', token));
+  const reason = `Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: ${blockedWords(Date.now() + 120_000)} (UTC)"}}`;
+  await writeArtifact(second.ctx, loaded.run.id, 'copilot-service', JSON.stringify({ state: 'unavailable', reason, verifiedAnswers: [], at: new Date().toISOString() }));
+  const before = requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(second.ctx, loaded.run.id, ['i24'], token);
+  assert.equal(requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length, before, 'Power BI is not asked while it blocks');
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*blocked by the upstream service until/);
+  assert.match(JSON.parse(await readArtifact(second.ctx, loaded.run.id, 'step-trace')).events.join('\n'), /the verified answers could still not be read: Power BI blocks the export until \d\d:\d\d:\d\d UTC/);
 });
 
 test('a review that was loaded before the app read the verified answers says that it did not, instead of saying that there are none', async () => {

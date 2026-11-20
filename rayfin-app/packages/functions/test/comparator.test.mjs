@@ -624,17 +624,29 @@ test('the label follows the thresholds exactly', () => {
   assert.equal(run(0.7994).confidence, 0.799);
 });
 
-test('the counts by verdict, difficulty and category add up', () => {
+test('the counts by verdict, difficulty and category add up, and a question that ended in an error is counted as one but is in no score and no group', () => {
   const summary = summarizeRun([
     item('simple', 'total', 'pass', 1), item('simple', 'count', 'pass', 1), item('simple', 'count', 'error', 0), item('medium', 'ranking', 'abstained', 0.75),
     item('medium', 'ranking', 'partial', 0.75), item('complex', 'ratio', 'fail', 0), item('complex', 'ratio', 'pass', 1),
   ]);
   assert.deepEqual(summary.counts, { pass: 3, partial: 1, fail: 1, error: 1, abstained: 1 });
-  assert.deepEqual(summary.byDifficulty, { simple: { total: 3, passed: 2 }, medium: { total: 2, passed: 0 }, complex: { total: 2, passed: 1 } });
-  assert.deepEqual(summary.byCategory, { total: { total: 1, passed: 1 }, count: { total: 2, passed: 1 }, ranking: { total: 2, passed: 0 }, ratio: { total: 2, passed: 1 } });
+  assert.deepEqual(summary.byDifficulty, { simple: { total: 2, passed: 2 }, medium: { total: 2, passed: 0 }, complex: { total: 2, passed: 1 } });
+  assert.deepEqual(summary.byCategory, { total: { total: 1, passed: 1 }, count: { total: 1, passed: 1 }, ranking: { total: 2, passed: 0 }, ratio: { total: 2, passed: 1 } });
   assert.equal(Object.values(summary.counts).reduce((a, b) => a + b, 0), summary.total);
-  assert.equal(summary.confidence, round((1 + 1 + 0 + 2 * 0.75 + 2 * 0.75 + 0 + 3) / (1 + 1 + 1 + 2 + 2 + 3 + 3)));
-  assert.equal(summary.passRate, round((1 + 1 + 3) / 13));
+  assert.equal(summary.total, 7);
+  assert.equal(summary.confidence, round((1 + 1 + 2 * 0.75 + 2 * 0.75 + 0 + 3) / (1 + 1 + 2 + 2 + 3 + 3)));
+  assert.equal(summary.passRate, round((1 + 1 + 3) / 12));
+});
+
+test('an error does not lower the confidence: Power BI that did not answer says nothing about the model', () => {
+  const answered = [item('simple', 'total', 'pass', 1), item('medium', 'ranking', 'pass', 1), item('complex', 'ratio', 'pass', 1)];
+  const without = summarizeRun(answered);
+  const withErrors = summarizeRun([...answered, item('complex', 'time', 'error', 0), item('complex', 'comparison', 'error', 0)]);
+  assert.deepEqual([withErrors.confidence, withErrors.passRate, withErrors.label], [without.confidence, without.passRate, without.label]);
+  assert.deepEqual([withErrors.total, withErrors.counts.error], [5, 2]);
+  assert.deepEqual(withErrors.byDifficulty, without.byDifficulty, 'and the errors are in no group');
+  const allErrors = summarizeRun([item('simple', 'total', 'error', 0), item('complex', 'ratio', 'error', 0)]);
+  assert.deepEqual([allErrors.confidence, allErrors.passRate, allErrors.counts.error, allErrors.byDifficulty], [0, 0, 2, {}]);
 });
 
 function round(value) { return Math.round(value * 1000) / 1000; }

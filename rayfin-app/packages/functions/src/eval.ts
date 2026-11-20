@@ -4,7 +4,7 @@ import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, foundryClient, runAgent, type FoundryClient, type ToolHandler } from './foundry.js';
 import { agentBudget, COPILOT_SERVICE_ARTIFACT, loadSnapshot, modelClient } from './review.js';
-import { decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
+import { blockedUntil, decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
 import { loadRun } from './runs.js';
 import { requireRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
@@ -371,6 +371,18 @@ function reasonOf(error: unknown): string {
 }
 
 /**
+ * The pause before the second try: a moment, or until the end of a block that Power BI announced ("blocked by the upstream service until: ...") when that is soon enough.
+ * A block of two minutes is not waited for: a question has not the time, and it ends in an error that is in no score and is asked again by the next run.
+ */
+const BLOCK_WAIT_MAX_MS = 40_000;
+function pauseAfter(error: unknown, now: number): number {
+  const until = blockedUntil(messageOf(error));
+  if (until === undefined) return RETRY_PAUSE_MS;
+  const wait = until - now + 1_000;
+  return wait > BLOCK_WAIT_MAX_MS ? RETRY_PAUSE_MS : Math.max(RETRY_PAUSE_MS, wait);
+}
+
+/**
  * Runs a query, and once more after a short pause when the query service did not answer: one failed request should not cost a question. A capacity that is
  * over its limits is not asked again: it refuses the next request too, and asking keeps it busy. It is raised as what it is, never as a bad query.
  */
@@ -381,7 +393,7 @@ async function executeWithRetry(queries: EvalQueries, dax: string, maxRows: numb
     signal.throwIfAborted();
     if (isCapacityLimit(error)) throw new CapacityLimitError();
     if (!isTransportFailure(error)) throw error;
-    await deps.sleep(RETRY_PAUSE_MS, signal);
+    await deps.sleep(pauseAfter(error, deps.now()), signal);
     try {
       return await queries.execute(dax, maxRows, signal);
     } catch (again) {
@@ -1378,6 +1390,8 @@ async function askEvaluator(
   let attempts = 0;
   /** Set when the capacity refuses a query: the question is not asked further, since a refused question says nothing about the model. */
   let capacityLimited = false;
+  /** Set when the query service did not answer a query of the assistant: if the assistant then gave up, that says nothing about the model either. */
+  let serviceDown = false;
   const timeoutMs = Math.min(QUESTION_AGENT_MS, agentBudget(started, deps.now()));
   const tools: Record<string, ToolHandler> = {
     get_ai_context: async () => aiText,
@@ -1388,6 +1402,7 @@ async function askEvaluator(
         return clip(JSON.stringify(await executeWithRetry(queries, dax, MAX_GROUND_ROWS, signal, deps)));
       } catch (error) {
         if (error instanceof CapacityLimitError) capacityLimited = true;
+        else if (messageOf(error) === SERVICE_DOWN) serviceDown = true;
         throw error;
       }
     },
@@ -1425,7 +1440,7 @@ async function askEvaluator(
     }
   }
   if (capacityLimited) throw new CapacityLimitError();
-  return { submission: submitted.value, timedOut, problem: submitted.value || timedOut ? '' : problem || 'The assistant ended without giving an answer.' };
+  return { submission: submitted.value, timedOut, serviceDown, problem: submitted.value || timedOut ? '' : problem || 'The assistant ended without giving an answer.' };
 }
 
 const toTable = (result: Normalized): Table => {
@@ -1478,7 +1493,11 @@ async function evaluateQuestion(
         }
       }
     }
-    const { submission, problem, timedOut } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps, aiContext.hidden);
+    const { submission, problem, timedOut, serviceDown } = await askEvaluator(ctx, question, renderAiContext(aiContext), displayName, queries, started, deps, aiContext.hidden);
+    // An assistant that gave up because the query service did not answer its queries did not fail the model: the question is an error, which is in no score, and the next run asks it again.
+    if (serviceDown && submission?.status !== 'answered') {
+      return failedResult(question, row.id, `${SERVICE_DOWN} The assistant could not run its queries, so this question is not in the score. Run the evaluation again.`, deps, started);
+    }
     const status: AnswerStatus = submission?.status ?? 'none';
     let actual: Normalized | undefined;
     let error: string | undefined;
@@ -1562,7 +1581,10 @@ async function finishRun(ctx: StoreContext, runId: string, evalRunId: string, de
     verdict: result.verdict, score: result.score,
   })));
   const answeredAll = manifest.questions.length > 0 && results.length === manifest.questions.length;
-  const status = answeredAll ? (results.every((result) => result.verdict === 'error') ? 'error' : 'complete') : 'stopped';
+  // A question that ended in an error is in no score (see summarizeRun), so a run is complete when every question was asked and at least half of them could be scored:
+  // a confidence from the few that did not end in an error would say little, and the approval must not rest on it.
+  const scoredCount = results.filter((result) => result.verdict !== 'error').length;
+  const status = !answeredAll ? 'stopped' : scoredCount === 0 ? 'error' : scoredCount * 2 < manifest.questions.length ? 'stopped' : 'complete';
   const previous = await readSummary(ctx, runId, row.id);
   const stored: StoredSummary = {
     answered: results.length, passRate: summary.passRate, label: summary.label, counts: summary.counts, byDifficulty: summary.byDifficulty, byCategory: summary.byCategory,

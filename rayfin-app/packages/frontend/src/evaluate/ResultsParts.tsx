@@ -24,6 +24,9 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
   const delta = score !== undefined && previous?.confidence !== undefined ? percentOf(score) - percentOf(previous.confidence) : undefined;
   const Trend = delta === undefined || delta === 0 ? Equal : delta > 0 ? TrendingUp : TrendingDown;
   const passed = run.counts?.pass;
+  // A question that ended in an error is in no score: the server leaves it out (summarizeRun), so the counts here do too.
+  const unscored = run.counts?.error ?? 0;
+  const scoredQuestions = Math.max(0, run.answered - unscored);
   return (
     <div className="space-y-4">
       {run.status !== 'complete' && (
@@ -32,7 +35,9 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
           <p className="min-w-0 flex-1">
             {run.status === 'error'
               ? 'Every question ended in an error, so there is no score. That usually means the assistant could not run, not that the model is wrong. Run the evaluation again.'
-              : `This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
+              : run.answered >= run.questionCount
+                ? `Only ${scoredQuestions} of ${run.questionCount} questions could be scored: the others ended in an error, which usually means that the query service did not answer. There is no score, and the approval does not use this run. Run the evaluation again.`
+                : `This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
           </p>
           <button type="button" className={button} onClick={onJumpToRun}>Go to step 3<ArrowRight className="size-4" aria-hidden /></button>
         </div>
@@ -69,15 +74,16 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
               </ul>
             </div>
           )}
-          {passed !== undefined && <p className="text-sm text-slate-700">{`${passed} of ${plural(run.answered, 'question')} passed completely. Harder questions count more.`}</p>}
+          {passed !== undefined && <p className="text-sm text-slate-700">{`${passed} of ${plural(scoredQuestions, 'question')} passed completely. Harder questions count more.`}</p>}
           {run.current
             ? <p className="flex items-center gap-1.5 text-sm text-emerald-800"><CircleCheck className="size-4 shrink-0" aria-hidden />The reviewed model definition matches this run; its data may have refreshed.</p>
             : <p className={callout.warn}><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />The model changed since this run, so the score may no longer describe it. Run the evaluation again to test the model as it is now.</p>}
           <details className="text-sm text-slate-700">
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the confidence worked out?</summary>
             <p className="mt-2 leading-relaxed">
-              Every question earns points: all of them for a correct answer, about half for a partly right one, 75 % for rightly asking what was meant by an ambiguous question, and none for a wrong answer,
-              an error, or an answer to a question the model cannot answer. Harder questions count more (simple 1, medium 2, complex 3). The confidence is the share of all the points that were earned.
+              Every question earns points: all of them for a correct answer, about half for a partly right one, 75 % for rightly asking what was meant by an ambiguous question, and none for a wrong answer
+              or an answer to a question the model cannot answer. Harder questions count more (simple 1, medium 2, complex 3). The confidence is the share of all the points that were earned.
+              A question that could not be checked, because its reference query does not run or Power BI did not answer, says nothing about the model, so it is left out of the confidence and of the groups below, and a run in which fewer than half of the questions could be scored has no score.
               It finds gaps in the model; it is not a certificate.
             </p>
           </details>
