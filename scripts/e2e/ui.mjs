@@ -36,6 +36,17 @@ export function expect(condition, message) {
   if (!condition) throw new Error(`Expected: ${message}`);
 }
 
+/**
+ * The score of the readiness card as the card says it: "74 %" once an evaluation counts, and "37 of 50" before (the checks alone earn up to 50 of the 100 points).
+ * `percent` is the same score on the scale of 100, so that "held at 79 or less" can be read from either form.
+ */
+export function readScore(text) {
+  const outOf = /(\d+)\s+of\s+(\d+)/.exec(String(text ?? ''));
+  if (outOf && Number(outOf[2]) > 0) return { points: Number(outOf[1]), outOf: Number(outOf[2]), percent: Math.round((Number(outOf[1]) / Number(outOf[2])) * 100), text: `${outOf[1]} of ${outOf[2]}` };
+  const percent = /(\d+)\s*%/.exec(String(text ?? ''));
+  return percent ? { points: Number(percent[1]), outOf: 100, percent: Number(percent[1]), text: `${percent[1]} %` } : undefined;
+}
+
 const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 export function ui(page, { shotDir, downloadDir }) {

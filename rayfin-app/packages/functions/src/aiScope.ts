@@ -1,4 +1,5 @@
 import { buildAiContext, oneLine, scanDefinition, type AiContext } from './aiContext.js';
+import type { Progress } from './progress.js';
 
 /**
  * What the AI assistants can use, and exact facts about it, for the checks of the review that judge the model itself.
@@ -159,7 +160,7 @@ function namesFact(scope: Scope): string {
     ...scope.measures.flatMap((measure) => flagged(`[${measure.name}]`, measure.name)),
   ];
   const total = scope.tables.length + scope.columns.length + scope.measures.length;
-  return `- i08 names: ${share(shown.length, total)} of the in-scope table, column and measure names look technical by their form: ${names(shown, SHOWN)}. They are candidates, not findings: a naming convention alone (snake_case, joined words) is readable, an abbreviation that its description or synonyms explain is not cryptic, and a name can be cryptic without any of these signs. Decide which ones a person asking in business words would not recognise.`;
+  return `- i08 names: ${share(shown.length, total)} of the in-scope table, column and measure names look technical by their form: ${names(shown, SHOWN)}. They are candidates, not findings: a naming convention alone (snake_case, joined words) is readable, an abbreviation that its description or synonyms explain is not cryptic, and a name can be cryptic without any of these signs. Decide which ones a person asking in business words would not recognise. Progress to report when the verdict is warn or fail: tables, columns and measures (the kinds that exist), of = the in-scope count (tables ${scope.tables.length}, columns ${scope.columns.length}, measures ${scope.measures.length}) and done = how many have a name that such a person would recognise.`;
 }
 
 function descriptionsFact(scope: Scope): string {
@@ -167,7 +168,60 @@ function descriptionsFact(scope: Scope): string {
   const noTables = missing(scope.tables);
   const noColumns = missing(scope.columns);
   const noMeasures = missing(scope.measures);
-  return `- i09 descriptions: tables ${share(scope.tables.length - noTables.length, scope.tables.length)} have one; columns ${share(scope.columns.length - noColumns.length, scope.columns.length)}; measures ${share(scope.measures.length - noMeasures.length, scope.measures.length)}. Without a description: tables ${names(noTables.map((table) => table.name), MISSING_SHOWN)}; columns ${names(noColumns.map((column) => label(column.table, column.name)), MISSING_SHOWN)}; measures ${names(noMeasures.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}. A description can exist and still be wrong or empty of meaning: read the ones of the objects people ask about.`;
+  return `- i09 descriptions: tables ${share(scope.tables.length - noTables.length, scope.tables.length)} have one; columns ${share(scope.columns.length - noColumns.length, scope.columns.length)}; measures ${share(scope.measures.length - noMeasures.length, scope.measures.length)}. Without a description: tables ${names(noTables.map((table) => table.name), MISSING_SHOWN)}; columns ${names(noColumns.map((column) => label(column.table, column.name)), MISSING_SHOWN)}; measures ${names(noMeasures.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}. A description can exist and still be wrong or empty of meaning: read the ones of the objects people ask about. ${descriptionProgressRule(descriptionCountsOf(scope))}`;
+}
+
+// ---- Progress of the description check ----
+
+export interface DescriptionKind { total: number; described: number }
+export interface DescriptionCounts { tables: DescriptionKind; columns: DescriptionKind; measures: DescriptionKind }
+const DESCRIBED_KINDS = ['tables', 'columns', 'measures'] as const;
+
+function descriptionCountsOf(scope: Scope): DescriptionCounts {
+  const count = (objects: { description: string }[]): DescriptionKind => ({ total: objects.length, described: objects.filter((object) => object.description.trim()).length });
+  return { tables: count(scope.tables), columns: count(scope.columns), measures: count(scope.measures) };
+}
+
+/** How many in-scope tables, columns and measures there are, and how many of them have a description at all. Undefined when the definition cannot be read. */
+export function descriptionCounts(files: Map<string, string>, info: { displayName: string }): DescriptionCounts | undefined {
+  try {
+    return descriptionCountsOf(computeScope(files, info));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The numbers the agent reports as the progress of the description check, so that it does not have to work them out. */
+const descriptionFacts = (counts: DescriptionCounts) => DESCRIBED_KINDS.filter((kind) => counts[kind].total).map((kind) => `${kind} (of ${counts[kind].total}, done at most ${counts[kind].described})`).join(', ');
+
+function descriptionProgressRule(counts: DescriptionCounts): string {
+  return `Progress to report for this check when the verdict is warn or fail (it is required, and the score follows it): one part for each kind that exists, ${descriptionFacts(counts)}. of is the number in scope, and done is how many of them have a description that says what the object is and that the model does not contradict: never more than the number that have a description at all, and fewer when you judge some of them empty, copied from the name or wrong.`;
+}
+
+/**
+ * Checks the progress an agent recorded for the description check against the counts of the definition: the kinds are tables, columns and measures, every kind that exists is
+ * there once, `of` is the number in scope, and no more is `done` than have a description at all. What is returned has the kinds in that order.
+ */
+export function checkDescriptionProgress(progress: Progress, counts: DescriptionCounts): { ok: true; progress: Progress } | { ok: false; reason: string } {
+  const facts = descriptionFacts(counts);
+  const normal = (what: string) => DESCRIBED_KINDS.find((kind) => kind === what.toLowerCase().trim() || kind === `${what.toLowerCase().trim()}s`);
+  const seen = new Map<(typeof DESCRIBED_KINDS)[number], { done: number; of: number }>();
+  for (const part of progress) {
+    const kind = normal(part.what);
+    if (!kind) return { ok: false, reason: `the progress of this check counts tables, columns and measures, not "${part.what}". In scope: ${facts}.` };
+    if (seen.has(kind)) return { ok: false, reason: `${kind} appear twice in progress. In scope: ${facts}.` };
+    seen.set(kind, part);
+  }
+  for (const kind of DESCRIBED_KINDS) {
+    const { total, described } = counts[kind];
+    const part = seen.get(kind);
+    if (!total) {
+      if (part) return { ok: false, reason: `there are no ${kind} in scope, so leave them out of progress. In scope: ${facts}.` };
+    } else if (!part) return { ok: false, reason: `progress is missing the ${kind}. In scope: ${facts}.` };
+    else if (part.of !== total) return { ok: false, reason: `${kind}: of is ${part.of}, but the number in scope is ${total}. In scope: ${facts}.` };
+    else if (part.done > described) return { ok: false, reason: `${kind}: done is ${part.done}, but only ${described} of the ${total} have a description at all. In scope: ${facts}.` };
+  }
+  return { ok: true, progress: DESCRIBED_KINDS.filter((kind) => seen.has(kind)).map((kind) => ({ ...(seen.get(kind) as { done: number; of: number }), what: kind })) };
 }
 
 function synonymsFact(scope: Scope): string {
@@ -181,7 +235,7 @@ function rowLabelFact(scope: Scope): string {
   const labelled = (table: string) => scope.columns.filter((column) => lower(column.table) === lower(table) && column.isDefaultLabel).map((column) => column.name);
   const withLabel = dimensions.filter((table) => labelled(table).length);
   const without = dimensions.filter((table) => !labelled(table).length);
-  return `- i11 row labels: ${dimensions.length} dimension table${dimensions.length === 1 ? '' : 's'} in scope (the one side of a relationship between in-scope tables). With a default label column (isDefaultLabel): ${names(withLabel.map((table) => `${table} (${labelled(table).join(', ')})`), SHOWN)}. Without one: ${names(without, SHOWN)}.`;
+  return `- i11 row labels: ${dimensions.length} dimension table${dimensions.length === 1 ? '' : 's'} in scope (the one side of a relationship between in-scope tables). With a default label column (isDefaultLabel): ${names(withLabel.map((table) => `${table} (${labelled(table).join(', ')})`), SHOWN)}. Without one: ${names(without, SHOWN)}. Progress to report when the verdict is warn: dimension tables, of = those that need a label (${dimensions.length} at most) and done = those that have one (${withLabel.length} so far).`;
 }
 
 function implicitFact(scope: Scope): string {
@@ -189,14 +243,14 @@ function implicitFact(scope: Scope): string {
   const summed = numeric.filter((column) => isSummed(column));
   const exposed = summed.filter((column) => !column.hidden && !column.isKey);
   const noFormat = scope.measures.filter((measure) => !measure.formatString.trim());
-  return `- i12 implicit measures: the model ${scope.discourageImplicitMeasures ? 'sets discourageImplicitMeasures (report authors cannot add up a numeric column on their own, so the explicit measures are the way to aggregate)' : 'does not set discourageImplicitMeasures (a numeric column that is summed by default can be added up without a measure)'}. In-scope numeric columns: ${numeric.length}, of which ${summed.length} are summed (summarizeBy absent, default or sum) and ${exposed.length} of those are neither hidden in the model nor keys: ${names(exposed.map((column) => label(column.table, column.name)), SHOWN)}. In-scope measures without a format string: ${share(noFormat.length, scope.measures.length)}: ${names(noFormat.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}.`;
+  return `- i12 implicit measures: the model ${scope.discourageImplicitMeasures ? 'sets discourageImplicitMeasures (report authors cannot add up a numeric column on their own, so the explicit measures are the way to aggregate)' : 'does not set discourageImplicitMeasures (a numeric column that is summed by default can be added up without a measure)'}. In-scope numeric columns: ${numeric.length}, of which ${summed.length} are summed (summarizeBy absent, default or sum) and ${exposed.length} of those are neither hidden in the model nor keys: ${names(exposed.map((column) => label(column.table, column.name)), SHOWN)}. In-scope measures without a format string: ${share(noFormat.length, scope.measures.length)}: ${names(noFormat.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}. Progress to report when the verdict is warn or fail: measures with a format string (of ${scope.measures.length}, done ${scope.measures.length - noFormat.length}), and a second part for the numeric columns that people would add up and that already have an explicit measure when you can count them.`;
 }
 
 function summarizationFact(scope: Scope): string {
   const numeric = scope.columns.filter(isNumeric);
   const wrong = numeric.filter((column) => isSummed(column) && shouldNotBeAdded(column));
   const none = numeric.filter((column) => column.summarizeBy === 'none').length;
-  return `- i13 default summarization: of ${numeric.length} in-scope numeric columns, ${numeric.filter((column) => isSummed(column)).length} are summed (summarizeBy absent, default or sum), ${none} set to none and ${numeric.length - none - numeric.filter((column) => isSummed(column)).length} use another aggregation. Summed although the name or the key flag says they should not be added up (identifiers, keys, calendar parts, rates, unit prices): ${names(wrong.map((column) => `${label(column.table, column.name)}${column.summarizeBy ? ` (${column.summarizeBy})` : ' (default)'}`), SHOWN)}. Candidates by name only: decide for each whether adding it up makes sense.${scope.discourageImplicitMeasures ? ' The model discourages implicit measures, so a wrong default matters less than without that setting.' : ''}`;
+  return `- i13 default summarization: of ${numeric.length} in-scope numeric columns, ${numeric.filter((column) => isSummed(column)).length} are summed (summarizeBy absent, default or sum), ${none} set to none and ${numeric.length - none - numeric.filter((column) => isSummed(column)).length} use another aggregation. Summed although the name or the key flag says they should not be added up (identifiers, keys, calendar parts, rates, unit prices): ${names(wrong.map((column) => `${label(column.table, column.name)}${column.summarizeBy ? ` (${column.summarizeBy})` : ' (default)'}`), SHOWN)}. Candidates by name only: decide for each whether adding it up makes sense.${scope.discourageImplicitMeasures ? ' The model discourages implicit measures, so a wrong default matters less than without that setting.' : ''} Progress to report when the verdict is warn or fail: numeric columns, of = ${numeric.length} and done = ${numeric.length} minus the ones you judge wrongly summed.`;
 }
 
 /** The facts the pending checks of a step can use, as a block for the review prompt, or an empty string. It never throws. */

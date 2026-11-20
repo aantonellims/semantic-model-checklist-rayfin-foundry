@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, summarizeFindings } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings } from '../dist/engine.js';
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -145,6 +145,85 @@ test('a warning or a failure that says nothing about what to do is sent back, an
   assert.equal(failing.result.findings.get('i01').status, 'fail');
   const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false }]);
   assert.deepEqual([passing.outputs.length, passing.result.findings.get('i01').status], [0, 'pass'], 'a pass has nothing to recommend');
+});
+
+test('a warning or a failure that counted what is in place is recorded with it, one that contradicts itself is sent back, and a pass or a check with nothing to count keeps none', async () => {
+  const progress = [{ what: 'columns', done: 8, of: 10 }];
+  const counted = await recordVerdicts(section, [{ ...finding, progress }]);
+  assert.deepEqual(counted.result.findings.get('i01').progress, progress);
+  assert.deepEqual(counted.outputs, [], 'the step ends once the verdict is recorded');
+  const failing = await recordVerdicts(section, [{ ...finding, status: 'fail', progress: [{ what: 'tables', done: 1, of: 4 }] }]);
+  assert.deepEqual([failing.result.findings.get('i01').status, failing.result.findings.get('i01').progress], ['fail', [{ what: 'tables', done: 1, of: 4 }]]);
+
+  const impossible = await recordVerdicts(section, [{ ...finding, progress: [{ what: 'columns', done: 11, of: 10 }] }, { ...finding, progress }]);
+  assert.match(impossible.outputs[0], /^The progress is not valid: columns: done \(11\) cannot be more than of \(10\)\. Call record_item_result for this item again with a valid progress, or without it when this check cannot be counted\.$/);
+  assert.deepEqual(impossible.result.findings.get('i01').progress, progress, 'and it is recorded once it is right');
+  const text = await recordVerdicts(section, [{ ...finding, progress: 'most of them' }, finding]);
+  assert.match(text.outputs[0], /^The progress is not valid: progress is a list of 1 to 4 parts/);
+  assert.equal('progress' in text.result.findings.get('i01'), false, 'a verdict without it is a verdict that counted nothing');
+
+  const complete = await recordVerdicts(section, [{ ...finding, progress: [{ what: 'columns', done: 10, of: 10 }, { what: 'tables', done: 3, of: 3 }] }, { ...finding, progress }]);
+  assert.equal(complete.outputs[0], PROGRESS_COMPLETE, 'a warning with everything in place is a pass, or something is missing and is not done');
+  assert.deepEqual(complete.result.findings.get('i01').progress, progress);
+
+  const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false, progress }]);
+  assert.deepEqual([passing.outputs.length, 'progress' in passing.result.findings.get('i01')], [0, false], 'a pass earns everything: what was counted is left out');
+  const absent = await recordVerdicts(section, [{ ...finding, status: 'not_applicable', recommendation: '', fixable: false, progress }]);
+  assert.equal('progress' in absent.result.findings.get('i01'), false);
+
+  const nice = await recordVerdicts({ ...section, items: [{ id: 'i24', text: 'Create verified answers for the most common questions', critical: false }] }, [{ ...finding, item_id: 'i24', status: 'fail', fixable: false, progress }]);
+  assert.deepEqual([nice.result.findings.get('i24').status, nice.result.findings.get('i24').progress], ['warn', progress], 'a nice-to-have check that would fail is a warning, and keeps what was counted');
+});
+
+test('the rules that decide a status, the tool the agent records with and the Skill all say how to count what is in place', () => {
+  assert.match(VERDICT_RULES, /- Progress: when the criterion is about objects that you can count .* a warn or a fail also says how far along the model is, in progress: one to four parts, each with what \(a plural noun such as "columns"\), of \(how many the criterion applies to\) and done \(how many of them already meet it\)\./);
+  assert.match(VERDICT_RULES, /a warning that is 95 % in place earns almost all the points of its check and one that is 55 % in place about half/);
+  assert.match(VERDICT_RULES, /Leave progress out when the criterion cannot be counted/);
+  assert.match(reviewPrompt(section, model, info, 'Workspace'), /Progress: when the criterion is about objects that you can count/);
+  const tools = JSON.parse(readFileSync(new URL('../../../../infra/agents/tools.json', import.meta.url), 'utf8'));
+  const record = tools.record.find((entry) => entry.name === 'record_item_result');
+  assert.deepEqual(record.parameters.required, ['item_id', 'status', 'headline', 'fixable', 'evidence'], 'progress is optional in the tool: the application requires it where it can check it');
+  const { progress } = record.parameters.properties;
+  assert.deepEqual([progress.type, progress.minItems, progress.maxItems], ['array', 1, 4]);
+  assert.deepEqual(Object.keys(progress.items.properties).sort(), ['done', 'of', 'what']);
+  assert.deepEqual(progress.items.required.sort(), ['done', 'of', 'what']);
+  assert.equal(progress.items.properties.of.minimum, 1);
+  assert.equal(progress.items.additionalProperties, false);
+  for (const file of ['../../../../infra/agents/native-common.md', '../../../../infra/foundry-native/smc-native-model-reviewer/skills/semantic-model-review/SKILL.md']) {
+    assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /`progress`/, file);
+  }
+});
+
+const DESCRIBED = new Map([['definition/tables/A.tmdl', ['/// The A table.', 'table A', '\t/// Identifier.', '\tcolumn ID', '\t\tdataType: int64', '', '\tcolumn Plain', '\t\tdataType: string', '', '\tmeasure Total = SUM(A[ID])', ''].join('\n')]]);
+
+test('the description check is recorded with the progress that the counts of the definition allow, and it cannot be recorded without it', async () => {
+  const descriptions = { ...section, items: [{ id: 'i09', text: 'Add descriptions to tables, columns, and measures', critical: true }] };
+  const own = { ...model, loadDefinition: async () => DESCRIBED };
+  const verdict = { ...finding, item_id: 'i09', headline: 'Some descriptions are missing' };
+  const record = async (verdicts) => {
+    const outputs = [];
+    let calls = 0;
+    globalThis.fetch = async (_url, init) => {
+      const input = JSON.parse(init.body).input;
+      if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+      return respond([tool('record_item_result', verdicts[Math.min(calls, verdicts.length - 1)], `record${++calls}`)]);
+    };
+    const result = await reviewSection(client, { section: descriptions, itemIds: ['i09'], model: own, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+    return { result, outputs };
+  };
+  const right = [{ what: 'measures', done: 0, of: 1 }, { what: 'Tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 2 }];
+
+  const none = await record([verdict, { ...verdict, progress: right }]);
+  assert.match(none.outputs[0], /^This check needs its progress, and it must fit the counts of the definition: progress is missing the tables\. In scope: tables \(of 1, done at most 1\), columns \(of 2, done at most 1\), measures \(of 1, done at most 0\)\. Call record_item_result for this item again with it\.$/);
+  assert.deepEqual(none.result.findings.get('i09').progress, [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 2 }, { what: 'measures', done: 0, of: 1 }], 'recorded once it fits, with the kinds in the order of the page');
+
+  const more = await record([{ ...verdict, progress: [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 2, of: 2 }, { what: 'measures', done: 0, of: 1 }] }, { ...verdict, progress: right }]);
+  assert.match(more.outputs[0], /columns: done is 2, but only 1 of the 2 have a description at all/);
+  const other = await record([{ ...verdict, progress: [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 5 }, { what: 'measures', done: 0, of: 1 }] }, { ...verdict, progress: right }]);
+  assert.match(other.outputs[0], /columns: of is 5, but the number in scope is 2/, 'the number in scope is the definition\'s, not the agent\'s');
+
+  const passing = await record([{ ...verdict, status: 'pass', recommendation: '', fixable: false }]);
+  assert.deepEqual([passing.outputs.length, passing.result.findings.get('i09').status], [0, 'pass'], 'a pass needs no progress');
 });
 
 test('a nice-to-have check is never recorded as a failure, the prompt marks it, and a check that matters keeps its verdict', async () => {

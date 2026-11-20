@@ -11,6 +11,8 @@ export class ReviewFinding {
   @text({ max: 256 }) headline!: string;
   @text({ max: 4000 }) evidence!: string;
   @text({ max: 3000 }) recommendation!: string;
+  /** What a warning or a failure counted as already in place, as JSON (see packages/functions/src/progress.ts); empty or absent when nothing was counted. */
+  @text({ max: 500, optional: true }) progress?: string;
   @boolean() fixable!: boolean;
   @date() updatedAt!: Date;
 }

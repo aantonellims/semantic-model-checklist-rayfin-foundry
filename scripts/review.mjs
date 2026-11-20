@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Runs checklist items through the deployed Foundry agents from your machine, using your Azure CLI sign-in.
 // Useful to debug agents without Rayfin:  node scripts/review.mjs "<model url>" i09,i13 [--environment smchecklist]
+// A warning or a failure that counted what is already in place prints it next to its headline, and `validation.json` (with --report-dir) keeps it in `results[].progress`.
 // Requires: `npm run functions:build` in rayfin-app (compiled engine) and Azure AI User on the Foundry project.
 // With --rest-dax the queries of the agents go through the Power BI REST API instead of the Power BI MCP (models in a Premium Per User workspace).
 import { execFileSync } from 'node:child_process';
@@ -37,6 +38,7 @@ const az = (resource) => {
   return value;
 };
 const { foundryClient, AGENT_NAMES } = await load('foundry.js');
+const { describeProgress, progressPercent } = await load('progress.js');
 const { HEAVY_ITEMS } = await load('foundryGuidance.js');
 const { scanReportMeasures } = await load('reports.js');
 const { readGitConnection } = await load('evidence.js');
@@ -71,10 +73,11 @@ const restQueries = {
   },
   async close() {},
 };
-const queries = rest.includes('--rest-dax') ? restQueries : new PowerBiQueries({
+const makeQueries = () => (rest.includes('--rest-dax') ? restQueries : new PowerBiQueries({
   workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
   getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
-});
+}));
+let queries = makeQueries();
 model.executeDax = (query, maxRows, signal) => queries.execute(query, maxRows, signal);
 // Mirrors the app: the definition does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked once, when the model is read.
 const exporter = new PowerBiQueries({
@@ -123,6 +126,9 @@ try {
     for (let offset = 0; offset < light.length; offset += 3) batches.push(light.slice(offset, offset + 3));
     for (const id of heavy) batches.push([id]);
     const runBatch = async (batch) => {
+      // Mirrors the app: every step opens its own Power BI query session, so one that Power BI has ended cannot fail the steps that follow it.
+      await queries.close().catch(() => undefined);
+      queries = makeQueries();
       const started = Date.now();
       const result = await engine.reviewSection(client, {
         section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: stepSeconds * 1000, questions, reportScan, git,
@@ -136,7 +142,7 @@ try {
       for (const [id, finding] of result.findings) {
         findings.set(id, finding);
         failures.delete(id);
-        console.log(`  ${id} ${finding.status}${finding.fixable ? ' (fixable)' : ''}: ${finding.headline}`);
+        console.log(`  ${id} ${finding.status}${finding.fixable ? ' (fixable)' : ''}: ${finding.headline}${finding.progress ? ` [${progressPercent(finding.progress)} % in place: ${describeProgress(finding.progress)}]` : ''}`);
       }
       const missing = batch.filter((id) => !result.findings.has(id));
       for (const id of missing) failures.set(id, result.failures.get(id) || 'No verdict was recorded.');

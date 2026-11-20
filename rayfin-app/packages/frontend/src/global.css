@@ -307,6 +307,15 @@ tr[data-status='not_applicable'] > td:first-child { box-shadow: inset 3px 0 0 #c
   margin: 1rem 0 0.5rem;
   font-weight: 600;
 }
+/* What a warning or a failure counted as already in place, and what that earns. */
+.finding-details .progress {
+  margin: 0.75rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 0.875rem;
+}
 .finding-details ul,
 .finding-details ol {
   padding-left: 1.5rem;

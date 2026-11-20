@@ -104,11 +104,12 @@ const STATE_TEXT: Record<ShowstopperState, string> = {
 };
 const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '');
 
-/** How a tier stands, in a few words: "14 of 36 pass, 8 warn". */
+/** How a tier stands, in a few words: "14 of 36 pass, 8 warn". When some warnings or failures counted what is already in place, it says how far along they are. */
 function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string {
   if (!tier.applicable) return tier.total ? 'none applies' : 'none';
   const parts = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])];
-  return parts.join(', ');
+  const counted = tier.counted && tier.inPlace !== undefined ? ` (${tier.counted} counted what is in place: ${tier.inPlace} % on average)` : '';
+  return `${parts.join(', ')}${counted}`;
 }
 
 const HELD_TEXT: Record<NonNullable<Readiness['cap']>['reason'], string> = {

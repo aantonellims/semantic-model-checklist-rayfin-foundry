@@ -28,6 +28,21 @@ afterEach(() => {
   scrollYBefore = undefined;
 });
 
+describe('the verdict of a check that counted what is already in place', () => {
+  const progress = { parts: [{ what: 'tables', done: 12, of: 13 }], percent: 92, earns: 92 };
+
+  it('shows how far along a warning or a failure is next to the verdict, and nothing next to a pass or a check that counted nothing', () => {
+    const results: Finding[] = [{ ...result('i01', 'warn'), progress }, { ...result('i02', 'fail'), progress: { parts: [{ what: 'columns', done: 1, of: 4 }], percent: 25, earns: 25 } }, { ...result('i78', 'pass'), progress }, result('i16', 'warn')];
+    render(<>{sectionCards(results)}</>);
+    expect(screen.getByText('92 % in place')).toHaveAttribute('title', 'In place: tables 12 of 13. This check earns 92 % of its points.');
+    expect(screen.getByText('25 % in place')).toHaveAttribute('title', 'In place: columns 1 of 4. This check earns 25 % of its points.');
+    expect(screen.getAllByText(/% in place$/)).toHaveLength(2);
+    expect(screen.getByRole('row', { name: /Use a star schema/ })).toHaveTextContent('92 % in place');
+    expect(screen.getByRole('row', { name: /Instance value indexing/ })).not.toHaveTextContent('in place');
+    expect(screen.getByRole('row', { name: /Prefer a focused schema/ })).not.toHaveTextContent('in place');
+  });
+});
+
 describe('the jump bar over the checklist', () => {
   it('has one chip per section, in page order, with how many of its checks have a verdict', () => {
     render(<SectionNav sections={sections} results={[result('i01', 'pass'), result('i78', 'fail')]} />);

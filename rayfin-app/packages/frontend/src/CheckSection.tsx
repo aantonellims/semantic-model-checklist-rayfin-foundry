@@ -2,6 +2,7 @@ import { History, Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
 import { ACTIONABLE, checkTitle, keptAfterFailedRerun, tierOf, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
+import { ProgressChip } from '@/ProgressChip';
 import { StatusBadge } from '@/status';
 import { assessedIn, sectionAnchor } from '@/sections';
 import { TierBadge } from '@/TierBadge';
@@ -66,6 +67,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge status={finding.status} />
+                            {finding.progress && (finding.status === 'warn' || finding.status === 'fail') && <ProgressChip progress={finding.progress} />}
                             {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
                             {keptAfterFailedRerun(finding) && (
                               <span title="The latest run of this check did not finish, so this is the result of an earlier run on this model. Re-run it to refresh the result."

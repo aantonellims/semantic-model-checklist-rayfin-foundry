@@ -8,7 +8,7 @@ import { refusalIn } from '../scripts/e2e/journey.mjs';
 import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
 import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
-import { groupBy, waitFor } from '../scripts/e2e/ui.mjs';
+import { groupBy, readScore, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const base = ['--workspace', 'LabDataAgent', '--model', 'ManufacturingOps'];
@@ -117,6 +117,18 @@ test('a list is grouped by what is said of each entry, in the order they come', 
   assert.deepEqual(Object.keys(groups), ['x', 'y']);
   assert.deepEqual(groups.x.map((entry) => entry.n), [1, 3]);
   assert.deepEqual(groupBy([], (entry) => entry), {});
+});
+
+test('the score of the readiness card is read in both forms the card uses: out of 100 once an evaluation counts, and out of 50 before', () => {
+  // The first real journey after the checks and the evaluation were split 50/50 read "37 of 50" as NaN % and failed a step that had nothing wrong.
+  assert.deepEqual(readScore('Readiness score: 74 %'), { points: 74, outOf: 100, percent: 74, text: '74 %' });
+  assert.deepEqual(readScore('Readiness score:\n37 of 50'), { points: 37, outOf: 50, percent: 74, text: '37 of 50' });
+  assert.equal(readScore('Readiness score: 5 of 50').percent, 10);
+  assert.equal(readScore('Readiness score: 50 of 50').percent, 100);
+  assert.equal(readScore('Readiness score:'), undefined);
+  assert.equal(readScore(''), undefined);
+  assert.equal(readScore(undefined), undefined);
+  assert.equal(readScore('7 of 0'), undefined, 'a score out of nothing is not a score');
 });
 
 test('a wait goes on when the page could not be read for a moment, and stops at any other error', async () => {

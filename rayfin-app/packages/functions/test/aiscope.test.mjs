@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, describeAiFacts, describeAiScope, technicalReasons } from '../dist/aiScope.js';
+import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, checkDescriptionProgress, describeAiFacts, describeAiScope, descriptionCounts, technicalReasons } from '../dist/aiScope.js';
 import { buildAiContext, scanDefinition } from '../dist/aiContext.js';
 import { VERDICT_RULES, reviewPrompt, reviewSection } from '../dist/engine.js';
 import { foundryGuidance } from '../dist/foundryGuidance.js';
@@ -208,6 +208,45 @@ test('synonyms, row labels and summarization are counted for the objects in scop
   assert.match(summarization, /name or the key flag says they should not be added up .*: Lines\[LineID\] \(sum\), ProductionLog\[ScrapRate\] \(default\), ProductionLog\[Year\] \(sum\)\./);
   assert.match(summarization, /The model discourages implicit measures, so a wrong default matters less/);
   assert.doesNotMatch(summarization, /sls_amt|CustKey/);
+});
+
+test('the checks that count something tell the agent what to report as progress, and the description check says exactly which numbers', () => {
+  const facts = describeAiFacts(prepared, info, ['i08', 'i09', 'i11', 'i12', 'i13']);
+  assert.match(facts, /- i08 names: .* Progress to report when the verdict is warn or fail: tables, columns and measures \(the kinds that exist\), of = the in-scope count \(tables 3, columns 7, measures 2\)/);
+  assert.match(facts, /- i09 descriptions: .* Progress to report for this check when the verdict is warn or fail \(it is required, and the score follows it\): one part for each kind that exists, tables \(of 3, done at most 2\), columns \(of 7, done at most 5\), measures \(of 2, done at most 1\)\. of is the number in scope, and done is how many of them have a description that says what the object is and that the model does not contradict/);
+  assert.match(facts, /- i11 row labels: .* Progress to report when the verdict is warn: dimension tables, of = those that need a label \(1 at most\) and done = those that have one \(1 so far\)\./);
+  assert.match(facts, /- i12 implicit measures: .* Progress to report when the verdict is warn or fail: measures with a format string \(of 2, done 2\)/);
+  assert.match(facts, /- i13 default summarization: .* Progress to report when the verdict is warn or fail: numeric columns, of = 5 and done = 5 minus the ones you judge wrongly summed\./);
+  assert.doesNotMatch(describeAiFacts(prepared, info, ['i10']), /Progress to report/, 'a judgement about synonyms has nothing to count');
+});
+
+test('the progress of the description check must fit the counts of the definition: every kind that exists, once, of the number in scope, and no more done than have a description', () => {
+  const counts = descriptionCounts(prepared, info);
+  assert.deepEqual(counts, { tables: { total: 3, described: 2 }, columns: { total: 7, described: 5 }, measures: { total: 2, described: 1 } });
+  assert.equal(descriptionCounts(null, info), undefined, 'a definition that cannot be read has no counts, and nothing is then required of the agent');
+
+  const fitted = checkDescriptionProgress([{ what: 'Measures', done: 1, of: 2 }, { what: 'table', done: 2, of: 3 }, { what: 'columns', done: 4, of: 7 }], counts);
+  assert.equal(fitted.ok, true);
+  assert.deepEqual(fitted.progress, [{ what: 'tables', done: 2, of: 3 }, { what: 'columns', done: 4, of: 7 }, { what: 'measures', done: 1, of: 2 }], 'the kinds are named and ordered the way the page shows them');
+
+  const part = (what, done, of) => ({ what, done, of });
+  const all = [part('tables', 2, 3), part('columns', 4, 7), part('measures', 1, 2)];
+  const refused = (progress, reason, given = counts) => {
+    const checked = checkDescriptionProgress(progress, given);
+    assert.equal(checked.ok, false);
+    assert.match(checked.reason, reason);
+    assert.match(checked.reason, /In scope: tables \(of 3, done at most 2\)/, 'and it says what the numbers are');
+  };
+  refused([], /progress is missing the tables/);
+  refused(all.slice(0, 2), /progress is missing the measures/);
+  refused([part('tables', 2, 4), ...all.slice(1)], /tables: of is 4, but the number in scope is 3/);
+  refused([part('tables', 3, 3), ...all.slice(1)], /tables: done is 3, but only 2 of the 3 have a description at all/);
+  refused([...all, part('relationships', 1, 2)], /counts tables, columns and measures, not "relationships"/);
+  refused([...all, part('tables', 1, 3)], /tables appear twice/);
+  const noMeasures = { ...counts, measures: { total: 0, described: 0 } };
+  assert.equal(checkDescriptionProgress(all.slice(0, 2), noMeasures).ok, true, 'a kind that does not exist is left out');
+  refused(all, /there are no measures in scope, so leave them out/, noMeasures);
+  assert.equal(checkDescriptionProgress([], { tables: { total: 0, described: 0 }, columns: { total: 0, described: 0 }, measures: { total: 0, described: 0 } }).ok, true, 'a model with nothing in scope has nothing to report');
 });
 
 test('the facts only cover the checks that are asked for, and never throw', () => {

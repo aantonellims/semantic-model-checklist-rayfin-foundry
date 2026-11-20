@@ -127,6 +127,66 @@ test('the score is 100 points: 30 for the showstoppers, 50 for the evaluation, 1
   assert.equal(mixed.score, 82);
 });
 
+test('a warning or a failure that counted what is in place earns that much of its share, and one that counted nothing earns what it always did', () => {
+  const part = (done, of) => [{ what: 'columns', done, of }];
+  const withProgress = (entries, extra = {}) => assessReadiness({ sections: small, signoffs: [], ...extra, findings: results(Object.fromEntries(entries.map(([id, status]) => [id, status]))).map((entry) => {
+    const found = entries.find(([id]) => id === entry.itemId);
+    return found?.[2] ? { ...entry, progress: found[2] } : entry;
+  }) });
+
+  // i01 is one of two showstoppers (15 points at best): three quarters in place earns three quarters of its share instead of a half.
+  const base = assess({ i01: 'warn' });
+  const most = withProgress([['i01', 'warn', part(3, 4)]]);
+  assert.deepEqual([base.tiers.showstopper.points, most.tiers.showstopper.points], [22.5, 26.3], '30 x (0.5 + 1) / 2 before, 30 x (0.75 + 1) / 2 now');
+  assert.deepEqual([most.score, base.score], [46, 43]);
+
+  // A warning is never worth less than it was, and never as much as a pass.
+  assert.equal(withProgress([['i01', 'warn', part(1, 4)]]).tiers.showstopper.points, 22.5, 'a quarter in place: the half it always earned');
+  assert.ok(Math.abs(withProgress([['i01', 'warn', part(999, 1000)]]).tiers.showstopper.points - 29.25) < 0.06, 'nearly all in place: at most 95 % of the share, so 30 x (0.95 + 1) / 2');
+
+  // A failure earns what is in place, up to 45 %, and nothing when it counted nothing.
+  const failing = assess({ i01: 'fail' });
+  const started = withProgress([['i01', 'fail', part(1, 4)]]);
+  assert.deepEqual([failing.tiers.showstopper.points, started.tiers.showstopper.points], [15, 18.8], '30 x (0 + 1) / 2 before, 30 x (0.25 + 1) / 2 now');
+  assert.ok(Math.abs(withProgress([['i01', 'fail', part(3, 4)]]).tiers.showstopper.points - 21.75) < 0.06, 'a failure never earns more than 45 %');
+  assert.equal(withProgress([['i01', 'pass', part(1, 4)]]).tiers.showstopper.points, 30, 'a pass is a pass whatever is attached to it');
+  assert.equal(withProgress([['i01', 'not_applicable', part(1, 4)]]).tiers.showstopper.applicable, 1);
+
+  // The same checks in the other tiers: three important checks warn at 75 %, 50 % and nothing counted.
+  const tiered = withProgress([['i02', 'warn', part(3, 4)], ['i05', 'warn', part(1, 2)], ['i06', 'warn']]);
+  assert.equal(tiered.tiers.important.points, 10.3, 'of four important checks: 15 x (0.75 + 0.5 + 0.5 + pass) / 4 = 10.3125');
+  assert.deepEqual([tiered.tiers.important.counted, tiered.tiers.important.inPlace], [2, 63], 'two counted, 75 % and 50 % in place: 63 % on average');
+  assert.deepEqual([tiered.tiers.showstopper.counted, tiered.tiers.nice.counted], [undefined, undefined], 'a tier where nothing was counted says nothing about it');
+
+  // What is stored in the database is the JSON text, and a progress that cannot be used is the same as none.
+  const stored = withProgress([['i01', 'warn', JSON.stringify(part(3, 4))]]);
+  assert.equal(stored.tiers.showstopper.points, 26.3);
+  assert.equal(withProgress([['i01', 'warn', '[{"what":"columns","done":9,"of":4}]']]).tiers.showstopper.points, 22.5, 'more done than of: half, as before');
+  assert.equal(withProgress([['i01', 'warn', '']]).tiers.showstopper.points, 22.5);
+});
+
+test('a showstopper that counted what is in place is worth less to put right, and a person\'s word is worth at least half', () => {
+  const part = [{ what: 'columns', done: 3, of: 4 }];
+  const warn = assessReadiness({ sections: small, signoffs: [], findings: results({ i01: 'warn' }).map((entry) => (entry.itemId === 'i01' ? { ...entry, progress: part } : entry)) });
+  assert.equal(warn.showstoppers.find((entry) => entry.itemId === 'i01').gain, 3.8, 'a quarter of 15 points is still to earn: 3.75');
+  assert.equal(assess({ i01: 'warn' }).showstoppers.find((entry) => entry.itemId === 'i01').gain, 7.5, 'and half of it when nothing was counted');
+
+  const quarter = [{ what: 'columns', done: 1, of: 4 }];
+  const failing = (progress, signoffs = []) => assessReadiness({
+    sections: wide, signoffs, evaluation: evaluated(0.9),
+    findings: wide[0].items.map(({ id }) => ({ itemId: id, status: id === 'i01' ? 'fail' : 'pass', ...(id === 'i01' && progress ? { progress } : {}) })),
+  });
+  const none = failing(undefined);
+  const counted = failing(quarter);
+  assert.equal(none.showstoppers[0].gain, 6, 'nothing counted: the whole share of six points');
+  assert.equal(counted.showstoppers[0].gain, 4.5, 'a quarter in place: three quarters of six points');
+  assert.deepEqual([none.tiers.showstopper.points, counted.tiers.showstopper.points], [24, 25.5], 'and what is in place has been earned');
+  assert.deepEqual([none.potential, counted.potential], [95, 95], 'so putting it right reaches the same score, from a higher one');
+  const confirmed = failing(quarter, [{ itemId: 'i01', done: true }]);
+  assert.equal(confirmed.showstoppers[0].gain, 3, 'marked done: at least half of its share, whatever was counted');
+  assert.equal(confirmed.showstoppers[0].state, 'confirmed');
+});
+
 test('a showstopper that fails blocks the verdict and keeps the score out of the high band, but never lower than the points that were earned', () => {
   assert.deepEqual([BLOCKED_CAP, CONFIRMED_CAP, EVALUATION_CAP], [79, 79, 79], 'one below the high band');
   const blocked = assessWide({ i01: 'fail' }, { evaluation: evaluated(0.9) });

@@ -538,7 +538,7 @@ async function rebaseline(ctx: StoreContext, runId: string, identity: UserIdenti
     if (!row) continue;
     await data.ReviewFinding.update({ id }, {
       status: 'error', headline: STALE_FINDING, evidence: 'The model was changed from the Improve page after this check ran, so its result no longer describes the model.',
-      recommendation: '', fixable: false, updatedAt: new Date(),
+      recommendation: '', progress: '', fixable: false, updatedAt: new Date(),
     });
     await invalidateStaleSignoff(ctx, runId, itemId, 'error').catch(() => undefined);
   }

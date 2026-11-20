@@ -91,7 +91,20 @@
           "headline": { "type": "string", "description": "One-line finding in plain language, max 120 chars, no markdown" },
           "fixable": { "type": "boolean", "description": "true ONLY if the recommendation can be implemented by editing the model definition (TMDL). false for process/UI/Power Query/source/service-setting actions." },
           "evidence": { "type": "string", "description": "Technical details as structured markdown: short bullets with bold labels, and a table when listing more than 4 objects. No paragraphs." },
-          "recommendation": { "type": "string", "description": "Prioritized list of 2-6 actions, each '- **Verb + object** (where/how): short reason'. Plain language; empty if pass." }
+          "recommendation": { "type": "string", "description": "Prioritized list of 2-6 actions, each '- **Verb + object** (where/how): short reason'. Plain language; empty if pass." },
+          "progress": {
+            "type": "array", "minItems": 1, "maxItems": 4,
+            "description": "For a warn or a fail about objects you can count (tables, columns, measures, relationships, queries, rules, questions): how far along the model is, in one to four parts. The score follows it (a warning that is 95% in place earns almost all the points of its check), so count what you checked, never estimate, and count as done only what truly meets the criterion. Omit it when the criterion is a judgement with nothing to count, for pass and for not_applicable. For the description check (i09) it is required: tables, columns and measures with the counts given in the task.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "what": { "type": "string", "description": "What is counted, a plural noun such as columns" },
+                "done": { "type": "integer", "minimum": 0, "description": "How many of them already meet the criterion" },
+                "of": { "type": "integer", "minimum": 1, "description": "How many the criterion applies to" }
+              },
+              "required": ["what", "done", "of"], "additionalProperties": false
+            }
+          }
         },
         "required": ["item_id", "status", "headline", "fixable", "evidence"],
         "additionalProperties": false

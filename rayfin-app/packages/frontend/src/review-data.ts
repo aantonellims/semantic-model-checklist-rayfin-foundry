@@ -17,7 +17,15 @@ export type Finding = {
   route?: Route;
   /** A paste-ready draft can be prepared for it: a setting the user configures, not an edit of the model definition. */
   draftable?: boolean;
+  /** What a warning or a failure counted as already in place (the server works out the percent and what it earns, see functions/src/progress.ts). Absent when nothing was counted. */
+  progress?: Progress;
 };
+/** "tables 12 of 13": one thing that was counted. */
+export type ProgressPart = { what: string; done: number; of: number };
+/** How far along a check is: the parts, the whole percent in place, and the percent of the check's points that it earns. */
+export type Progress = { parts: ProgressPart[]; percent: number; earns: number };
+/** "tables 12 of 13, columns 81 of 83": what was counted, in the words the server recorded. */
+export const describeProgress = (progress: Progress) => progress.parts.map((part) => `${part.what} ${part.done} of ${part.of}`).join(', ');
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
 export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
 /** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
@@ -62,7 +70,11 @@ export const CLOSE_TITLE = 'Almost ready';
 export const readinessTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : READINESS_TITLES[readiness.verdict]);
 /** `gain` is what the check would add to the score, in points, if it passed. */
 export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number };
-export type TierSummary = { tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number };
+export type TierSummary = {
+  tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number;
+  /** Only when some warnings or failures counted what is already in place: how many did, and how far along they are on average, in whole percent. */
+  counted?: number; inPlace?: number;
+};
 /**
  * The score was held at `at` instead of the points that were earned, which keeps it out of the high band and no lower: a showstopper stops the approval,
  * only the person's word clears one, or the last evaluation is below its threshold.
@@ -203,6 +215,22 @@ export function planSection(items: Item[], options: { failedBefore: (itemId: str
     alone,
   };
 }
+/** What a finding counted as already in place. It only decorates the verdict, so anything that does not read as expected is left out instead of stopping the page. */
+function progressFrom(value: unknown): Progress | undefined {
+  if (!isObject(value) || !Array.isArray(value.parts) || value.parts.length < 1 || value.parts.length > 4) return undefined;
+  const parts: ProgressPart[] = [];
+  for (const entry of value.parts) {
+    if (!isObject(entry) || typeof entry.what !== 'string' || !entry.what || !Number.isInteger(entry.done) || !Number.isInteger(entry.of)) return undefined;
+    const done = entry.done as number;
+    const of = entry.of as number;
+    if (done < 0 || of < 1 || done > of) return undefined;
+    parts.push({ what: entry.what, done, of });
+  }
+  const percent = value.percent;
+  const earns = value.earns;
+  if (typeof percent !== 'number' || typeof earns !== 'number' || !(percent >= 0 && percent <= 100) || !(earns >= 0 && earns <= 100)) return undefined;
+  return { parts, percent: Math.round(percent), earns: Math.round(earns) };
+}
 export function findingsFrom(value: unknown): Finding[] {
   return array(value).map((entry) => {
     const item = object(entry);
@@ -212,12 +240,14 @@ export function findingsFrom(value: unknown): Finding[] {
     if (item.route !== undefined && item.route !== null && !isRoute(item.route)) {
       throw new Error('The server returned an invalid finding route.');
     }
+    const progress = progressFrom(item.progress);
     return {
       itemId: string(item.itemId), status: string(item.status), headline: string(item.headline),
       evidence: string(item.evidence), recommendation: string(item.recommendation), fixable: item.fixable === true,
       ...(typeof item.updatedAt === 'string' && item.updatedAt ? { updatedAt: item.updatedAt } : {}),
       ...(isRoute(item.route) ? { route: item.route } : {}),
       ...(item.draftable === true ? { draftable: true } : {}),
+      ...(progress ? { progress } : {}),
     };
   });
 }
@@ -398,9 +428,13 @@ function amount(value: unknown): number {
 }
 function tierSummaryFrom(value: unknown, tier: Tier): TierSummary {
   const summary = object(value);
+  // How many checks counted what is in place only decorates the tier, so a value that is not usable is left out.
+  const counted = Number.isInteger(summary.counted) && (summary.counted as number) > 0 ? (summary.counted as number) : 0;
+  const inPlace = typeof summary.inPlace === 'number' && summary.inPlace >= 0 && summary.inPlace <= 100 ? Math.round(summary.inPlace) : undefined;
   return {
     tier, total: count(summary.total), applicable: count(summary.applicable), passed: count(summary.passed), warned: count(summary.warned),
     failed: count(summary.failed), notAssessed: count(summary.notAssessed), points: amount(summary.points), max: amount(summary.max),
+    ...(counted && inPlace !== undefined ? { counted, inPlace } : {}),
   };
 }
 

@@ -4,7 +4,7 @@ import { Script, createContext } from 'node:vm';
 import { DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from './foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition } from './prepForAi.js';
 import type { ServiceCopilot } from './serviceCopilot.js';
-import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, describeAiFacts, describeAiScope } from './aiScope.js';
+import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, checkDescriptionProgress, describeAiFacts, describeAiScope, descriptionCounts } from './aiScope.js';
 import { describeReportScan, describeVisualScan, type ReportScan } from './reports.js';
 import { describeDataAgent } from './dataAgent.js';
 import { describeFindings, describeGit, type FindingRow, type GitState } from './evidence.js';
@@ -17,6 +17,7 @@ import { readOnlyDax } from './powerbi.js';
 import { publicError } from './errors.js';
 import { ROUTE_LABELS, isDraftable, routeOf, type Route } from './routes.js';
 import { tierOf, type Tier } from './readiness.js';
+import { checkProgress, describeProgress, isComplete, progressPercent, type Progress } from './progress.js';
 
 export const STATUSES = ['pass', 'warn', 'fail', 'manual', 'not_applicable'] as const;
 export type Status = (typeof STATUSES)[number];
@@ -25,6 +26,8 @@ export const AGENT_STATUSES = ['pass', 'warn', 'fail', 'not_applicable'] as cons
 export const NO_MANUAL_ANSWER = 'manual is not an option: you execute every check yourself. Use your tools and the evidence in the task to decide, then record pass, warn, fail or not_applicable. If a fact truly cannot be established (a tool failed, a source could not be read), record warn and state in the evidence exactly what could not be verified and why.';
 /** A warning or a failure that says nothing about what to do leaves the person with a red mark and no way forward. */
 export const NEEDS_RECOMMENDATION = 'A warning or a failure needs a recommendation: 2 to 6 short action bullets that say what to change, on which exact objects, and where. Call record_item_result for this item again with them.';
+/** A warning or a failure whose progress says that everything is in place contradicts itself: the check is either complete (pass) or something is still missing (and is not counted as done). */
+export const PROGRESS_COMPLETE = 'The progress says that everything is in place, which is a pass. If something is still missing, count it: done is only what really meets the criterion. If nothing is, record pass. Call record_item_result for this item again.';
 /**
  * How every item is decided, so that the same model gets the same status from one run to the next. Before this, an item that only said "find examples"
  * could not return pass (an agent that finds one example reports it), and what cannot be verified from here counted as a gap. The text of an item that has a
@@ -36,10 +39,13 @@ export const VERDICT_RULES = `How to decide the status of each item (where the i
 - warn = a real gap that concerns a minority of the objects or one important object, or that could make some answers unreliable.
 - fail = the criterion is largely unmet (most objects), or the model gives wrong or impossible answers because of it. For an item that checks that results are right, one wrong result of a measure or question that people would ask about is enough; a secondary measure or an edge case is a warn. A result that only looks unfavourable because the data is incomplete (a period that is not over yet, a history that starts later than the period asked about), for a measure that is right for every date the data does cover, is a limit of the data, not a wrong measure: a warn at most. A figure that is wrong for dates the data does cover (a year-to-date that does not add up the days up to the last date of the data, for instance) is a wrong result, whether or not the period is over.
 - An item marked NICE TO HAVE is polish that a model works without: record pass or warn for it, never fail.
+- Progress: when the criterion is about objects that you can count (tables, columns, measures, relationships, queries, rules, questions), a warn or a fail also says how far along the model is, in progress: one to four parts, each with what (a plural noun such as "columns"), of (how many the criterion applies to) and done (how many of them already meet it). The score follows it: a warning that is 95 % in place earns almost all the points of its check and one that is 55 % in place about half, so count what you checked, never estimate, and count as done only what truly meets the criterion (a description that is empty or wrong, a name that is cryptic, a measure that returns a wrong value or a column with a wrong data type is not done). Leave progress out when the criterion cannot be counted (a judgement about wording, structure or a setting), and use the counts of the task when it has them.
 - What cannot be verified from here by design (a cold cache, how a source system formats a value, a service setting that is not part of the definition) is not a gap: say so in the evidence and judge the rest. Record warn for lack of evidence only when nothing of the criterion could be established because a tool failed.
 - Never recommend a change that the service does not allow for this model (for example turning on Q&A in a model prepared with the Copilot tooling experience).`;
 export interface Finding {
   itemId: string; status: Status; headline: string; evidence: string; recommendation: string; fixable: boolean;
+  /** What a warning or a failure counted as already in place (see progress.ts); absent when the check cannot be counted. */
+  progress?: Progress;
 }
 export interface Item { id: string; text: string; critical: boolean; /** How much the check weighs on enabling the model for Copilot: see readiness.ts. */ tier?: Tier; /** Why a check that is only important is strongly recommended (it never stops the approval): see readiness.ts. */ recommended?: string; /** Runs live queries and needs a backend step of its own. */ heavy?: boolean }
 export interface Section { id: string; title: string; scope: string; notes: string[]; items: Item[] }
@@ -314,6 +320,23 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
         if (itemId === 'i70' && !questions) return 'First call record_validation_questions with 8 to 10 questions and their exact DAX.';
         const recommendation = str(args.recommendation, 3000);
         if ((status === 'warn' || status === 'fail') && !recommendation.trim()) return NEEDS_RECOMMENDATION;
+        // What is already in place, counted: only a warning or a failure has any, and the score follows it (see progress.ts).
+        let progress: Progress | undefined;
+        if (status === 'warn' || status === 'fail') {
+          if (args.progress !== undefined && args.progress !== null) {
+            const checked = checkProgress(args.progress);
+            if (!checked.ok) return `The progress is not valid: ${checked.reason}. Call record_item_result for this item again with a valid progress, or without it when this check cannot be counted.`;
+            if (isComplete(checked.progress)) return PROGRESS_COMPLETE;
+            progress = checked.progress;
+          }
+          // The description check has exact counts in the task, so what the agent reports must fit them, and it is required: the score of a showstopper rests on it.
+          if (itemId === 'i09') {
+            const counts = descriptionCounts(files, info);
+            const fitted = counts ? checkDescriptionProgress(progress ?? [], counts) : undefined;
+            if (fitted && !fitted.ok) return `This check needs its progress, and it must fit the counts of the definition: ${fitted.reason} Call record_item_result for this item again with it.`;
+            if (fitted?.ok && fitted.progress.length) progress = fitted.progress;
+          }
+        }
         // A nice-to-have check is polish that the model works without: it is shown as a warning at most, however much of it is missing.
         const item = items.find((candidate) => candidate.id === itemId);
         const recorded: Status = status === 'fail' && item && tierOf(item) === 'nice' ? 'warn' : status;
@@ -322,6 +345,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
           itemId, status: recorded, headline: requiredText(args.headline, 'headline', 256),
           evidence: stamp(requiredText(args.evidence, 'evidence', EVIDENCE_LIMIT)), recommendation,
           fixable: args.fixable === true && (recorded === 'warn' || recorded === 'fail') && !!recommendation && fixableInDefinition(itemId, files),
+          ...(progress ? { progress } : {}),
         });
         return recorded === status ? 'recorded' : 'recorded as a warning: a nice-to-have check never fails';
       },
@@ -432,11 +456,12 @@ export async function summarizeFindings(client: FoundryClient, options: {
   const rows = options.sections.flatMap((section) => section.items.map((item) => {
     const finding = options.findings.get(item.id);
     const route = finding && ['warn', 'fail', 'manual'].includes(finding.status) ? routeOf(item.id, finding.fixable) : undefined;
-    return `${item.id} | ${section.title} | ${tierTag(item)}${finding?.status ?? 'not run'} | ${route ? `route ${route} | ` : ''}${item.text.slice(0, 120)} | ${(finding?.evidence ?? '').slice(0, 700)} | ${finding?.recommendation ?? ''}`;
+    const inPlace = finding?.progress && (finding.status === 'warn' || finding.status === 'fail') ? ` (${progressPercent(finding.progress)} % in place: ${describeProgress(finding.progress)})` : '';
+    return `${item.id} | ${section.title} | ${tierTag(item)}${finding?.status ?? 'not run'}${inPlace} | ${route ? `route ${route} | ` : ''}${item.text.slice(0, 120)} | ${(finding?.evidence ?? '').slice(0, 700)} | ${finding?.recommendation ?? ''}`;
   }));
   const result = await runAgent(client, {
     agent: AGENT_NAMES.summary, timeoutMs: options.timeoutMs, maxRestarts: 3,
-    input: `Model: ${options.info.displayName}. Findings (id | section | [tier] | status | [route] | item | evidence | recommendation). The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER (a showstopper that fails stops the approval), no tag (important: it improves the answers), strongly recommended (important, and worth doing early, but never required: many models answer well without it, so say so when you mention it), nice to have (polish). The route says who can make the change: agent-editable (the app can fix it in the model definition), user-config (the user sets it in Power BI's Prep data for AI: AI instructions, AI data schema and synonyms, verified answers), data-agent (a Data Agent setting), service-only (only the Power BI or Fabric service or a report can change it), process (a step to carry out):\n${rows.join('\n')}\n\nWrite a SHORT, plain-language report for business end users (no jargon, a calm and practical tone: say what already works before what to fix, and never make the model sound hopeless), using only ### headings (never # or ##): 1) "### Verdict" (2-3 sentences, in this order: what already works; then whether the model can be enabled for Copilot now. It can when no SHOWSTOPPER fails, even if other items still need work, and you say so to reassure the reader. When a SHOWSTOPPER fails, say how many there are and name them, say that each has to be fixed first (that is, it has to be fixed first, or checked and marked done by the reviewer once they are sure of it) and end with "once that is done the model can be enabled": never write that the model "should not" or "must not" be enabled, and never leave the reader with only a refusal), 2) "### Top 5 actions" (a numbered list, most important first and foundation first: a failing showstopper comes first, and the names and descriptions of the model are showstoppers because Copilot reads them before anything else and they are quick to write; then a weak star schema (strongly recommended, never required), wrong data types or missing measures, then the other AI settings, because AI instructions cannot rescue a weak model; each one line: what to do and where, e.g. "Turn off auto date/time in Options > Data Load"), 3) "### Quick wins" (max 4 bullets, under 30 minutes each), 4) "### What the app can fix for you" (max 4 bullets: findings with the route agent-editable; add that the Improve tab prepares these changes for review; leave the section out when there are none), 5) "### What you set in Prep data for AI" (max 4 bullets: findings with the route user-config, such as AI instructions, AI data schema and synonyms, verified answers; add that the Improve tab drafts the text to paste; leave the section out when there are none), 6) "### Changes only the Power BI service can make" (max 4 bullets: changes that have to be made in the Power BI, Fabric or Data Agent interface because editing the definition cannot apply them, including Data Agent settings; leave this section out when there are none). Keep every bullet under 25 words. Do not repeat the item table.`,
+    input: `Model: ${options.info.displayName}. Findings (id | section | [tier] | status, with how much is already in place when it was counted | [route] | item | evidence | recommendation). A warning that is mostly in place is close to done: say so ("the descriptions are nearly all there") rather than treating it like a gap. The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER (a showstopper that fails stops the approval), no tag (important: it improves the answers), strongly recommended (important, and worth doing early, but never required: many models answer well without it, so say so when you mention it), nice to have (polish). The route says who can make the change: agent-editable (the app can fix it in the model definition), user-config (the user sets it in Power BI's Prep data for AI: AI instructions, AI data schema and synonyms, verified answers), data-agent (a Data Agent setting), service-only (only the Power BI or Fabric service or a report can change it), process (a step to carry out):\n${rows.join('\n')}\n\nWrite a SHORT, plain-language report for business end users (no jargon, a calm and practical tone: say what already works before what to fix, and never make the model sound hopeless), using only ### headings (never # or ##): 1) "### Verdict" (2-3 sentences, in this order: what already works; then whether the model can be enabled for Copilot now. It can when no SHOWSTOPPER fails, even if other items still need work, and you say so to reassure the reader. When a SHOWSTOPPER fails, say how many there are and name them, say that each has to be fixed first (that is, it has to be fixed first, or checked and marked done by the reviewer once they are sure of it) and end with "once that is done the model can be enabled": never write that the model "should not" or "must not" be enabled, and never leave the reader with only a refusal), 2) "### Top 5 actions" (a numbered list, most important first and foundation first: a failing showstopper comes first, and the names and descriptions of the model are showstoppers because Copilot reads them before anything else and they are quick to write; then a weak star schema (strongly recommended, never required), wrong data types or missing measures, then the other AI settings, because AI instructions cannot rescue a weak model; each one line: what to do and where, e.g. "Turn off auto date/time in Options > Data Load"), 3) "### Quick wins" (max 4 bullets, under 30 minutes each), 4) "### What the app can fix for you" (max 4 bullets: findings with the route agent-editable; add that the Improve tab prepares these changes for review; leave the section out when there are none), 5) "### What you set in Prep data for AI" (max 4 bullets: findings with the route user-config, such as AI instructions, AI data schema and synonyms, verified answers; add that the Improve tab drafts the text to paste; leave the section out when there are none), 6) "### Changes only the Power BI service can make" (max 4 bullets: changes that have to be made in the Power BI, Fabric or Data Agent interface because editing the definition cannot apply them, including Data Agent settings; leave this section out when there are none). Keep every bullet under 25 words. Do not repeat the item table.`,
   });
   return result.text;
 }

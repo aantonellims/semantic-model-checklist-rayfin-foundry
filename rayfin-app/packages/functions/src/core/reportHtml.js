@@ -29,7 +29,7 @@ export const md = (s) => markdown.parse(String(s ?? '').replace(/</g, '&lt;'));
 
 export function renderItemHtml(item, r) {
   if (!r) return '<p><i>Not run yet. Use the ▶ button to run this item.</i></p>';
-  return `<p class="head"><b>${esc(r.headline)}</b></p>${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}`;
+  return `<p class="head"><b>${esc(r.headline)}</b></p>${r.progressText ? `<p class="progress">${esc(r.progressText)}</p>` : ''}${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}`;
 }
 
 export function renderReportHtml({ sections, results, info, summary }) {
@@ -40,7 +40,7 @@ export function renderReportHtml({ sections, results, info, summary }) {
     const r = results[i.id];
     if (!r) return `<div class="item pending"><b>⏳ ${esc(itemTitle(i))}</b><div class="head">Not run yet</div></div>`;
     return `<details class="item ${esc(r.status)}" id="${i.id}" ${r.status === 'fail' ? 'open' : ''}>
-<summary><span class="st">${ICON[r.status]}</span> <b>${esc(itemTitle(i))}</b><div class="head">${esc(r.headline)}</div></summary>
+<summary><span class="st">${ICON[r.status]}</span> <b>${esc(itemTitle(i))}</b><div class="head">${esc(r.headline)}</div>${r.progressText ? `<div class="head">${esc(r.progressText)}</div>` : ''}</summary>
 ${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}</details>`;
   }).join('') + '</section>').join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>

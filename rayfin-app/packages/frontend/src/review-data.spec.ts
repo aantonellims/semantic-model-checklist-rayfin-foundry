@@ -423,6 +423,26 @@ describe('an approval that does not mention the evaluation', () => {
   });
 });
 
+describe('findings that counted what is in place', () => {
+  const progress = { parts: [{ what: 'tables', done: 12, of: 13 }, { what: 'columns', done: 81, of: 83 }], percent: 95, earns: 95 };
+
+  it('keeps what a warning or a failure counted, with how far along it is and what it earns', () => {
+    const [counted] = findingsFrom([rawFinding({ progress })]);
+    expect(counted.progress).toEqual(progress);
+    expect(findingsFrom([rawFinding({ status: 'fail', progress: { ...progress, percent: 30.4, earns: 30.4 } })])[0].progress).toEqual({ ...progress, percent: 30, earns: 30 });
+  });
+
+  it('leaves the finding as it was when nothing was counted, and ignores anything that does not read as expected instead of stopping the page', () => {
+    const [plain] = findingsFrom([rawFinding()]);
+    expect(plain).not.toHaveProperty('progress');
+    for (const odd of [null, 'most', [], {}, { parts: [], percent: 50, earns: 50 }, { ...progress, parts: [{ what: 'tables', done: 5, of: 4 }] },
+      { ...progress, parts: [{ what: '', done: 1, of: 4 }] }, { ...progress, parts: [{ what: 'tables', done: 1.5, of: 4 }] }, { ...progress, parts: Array.from({ length: 5 }, () => ({ what: 'tables', done: 1, of: 4 })) },
+      { ...progress, percent: 101 }, { ...progress, earns: -1 }, { ...progress, percent: '95' }]) {
+      expect(findingsFrom([rawFinding({ progress: odd })])[0], JSON.stringify(odd)).toEqual(plain);
+    }
+  });
+});
+
 describe('the readiness', () => {
   const rawTier = (tier: string, over: Record<string, unknown> = {}) => ({ tier, total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15, ...over });
   const rawReadiness = (over: Record<string, unknown> = {}) => ({
@@ -460,6 +480,22 @@ describe('the readiness', () => {
   it('is absent when the server does not report one, as with an older deployment', () => {
     expect(approvalFrom(approval()).readiness).toBeUndefined();
     expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('says how many checks of a tier counted what is in place and how far along they are, and leaves a tier that did not say so alone', () => {
+    const counted = approvalFrom(approval({ readiness: rawReadiness({ tiers: {
+      showstopper: rawTier('showstopper', { counted: 3, inPlace: 88.4 }), important: rawTier('important'), nice: rawTier('nice', { counted: 0, inPlace: 90 }),
+    } }) })).readiness;
+    expect([counted?.tiers.showstopper.counted, counted?.tiers.showstopper.inPlace]).toEqual([3, 88]);
+    expect(counted?.tiers.important).not.toHaveProperty('counted');
+    expect(counted?.tiers.nice, 'a count of nothing says nothing').not.toHaveProperty('counted');
+    const odd = approvalFrom(approval({ readiness: rawReadiness({ tiers: {
+      showstopper: rawTier('showstopper', { counted: 2, inPlace: 140 }), important: rawTier('important', { counted: 'some', inPlace: 50 }), nice: rawTier('nice', { counted: 1 }),
+    } }) })).readiness;
+    expect(odd, 'a decoration that cannot be read does not take the card with it').toBeDefined();
+    expect(odd?.tiers.showstopper).not.toHaveProperty('counted');
+    expect(odd?.tiers.important).not.toHaveProperty('counted');
+    expect(odd?.tiers.nice).not.toHaveProperty('counted');
   });
 
   it('is left out when it cannot be read, and the gate that decides on its own stays', () => {

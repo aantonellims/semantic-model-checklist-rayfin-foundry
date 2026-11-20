@@ -17,6 +17,8 @@ export interface ReviewFindingRecord {
   headline: string;
   evidence: string;
   recommendation: string;
+  /** What a warning or a failure counted as already in place, as JSON; empty or absent when nothing was counted. */
+  progress?: string | null;
   fixable: boolean;
   updatedAt: Date;
 }

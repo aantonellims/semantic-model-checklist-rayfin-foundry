@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ReadinessCard } from '@/ReadinessCard';
-import type { Readiness, ShowstopperEntry } from '@/review-data';
+import { ProgressChip } from '@/ProgressChip';
+import { describeProgress, type Readiness, type ShowstopperEntry } from '@/review-data';
 import { TierBadge } from '@/TierBadge';
 import { readiness as readinessOf } from '@/test/harness';
 
@@ -212,7 +213,29 @@ describe('the readiness card', () => {
     const how = card.getByText('How is the score worked out?').closest('details') as HTMLElement;
     expect(how).toHaveTextContent('up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones)');
     expect(how).toHaveTextContent('the evaluation of the model on questions earns the other 50');
+    expect(how).toHaveTextContent('A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it).');
+    expect(how).toHaveTextContent('A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise; a showstopper that still fails but that you marked done earns at least half');
     expect(how).toHaveTextContent('it is held at 79 then, and never lower than the points that were earned');
+  });
+
+  it('says how far along the open checks of a kind are when some of them counted what is already in place, and says nothing of the others', () => {
+    const base = readinessOf();
+    const { card } = setup(readinessOf({ tiers: { ...base.tiers, important: { ...base.tiers.important, counted: 3, inPlace: 88 } } }));
+    const rows = within(card.getByRole('list', { name: 'Where the score comes from' })).getAllByRole('listitem').map((row) => row.textContent);
+    expect(rows[2]).toContain('6 of 10 pass, 2 warn, 2 fail · 3 counted what is in place: 88 % on average');
+    expect(rows[0]).not.toContain('counted what is in place');
+    expect(rows[3]).not.toContain('counted what is in place');
+  });
+});
+
+describe('what a warning or a failure counted as in place', () => {
+  const progress = { parts: [{ what: 'tables', done: 12, of: 13 }, { what: 'columns', done: 81, of: 83 }], percent: 95, earns: 95 };
+
+  it('is a chip next to the verdict that says how far along the check is, and what was counted and what it earns are in its tooltip', () => {
+    render(<ProgressChip progress={progress} />);
+    const chip = screen.getByText('95 % in place');
+    expect(chip).toHaveAttribute('title', 'In place: tables 12 of 13, columns 81 of 83. This check earns 95 % of its points.');
+    expect(describeProgress(progress)).toBe('tables 12 of 13, columns 81 of 83');
   });
 });
 

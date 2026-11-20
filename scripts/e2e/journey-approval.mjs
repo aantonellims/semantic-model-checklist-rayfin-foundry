@@ -2,7 +2,7 @@
 // that fail (the only items the approval waits for), meets the gates the page puts in front of the two Copilot settings, and then does what the page asks of a person. The real Fabric portal (scripts/e2e/portal.mjs) is where the settings are turned on and
 // the witness of whether Power BI did what the app asked, since the app cannot read them back. The settings are read before and put back at the end: nothing is left approved.
 import path from 'node:path';
-import { expect, sleep, waitFor } from './ui.mjs';
+import { expect, readScore, sleep, waitFor } from './ui.mjs';
 import { openSettings, settingsPageUrl, waitForSettingsPage, SETTING_KEYS } from './portal.mjs';
 
 const APPROVED = 'Approved for Copilot';
@@ -34,11 +34,13 @@ async function readiness(page) {
   const card = page.getByRole('region', { name: new RegExp(`^(${VERDICTS.join('|')})$`) });
   if (!(await card.count())) return undefined;
   const title = (await card.getByRole('heading', { level: 2 }).innerText()).trim();
-  const score = Number(/(\d+) %/.exec(await card.getByText('Readiness score:').locator('xpath=..').innerText())?.[1]);
+  const shown = readScore(await card.getByText('Readiness score:').locator('xpath=..').innerText());
+  const score = shown?.percent ?? NaN;
+  const scoreText = shown?.text ?? 'no score';
   const showstoppers = await card.getByRole('list', { name: 'Showstoppers' }).locator('li').evaluateAll((items) => items.map((item) => ({
     state: item.getAttribute('data-state'), id: item.getAttribute('data-item') ?? '', text: item.innerText.replace(/\s+/g, ' ').trim(),
   }))).catch(() => []);
-  return { card, title, score, showstoppers, failing: showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.id) };
+  return { card, title, score, scoreText, showstoppers, failing: showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.id) };
 }
 
 /** "Remediation: 3 of 40 actionable items marked done", as numbers. */
@@ -101,13 +103,13 @@ export async function approvalPhase(world) {
       await panel.waitFor({ timeout: 60_000 });
       const found = await readiness(page);
       expect(found, `the Review page shows the readiness card (${VERDICTS.join(', ')})`);
-      expect(Number.isInteger(found.score) && found.score >= 0 && found.score <= 100, `the card shows a score out of 100 (it shows ${found.score})`);
+      expect(Number.isInteger(found.score) && found.score >= 0 && found.score <= 100, `the card shows a score ("74 %", or "37 of 50" before an evaluation counts; it shows ${found.scoreText})`);
       expect(found.showstoppers.length > 0, 'the card lists the showstoppers, each with what it is doing');
-      expect(!['Not ready yet', 'Almost ready'].includes(found.title) || found.score <= 79, `a score is held at 79 or less while a showstopper stops the approval (the card says ${found.score} % with "${found.title}")`);
+      expect(!['Not ready yet', 'Almost ready'].includes(found.title) || found.score <= 79, `a score is held at 79 or less while a showstopper stops the approval (the card says ${found.scoreText} with "${found.title}")`);
       await found.card.scrollIntoViewIfNeeded();
-      report.metric('Readiness: verdict and score', `${found.title}, ${found.score} %`);
+      report.metric('Readiness: verdict and score', `${found.title}, ${found.scoreText}`);
       report.metric('Readiness: showstoppers', found.showstoppers.map((item) => `${item.id} ${item.state}`).join(', '));
-      entry.detail = `${found.title}, ${found.score} %; showstoppers: ${found.showstoppers.map((item) => `${item.id} ${item.state}`).join(', ')}`;
+      entry.detail = `${found.title}, ${found.scoreText}; showstoppers: ${found.showstoppers.map((item) => `${item.id} ${item.state}`).join(', ')}`;
       entry.screenshot = await view.shot('59-readiness');
     }, { fatal: true });
 
@@ -117,7 +119,7 @@ export async function approvalPhase(world) {
       const found = await readiness(page);
       expect(counts && counts.actionable > 0, 'the Review has items that need action (the Remediation summary says how many)');
       const text = (await panel.innerText()).replace(/\s+/g, ' ');
-      if (text.includes(READY_TEXT)) { entry.detail = `already open: no showstopper fails (${found.title}, ${found.score} %), whatever the ${counts.actionable - counts.done} items that are not marked done`; return; }
+      if (text.includes(READY_TEXT)) { entry.detail = `already open: no showstopper fails (${found.title}, ${found.scoreText}), whatever the ${counts.actionable - counts.done} items that are not marked done`; return; }
       expect(text.includes('Final approval is not available yet:'), `the panel says that final approval is not available yet (it says: ${text.slice(0, 200)})`);
       expect(await allOff(), 'the three buttons that record an approval are off while the panel is locked');
       for (const id of found.failing) expect(text.includes(id), `the panel names the showstopper that fails, ${id} (it says: ${text.slice(0, 260)})`);
@@ -164,8 +166,8 @@ export async function approvalPhase(world) {
       expect(!found.failing.length, 'no showstopper stops the approval any more');
       state.signoffs = after;
       report.metric('Approval: items marked done, of those that need action', `${after.done} of ${after.actionable} (only showstoppers: ${before.failing.join(', ') || 'none had to be'})`);
-      report.metric('Readiness after the showstoppers were cleared', `${found.title}, ${found.score} %`);
-      entry.detail = `${before.failing.length} showstoppers marked done in ${Math.round((Date.now() - began) / 1000)} s; ${after.done} of ${after.actionable} items are done and the panel is open; the card says "${found.title}", ${found.score} %`;
+      report.metric('Readiness after the showstoppers were cleared', `${found.title}, ${found.scoreText}`);
+      entry.detail = `${before.failing.length} showstoppers marked done in ${Math.round((Date.now() - began) / 1000)} s; ${after.done} of ${after.actionable} items are done and the panel is open; the card says "${found.title}", ${found.scoreText}`;
       await panel.scrollIntoViewIfNeeded();
       entry.screenshot = await view.shot('61-approval-open');
     }, { fatal: true });
