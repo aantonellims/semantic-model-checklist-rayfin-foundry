@@ -83,6 +83,8 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
   const headingId = useId();
   const groups = groupPlanBySection(plan, sections);
   const quick = plan.filter((item) => isQuickWin(item, proposals));
+  // The showstoppers that fail are the way to a model that can be enabled: they are said first, wherever the checklist puts them (the page does not know which of them were marked done).
+  const blockers = plan.filter((item) => item.critical && item.status === 'fail').map((item) => item.itemId);
   const workable = plan.some((item) => item.proposable && QUICK_ROUTES.includes(item.route));
   const proposing = !!progress;
   const stopButton = useRef<HTMLButtonElement>(null);
@@ -131,6 +133,13 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
             ? <button ref={stopButton} type="button" className={stop} disabled={stopping} onClick={onStop}><Square className="size-3.5" aria-hidden />{stopping ? 'Stopping after this one...' : 'Stop after this one'}</button>
             : <button ref={allButton} type="button" className={primary} disabled={disabled || !canPropose || !quick.length} onClick={() => onProposeAll(quick)}><Sparkles className="size-4" aria-hidden />Propose all quick wins</button>}
         </div>
+      )}
+      {!!blockers.length && (
+        <p className={callout.info}>
+          {blockers.length === 1
+            ? `Start with the showstopper that fails (${blockers[0]}): it is a check that must be right before the model is enabled, and it is marked below. Everything else can wait.`
+            : `Start with the ${blockers.length} showstoppers that fail (${blockers.join(', ')}): they are the checks that must be right before the model is enabled, and they are marked below. Everything else can wait.`}
+        </p>
       )}
       {!!plan.length && <RouteLegend />}
       {groups.map(({ section, items }) => (

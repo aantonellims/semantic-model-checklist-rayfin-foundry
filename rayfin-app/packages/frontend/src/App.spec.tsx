@@ -1517,7 +1517,7 @@ describe('the evaluation gate, read again', () => {
 });
 
 describe('the readiness on the Review page', () => {
-  const CARD = /Ready to enable|Can be enabled, with caveats|Not ready yet|Finish the review/;
+  const CARD = /Ready to enable|Can be enabled, with caveats|Almost ready|Not ready yet|Finish the review/;
   const stepper = () => within(screen.getByRole('navigation', { name: 'Review progress' }));
   const approvalPanel = () => within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
 
@@ -1541,13 +1541,13 @@ describe('the readiness on the Review page', () => {
 
   it('says in the rail that a showstopper has to be fixed, and that none stops the approval once none does', async () => {
     store.saved.results = [finding('i01', 'fail')];
-    store.saved.readiness = readiness({ verdict: 'blocked', score: 59, band: 'low', cap: { at: 59, reason: 'blocked' }, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.' }] });
+    store.saved.readiness = readiness({ verdict: 'blocked', score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.', gain: 7.5 }] });
     await openSavedReview();
     expect(stepper().getByText('1 showstopper to fix')).toBeVisible();
     expect(approvalPanel().getByText('Final approval is not available yet:')).toBeVisible();
     expect(approvalPanel().getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
     // What the server will say once the tick is saved.
-    store.saved.readiness = readiness({ verdict: 'conditional', blocking: [], confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.' }] });
+    store.saved.readiness = readiness({ verdict: 'conditional', blocking: [], confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
     await waitFor(() => expect(stepper().getByText('No showstopper stops you')).toBeVisible());
     expect(approvalPanel().getByText(/no showstopper stops the approval/)).toBeVisible();
@@ -1557,8 +1557,8 @@ describe('the readiness on the Review page', () => {
     store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
     store.saved.results = [finding('i01', 'fail')];
     store.saved.readiness = readiness({
-      verdict: 'blocked', score: 59, band: 'low', cap: { at: 59, reason: 'blocked' }, blocking: ['i01'], caveats: [],
-      showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Copilot joins facts to dimensions through the relationships.' }],
+      verdict: 'blocked', score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, blocking: ['i01'], caveats: [],
+      showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Copilot joins facts to dimensions through the relationships.', gain: 7.5 }],
     });
     api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
     await openSavedReview();
@@ -1606,7 +1606,7 @@ describe('the readiness on the Review page', () => {
     store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
     store.saved.results = [finding('i01', 'fail')];
     store.saved.signoffs = { i01: { done: true, updatedAt: '2026-11-18T12:00:00.000Z' } };
-    store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.' }] });
+    store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
     await openSavedReview();
     expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem:')).toBeVisible();
     expect(approvalPanel().getByText('i01: Use a star schema (fail)')).toBeVisible();

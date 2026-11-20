@@ -57,11 +57,18 @@ export type ShowstopperState = (typeof SHOWSTOPPER_STATES)[number];
 export const READINESS_TITLES: Record<ReadinessVerdict, string> = {
   ready: 'Ready to enable', conditional: 'Can be enabled, with caveats', blocked: 'Not ready yet', incomplete: 'Finish the review',
 };
-export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string };
+/** What a blocked model whose evaluation is good, with few showstoppers left, is called: it still has to put them right, and it is not far from there. */
+export const CLOSE_TITLE = 'Almost ready';
+export const readinessTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : READINESS_TITLES[readiness.verdict]);
+/** `gain` is what the check would add to the score, in points, if it passed. */
+export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number };
 export type TierSummary = { tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number };
-/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval, or only the person's word clears one. */
-export type ScoreCap = { at: number; reason: 'blocked' | 'confirmed' };
-const CAP_REASONS = ['blocked', 'confirmed'] as const;
+/**
+ * The score was held at `at` instead of the points that were earned, which keeps it out of the high band and no lower: a showstopper stops the approval,
+ * only the person's word clears one, or the last evaluation is below its threshold.
+ */
+export type ScoreCap = { at: number; reason: 'blocked' | 'confirmed' | 'evaluation' };
+const CAP_REASONS = ['blocked', 'confirmed', 'evaluation'] as const;
 /**
  * Whether the model can be enabled for Copilot and how much confidence the checks and the evaluation give: the server works it out (functions/src/readiness.ts),
  * so that the page and the final approval cannot disagree. The score has 100 points: 45 showstoppers, 35 evaluation, 15 important checks, 5 nice-to-have ones.
@@ -69,6 +76,10 @@ const CAP_REASONS = ['blocked', 'confirmed'] as const;
 export type Readiness = {
   verdict: ReadinessVerdict; score: number; band: ReadinessBand;
   cap?: ScoreCap;
+  /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes. */
+  potential?: number;
+  /** Only when true: the model is blocked, yet its evaluation shows that it answers well and few showstoppers stand in the way. */
+  close?: true;
   tiers: Record<Tier, TierSummary>;
   evaluation: { state: EvaluationState; score?: number; counted: boolean; points: number; max: number };
   showstoppers: ShowstopperEntry[];
@@ -344,11 +355,11 @@ export type EvaluationLabel = 'high' | 'medium' | 'low';
 /** The same bands the evaluation itself reports: 80 % and above is high, 60 % and above is medium. */
 export const evaluationLabel = (score: number): EvaluationLabel => (score >= 0.8 ? 'high' : score >= 0.6 ? 'medium' : 'low');
 
-/** "86 %". A score under the threshold never rounds up to it: "80 %, below the 80 % threshold" would read as a mistake. */
+/** "86 %". A score under the threshold never rounds up to it: "80 %, below the 80 % threshold" would read as a mistake, so it gets a decimal then: "79.6 %". The server says it the same way. */
 export function percentText(score: number, threshold?: number): string {
   const whole = Math.round(score * 100);
-  if (threshold !== undefined && score < threshold && whole >= Math.round(threshold * 100)) return `${(Math.floor(score * 1000) / 10).toFixed(1)} %`;
-  return `${whole} %`;
+  if (threshold === undefined || score >= threshold || whole < Math.round(threshold * 100)) return `${whole} %`;
+  return `${(Math.min(Math.floor(score * 1000 + 1e-9), Math.round(threshold * 1000) - 1) / 10).toFixed(1)} %`;
 }
 
 /** The status line of the evaluation gate. */
@@ -402,10 +413,13 @@ export function readinessFrom(value: unknown): Readiness | undefined {
     const tiers = object(readiness.tiers);
     const evaluation = object(readiness.evaluation);
     const cap = readiness.cap === undefined || readiness.cap === null ? undefined : object(readiness.cap);
+    const potential = readiness.potential === undefined || readiness.potential === null ? undefined : amount(readiness.potential);
     return {
       verdict: oneOf(readiness.verdict, READINESS_VERDICTS, 'readiness verdict'),
       score: amount(readiness.score), band: oneOf(readiness.band, READINESS_BANDS, 'readiness band'),
       ...(cap ? { cap: { at: amount(cap.at), reason: oneOf(cap.reason, CAP_REASONS, 'readiness cap') } } : {}),
+      ...(potential !== undefined ? { potential } : {}),
+      ...(readiness.close === true ? { close: true as const } : {}),
       tiers: { showstopper: tierSummaryFrom(tiers.showstopper, 'showstopper'), important: tierSummaryFrom(tiers.important, 'important'), nice: tierSummaryFrom(tiers.nice, 'nice') },
       evaluation: {
         state: oneOf(evaluation.state, EVALUATION_STATES, 'evaluation state'), ...(evaluation.score === undefined || evaluation.score === null ? {} : { score: fraction(evaluation.score, 'score') }),
@@ -413,7 +427,9 @@ export function readinessFrom(value: unknown): Readiness | undefined {
       },
       showstoppers: array(readiness.showstoppers).map((entry) => {
         const showstopper = object(entry);
-        return { itemId: string(showstopper.itemId), status: string(showstopper.status), state: oneOf(showstopper.state, SHOWSTOPPER_STATES, 'showstopper state'), why: string(showstopper.why) };
+        // A server that does not say what a showstopper is worth (an older deployment) leaves the page without that line, not without the card.
+        const gain = showstopper.gain === undefined || showstopper.gain === null ? 0 : amount(showstopper.gain);
+        return { itemId: string(showstopper.itemId), status: string(showstopper.status), state: oneOf(showstopper.state, SHOWSTOPPER_STATES, 'showstopper state'), why: string(showstopper.why), gain };
       }),
       blocking: array(readiness.blocking).map(string), confirmed: array(readiness.confirmed).map(string),
       missing: count(readiness.missing), errored: count(readiness.errored), caveats: array(readiness.caveats).map(string),

@@ -6,6 +6,7 @@ import {
 import { LabelChip, RouteTag } from '@/evaluate/chips';
 import { formatDay, formatWhen } from '@/evaluate/format';
 import { backendLabel, categoryLabel, difficultyLabel, RUN_STATUS_LABEL } from '@/evaluate/labels';
+import { percentText } from '@/review-data';
 import { button, callout, primary } from '@/ui';
 
 const ZONES = [
@@ -190,7 +191,7 @@ export function RunHistory({ runs, latestId }: { runs: EvalRunSummary[]; latestI
 export function ApprovalLink({ gate, onGo }: { gate: EvaluationGate; onGo: () => void }) {
   const bar = percent(gate.threshold);
   const detail = gate.state === 'ok' && gate.score !== undefined ? `${percent(gate.score)} meets the ${bar} bar that the approval looks for.`
-    : gate.state === 'low' && gate.score !== undefined ? `${percent(gate.score)} is below the ${bar} bar. The approval asks you to accept that before you continue.`
+    : gate.state === 'low' && gate.score !== undefined ? `${percentText(gate.score, gate.threshold)} is below the ${bar} bar. The approval asks you to accept that before you continue.`
       : gate.state === 'stale' ? 'The model changed since the last finished run. The approval asks you to run the evaluation again, or to accept the old result.'
         : 'There is no finished evaluation yet. The approval asks you to accept that before you continue.';
   return (

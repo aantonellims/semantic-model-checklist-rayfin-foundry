@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BATCH_PLAN, CATEGORIES, DIFFICULTIES, KINDS, MAX_DAX, MAX_QUESTIONS, MAX_TEXT, TARGET_COUNT, UNANSWERABLE_EXPECTED,
-  cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, namesPeriod, normalizeQuestionSet, parseQuestionCsv,
+  asksPercentage, cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, namesPeriod, normalizeQuestionSet, parseQuestionCsv,
   questionKey, questionSignature, renderResultText, toCsv, toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput,
 } from '../src/core/questions.js';
 
@@ -73,6 +73,16 @@ test('the period of a question is named by a year, a quarter, a month, a window 
     'How many units have we produced overall?', 'What are total sales?', 'Sales by plant?', 'Show production by month', 'Which products have the highest margin?',
     'How many plants are there?', 'What is the scrap rate in total?', 'Sales by region and product', '', undefined, null, 42,
   ]) assert.equal(namesPeriod(text), false, String(text));
+});
+
+test('a question asks for a percentage when it says so', () => {
+  for (const text of [
+    'What percentage of orders were late?', 'What percent of inventory is below its reorder point?', 'The per cent of scrap by plant', 'Which plants were below 100%?',
+    'Margin %, by product', 'what PERCENTAGE of units were good',
+  ]) assert.equal(asksPercentage(text), true, text);
+  for (const text of ['How many units were scrapped?', 'What is the scrap rate?', 'Which plants had the highest yield?', 'Compare the share of sales by region', '', undefined, null, 42]) {
+    assert.equal(asksPercentage(text), false, String(text));
+  }
 });
 
 test('two questions with the same words are the same question, whatever the case, punctuation or spacing', () => {

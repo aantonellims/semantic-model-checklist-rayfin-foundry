@@ -267,10 +267,14 @@ test('a description is one clean, bounded line, and text from the model stays in
 test('a hidden object that a reference query needs is found by the diagnosis', () => {
   const { hidden } = buildAiContext(plain, info);
   const found = diagnose({
+    question: { kind: 'answerable' }, verdict: 'abstained', status: 'cannot_answer', referenceDax: 'EVALUATE ROW("Cost", SUM(Sales[Cost]), "S", [Secret])', hidden,
+  });
+  assert.deepEqual(found.tags, ['hidden-from-ai']);
+  assert.match(found.hint, /needs Sales\[Cost\], Sales\[Secret\]/);
+  const answered = diagnose({
     question: { kind: 'answerable' }, verdict: 'fail', status: 'cannot_answer', referenceDax: 'EVALUATE ROW("Cost", SUM(Sales[Cost]), "S", [Secret])', hidden,
   });
-  assert.ok(found.tags.includes('hidden-from-ai'));
-  assert.match(found.hint, /needs Sales\[Cost\], Sales\[Secret\]/);
+  assert.ok(answered.tags.includes('hidden-from-ai'), 'a verdict that was graded another way is still traced to what the schema hides');
 });
 
 test('the text for the evaluator lists what it may use, and nothing that was left out', () => {

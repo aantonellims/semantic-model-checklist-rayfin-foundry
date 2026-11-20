@@ -2,8 +2,9 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
-import { scoped } from '../dist/runs.js';
-import { applyCopilotApproval, approvalState, invalidateStaleSignoff, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
+import { findings, scoped } from '../dist/runs.js';
+import { applyCopilotApproval, approvalState, invalidateStaleSignoff, readinessReport, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
+import { assessReadiness, percentText } from '../dist/readiness.js';
 import { evalAcknowledge } from '../dist/eval.js';
 import { reviewReport, reviewState } from '../dist/review.js';
 import { writeArtifact } from '../dist/store.js';
@@ -256,6 +257,28 @@ test('Approved for Copilot has no API route, refused before any network call, an
   assert.equal(JSON.stringify(rows).includes(token), false);
 });
 
+test('a nice-to-have finding that an earlier edition saved as a failure is read as it was saved: it earns nothing, and it neither stops the approval nor holds the score', async () => {
+  const { ctx, runId } = await seed({ i24: 'fail', i79: 'fail', i57: 'fail' });
+  const state = JSON.parse(await approvalState(ctx, runId));
+  assert.deepEqual(state.readiness.blocking, ['i57'], 'only a showstopper stops the approval');
+  assert.equal(state.readiness.tiers.nice.failed, 2, 'the score, the page and the reports all read the finding as it was saved, so that a sign-off or a proposal made against it stays valid');
+  const read = new Map((await findings(ctx, runId)).map((row) => [row.itemId, row.status]));
+  assert.deepEqual(['i24', 'i79'].map((id) => read.get(id)), ['fail', 'fail']);
+});
+
+test('a report never says that a score under the threshold is the threshold', () => {
+  const sections = [{ items: items.filter((item) => item.tier === 'showstopper' || ['i02', 'i05'].includes(item.id)) }];
+  const findings = sections[0].items.map((item) => ({ itemId: item.id, status: 'pass' }));
+  const evaluation = (score) => ({ state: 'low', score, threshold: 0.8, ackRequired: true, acknowledged: false });
+  const readiness = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.796) });
+  assert.match(readiness.caveats.join(' '), /The last evaluation scored 79\.6 %, below the 80 % threshold/);
+  assert.match(readinessReport(sections, readiness, evaluation(0.796)).markdown, /\| Evaluation \| 79\.6 %, below the 80 % threshold \|/);
+  assert.match(readinessReport(sections, readiness, evaluation(0.6)).markdown, /\| Evaluation \| 60 %, below the 80 % threshold \|/, 'a score far from the threshold is a whole number');
+  assert.equal(percentText(0.7999999, 0.8), '79.9 %', 'a score just under the threshold stays under it');
+  assert.equal(percentText(0.8, 0.8), '80 %');
+  assert.equal(percentText(0.864), '86 %');
+});
+
 test('a report that opens with the executive summary says that the summary is older than the readiness that follows it', async () => {
   const { ctx, rows, runId } = await seed({ i57: 'fail' });
   rows.ReviewRun[0].status = 'complete';
@@ -263,12 +286,28 @@ test('a report that opens with the executive summary says that the summary is ol
   const before = JSON.parse(await reviewReport(ctx, runId));
   assert.match(before.markdown, /should not be enabled for Copilot yet/);
   assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 59 % \(low\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
+  assert.match(before.markdown, /\*\*Not ready yet: 59 % \(low\)\. Putting that showstopper right would lift it to about \d+ %\.\*\*/, 'the report says what the fix is worth');
   assert.match(before.html, /<p><em>The summary at the top of this report was written when the checks finished\. This section says where the model stands now/);
 
   await setItemSignoff(ctx, runId, 'i57', true);
   const after = JSON.parse(await reviewReport(ctx, runId));
   assert.match(after.markdown, /should not be enabled for Copilot yet/, 'the summary is the one written when the checks finished');
   assert.match(after.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: /, 'and the readiness is the one of now');
+});
+
+test('the report says "Almost ready" for a blocked model that answers well, with what the fix is worth, and why a score is held', () => {
+  const sections = [{ items: items.filter((item) => item.tier === 'showstopper' || ['i02', 'i05'].includes(item.id)) }];
+  const findings = sections[0].items.map((item) => ({ itemId: item.id, status: item.id === 'i57' ? 'fail' : 'pass' }));
+  const evaluation = (score, state = 'ok') => ({ state, score, threshold: 0.8, ackRequired: false, acknowledged: true });
+  const close = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.9) });
+  const report = readinessReport(sections, close, evaluation(0.9));
+  assert.match(report.markdown, /\*\*Almost ready: \d+ % \(medium\)\. The score is held at 79 while a showstopper stops the approval\. Putting that showstopper right would lift it to about \d+ %\.\*\*/);
+  assert.match(report.html, /<strong>Almost ready: \d+ % \(medium\)\./);
+  const far = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.5, 'low') });
+  assert.match(readinessReport(sections, far, evaluation(0.5, 'low')).markdown, /\*\*Not ready yet: \d+ % \(\w+\)\./);
+  const low = assessReadiness({ sections, findings: findings.map((entry) => ({ ...entry, status: 'pass' })), signoffs: [], evaluation: evaluation(0.62, 'low') });
+  assert.equal(low.cap?.reason, 'evaluation');
+  assert.match(readinessReport(sections, low, evaluation(0.62, 'low')).markdown, /The score is held at 79 while the last evaluation is below its threshold\./);
 });
 
 test('the exported report lists what was remediated, what is pending, the approval trail and the evaluation', async () => {

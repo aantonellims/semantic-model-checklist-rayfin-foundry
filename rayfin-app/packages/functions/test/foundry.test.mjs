@@ -141,3 +141,10 @@ test('a paused or unreachable capacity is explained in plain words, and other er
     assert.equal(publicError(new Error(text)), text);
   }
 });
+
+test('a request that got no answer at all is explained, instead of "fetch failed", and a message that only mentions it is left alone', () => {
+  for (const text of ['fetch failed', 'TypeError: fetch failed', ' fetch failed ']) {
+    assert.match(publicError(new TypeError(text)), /^The connection to a service dropped before it answered, usually for a moment\. Nothing that was saved is lost: run the step again\.$/);
+  }
+  assert.equal(publicError(new Error('Power BI MCP: DAX query execution failed: fetch failed')), 'Power BI MCP: DAX query execution failed: fetch failed');
+});

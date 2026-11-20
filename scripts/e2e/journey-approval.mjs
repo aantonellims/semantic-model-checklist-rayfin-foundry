@@ -11,7 +11,7 @@ const REQUESTED = 'Requested via API – verify in model settings';
 const LABELS = { approvedForCopilot: APPROVED, copilotMcpAccess: MCP };
 const describe = (settings) => SETTING_KEYS.map((key) => `${LABELS[key]} ${settings[key] ? 'on' : 'off'}`).join(', ');
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const VERDICTS = ['Ready to enable', 'Can be enabled, with caveats', 'Not ready yet', 'Finish the review'];
+const VERDICTS = ['Ready to enable', 'Can be enabled, with caveats', 'Almost ready', 'Not ready yet', 'Finish the review'];
 /** What the panel says when nothing stops the approval: every check has a result and no showstopper fails (or the person cleared it). */
 const READY_TEXT = 'Every check has a result and no showstopper stops the approval.';
 
@@ -103,7 +103,7 @@ export async function approvalPhase(world) {
       expect(found, `the Review page shows the readiness card (${VERDICTS.join(', ')})`);
       expect(Number.isInteger(found.score) && found.score >= 0 && found.score <= 100, `the card shows a score out of 100 (it shows ${found.score})`);
       expect(found.showstoppers.length > 0, 'the card lists the showstoppers, each with what it is doing');
-      expect(found.title !== 'Not ready yet' || found.score <= 59, `a score is held at 59 or less while a showstopper stops the approval (the card says ${found.score} % with "${found.title}")`);
+      expect(!['Not ready yet', 'Almost ready'].includes(found.title) || found.score <= 79, `a score is held at 79 or less while a showstopper stops the approval (the card says ${found.score} % with "${found.title}")`);
       await found.card.scrollIntoViewIfNeeded();
       report.metric('Readiness: verdict and score', `${found.title}, ${found.score} %`);
       report.metric('Readiness: showstoppers', found.showstoppers.map((item) => `${item.id} ${item.state}`).join(', '));

@@ -168,6 +168,15 @@ export function namesPeriod(text) {
 }
 
 /**
+ * Whether a question asks for a percentage ("what percentage of...", "the percent of...", "...%"). Its answer is then right as a percentage (38.5) as
+ * well as as the fraction that a measure holds (0.385).
+ * @param {unknown} text
+ */
+export function asksPercentage(text) {
+  return /\b(?:percent|percentage|per\s?cent)\b|%/i.test(String(text ?? ''));
+}
+
+/**
  * A short hash of everything that decides what the right answer is. A result belongs to the question as it was when it ran:
  * after the text or a reference query changes, the signature changes and the old result no longer applies.
  * @param {{ text: string, kind: string, ordered: boolean, referenceDax: string, variantDax: string[], expectedAnswer?: string }} question

@@ -1,4 +1,4 @@
-import { array, functionOutput, object, string } from '@/review-data';
+import { array, functionOutput, object, percentText, string } from '@/review-data';
 
 /** Types and defensive parsers for the Evaluate page. Everything the server sends is untrusted: shapes are checked and text is bounded. */
 
@@ -678,7 +678,8 @@ export function labelFor(confidence: number): ConfidenceLabel {
   return confidence >= HIGH_AT ? 'high' : confidence >= MEDIUM_AT ? 'medium' : 'low';
 }
 export const percentOf = (ratioValue: number) => Math.round(ratioValue * 100);
-export const percent = (ratioValue: number) => `${percentOf(ratioValue)} %`;
+/** "86 %". Next to its label a score never rounds up to the bar it has not reached ("80 %" beside "medium" would contradict itself): it gets a decimal then, "79.6 %". */
+export const percent = (ratioValue: number) => percentText(ratioValue, ratioValue >= MEDIUM_AT ? HIGH_AT : MEDIUM_AT);
 export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 /**

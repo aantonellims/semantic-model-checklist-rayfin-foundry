@@ -662,10 +662,19 @@ describe('wording', () => {
   it('writes a percentage with a space, and counts in plain words', () => {
     expect(percent(0.864)).toBe('86 %');
     expect(percent(0)).toBe('0 %');
+    expect(percent(0.8)).toBe('80 %');
+    expect(percent(0.6)).toBe('60 %');
     expect(plural(1, 'question')).toBe('1 question');
     expect(plural(3, 'question')).toBe('3 questions');
     expect(plural(0, 'batch', 'batches')).toBe('0 batches');
     expect(plural(2, 'batch', 'batches')).toBe('2 batches');
+  });
+
+  it('never rounds a score up to the bar of the label it has not earned: "80 %" beside "medium" would contradict itself', () => {
+    expect(percent(0.796)).toBe('79.6 %');
+    expect(percent(0.799)).toBe('79.9 %');
+    expect(percent(0.596)).toBe('59.6 %');
+    expect(percent(0.79)).toBe('79 %');
   });
 
   it('finds the questions that can run', () => {

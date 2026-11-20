@@ -2,7 +2,7 @@
 
 A review ends with dozens of findings, and most real models start with many of them open. **You do not need 100 % to enable a model for Copilot, and you do not
 need to restructure it.** The app separates the few checks that must be right from the many that only make the answers better, and turns everything it knows into
-one number, the **readiness score**, with a verdict next to it. This page explains the kinds of checks, the four verdicts and how the score is worked out, and lists
+one number, the **readiness score**, with a verdict next to it. This page explains the kinds of checks, the verdicts and how the score is worked out, and lists
 every check that is a showstopper, strongly recommended or nice to have, with the reason.
 
 ## In short
@@ -38,14 +38,21 @@ model into one can take days, and a model that is not one can still answer well,
 Every row of the Review page shows its kind: *Showstopper* in red, *Strongly recommended* in blue, *Nice to have* in grey, nothing for the other *important* checks. The tier of each of
 the 79 checks is in the *Tier* column of [the task coverage](task-coverage.md#items).
 
-## The four verdicts
+## The verdicts
 
 | Verdict | When | Final approval |
 |---|---|---|
 | **Finish the review** | A check has no result yet, or could not finish. The score is provisional. | Locked |
-| **Not ready yet** | A showstopper fails and you have not marked it done. | Locked |
+| **Almost ready** | A showstopper fails and you have not marked it done, **but** every check has a result, the latest evaluation of the current model scored 80 % or more and no more than two showstoppers stand in the way. The card says how the model did on its test questions, which showstoppers are left and what fixing them is worth. | Locked until they are fixed, or marked done by you |
+| **Not ready yet** | A showstopper fails and you have not marked it done, and the evaluation is missing, out of date or below 80 %, or more than two showstoppers fail. | Locked |
 | **Can be enabled, with caveats** | No showstopper stops you, but something is worth a look: a showstopper has a warning, one is cleared only because you marked it done, the evaluation is missing, out of date or below 80 %, or the score is below 80. The caveats are listed. | Available |
 | **Ready to enable** | Every showstopper passes (or does not apply), the evaluation of the current model scored 80 % or more, and the score is 80 or more. | Available |
+
+*Almost ready* is a way of saying *Not ready yet* that does not hide what is good (the server calls both `blocked`): the approval is locked in both, for the same reason. A model whose test questions are
+answered correctly nine times in ten, and that has one showstopper left, is not in the same place as one that has not been tested and has four, and the card says so. Before the model has been
+tested with questions, the card says that the score is **provisional**: a third of the points (35 of 100) are only earned by the evaluation, so a first review without one cannot read higher than 65.
+
+![The card of a model prepared for AI that answered its test questions well (a picture of 2026-11-20, from a scratch copy of ManufacturingOpsAIReady on a Premium Per User capacity, reviewed and evaluated through a local rig with the real Foundry agents: no Fabric capacity was running to deploy the app to): Almost ready, 71 % (Medium); it leads with the 96 % of the evaluation, says that one showstopper still stops the final approval and what putting it right would lift the score to, and lists each showstopper with what it is worth](img/rayfin-24-readiness-almost-ready.png)
 
 A failing showstopper is mentioned even while the review is still running, so you can start on it. Marking a failing showstopper done is your own
 statement that you fixed or checked it: the app counts it as cleared for the approval, keeps it as a caveat and says it was not re-verified. Run the check
@@ -84,16 +91,23 @@ The score has 100 points, earned in four parts:
 A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
 either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
 
-- While a showstopper stops the approval, the score is **held at 59** at most, so a high number never sits next to *Not ready yet*.
-- While a showstopper is cleared only because you marked it done, the score is **held at 79** at most: your word lets you go ahead, but it is not evidence, so it never takes the score into High.
-- A score below 100 is never rounded up to 100.
+- While a showstopper stops the approval, the score is **held at 79** at most, so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
+  earned: a model whose test questions are answered correctly nine times in ten is not shown as *Low* because one fix is open. (Before 2026-11-20 it was held at 59, and a model that answered 90 % of its questions
+  correctly showed 59 % *Low*.)
+- While a showstopper is cleared only because you marked it done, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
+  low evaluation is a caveat, but neither takes the score into High.
+- A score below 100 is never rounded up to 100, and an evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
+
+While a showstopper stops the approval, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 45 points (7.5 points of 45 when six apply), and the
+score the model would have once they pass is shown ("Putting it right would lift the score to about 87 %"). The showstoppers are listed with the ones that stop you first.
 
 Two examples, for a review of 61 checks without a Data Agent (six of the eight showstoppers apply: a model without verified answers or a Data Agent has nothing for `i22` and `i25` to compare):
 
 - All six showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
   as **87 % (High), Ready to enable**, although many items are still open. The open important and nice-to-have checks are worth 10 more points at most.
-- The same model with one failing showstopper: 37.5 + 31.5 + 7.5 + 2.5 = 79 points, shown as **59 % (Low), Not ready yet**. Marked done, the showstopper earns half
-  (41.3 + 31.5 + 7.5 + 2.5 = 82.8 points) and the model **can be enabled, with caveats**, shown as **79 % (Medium)**; once a run makes it pass, it is **87 % (High), Ready to enable**.
+- The same model with one failing showstopper: 37.5 + 31.5 + 7.5 + 2.5 = 79 points, shown as **79 % (Medium), Almost ready**: the model answers nine questions in ten, one showstopper stands in the way,
+  and putting it right would lift the score to about 87 %. Marked done, the showstopper earns half (41.3 + 31.5 + 7.5 + 2.5 = 82.8 points) and the model **can be enabled, with caveats**, shown as
+  **79 % (Medium)** (held there); once a run makes it pass, it is **87 % (High), Ready to enable**.
 
 Without an evaluation the most a model can earn is 65 points: the app says so, and **Evaluate** is the quickest way up. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
@@ -138,7 +152,8 @@ evaluation shows wrong numbers on questions that join several tables, the struct
 
 ## The nice-to-have checks
 
-These improve a model at the margin, or only matter in some setups. A model works without them, and the evaluation shows whether they matter for yours.
+These improve a model at the margin, or only matter in some setups. A model works without them, and the evaluation shows whether they matter for yours. Because none of them is
+required, none is ever shown as a failure: the agents are told to record a warning at most, and the app records a warning if one says *fail* (the finding keeps its words, so you still see what is missing). A review saved by an earlier edition may still hold a *fail* for one of them: it is read as it was saved (it earns nothing, and it neither stops the approval nor holds the score) until you run the review again.
 
 | Check | Why it can wait |
 |---|---|

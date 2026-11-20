@@ -15,7 +15,7 @@ const model = { workspaceId: 'workspace', modelId: 'model', loadDefinition: asyn
 const info = { id: 'model', displayName: 'Test model' };
 const tool = (name, args, call_id = name) => ({ type: 'function_call', name, arguments: JSON.stringify(args), call_id });
 const respond = (output) => new Response(JSON.stringify({ id: 'response', status: 'completed', output }));
-const verdict = (status) => ({ item_id: 'i01', status, headline: 'Checked', evidence: '- **Rule:** checked', recommendation: '', fixable: false });
+const verdict = (status) => ({ item_id: 'i01', status, headline: 'Checked', evidence: '- **Rule:** checked', recommendation: '- **Fix it** (model): do it.', fixable: false });
 beforeEach(() => { globalThis.fetch = async () => respond([]); });
 afterEach(() => { globalThis.fetch = originalFetch; });
 after(() => rmSync(resourceDir(), { recursive: true, force: true }));
