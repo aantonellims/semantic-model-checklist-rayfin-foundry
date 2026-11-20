@@ -471,23 +471,48 @@ test('an export bundles the chosen proposals for a pull request, backs the live 
   assert.equal(rows.ModelChange[0].fingerprintBefore, bundle.baseFingerprint);
 });
 
-test('an export refuses what cannot be exported: nothing chosen, drift, stale proposals and edits that cannot be combined', async () => {
+test('an export refuses what cannot be exported: nothing chosen, drift, stale proposals and edits that are never made automatically', async () => {
   const { ctx, runId, addFinding } = await reviewed();
   addFinding('i05', 'warn', true);
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
   await assert.rejects(improveExport(ctx, runId, [], token), /None of the selected proposals can be exported/);
   await assert.rejects(improveExport(ctx, runId, ['gone'], token), /The proposal no longer exists/);
   await assert.rejects(improveExport(ctx, runId, 'x', token), /Choose the proposals/);
-  const conflicting = await proposeEdit(ctx, runId, 'i05', [retypeId(), finish()]);
-  await assert.rejects(improveExport(ctx, runId, [selection(proposal), selection(conflicting)], token), /"[^"]+" cannot be combined with the proposals chosen before it: it changes lines that they also change after "[^"]+".*Export them separately/s);
-  await assert.rejects(improveApply(ctx, runId, [selection(proposal), selection(conflicting)], 'Test model', token), /cannot be combined with the proposals chosen before it.*Apply them one at a time/s);
-  assert.equal(model.updates.length, 0, 'an overlap is found before anything is written');
-  assert.deepEqual(await listBackups(ctx, runId), [], 'and before a backup is made');
+  assert.equal(model.updates.length, 0);
   model.files.set('definition/tables/Sales.tmdl', `${SALES}\n// someone else was here\n`);
   await assert.rejects(improveExport(ctx, runId, [selection(proposal)], token), /The model in Fabric changed since this review/);
   const blocked = await proposeEdit(ctx, runId, 'i09', [retarget(), finish()]);
   model.files = new Map(Object.entries(FILES));
   await assert.rejects(improveExport(ctx, runId, [selection(blocked)], token), /never makes automatically/);
+});
+
+test('proposals that change the same lines do not stop each other: the ones that fit go in, in the order chosen, and the rest is left for the next round with its reason', async () => {
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i05', 'warn', true);
+  const first = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const overlapping = await proposeEdit(ctx, runId, 'i05', [retypeId(), finish('Retypes the ID')]);
+  const apart = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
+  const all = [selection(first), selection(overlapping), selection(apart)];
+
+  // An export names what it left out and why, instead of refusing the whole choice.
+  const exported = JSON.parse(await improveExport(ctx, runId, all, token)).export;
+  assert.deepEqual(exported.included, [first.proposalId, apart.proposalId]);
+  assert.deepEqual(exported.skipped.map((entry) => entry.proposalId), [overlapping.proposalId]);
+  assert.match(exported.skipped[0].reason, /^It changes lines that "[^"]+" also change, so it cannot go in together with it\. It is left for the next round: propose it again once that change has gone through\.$/);
+  assert.equal(model.updates.length, 0, 'exporting writes nothing');
+
+  // An apply writes the ones that fit, says so in its record, and keeps the proposal that was left out for the next round.
+  const started = JSON.parse(await improveApply(ctx, runId, all, 'Test model', token)).state;
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok, model.updates.length], ['done', true, 1]);
+  const written = model.files.get('definition/tables/Sales.tmdl');
+  assert.match(written, /summarizeBy: none[\s\S]*\/\/\/ Total sales amount/, 'the two that fit are in the model');
+  assert.doesNotMatch(written, /dataType: string/, 'the one that overlaps is not');
+  const applied = body.state.changes.find((entry) => entry.kind === 'apply');
+  assert.equal(applied.summary, 'Applied 2 proposals; 1 that changes the same lines was left for the next round');
+  assert.match(applied.detail, /^items:i13,i09$/);
+  assert.deepEqual(body.state.proposals.map((proposal) => proposal.id), [overlapping.proposalId], 'what was left out stays in the list, to be proposed again');
+  assert.equal(body.state.proposals[0].stale, true, 'and it is out of date now that the model changed');
 });
 
 test('applying is refused unless the deployment allows it, the model name is typed and the proposals are current', async () => {

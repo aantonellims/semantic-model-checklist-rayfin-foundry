@@ -79,11 +79,15 @@ export async function improvePhase(world) {
     await step('The agent works through all the quick wins, one after another, and every one ends with a proposal or the reason for none', async (entry) => {
       const began = Date.now();
       const all = page.getByRole('button', { name: /^Propose all quick wins/ });
-      expect(await all.isEnabled(), 'the plan has quick wins to work through');
-      await all.click();
-      const stop = page.getByRole('button', { name: /^Stop after this one/ });
-      await stop.waitFor({ timeout: 60_000 });
-      await waitFor(async () => (await stop.count()) === 0, { timeout: options.quickWinsMinutes * 60_000, every: 10_000, label: 'the quick wins to be proposed' });
+      // A review that already has its proposals (an earlier journey made them and nothing was applied since) has none left to ask for: they are used as they are.
+      if ((await all.count()) && await all.isEnabled()) {
+        await all.click();
+        const stop = page.getByRole('button', { name: /^Stop after this one/ });
+        await stop.waitFor({ timeout: 60_000 });
+        await waitFor(async () => (await stop.count()) === 0, { timeout: options.quickWinsMinutes * 60_000, every: 10_000, label: 'the quick wins to be proposed' });
+      } else {
+        report.note('"Propose all quick wins" had nothing left to ask for: the proposals that were already made on this model were used.');
+      }
       const cards = page.locator('article').filter({ has: page.getByRole('heading', { level: 4 }) });
       const count = await cards.count();
       for (let index = 0; index < count; index += 1) {
