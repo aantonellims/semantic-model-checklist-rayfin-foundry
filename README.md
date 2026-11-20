@@ -75,7 +75,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![The final approval once the three showstoppers were marked done: the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asks for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
 
-<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. More in [docs/usage.md](docs/usage.md).</sub>
 
 How it fits together:
 
@@ -280,8 +280,9 @@ To run checks against a deployed environment from your machine without the brows
   **simulated**, the Data Agent diagnostics logs are not available to an app, deployment pipelines cannot be read with the
   scopes this app asks for, and reports in other workspaces cannot be listed. These are reported as stated limits, not handed to a person.
   The phrasing check (`i76`) shows how ambiguous the model's wording is: the agent writes the phrasings and the DAX itself, so it does not
-  measure how much the real Data Agent varies from one attempt to the next. The Q&A check (`i78`) has to be re-assessed when Microsoft
-  documents the setting that replaces Q&A (it retires in December 2026).
+  measure how much the real Data Agent varies from one attempt to the next. The Q&A check (`i78`) is not applicable to a model prepared with the
+  Copilot tooling experience (the service makes the Q&A switch unavailable there) and has to be re-assessed when Microsoft documents the setting
+  that replaces Q&A (its retirement is announced for February 2027).
 - The agents query a model through the Power BI MCP server. For a model in a workspace on a Premium per user capacity it answered "(401) Unauthorized" in the one test made, while the REST
   query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
   capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
