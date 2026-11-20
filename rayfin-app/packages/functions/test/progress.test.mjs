@@ -74,6 +74,23 @@ test('a pass earns all of its share, a warning what is in place between half and
   for (const status of ['error', 'not_applicable', 'not run', undefined]) assert.equal(creditOf(status, most), 0, String(status));
 });
 
+test('counting only ever adds points: whatever a check counted, it earns at least what it earned with nothing counted, and more in place never earns less', () => {
+  // A live run counted "0 of 8 measures verified" under a warning that meant "could not be verified" (the agent's queries had failed): the count must not
+  // take away what the warning always earned.
+  const counts = [[0, 1], [0, 8], [1, 9], [3, 8], [4, 8], [7, 8], [8, 8 + 1], [22, 23], [999, 1000], [1_000_000, 1_000_000 + 1]];
+  for (const status of ['pass', 'warn', 'fail', 'manual', 'error', 'not_applicable', 'not run']) {
+    const uncounted = creditOf(status);
+    let previous = -1;
+    for (const [done, of] of counts.slice().sort(([a, b], [c, d]) => a / b - c / d)) {
+      const credit = creditOf(status, [{ what: 'measures', done, of }]);
+      assert.ok(credit >= uncounted, `${status} with ${done} of ${of} earns ${credit}, less than the ${uncounted} that it earns with nothing counted`);
+      assert.ok(credit >= previous, `${status}: ${done} of ${of} earns less than a check with less in place`);
+      previous = credit;
+    }
+  }
+  assert.equal(creditOf('warn', [{ what: 'measures', done: 0, of: 8 }]), 0.5, 'a warning that counted none verified is still a warning, worth half');
+});
+
 test('the page and the reports say what was counted and what it earns, for a warning or a failure only', () => {
   const stored = serializeProgress([tables(12, 13), columns(81, 83)]);
   const view = progressView('warn', stored);

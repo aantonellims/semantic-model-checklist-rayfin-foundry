@@ -6,6 +6,11 @@
  * columns, measures, relationships, queries, rules) now also says how many of them already meet the criterion, in one to four parts, and the score
  * follows: what is in place earns its share of the check's points. A check that is a judgement, with nothing to count, says nothing here and
  * keeps what it always earned (half for a warning, nothing for a failure).
+ *
+ * Counting only ever adds points. The status already says how serious the problem is, and a count can disagree with it: a live run in which the
+ * queries of the agent failed counted "0 of 8 measures verified" under a warning that meant "could not be verified", and scoring that count as it
+ * stood took points off a model for a fault of the tooling (28.5 of 50 instead of 31.5 on the same findings). So a warning is never worth less than
+ * the half it always earned, a failure never less than nothing, and the count only lifts a check that is mostly in place.
  */
 export interface ProgressPart {
   /** What is counted, as a plural noun: "tables", "columns", "measures". */
@@ -21,7 +26,7 @@ export const MAX_PROGRESS_PARTS = 4;
 const MAX_WHAT = 40;
 const MAX_COUNT = 1_000_000;
 
-/** A warning earns at least what it earned before anything was counted: half of its points... */
+/** A warning earns at least what it earned before anything was counted: half of its points (a count that disagrees with the status never takes any away)... */
 export const WARN_FLOOR = 0.5;
 /** ...and never all of them, so that finishing the last of it is still worth something: only a pass earns the whole share. */
 export const WARN_CEIL = 0.95;

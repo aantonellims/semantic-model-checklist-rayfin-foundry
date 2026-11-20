@@ -54,6 +54,8 @@ see only the workspaces and models their own account can see, and need no local 
   A **star schema is strongly recommended, never required**: many models answer well without one, and the evaluation shows whether yours does. Every other check is
   **important** or **nice to have**: it moves the score but never stops you, and a nice-to-have check is never shown as a failure. The checks alone earn up to 50 of the 100 points
   (until you evaluate, the score is shown **out of 50**, so an untested model is not called low), and the evaluation (10 to 40 questions, at the levels of complexity you choose) the other 50.
+  **A warning earns what is already in place**: a check about things that can be counted (descriptions, names, data types, measures) says how many already meet the criterion
+  (*93 % in place*) and earns that much of its points (counting only adds points: a warning is never worth less than the half it always earned), so a model whose descriptions are nearly all written is not scored like one that has not started.
   *Ready to enable*, *Can be enabled, with caveats*, *Almost ready* (a few showstoppers left, and the model answers its test questions well) and *Not ready yet* say where you
   stand, and why; while a showstopper fails the score is held below High, never lower than it earned, and the card says what fixing each showstopper is worth. See [Copilot readiness](docs/readiness.md).
 - **Final approval for Copilot.** The last step of the Review page, always available. It shows the

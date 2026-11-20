@@ -84,7 +84,7 @@ The score has 100 points, earned in four parts:
 
 | Part | Points | What earns them |
 |---|---:|---|
-| **Showstoppers** | 30 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing; a failure that you marked done earns half too, until a run confirms it. |
+| **Showstoppers** | 30 | The share of the showstoppers that apply and pass. A pass earns its whole share; a warning or a failure earns what is already in place when the check counted it ([below](#a-warning-earns-what-is-already-in-place)), and otherwise half for a warning and nothing for a failure; a failure that you marked done earns at least half, until a run confirms it. |
 | **Evaluation** | 50 | The confidence of the latest evaluation of the current model (a score of 90 % earns 45 points). An evaluation made before the model changed earns nothing. |
 | **Important checks** | 15 | The same share, over the important checks. |
 | **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
@@ -115,6 +115,41 @@ Two examples, for a review of 61 checks without a Data Agent (six of the eight s
 
 Without an evaluation the most a model can earn is 50 points: the app says so, and **Evaluate** is the way to the rest. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
+
+### A warning earns what is already in place
+
+A check used to be a pass, a warning or a failure, and a warning was worth half whatever it was about: a model whose descriptions were all written but four looked as far from
+done as one that had written half. A warning or a failure about things that can be counted (tables, columns, measures, relationships, queries, rules) now also says **how
+many of them already meet the criterion**, and the score follows it:
+
+| The check says | It earns, of its share of the points |
+|---|---|
+| **Pass** | All of it. |
+| **Warning** that counted what is in place | What is in place, **between half and 95 %**: 90 % in place earns 90 %, 70 % earns 70 %, and a warning that counted little still earns its half. Only a pass earns all of it, so finishing the last of it is still worth something. |
+| **Warning** that counted nothing (a judgement about wording, structure or a setting) | Half, as before. |
+| **Failure** that counted what is in place | What is in place, **up to 45 %**: a failure is the status that says that most of it is not. |
+| **Failure** that counted nothing | Nothing, as before. |
+
+**Counting only ever adds points.** The verdict already says how serious a problem is, and a count can disagree with it: when the queries of an agent fail, a warning that means "could not be
+verified" may count "0 of 8 measures verified". A count that took points off for that would punish a model for a fault of the tooling, so a warning is never worth less than the half it always earned,
+a failure never less than nothing, and a review that counted nothing (or was saved before this existed) scores as it always did. The count only lifts a check that is mostly in place. The three
+states are therefore: *not done* (a failure, up to 45 %), *partly done* (a warning, half) and *almost done* (a warning that is mostly in place, up to 95 %).
+
+What was counted is shown: a small *92 % in place* next to the verdict of every check that has it, the counts in the details of the finding (*In place: tables 7 of 8, columns 51 of 52, measures 21 of 23 (92 %).
+This check earns 92 % of its points.*) and in the exported report, and the readiness card says how far along the open checks of each kind are (*3 counted what is in place: 88 % on average*).
+A check that counts several kinds of objects takes the average of them, so that a small kind (the tables) weighs as much as a big one (the columns).
+
+![Five rows of the Review page of a real model: the names pass; the descriptions, a showstopper, is a warning that is 92 % in place; the synonyms 65 %; the row labels 0 %; the default summarization 67 %](img/rayfin-26-progress-credit.png)
+
+<sub>Rows of the Review page of the deployed app, on `ManufacturingOpsAIReady` (read only), taken on 2026-11-20. The chip says how much is in place; the verdict still says what is worth putting right.</sub>
+
+The agents count, and the app holds them to it where it can. For the descriptions (`i09`) the application counts the in-scope tables, columns and measures and the ones that have a
+description at all, and the agent must report tables, columns and measures with exactly those numbers of objects, and no more `done` than have a description: it takes off the descriptions it
+judges empty, copied from the name, or contradicted by the model. A warning that says that everything is in place is a pass, so it is sent back, and so is a count that cannot be true. A
+review saved before this existed has no counts and scores as it did.
+
+A description check where every table is described, 81 of 83 columns and 33 of 41 measures (four have none, four say something the model contradicts) is 93 % in place: it earns 93 % of its share
+(3.5 points of 3.75 when eight showstoppers apply) where a plain warning earned half (1.9).
 
 ## The showstoppers
 
