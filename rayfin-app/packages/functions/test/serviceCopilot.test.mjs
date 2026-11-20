@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { daxFieldRefs, decodeServiceCopilot, parseVerifiedAnswersExport, unavailable } from '../dist/serviceCopilot.js';
+import { blockedUntil, daxFieldRefs, decodeServiceCopilot, parseVerifiedAnswersExport, unavailable } from '../dist/serviceCopilot.js';
 import { buildAiContext, renderAiContext } from '../dist/aiContext.js';
 import { describePrepForAi, readPrepForAi } from '../dist/prepForAi.js';
 
@@ -54,6 +54,18 @@ test('a refusal, something that is not JSON and something that is not the export
   assert.throws(() => parseVerifiedAnswersExport('not json', AT), /not JSON/);
   assert.throws(() => parseVerifiedAnswersExport('{"verifiedAnswers":"x"}', AT), /unexpected form/);
   assert.throws(() => parseVerifiedAnswersExport('[]', AT), /unexpected form/);
+});
+
+test('the end of a block that Power BI announces is read from its words, the way a United States locale writes the date', () => {
+  // What Power BI really answered when the first request of a review was blocked (kept in the review as the reason).
+  const real = 'Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: 11/20/2026 8:20:58 PM (UTC)","data":{"errorCode":"RequestBlocked"}},"jsonrpc":"2.0","id":0}';
+  assert.equal(blockedUntil(real), Date.UTC(2026, 10, 20, 20, 20, 58));
+  assert.equal(blockedUntil('blocked by the upstream service until: 11/20/2026 12:05:00 AM (UTC)'), Date.UTC(2026, 10, 20, 0, 5, 0), 'midnight is 12 AM');
+  assert.equal(blockedUntil('blocked by the upstream service until: 11/20/2026 12:05:00 PM (UTC)'), Date.UTC(2026, 10, 20, 12, 5, 0), 'noon is 12 PM');
+  assert.equal(blockedUntil('blocked by the upstream service until: 20/11/2026 13:05:00 (UTC)'), Date.UTC(2026, 10, 20, 13, 5, 0), 'a day that comes first, and 24 hours');
+  for (const other of [undefined, '', 'Power BI did not answer in time.', 'The Power BI MCP server is disabled for your tenant.', 'blocked until tomorrow', 'blocked by the upstream service until: 13/40/2026 1:00:00 AM (UTC)']) {
+    assert.equal(blockedUntil(other), undefined, String(other));
+  }
 });
 
 test('what cannot be read is kept as such, and what was stored by an earlier step is read back', () => {

@@ -64,17 +64,25 @@ export async function evaluatePhase(world) {
 
   await step('Write the questions: five batches, and the questions appear in step 2', async (entry) => {
     const began = Date.now();
-    await page.getByRole('button', { name: /^(Generate 25 questions|Write a new set of questions|Generate the remaining questions)/ }).first().click();
-    // A set that is already written is replaced only after the person says so.
-    const replace = page.getByRole('button', { name: 'Replace and write new questions' });
-    if (await replace.waitFor({ timeout: 3_000 }).then(() => true, () => false)) await replace.click();
-    let last = '';
-    await waitFor(async () => {
-      const text = await view.bodyText();
-      const batch = (text.match(/Batch (\d) of 5/) ?? [''])[0];
-      if (batch !== last) { last = batch; if (batch) console.log(`    [${Math.round((Date.now() - began) / 1000)} s] ${batch}`); }
-      return !/Batch \d of 5/.test(text) && (await readQuestions(page)).length > 0 && /Write a new set of questions|Generate the remaining questions|Run evaluation/.test(text);
-    }, { timeout: options.evaluateMinutes * 60_000, every: 5_000, label: 'the questions to be written' });
+    // --keep-questions: the questions an earlier run left on this review are the ones to run (the same questions before and after a change to the model).
+    const kept = options.keepQuestions ? await readQuestions(page) : [];
+    if (options.keepQuestions && !kept.length) throw new Error('--keep-questions: the page has no questions written by an earlier run to keep.');
+    if (!kept.length) {
+      await page.getByRole('button', { name: /^(Generate 25 questions|Write a new set of questions|Generate the remaining questions)/ }).first().click();
+      // A set that is already written is replaced only after the person says so.
+      const replace = page.getByRole('button', { name: 'Replace and write new questions' });
+      if (await replace.waitFor({ timeout: 3_000 }).then(() => true, () => false)) await replace.click();
+      let last = '';
+      let started = false;
+      await waitFor(async () => {
+        const text = await view.bodyText();
+        const batch = (text.match(/Batch (\d) of 5/) ?? [''])[0];
+        if (batch) started = true;
+        if (batch !== last) { last = batch; if (batch) console.log(`    [${Math.round((Date.now() - began) / 1000)} s] ${batch}`); }
+        // The questions of an earlier set stay on the page until the first batch starts: the writing is over once a batch was seen and is gone (or nothing started within 90 s).
+        return (started || Date.now() - began > 90_000) && !/Batch \d of 5/.test(text) && (await readQuestions(page)).length > 0 && /Write a new set of questions|Generate the remaining questions|Run evaluation/.test(text);
+      }, { timeout: options.evaluateMinutes * 60_000, every: 5_000, label: 'the questions to be written' });
+    }
     const rows = await readQuestions(page);
     state.questions = rows;
     const invalid = rows.filter((row) => !/Ready/.test(row.status));

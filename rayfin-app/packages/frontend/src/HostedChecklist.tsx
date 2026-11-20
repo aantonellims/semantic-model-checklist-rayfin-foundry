@@ -22,7 +22,7 @@ import { RouteBadge } from '@/RouteBadge';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
   NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
@@ -76,6 +76,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [sections, setSections] = useState<Section[]>([]);
   const [run, setRun] = useState<Run>();
   const [resumable, setResumable] = useState<Run>();
+  /** The newest review of each other model that has results, to resume one of them instead of the last (the server sends none for an older server). */
+  const [earlier, setEarlier] = useState<Run[]>([]);
   const [results, setResults] = useState<Finding[]>([]);
   const [signoffs, setSignoffs] = useState<Signoffs>({});
   const [approval, setApproval] = useState<Approval>();
@@ -278,6 +280,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const previous = state.run ? runFrom(state.run) : undefined;
         const offered = previous && !['preparing', 'error'].includes(previous.status) && !currentRun.current ? previous : undefined;
         setResumable(offered);
+        setEarlier(currentRun.current ? [] : earlierRunsFrom(state.earlier).filter((other) => other.id !== offered?.id));
         // A review interrupted by a lost session only carries on for the account that can still continue it.
         if (interrupted.current && offered?.id !== interrupted.current) {
           interrupted.current = undefined;
@@ -314,34 +317,37 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     restoreInterrupted();
   }, [client, resumable, busy]);
 
-  async function resumeReview(afterLostSession = false) {
-    if (!client || !resumable || busy || operation.current) return;
+  async function resumeReview(afterLostSession = false, chosen?: Run) {
+    const target = chosen ?? resumable;
+    if (!client || !target || busy || operation.current) return;
     operation.current = true;
     setError('');
     setNotice('');
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
-    setBusy('Restoring your last review...');
+    const restoring = chosen ? `Restoring the review of ${chosen.displayName}...` : 'Restoring your last review...';
+    setBusy(restoring);
     try {
       // The review is read again, with waits, when the server does not answer: it only reads, and the database is usually just busy.
-      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs }), undefined, {
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: target.id }, { timeoutMs }), undefined, {
         shouldRetry: didNotAnswer,
-        onWait: ({ attempt, tries }) => setBusy(`Restoring your last review... The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
+        onWait: ({ attempt, tries }) => setBusy(`${restoring} The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
       }));
       // A resumed review was not loaded through the pickers in this visit, so changing it starts from an empty choice.
       setResumable(undefined);
+      setEarlier([]);
       setLoaded(undefined);
       setChanging(false);
       setSelection({});
       setSelected(new Set());
       if (afterLostSession) {
-        carryOn.current = resumable.id;
+        carryOn.current = target.id;
         setReconnected(true);
       }
     } catch (failure) {
       // The session is still not back: keep the marker, so the next reconnect restores this review too.
-      if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(resumable.id);
+      if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(target.id);
       setError(didNotAnswer(failure) ? `${message(failure)} ${SLOW_DATABASE}` : message(failure));
     } finally {
       operation.current = false;
@@ -365,6 +371,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         modelUrl, dataAgentUrl, userToken,
       }, { timeoutMs: 240_000 })));
       setResumable(undefined);
+      setEarlier([]);
       setLoaded({ modelUrl, dataAgentUrl });
       setChanging(true);
       setSelected(new Set());
@@ -995,6 +1002,21 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                     <span className="grid size-8 place-items-center rounded-lg bg-white text-slate-500 ring-1 ring-inset ring-slate-200"><History className="size-4" aria-hidden /></span>
                     <p className="min-w-0 flex-1 text-slate-600">Last review: <strong className="font-semibold text-slate-900">{resumable.displayName}</strong>{startedOn(resumable.createdAt)}</p>
                     <button type="button" className={button} disabled={!!busy} onClick={() => void resumeReview()}>Resume last review</button>
+                  </div>
+                )}
+                {!run && earlier.length > 0 && (
+                  <div role="group" aria-label="Reviews of other models" className="rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 text-sm">
+                    <p className="font-medium text-slate-700">{resumable ? 'Reviews of other models' : 'Earlier reviews'}</p>
+                    <ul className="mt-2 space-y-2">
+                      {earlier.map((entry) => (
+                        <li key={entry.id} className="flex flex-wrap items-center gap-3">
+                          <p className="min-w-0 flex-1 text-slate-600">
+                            <strong className="font-semibold text-slate-900">{entry.displayName}</strong>{startedOn(entry.createdAt)} · {entry.status === 'complete' ? 'every check has a result' : 'partly checked'}
+                          </p>
+                          <button type="button" className={button} disabled={!!busy} aria-label={`Resume the review of ${entry.displayName}${startedOn(entry.createdAt)}`} onClick={() => void resumeReview(false, entry)}>Resume</button>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
               </>

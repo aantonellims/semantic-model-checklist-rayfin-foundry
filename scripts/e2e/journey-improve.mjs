@@ -28,10 +28,12 @@ export async function improvePhase(world) {
     const groups = await page.getByRole('heading', { level: 3 }).evaluateAll((heads) => heads.map((head) => head.textContent?.replace(/\s*·\s*\d+\s*$/, '').trim() ?? ''));
     const planGroups = groups.filter((title) => reviewSections.some((section) => section && title.startsWith(section.replace(/\s*\(.*$/, ''))));
     const proposable = await page.getByRole('button', { name: /^(Propose|Propose again): / }).evaluateAll((list) => list.filter((button) => !button.disabled).length);
+    // A review whose findings already have proposals (an earlier journey made them and nothing was applied since) offers to view them instead of asking for them.
+    const proposed = await page.getByRole('button', { name: /^View the proposal for / }).count();
     state.improve = { proposable, planGroups: [...new Set(planGroups)] };
-    entry.detail = `${proposable} findings the agent can work on, in ${state.improve.planGroups.length} Review sections`;
+    entry.detail = `${proposable} findings the agent can work on${proposed ? `, ${proposed} with a proposal already` : ''}, in ${state.improve.planGroups.length} Review sections`;
     expect(/Plan/.test(text), 'the Plan step is shown');
-    expect(proposable > 0, 'the plan has at least one finding the agent can propose a change for');
+    expect(proposable + proposed > 0, 'the plan has at least one finding the agent can propose a change for');
     expect(state.improve.planGroups.length > 0, 'the plan names the Review sections its findings belong to');
     entry.screenshot = await view.fullShot('05-improve-plan');
   }, { fatal: true });
@@ -70,6 +72,41 @@ export async function improvePhase(world) {
 
   // The findings the agent is asked about: one for each Review section that has one, so that the kinds of fix differ.
   const asked = [];
+  const classify = (cardText) => ({
+    kind: /No change to the model was proposed/.test(cardText) ? 'no automatic fix' : /Draft/.test(cardText.slice(0, 80)) ? 'draft to paste' : /What this proposal changes/.test(cardText) ? 'change' : 'unknown',
+    risk: (cardText.match(/\b(Safe|Needs review|Blocked)\b/) ?? [''])[0],
+    grounded: /How this answers the check/.test(cardText),
+  });
+  if (options.quickWins) {
+    await step('The agent works through all the quick wins, one after another, and every one ends with a proposal or the reason for none', async (entry) => {
+      const began = Date.now();
+      const all = page.getByRole('button', { name: /^Propose all quick wins/ });
+      // A review that already has its proposals (an earlier journey made them and nothing was applied since) has none left to ask for: they are used as they are.
+      if ((await all.count()) && await all.isEnabled()) {
+        await all.click();
+        const stop = page.getByRole('button', { name: /^Stop after this one/ });
+        await stop.waitFor({ timeout: 60_000 });
+        await waitFor(async () => (await stop.count()) === 0, { timeout: options.quickWinsMinutes * 60_000, every: 10_000, label: 'the quick wins to be proposed' });
+      } else {
+        report.note('"Propose all quick wins" had nothing left to ask for: the proposals that were already made on this model were used.');
+      }
+      const cards = page.locator('article').filter({ has: page.getByRole('heading', { level: 4 }) });
+      const count = await cards.count();
+      for (let index = 0; index < count; index += 1) {
+        const card = cards.nth(index);
+        const title = (await card.getByRole('heading', { level: 4 }).first().innerText()).trim();
+        const cardText = (await card.innerText()).replace(/\s+/g, ' ');
+        asked.push({ title, group: '', seconds: 0, ...classify(cardText) });
+      }
+      const kinds = asked.reduce((total, proposal) => ({ ...total, [proposal.kind]: (total[proposal.kind] ?? 0) + 1 }), {});
+      state.proposals = asked;
+      entry.detail = `${asked.length} proposals in ${Math.round((Date.now() - began) / 60_000)} min: ${Object.entries(kinds).map(([kind, n]) => `${n} ${kind}`).join(', ')}`;
+      report.metric('Improve: quick wins', entry.detail);
+      expect(asked.length > 0, 'the quick wins produced proposals');
+      expect(!asked.some((proposal) => proposal.kind === 'unknown'), `every proposal says what it changes or why nothing is proposed (unclear: ${asked.filter((proposal) => proposal.kind === 'unknown').map((proposal) => proposal.title.slice(0, 40)).join(' | ')})`);
+      entry.screenshot = await view.fullShot('07-improve-quick-wins');
+    });
+  } else {
   await step(`The agent proposes a change for ${options.proposals} findings`, async (entry) => {
     const buttons = await page.getByRole('button', { name: /^Propose: / }).evaluateAll((list) => list.filter((button) => !button.disabled).map((button) => ({ label: button.getAttribute('aria-label') ?? '', group: button.closest('section')?.querySelector('h3')?.textContent?.replace(/\s*·\s*\d+\s*$/, '').trim() ?? '' })));
     const chosen = [];
@@ -85,9 +122,8 @@ export async function improvePhase(world) {
       const seconds = Math.round((Date.now() - began) / 1000);
       const card = page.locator('article').filter({ has: page.getByRole('heading', { level: 4, name: title }) }).first();
       const cardText = (await card.innerText()).replace(/\s+/g, ' ');
-      const kind = /No change to the model was proposed/.test(cardText) ? 'no automatic fix' : /Draft/.test(cardText.slice(0, 80)) ? 'draft to paste' : /What this proposal changes/.test(cardText) ? 'change' : 'unknown';
-      const risk = (cardText.match(/\b(Safe|Needs review|Blocked)\b/) ?? [''])[0];
-      asked.push({ title, group, kind, risk, seconds, grounded: /How this answers the check/.test(cardText) });
+      const { kind, risk, grounded } = classify(cardText);
+      asked.push({ title, group, kind, risk, seconds, grounded });
       lines.push(`${title.slice(0, 48)}… (${group.replace(/\s*\(.*$/, '')}): ${kind}${risk ? `, ${risk}` : ''}, ${seconds} s`);
       expect(kind !== 'unknown', `the proposal for "${title.slice(0, 50)}" says what it changes, or why nothing is proposed (it says: ${cardText.slice(0, 160)})`);
     }
@@ -96,6 +132,7 @@ export async function improvePhase(world) {
     entry.detail = lines.join(' · ');
     entry.screenshot = await view.fullShot('07-improve-proposals');
   });
+  }
 
   await step('Every proposal that changes the model shows the exact changes and how they answer the check', async (entry) => {
     const changing = asked.filter((proposal) => proposal.kind === 'change');
@@ -183,8 +220,8 @@ export async function improvePhase(world) {
 
 // ------------------------------------------------------------------------------------------------------------------------------ apply and restore
 async function applyAndRestore(world, asked) {
-  const { page, view, report, step, target, state, truth } = world;
-  report.startPhase('4. Apply, check against Fabric, re-run, restore');
+  const { page, view, report, step, target, state, truth, options } = world;
+  report.startPhase(options.keepApplied ? '4. Apply, check against Fabric, re-run (the changes are kept)' : '4. Apply, check against Fabric, re-run, restore');
   const selectedText = await page.getByText(/changes? selected:/).first().innerText().catch(() => '');
   if (!/^[1-9]/.test(selectedText.trim())) {
     report.skip('Back up and apply the safe changes', 'no proposal was a safe change, so none is selected');
@@ -266,6 +303,13 @@ async function applyAndRestore(world, asked) {
     expect(worse.length === 0, `no check got worse after the change (worse: ${worse.map((row) => `${row.id} ${before[row.id]}→${row.status}`).join(', ')})`);
     entry.screenshot = await view.fullShot('10-review-after-apply');
   });
+
+  if (options.keepApplied) {
+    report.skip('Restore the first backup', 'the journey was asked to keep the applied changes (--keep-applied)');
+    report.note('THE APPLIED CHANGES WERE KEPT (--keep-applied): the model is the improved one. The first backup is in the app (Improve page, Backups) and restores it.');
+    state.kept = true;
+    return;
+  }
 
   await step('Restore the first backup: the name is typed, the model is put back, read back and compared', async (entry) => {
     await view.tab('Improve').click();

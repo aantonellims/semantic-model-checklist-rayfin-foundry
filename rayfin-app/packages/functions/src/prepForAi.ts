@@ -67,6 +67,12 @@ export const PREP_FOR_AI_ITEMS: ReadonlySet<string> = new Set([
   'i40', 'i45', 'i49', 'i50', 'i76', 'i77', 'i78',
 ]);
 
+/**
+ * The checks that read the verified answers themselves (the others of the list above only have them mentioned in their digest). When the first reading was refused,
+ * the step of one of these asks Power BI again, so that one refused request does not leave every one of them saying "could not be read".
+ */
+export const VERIFIED_ANSWER_ITEMS: ReadonlySet<string> = new Set(['i23', 'i24', 'i25', 'i26', 'i27', 'i28', 'i29', 'i38', 'i45', 'i49', 'i50']);
+
 /** Microsoft's documented limit for AI instructions. */
 export const INSTRUCTIONS_LIMIT = 10_000;
 /** From this share of the limit on, the digest says the instructions are close to it. */

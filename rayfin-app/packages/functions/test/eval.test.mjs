@@ -1630,6 +1630,47 @@ test('a query service that is too slow is reported as that, and is not tried aga
   assert.deepEqual([env.log.queries.length, env.log.sleeps], [1, []]);
 });
 
+test('a block that Power BI says ends within seconds is waited for before the second try, and a block of two minutes is not', async () => {
+  const blocked = (until) => `Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: ${until} (UTC)","data":{"errorCode":"RequestBlocked"}}}`;
+  const soon = await setup();
+  soon.transportError = blocked('3/1/2026 10:00:30 AM');
+  soon.flaky.set(Q.total, 1);
+  soon.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  const kept = await json(soon.h.evalGenerate(soon.ctx, RUN, 0, '', token));
+  assert.equal(kept.added, 1, 'the second try, after the block, worked');
+  assert.equal(soon.log.sleeps.length, 1);
+  assert.ok(soon.log.sleeps[0] > 10_000 && soon.log.sleeps[0] <= 31_000, `it waited for the end of the block (${soon.log.sleeps[0]} ms)`);
+
+  const long = await setup();
+  long.transportError = blocked('3/1/2026 10:02:00 AM');
+  long.flaky.set(Q.total, 2);
+  long.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  const lost = await json(long.h.evalGenerate(long.ctx, RUN, 0, '', token));
+  assert.equal(lost.added, 0);
+  assert.deepEqual(long.log.sleeps, [1500], 'two minutes is not waited for: the usual pause, one more try, then the plain reason');
+  assert.match(lost.dropped[0].reason, /did not answer/);
+});
+
+test('an assistant that gives up because the query service did not answer its queries has not failed the model: the question is an error, in no score', async () => {
+  const { env, evalRunId } = await prepared();
+  env.agent = async ({ tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    await tools.get_ai_context({});
+    env.flaky.set(Q.total, 2);
+    await assert.rejects(tools.run_dax({ query: Q.total }, signal), /did not answer/);
+    await tools.submit_answer({ status: 'cannot_answer', dax: '', answer: 'I could not run the query.', assumptions: '' });
+  };
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.equal(result.verdict, 'error', 'not a wrong answer, and not a "no answer"');
+  assert.match(result.hint, /^The Power BI query service did not answer\. Try again in a moment\. The assistant could not run its queries, so this question is not in the score\. Run the evaluation again\.$/);
+  assert.deepEqual(result.tags, []);
+
+  // An assistant that gave up for another reason has failed it as before.
+  const other = await prepared();
+  other.env.agent = answersWith({ status: 'cannot_answer', dax: '', answer: 'I do not know.', assumptions: '' });
+  assert.notEqual((await other.env.run(other.evalRunId, 'q01')).result.verdict, 'error');
+});
+
 test('the queries of the assistant get the same second try, and its final query is reported plainly when the service stays down', async () => {
   const { env, evalRunId } = await prepared();
   env.agent = async ({ tools }) => {
@@ -1949,6 +1990,35 @@ test('a run in which nothing could be answered is an error, not a score of zero'
   const state = await env.finish(evalRunId);
   assert.deepEqual([state.runs[0].status, state.runs[0].confidence, state.gate.state], ['error', undefined, 'none']);
   assert.equal(env.rows.EvalRun[0].confidencePermille, -1);
+});
+
+test('a question that ended in an error is in no score, and a run in which fewer than half of the questions could be scored has none', async () => {
+  const gone = new Error('Power BI MCP: DAX query execution failed: The column was removed.');
+  const env = await setup();
+  await env.save(SET);
+  const evalRunId = await env.start();
+  env.answers.set(Q.total, gone);
+  for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.byRegion]]) {
+    env.agent = submits(dax);
+    await env.run(evalRunId, id);
+  }
+  const [run] = (await env.finish(evalRunId)).runs;
+  assert.deepEqual([run.status, run.confidence, run.answered, run.questionCount], ['complete', 1, 3, 3], 'the two that were scored decide, and the error does not count as a failure');
+  assert.deepEqual(run.counts, { pass: 2, partial: 0, fail: 0, error: 1, abstained: 0 });
+  assert.deepEqual(run.byDifficulty, { simple: { total: 1, passed: 1 }, medium: { total: 1, passed: 1 } }, 'and it is in no group');
+
+  const mostly = await setup();
+  await mostly.save(SET);
+  const mostlyRun = await mostly.start();
+  mostly.answers.set(Q.total, gone);
+  mostly.answers.set(Q.count, gone);
+  for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.byRegion]]) {
+    mostly.agent = submits(dax);
+    await mostly.run(mostlyRun, id);
+  }
+  const state = await mostly.finish(mostlyRun);
+  assert.deepEqual([state.runs[0].status, state.runs[0].confidence, state.runs[0].answered, state.gate.state], ['stopped', undefined, 3, 'none'], 'one question scored of three says too little: no confidence, and the approval does not use it');
+  assert.equal(mostly.rows.EvalRun[0].confidencePermille, -1);
 });
 
 test('finishing twice gives the same answer, and finishing an unknown run is refused', async () => {

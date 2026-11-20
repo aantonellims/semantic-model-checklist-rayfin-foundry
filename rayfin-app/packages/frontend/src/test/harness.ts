@@ -105,8 +105,8 @@ export type Saved = {
   readiness?: Readiness;
 };
 const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
-export const store: { saved: Saved; tokens: number; user?: UserAccount } = {
-  saved: { sections, run, results: [], questionsReady: false, signoffs: {}, settings: freshSettings() }, tokens: 0, user: account,
+export const store: { saved: Saved; tokens: number; user?: UserAccount; /** The reviews of other models the fake server offers next to the last one; none unless a spec sets them. */ earlier: Run[] } = {
+  saved: { sections, run, results: [], questionsReady: false, signoffs: {}, settings: freshSettings() }, tokens: 0, user: account, earlier: [],
 };
 
 /** The same gate the backend computes, so sign-off and approval behaviour in the specs follows the real rules. */
@@ -197,6 +197,7 @@ export function resetHarness() {
   vi.resetAllMocks();
   store.tokens = 0;
   store.user = account;
+  store.earlier = [];
   pages.improve = undefined;
   pages.evaluate = undefined;
   seed();
@@ -208,7 +209,7 @@ export function resetHarness() {
   userAuth.account.mockImplementation(() => store.user);
   userAuth.getToken.mockImplementation(async () => `test-token-${++store.tokens}`);
 
-  api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+  api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, earlier: store.earlier, owner: 'owner', auth: authSettings }));
   api.foundryStatus.invoke.mockResolvedValue(health);
   // The capacity answers at once unless a test says otherwise.
   api.capacityCheck.invoke.mockResolvedValue({ state: 'ok', ms: 400 });

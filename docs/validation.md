@@ -588,6 +588,55 @@ The agent worked from the answer itself (question "Which machines have the highe
 
 **Not verified.** Whether the picture came from a page that was left open (above). The counts of the agents vary between runs (the section above says how much). The approval, Improve and Evaluate pages were not run on this build in this session.
 
+### How steady the score is between two runs, and a band that said *High* next to *Not ready yet* (2026-11-20, night, branch `feat/review-stability`)
+
+*(Five complete reviews of `ManufacturingOpsAIReady` (the model was only read, and it was byte-identical after the two runs through the page), from the command line and from the deployed page of the feature environment `smcfeatai`. The live `smchecklist` was not touched, and no capacity was resumed, paused or scaled.)*
+
+**The question.** The previous section said that the agents' counts vary between runs. Is the score still trustworthy, and does the variation need a different rule?
+
+**The experiment.** Five reviews of the same model, the same published agents and Skill, nothing changed in between: three from the command line (`scripts/review.mjs`, one alone and two in parallel) and two through the page. All 61 checks assessed, none in error. The score is the checks' (out of 50), worked out with the application's own readiness code from the stored findings.
+
+| Run | Way | Checks, of 50 | pass / warn / fail / n/a |
+|---|---|---:|---|
+| earlier command-line run | command line | 39.0 | 24 / 25 / 8 / 4 |
+| `5E82A168` | page | 37.4 | 23 / 27 / 7 / 4 |
+| `stab-a` | command line | 40.3 | 26 / 23 / 8 / 4 |
+| `stab-b` | command line | 40.2 | 24 / 23 / 10 / 4 |
+| `E9FDC2A0` | page | 39.5 | 25 / 25 / 7 / 4 |
+
+**Mean 39.3, standard deviation 1.2, range 37.4 to 40.3 (2.9 points of 50).** The verdict (*Not ready yet*) and the showstopper that fails (`i57`) were the same in all five, and no showstopper changed status. **7 of the 61 checks changed status** at least once, all of them borderline: `i62` (pass three times, warn twice), `i75` and `i18` (fail four times, warn once), `i19` and `i34` (warn three times, pass twice), `i31` and `i37` (warn four times, fail once). The credit of 12 checks moved by 20 points or more: the counts that the agents give about what is in place move ("key measures 7 of 12", "10 of 15", "1 of 20"), where the counts that the application makes itself (`i09`) came to 88 to 95 % in place in the five runs and the same statuses. The lowest run is mostly one count: `i57` counted 1 of 20 key measures (5 % in place) where the four others counted 7 to 10 of 12 to 15 (the 45 % a failure can earn at most), which is 2 of the 50 points.
+
+**Would another rule be steadier?** The stored findings of the five runs were scored under four variants (a simulation; nothing was changed for it):
+
+| Rule | Mean | Standard deviation | Range |
+|---|---:|---:|---:|
+| the rule of the app (a failure earns up to 45 %, a warning 50 to 95 %) | 39.3 | 1.15 | 2.9 |
+| a failure earns only from counts of tables, columns and measures, which the application can check | 36.8 | 0.48 | 1.1 |
+| a failure earns at most 25 % | 38.2 | 0.79 | 2.0 |
+| the agent's own counts move the credit half as far | 36.9 | 0.83 | 2.1 |
+| the first and the last together | 35.7 | 0.59 | 1.3 |
+
+Every variant lowers the score of every model by 1 to 3.6 points of 50 to take at most 0.7 off the spread. That is harsher, not more accurate, so **the rule stays**, and [Copilot readiness](readiness.md#how-steady-the-score-is-between-two-runs) now says how much a score can move and what to do about a borderline check (**Re-run**, and **Evaluate** for the half of the score that tests the answers).
+
+**What was wrong instead.** The spread is harmless for the verdict and was not for the band. Before an evaluation the card judges the checks against 50 (40 of 50 is 80 %, *High*), and unlike the score out of 100 it did not hold them under the cap of a failing showstopper: two of the five runs earned 40 and would have shown **Not ready yet** with a green *High*, the other three *Medium*, for the same model. The report said "Not ready yet: 40 % (high)" (the wrong unit as well: the card says "40 of 50"), and a test of the report even pinned "Not ready yet: 46 % (high)". The cap now keeps its share of the scale (79 of 100 is 39 of 50) and the band is read from the score the card shows (`readiness.ts`); the report and the approval panel say "39 of 50 from the checks alone (medium)". The five runs now read 37 to 39 of 50 and *Medium*, and `readiness.test.mjs` pins the cap, the confirmed case, a score under the bar, and that with an evaluation the cap is the old 79.
+
+**A second fault of the journey kit.** The one step that failed in the run through the page was "The readiness card agrees with the table": the kit turned "40 of 50" into 80 % of what the checks can earn and compared that with the cap of 79, which is about the 100 points. The app said "Not ready yet, 40 of 50", correctly. The kit now compares the points, `test/e2e-journey.test.js` pins it, and the step also fails if the card calls the score *High* while a showstopper fails (which is what the analysis above found, by hand). The other steps of that run passed: the app opened signed in with its eight agents, the model was chosen from the lists and loaded, the 61 checks were assessed in 25 min (25 pass, 25 warn, 7 fail, 4 not applicable), every verdict said what it found, the model in Fabric was byte-identical, and the browser reported nothing uncaught.
+
+**Resuming a review.** The same journey showed that "Resume last review" only offers the newest run of the account, and loading a model again creates a new, empty run that hides a complete review. The page now also lists the newest review of up to five other models ("Reviews of other models", a **Resume** button for each: "every check has a result" or "partly checked"), and the kit uses it. The state the page gets is built by `earlierReviews` (`review.ts`), which gives nothing if the database cannot tell.
+
+**Power BI blocks a caller that asks too often, and the app counted that against the model.** The next journeys ran a Review of two models of the same account at the same time (two demo models of one retailer), then an Evaluate of both. Both times Power BI answered some requests with `Request is blocked by the upstream service until: 11/20/2026 8:20:58 PM (UTC)` (JSON-RPC −32002, `RequestBlocked`), a block of two minutes. Two things followed that a person would not expect:
+
+- **The verified answers "could not be read" for the whole review.** The block hit the first request of the model's load, which reads Power BI's export of the verified answers; the review stored that refusal, and the seven checks of the *Verified answers* section (and `i38`) each said "could not be read", 45 minutes later, although the block had lasted two. The reading is now asked again by the step of a check that needs it (`renewService` in `review.ts`; the steps of the other checks do not), it waits for a block that ends within 45 seconds and leaves Power BI alone while a longer one lasts, and a reading that works is kept for the steps that follow. When the model is loaded it waits for a block of up to 20 seconds. A connection that was refused is no longer kept (`PowerBiQueries.pinned`): a second try used to be handed the first refusal.
+- **An evaluation scored the block as the model's failure.** In both evaluations the last five questions ended in "The Power BI query service did not answer" (the reference query of four of them, and one assistant that gave up for want of an answer to its queries), and each earned nothing: the clean model showed **65 %** and the generic one **70 %**, mostly for that. A question that ended in an error is now **not scored** (it is in neither the confidence nor the breakdown), an assistant that gave up because the service did not answer its queries is an error and not a wrong answer, and a run in which fewer than half of the questions could be scored has no confidence and is not used by the approval. A second try waits for a block that ends within 40 seconds.
+
+The one failed step of those journeys ("After a reload the last review comes back with its evaluation") was the other journey: two journeys of one account share "the last review", so the page showed the generic model's review after the reload. It is a limit of running two at once, not of the page. The docs now say to run one review and one evaluation at a time with an account ([Troubleshooting](troubleshooting.md)).
+
+**Improve: the safe changes that could not be applied together.** On the generic demo model (38 findings the agent can work on), "Propose all quick wins" took 18 minutes and made 38 proposals (20 change the model, 16 are drafts to paste in Power BI, 2 have no automatic fix). The page then selected the nine safe changes by itself, and **Back up and apply 9 changes** was refused: *"Create explicit DAX measures" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Remove unnecessary columns and tables", "Add descriptions…", "Define row label…"*. Each proposal is made on its own, from the same version of the model, so proposals that edit the same table file overlap, and on a model with many findings they all do: the default choice could never be applied, and **Export for CI/CD** failed the same way (the journey waited two minutes for a download). Nothing was written (the model was byte-identical afterwards). Apply and export now take the proposals that fit together, in the order shown, and leave the others out with their reason ("It changes lines that … also change, so it cannot go in together with it. It is left for the next round: propose it again once that change has gone through."); the change log says how many were left ("Applied 3 proposals; 6 that change the same lines were left for the next round"), and the proposals that were left out are out of date once the others are in, so **Propose again** makes them on the new version. `improve.test.mjs` pins it (an export, an apply, the model afterwards, the proposals that stay).
+
+**Checked.** Functions 1,438 tests, frontend and repository suites, typecheck, lint.
+
+**Not verified.** The band, the report and the resume list were tested with the unit tests and not yet seen on the deployed page when this was written; the next sections say what was seen there.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

@@ -38,7 +38,8 @@ export function expect(condition, message) {
 
 /**
  * The score of the readiness card as the card says it: "74 %" once an evaluation counts, and "37 of 50" before (the checks alone earn up to 50 of the 100 points).
- * `percent` is the same score on the scale of 100, so that "held at 79 or less" can be read from either form.
+ * `points` are the points on the scale of 100, which is what the cap ("held at 79 or less") and the bands are about: "37 of 50" is 37 points, not 74.
+ * `percent` is the share of what the card can earn, to read how much of it is done.
  */
 export function readScore(text) {
   const outOf = /(\d+)\s+of\s+(\d+)/.exec(String(text ?? ''));
@@ -99,12 +100,37 @@ export function ui(page, { shotDir, downloadDir }) {
   const shot = (name) => capture(name);
   const fullShot = (name) => capture(name, { fullPage: true });
 
-  /** Starts a download with `trigger` and keeps the file; returns its name, path and bytes. */
+  /**
+   * Starts a download with `trigger` and keeps the file; returns its name, path and bytes. A browser that Playwright is attached to over CDP sometimes loses the file it wrote before it is copied (ENOENT),
+   * so the page's own Blob is kept as well (the app downloads from a Blob URL) and stands in for the lost file; any other failure still fails the step.
+   */
   const saveDownload = async (trigger, { timeout = 120_000 } = {}) => {
+    await page.evaluate(() => {
+      const kept = window.__e2eBlobs;
+      if (kept) { kept.length = 0; return; }
+      window.__e2eBlobs = [];
+      const create = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (object) => { if (object instanceof Blob) window.__e2eBlobs.push(object); return create(object); };
+    });
     const [download] = await Promise.all([page.waitForEvent('download', { timeout }), trigger()]);
-    const file = path.join(downloadDir, download.suggestedFilename());
-    await download.saveAs(file);
-    return { name: download.suggestedFilename(), file, bytes: fs.readFileSync(file) };
+    const name = download.suggestedFilename();
+    const file = path.join(downloadDir, name);
+    try {
+      await download.saveAs(file);
+    } catch (error) {
+      if (!/ENOENT/.test(String(error?.message))) throw error;
+      const base64 = await page.evaluate(async () => {
+        const blob = window.__e2eBlobs?.at(-1);
+        if (!blob) return undefined;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let text = '';
+        for (let index = 0; index < bytes.length; index += 0x8000) text += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+        return btoa(text);
+      });
+      if (base64 === undefined) throw error;
+      fs.writeFileSync(file, Buffer.from(base64, 'base64'));
+    }
+    return { name, file, bytes: fs.readFileSync(file) };
   };
 
   /** Chooses a workspace and a semantic model by name and loads it; resolves when the checklist is ready (or says why it is not). */

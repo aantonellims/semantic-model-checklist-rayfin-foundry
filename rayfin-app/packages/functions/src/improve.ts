@@ -362,21 +362,33 @@ async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, c
   return { chosen, skipped };
 }
 
-/** The edits of the chosen proposals replayed in order on the reviewed definition, all or nothing, and judged as one change. */
-function combine(files: Map<string, string>, chosen: StoredProposal[], hint: string): Map<string, string> {
+/**
+ * The edits of the chosen proposals replayed in order, as far as they fit together. Each proposal is made on its own, from the same version of the model, so one whose edits
+ * touch lines that an earlier one changed cannot be replayed after it (the text it replaces is no longer there). It is left out, with its reason, and the others go through:
+ * refusing the whole choice would make "apply the safe changes" fail on any model with many findings. The proposals that were left out are out of date once the others have
+ * gone in, so the page asks for them again. What goes in is judged as one change.
+ */
+function fit(files: Map<string, string>, chosen: StoredProposal[]): { replayed: Map<string, string>; used: StoredProposal[]; left: { proposalId: string; reason: string }[] } {
   let replayed = files;
-  const done: StoredProposal[] = [];
+  const used: StoredProposal[] = [];
+  const left: { proposalId: string; reason: string }[] = [];
   for (const proposal of chosen) {
     try {
       replayed = replayOps(replayed, proposal.edits).files;
+      used.push(proposal);
     } catch (error) {
-      const before = done.length ? ` after "${done.map((entry) => entry.title).join('", "')}"` : '';
-      throw new Error(`"${proposal.title}" cannot be combined with the proposals chosen before it: it changes lines that they also change${before} (${publicError(error).replace(/^Edit \d+ of \d+ \([^)]*\) could not be applied: /, '')}) ${hint}`);
+      const before = used.length ? `"${used.map((entry) => entry.title).join('", "')}"` : '';
+      left.push({
+        proposalId: proposal.id,
+        reason: before
+          ? `It changes lines that ${before} also change, so it cannot go in together with ${used.length === 1 ? 'it' : 'them'}. It is left for the next round: propose it again once ${used.length === 1 ? 'that change has' : 'those changes have'} gone through.`
+          : `It could not be applied to the model as reviewed (${publicError(error).replace(/^Edit \d+ of \d+ \([^)]*\) could not be applied: /, '')})`,
+      });
     }
-    done.push(proposal);
   }
+  if (!used.length) throw new Error(`None of the selected proposals can be used: ${left[0]?.reason ?? 'they change nothing'}`);
   if (maxRisk(classifyChange(files, replayed).map((change) => change.risk)) === 'blocked') throw new Error('The selected proposals include a change the app never makes automatically.');
-  return replayed;
+  return { replayed, used, left };
 }
 
 /** The live definition, which must still be the one that was reviewed: changes made since would make every proposal wrong. */
@@ -424,9 +436,10 @@ export async function improveBackupZip(ctx: StoreContext, runId: string, backupI
 export async function improveExport(ctx: StoreContext, runId: string, proposalIds: string[], userToken: string): Promise<string> {
   const { identity, workspaceId, modelId, info, files } = await reviewed(ctx, runId, userToken);
   const current = fingerprintFiles(files);
-  const { chosen, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
-  if (!chosen.length) throw new Error(`None of the selected proposals can be exported.${skipped.length ? ` ${skipped[0].reason}` : ''}`);
-  const replayed = combine(files, chosen, 'Export them separately.');
+  const { chosen: asked, skipped: refused } = await chosenProposals(ctx, runId, proposalIds, current);
+  if (!asked.length) throw new Error(`None of the selected proposals can be exported.${refused.length ? ` ${refused[0].reason}` : ''}`);
+  const { replayed, used: chosen, left } = fit(files, asked);
+  const skipped = [...refused, ...left];
   const live = await liveDefinition(userToken, workspaceId, modelId, current);
   const proposed = definition.filesToParts(replayed, live) as Part[];
   // What the pull request says about the reports needs the reports to have been read; an export never waits for them, and never fails for them.
@@ -482,11 +495,12 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   const current = fingerprintFiles(files);
   const harm = modelRisksOf(current, files).blocked[0];
   if (harm) throw new Error(`${harm} Export the change for your pipeline instead.`);
-  const { chosen, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
+  const { chosen: asked, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
   if (skipped.length) throw new Error(`${skipped[0].reason} Reload the page and choose again.`);
-  if (!chosen.length) throw new Error('Choose at least one proposal to apply.');
-  if (chosen.length > MAX_APPLY_PROPOSALS) throw new Error(`Apply at most ${MAX_APPLY_PROPOSALS} proposals at a time.`);
-  const replayed = combine(files, chosen, 'Apply them one at a time.');
+  if (!asked.length) throw new Error('Choose at least one proposal to apply.');
+  if (asked.length > MAX_APPLY_PROPOSALS) throw new Error(`Apply at most ${MAX_APPLY_PROPOSALS} proposals at a time.`);
+  const { replayed, used: chosen, left } = fit(files, asked);
+  const leftOut = left.length ? `; ${left.length} that change${left.length === 1 ? 's' : ''} the same lines ${left.length === 1 ? 'was' : 'were'} left for the next round` : '';
   const live = await liveDefinition(userToken, workspaceId, modelId, current);
   const target = definition.filesToParts(replayed, live) as Part[];
   const operation = definition.newOperation({
@@ -495,7 +509,7 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   await saveOperationTarget(ctx, runId, String(operation.id), packParts(target));
   await saveOperation(ctx, runId, {
     operation: withoutTarget(operation), kind: 'apply', actor: identity.name, items: chosen.map((proposal) => proposal.itemId), proposalIds: chosen.map((proposal) => proposal.id),
-    summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
+    summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}${leftOut}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
   });
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }
