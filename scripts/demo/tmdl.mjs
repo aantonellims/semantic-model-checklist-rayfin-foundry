@@ -7,7 +7,7 @@
 //                synonyms?, index?, calculated? (a DAX expression: the column is not in the data) }
 // MeasureSpec = { name, expression, format?, folder?, description?, synonyms?, hidden?, aiHidden? }
 // RelSpec = { from: [table, column], to: [table, column], active?: boolean, bothDirections?: boolean, manyToMany?: boolean }
-// PrepSpec = { instructions, examplePrompts, indexingEnabled? }
+// PrepSpec = { instructions, examplePrompts, indexingEnabled?, hiddenDependencies? (the hidden columns that visible measures read on purpose, written Table[Column]) }
 import { constants, gzipSync } from 'node:zlib';
 import { hashedGuid, toCsv } from './data.mjs';
 

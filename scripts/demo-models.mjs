@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Builds two demo semantic models of the fictional retailer "Aurora Retail" in a NEW (or an earlier created) Fabric workspace: "Aurora Retail - Generic", built the way an analyst's model
 // grows, and "Aurora Retail - AI Ready", the same data built with best practices and prepared for AI. The data is synthetic, deterministic and embedded in the partitions of the models,
-// so they need no data source, credentials or connection. Each model is created (or updated), refreshed and verified: row counts, every measure, totals that must be identical in both,
-// and the definition read back.
+// so they need no data source, credentials or connection. Each model is created (or updated in place, keeping its item id), refreshed and verified: row counts, every measure, totals that must be
+// identical in both, how the measures behave under a slicer or a direct filter (AI ready model), and the definition read back.
 //   node scripts/demo-models.mjs [--workspace-name "SMC Demo - Aurora Retail"] [--capacity-id <guid> | --capacity "<display name>"] [--admin-id <guid>] [--admin-group-id <guid>]
 //                                [--models generic,ai-ready] [--recreate] [--out-dir .demo] [--manifest <file>] [--dry-run]
 // The only writes are: creating the workspace (once, on an Active capacity that was named, or that is the only Active one the account can see), adding as Admin the Entra users and groups that were
@@ -13,7 +13,7 @@ import path from 'node:path';
 import { GUID, azureToken, hideSecrets, isMain, root, sleep } from './lib/cli.mjs';
 import { DEFAULT_SEED, generateData } from './demo/data.mjs';
 import { buildDefinition, toApiParts } from './demo/tmdl.mjs';
-import { checkSpec, compareRoundTrip, validateWithApp } from './demo/validate.mjs';
+import { acceptedDependencies, checkSpec, compareRoundTrip, validateWithApp } from './demo/validate.mjs';
 
 export const DEFAULT_WORKSPACE_NAME = 'SMC Demo - Aurora Retail';
 const FABRIC_AUDIENCE = 'https://api.fabric.microsoft.com';
@@ -21,6 +21,24 @@ const POWER_BI_AUDIENCE = 'https://analysis.windows.net/powerbi/api';
 const FABRIC_API = 'https://api.fabric.microsoft.com/v1';
 const POWER_BI_API = 'https://api.powerbi.com/v1.0/myorg';
 const TOKEN_HOSTS = /^(?:api\.fabric\.microsoft\.com|api\.powerbi\.com|(?:[a-z0-9-]+\.)+analysis\.windows\.net)$/i;
+// Queries are sent one at a time with this gap, and a request that the service blocks (HTTP 429 or 503) waits for the time that it states, at most MAX_THROTTLE_WAIT seconds each time.
+export const QUERY_GAP_MS = 1000;
+const MAX_THROTTLE_WAIT = 30 * 60;
+const THROTTLE_ATTEMPTS = 12;
+const TIME_AFTER_UNTIL = /until:?\s*(\d{1,4}[/-]\d{1,2}[/-]\d{1,4}[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AP]M)?Z?)/i;
+
+/**
+ * Seconds to wait after HTTP 429 or 503: the Retry-After header (seconds or a date), else the time in the message ("Request is blocked ... until: 11/20/2026 9:30:15 PM (UTC)"), else a growing
+ * default. One second is added so that the request does not go out at the very moment the block ends.
+ */
+export function throttleDelay({ retryAfter, text = '', attempt = 1, now = Date.now() } = {}) {
+  const header = String(retryAfter ?? '').trim();
+  if (/^\d+$/.test(header)) return Number(header) + 1;
+  const stated = header ? Date.parse(header) : Number.NaN;
+  const inText = TIME_AFTER_UNTIL.exec(String(text))?.[1];
+  const until = Number.isFinite(stated) ? stated : inText ? Date.parse(/Z$/i.test(inText) ? inText : `${inText} UTC`) : Number.NaN;
+  return Number.isFinite(until) ? Math.max(1, Math.ceil((until - now) / 1000) + 1) : 5 * attempt;
+}
 export const MODEL_KEYS = ['generic', 'ai-ready'];
 const BUILDERS = {
   generic: async () => (await import('./demo/generic-model.mjs')).buildGeneric,
@@ -219,9 +237,11 @@ export function createDemoApi(context) {
         if (repeat && attempt < 4) { await sleep(2000 * attempt); continue; }
         throw new Error(`${method} ${hostname} got no answer (${error?.cause?.code ?? error?.message}).`);
       }
-      // 429 and 503 say the request was not taken, so it is asked again even when it creates something.
-      if ([429, 503].includes(response.status) && attempt < 6) {
-        await sleep(Math.min(60, Number(response.headers.get('retry-after')) || 5 * attempt) * 1000);
+      // 429 and 503 say the request was not taken, so it is asked again even when it creates something, after the time that the service states.
+      if ([429, 503].includes(response.status) && attempt < THROTTLE_ATTEMPTS) {
+        const seconds = Math.min(MAX_THROTTLE_WAIT, throttleDelay({ retryAfter: response.headers.get('retry-after'), text: await response.text().catch(() => ''), attempt }));
+        context.say?.(`  The service asked to wait (HTTP ${response.status}): waiting ${seconds} s.`);
+        await sleep(seconds * 1000);
         continue;
       }
       const text = await response.text();
@@ -230,6 +250,19 @@ export function createDemoApi(context) {
       return { status: response.status, headers: response.headers, json, text };
     }
   }
+
+  // Queries go one at a time, at least QUERY_GAP_MS after the end of the one before: Power BI blocks a caller that asks too often.
+  let queryQueue = Promise.resolve();
+  let lastQueryEnd = 0;
+  const paced = (task) => {
+    const run = queryQueue.then(async () => {
+      const wait = lastQueryEnd + (context.queryGapMs ?? QUERY_GAP_MS) - Date.now();
+      if (wait > 0) await sleep(wait);
+      try { return await task(); } finally { lastQueryEnd = Date.now(); }
+    });
+    queryQueue = run.catch(() => {});
+    return run;
+  };
 
   // The answer of a request that can be a long running operation: done at once (200/201), or 202 with the address to follow.
   async function finish(what, first, { result = false, minutes = 20 } = {}) {
@@ -328,13 +361,15 @@ export function createDemoApi(context) {
       }
     },
     async dax(id, query) {
-      const answer = await call('POST', `${POWER_BI_API}/groups/${context.workspaceId}/datasets/${id}/executeQueries`, {
-        audience: POWER_BI_AUDIENCE, repeat: true, body: { queries: [{ query }], serializerSettings: { includeNulls: true } },
+      return paced(async () => {
+        const answer = await call('POST', `${POWER_BI_API}/groups/${context.workspaceId}/datasets/${id}/executeQueries`, {
+          audience: POWER_BI_AUDIENCE, repeat: true, body: { queries: [{ query }], serializerSettings: { includeNulls: true } },
+        });
+        if (answer.status !== 200) throw new Error(errorText(answer));
+        const result = answer.json?.results?.[0];
+        if (result?.error) throw new Error(hideSecrets(JSON.stringify(result.error)).slice(0, 800));
+        return result?.tables?.[0]?.rows ?? [];
       });
-      if (answer.status !== 200) throw new Error(errorText(answer));
-      const result = answer.json?.results?.[0];
-      if (result?.error) throw new Error(hideSecrets(JSON.stringify(result.error)).slice(0, 800));
-      return result?.tables?.[0]?.rows ?? [];
     },
   };
 }
@@ -371,7 +406,7 @@ async function rowCounts(api, id, tables) {
   return counts;
 }
 
-async function verifyModel(api, id, built, say) {
+export async function verifyModel(api, id, built, say) {
   const problems = [];
   const { checks } = built;
   const counts = await rowCounts(api, id, Object.keys(checks.rowCounts));
@@ -387,18 +422,25 @@ async function verifyModel(api, id, built, say) {
     else if (checks.plausible?.[name] && (value < checks.plausible[name][0] || value > checks.plausible[name][1])) problems.push(`Measure [${name}] returns ${value}, outside the plausible range ${checks.plausible[name].join(' to ')}.`);
   }
 
-  const reconciled = await evaluateScalars(api, id, checks.reconcile.map((check) => ({ key: check.label, dax: check.dax })));
-  const reconcile = checks.reconcile.map((check) => {
-    const actual = reconciled.get(check.label);
-    const tolerance = check.tolerance ?? 0.005;
-    const ok = typeof actual === 'number' && Math.abs(actual - check.expected) <= tolerance;
-    if (!ok) problems.push(`${check.label}: the model returns ${actual}, the data says ${check.expected}.`);
-    return { label: check.label, expected: check.expected, actual, ok };
-  });
+  // Each check evaluates one DAX expression against what the rows say; null stands for blank.
+  const compare = async (list) => {
+    const evaluated = await evaluateScalars(api, id, list.map((check) => ({ key: check.label, dax: check.dax })));
+    return list.map((check) => {
+      const actual = evaluated.get(check.label);
+      const tolerance = check.tolerance ?? 0.005;
+      const ok = check.expected === null ? actual === null : typeof actual === 'number' && Math.abs(actual - check.expected) <= tolerance;
+      const show = (value) => (value === null ? 'blank' : value);
+      if (!ok) problems.push(`${check.label}: the model returns ${show(actual)}, the data says ${show(check.expected)}.`);
+      return { label: check.label, expected: check.expected, actual, ok };
+    });
+  };
+  const reconcile = await compare(checks.reconcile);
+  const filters = await compare(checks.filters ?? []);
   say(`  rows      ${rows.map((row) => `${row.table} ${row.actual}`).join(', ')}`);
   say(`  measures  ${measures.filter((measure) => typeof measure.value === 'number' || checks.dateMeasures?.includes(measure.name)).length} of ${measures.length} return a value`);
   say(`  totals    ${reconcile.filter((check) => check.ok).length} of ${reconcile.length} agree with the data`);
-  return { rows, measures, reconcile, problems };
+  if (filters.length) say(`  filters   ${filters.filter((check) => check.ok).length} of ${filters.length} behave as expected under a slicer or a direct filter`);
+  return { rows, measures, reconcile, filters, problems };
 }
 
 // ---------- the run ----------
@@ -462,6 +504,8 @@ export async function runDemo(options, say = console.log) {
     say(`==> ${spec.name}: ${spec.tables.length} tables, ${spec.tables.reduce((sum, table) => sum + (table.measures?.length ?? 0), 0)} measures, ${spec.relationships.length} relationships, ${definition.parts.length} parts.`);
     for (const stat of definition.stats) say(`  ${stat.table.padEnd(18)} ${String(stat.rows).padStart(6)} rows  csv ${String(stat.csvBytes).padStart(8)}  embedded ${String(stat.packedBytes).padStart(8)} bytes in ${stat.chunks} piece(s)`);
     if (problems.length) throw new Error(`The generated ${spec.name} is not valid:\n${problems.map((problem) => `  - ${problem}`).join('\n')}`);
+    const accepted = acceptedDependencies(spec);
+    if (accepted.size) say(`  note      ${new Set([...accepted.values()].flat()).size} visible measures read ${accepted.size} hidden date columns on purpose (${[...accepted.keys()].join(', ')}).`);
     built.push({ key, spec, checks, definition });
   }
   fs.mkdirSync(options.outDir, { recursive: true });
@@ -476,7 +520,7 @@ export async function runDemo(options, say = console.log) {
   }
 
   // The workspace: one that exists is used as it is; a new one needs an Active capacity, which is named or is the only one that is Active.
-  const context = { workspaceName: options.workspaceName, capacityId: undefined, workspaceId: undefined, admins: options.admins };
+  const context = { workspaceName: options.workspaceName, capacityId: undefined, workspaceId: undefined, admins: options.admins, say };
   const api = createDemoApi(context);
   let workspace = await api.findWorkspace(options.workspaceName);
   if (workspace) say(`Workspace ${workspace.displayName} (${workspace.id}) exists: reusing it as it is${options.capacityId || options.capacityName ? ' (the capacity option is not used)' : ''}.`);
@@ -549,7 +593,7 @@ export async function runDemo(options, say = console.log) {
       const returned = await api.getDefinition(entry.id);
       const roundTrip = compareRoundTrip(definition.parts, returned);
       say(`  definition read back: ${returned.length} parts; ${roundTrip.summary}`);
-      Object.assign(entry, { rows: result.rows, measures: result.measures, reconcile: result.reconcile, knownDifferences: checks.knownDifferences, roundTrip });
+      Object.assign(entry, { rows: result.rows, measures: result.measures, reconcile: result.reconcile, filters: result.filters, knownDifferences: checks.knownDifferences, roundTrip });
       entry.problems = [...result.problems, ...roundTrip.problems];
       entry.state = entry.problems.length ? 'refreshed (problems)' : 'refreshed+verified';
       save();

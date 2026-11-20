@@ -232,6 +232,43 @@ export function checkSpec(spec, definition) {
 
 const visibleInAi = (object) => !(object.hidden || object.aiHidden);
 
+/** What the visible measures read although the AI cannot use it (hidden in the model or left out of the AI data schema): { measure, dependency }[], a dependency written as Table[Column], [Measure] or Table. */
+export function excludedDependencies(spec) {
+  const found = [];
+  const measureNames = new Set(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => lower(measure.name))));
+  const measureByName = new Map(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => [lower(measure.name), { ...measure, table }])));
+  for (const table of spec.tables) {
+    for (const measure of table.measures ?? []) {
+      if (!visibleInAi(measure) || table.aiHidden) continue;
+      for (const dependency of dependenciesOf(measure.expression, spec.tables, measureNames)) {
+        const match = /^(.+)\[(.+)\]$/.exec(dependency);
+        const owner = match ? spec.tables.find((candidate) => candidate.name === match[1]) : spec.tables.find((candidate) => candidate.name === dependency);
+        let excluded;
+        if (dependency.startsWith('[')) {
+          const target = measureByName.get(lower(dependency.slice(1, -1)));
+          excluded = !target || target.table.aiHidden || !visibleInAi(target);
+        } else if (match) {
+          const column = owner?.columns.find((candidate) => candidate.name === match[2]);
+          excluded = !column || owner.aiHidden || !visibleInAi(column);
+        } else excluded = !owner || owner.aiHidden;
+        if (excluded) found.push({ measure: measure.name, dependency });
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The hidden columns that visible measures read on purpose, as a Map of the column to its measures. A model lists them in prep.hiddenDependencies: the engine evaluates such a measure all the
+ * same, but the checklist asks for the dependencies of the selected measures to be available to the AI, so every one of them is a decision to explain (docs/demo-models.md).
+ */
+export function acceptedDependencies(spec) {
+  const accepted = new Set(spec.prep?.hiddenDependencies ?? []);
+  const found = new Map();
+  for (const { measure, dependency } of excludedDependencies(spec)) if (accepted.has(dependency)) found.set(dependency, [...(found.get(dependency) ?? []), measure]);
+  return found;
+}
+
 /** The checks of what Prep data for AI stores: the AI data schema against the lineage tags, the dependencies of the visible measures, synonyms, the length of the instructions. */
 function checkPrep(spec, definition, scan) {
   const problems = [];
@@ -260,27 +297,14 @@ function checkPrep(spec, definition, scan) {
     for (const measure of table.measures ?? []) if (!(entry.measures ?? []).some((candidate) => candidate.name === measure.name)) problems.push(`The AI data schema lacks [${measure.name}].`);
   }
 
-  // A visible measure must not depend on something the AI cannot see.
-  const measureNames = new Set(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => lower(measure.name))));
-  const measureByName = new Map(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => [lower(measure.name), { ...measure, table }])));
-  for (const table of spec.tables) {
-    for (const measure of table.measures ?? []) {
-      if (!visibleInAi(measure) || table.aiHidden) continue;
-      for (const dependency of dependenciesOf(measure.expression, spec.tables, measureNames)) {
-        const match = /^(.+)\[(.+)\]$/.exec(dependency);
-        const owner = match ? spec.tables.find((candidate) => candidate.name === match[1]) : spec.tables.find((candidate) => candidate.name === dependency);
-        let excluded;
-        if (dependency.startsWith('[')) {
-          const target = measureByName.get(lower(dependency.slice(1, -1)));
-          excluded = !target || target.table.aiHidden || !visibleInAi(target);
-        } else if (match) {
-          const column = owner?.columns.find((candidate) => candidate.name === match[2]);
-          excluded = !column || owner.aiHidden || !visibleInAi(column);
-        } else excluded = !owner || owner.aiHidden;
-        if (excluded) problems.push(`The visible measure [${measure.name}] depends on ${dependency}, which the AI cannot use.`);
-      }
-    }
+  // A visible measure must not depend on something the AI cannot see, except the hidden columns that the model lists and that a measure still reads.
+  const accepted = new Set(spec.prep?.hiddenDependencies ?? []);
+  const used = new Set();
+  for (const { measure, dependency } of excludedDependencies(spec)) {
+    if (accepted.has(dependency)) used.add(dependency);
+    else problems.push(`The visible measure [${measure}] depends on ${dependency}, which the AI cannot use.`);
   }
+  for (const dependency of accepted) if (!used.has(dependency)) problems.push(`The accepted hidden dependency ${dependency} is read by no visible measure: remove it from prep.hiddenDependencies.`);
 
   // Synonyms must not be shared by two objects.
   const owners = new Map();
