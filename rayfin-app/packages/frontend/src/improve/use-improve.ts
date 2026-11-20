@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { contextSuggestionFrom, type ContextSuggestion } from '@/eval-data';
 import {
-  advanceFrom, backupMadeFrom, backupZipFrom, chosenEntry, exportFrom, improveEnvelopeFrom, isMadeAgainError, proposedFrom, readyProposals, reloadFrom,
+  advanceFrom, backupMadeFrom, backupZipFrom, chosenEntry, exportFrom, improveEnvelopeFrom, isMadeAgainError, plural, proposedFrom, readyProposals, reloadFrom,
   type ChangeLogEntry, type ExportBundle, type ImproveContext, type ImproveOperation, type ImproveState, type Matched, type OperationKind, type Proposal, type Verification,
 } from '@/improve-data';
 import { downloadBase64 } from '@/improve/download';
@@ -17,7 +17,7 @@ import { isSessionLost, isStepLost, READ_TIMEOUT_MS, rememberInterruptedReview, 
 import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 
 /** Where a failure or a confirmation is shown: next to the part of the page it belongs to. */
-export type Area = 'load' | 'context' | 'suggest' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload';
+export type Area = 'load' | 'context' | 'suggest' | 'plan' | 'proposals' | 'apply' | 'backups' | 'reload' | 'reports';
 export type Finished = {
   kind: OperationKind; ok: boolean; message: string; itemIds: string[]; verification?: Verification; backupId?: string; rolledBack: boolean;
   /** The model could not be checked or put back by itself, so a person has to look at it. */
@@ -46,6 +46,8 @@ const REVIEW_NOT_READ = 'The model changed, but this page could not read the ref
 /** What the page says while the agent reads the model to suggest business context; it also tells the page that this is the action that is running. */
 const SUGGESTING = 'Reading the model to suggest business context...';
 const SUGGESTED = 'A suggestion for the business context is ready below. Review it before you use it.';
+/** What the page says while the reports are read; it also tells the page that this is the action that is running. */
+const CHECKING_REPORTS = 'Reading the reports of this workspace...';
 /** Like the other steps of the agent, it must finish inside the 250 s the platform allows a call. */
 const SUGGEST_TIMEOUT_MS = 245_000;
 
@@ -521,6 +523,22 @@ export function useImprove(props: PageProps) {
     void run(drive(operation, changes));
   }
 
+  /**
+   * Reads the reports of the model's workspace with the user's own sign-in, so that every change that needs review can say which reports use what it changes.
+   * Nothing is written anywhere; the answer is the page's state again, with the reports in it.
+   * Fabric exports the definition of a report only to a token with the item read/write permission, which the sign-in asks for only when it is needed (`dataAgent`):
+   * without it every report would be "unreadable" on a deployment, although a broader token (the one of the test rig) reads them all.
+   */
+  function checkReports() {
+    return act('reports', CHECKING_REPORTS, async () => {
+      await renewSessionBeforeLongCall(latest.current.client.auth);
+      const answer = improveEnvelopeFrom(await latest.current.withToken({ dataAgent: true }, (userToken) => latest.current.client.functions.improveReports.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
+      adopt(answer.state);
+      const summary = answer.state.reports;
+      say('reports', summary ? `${plural(summary.connected, 'report')} of this workspace ${summary.connected === 1 ? 'is' : 'are'} connected to this model.` : 'The reports were read.');
+    });
+  }
+
   function dismissResult() {
     setFinished(undefined);
     setExported(undefined);
@@ -548,7 +566,8 @@ export function useImprove(props: PageProps) {
   return {
     state, loading, busy, recovering, driving, working, progress, stopping, errors, notes, exported, finished, reloaded, contextSuggestion,
     suggesting: busy === SUGGESTING,
-    retryLoad, propose, proposeAll, stopProposing, saveContext, suggestContext, clearSuggestion, discard, exportChanges, createBackup, downloadBackup, reloadModel,
+    retryLoad, propose, proposeAll, stopProposing, saveContext, suggestContext, clearSuggestion, discard, exportChanges, createBackup, downloadBackup, reloadModel, checkReports,
+    checking: busy === CHECKING_REPORTS,
     beginApply, beginRestore, continueOperation, dismissResult,
   };
 }

@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 import type { ContextSuggestion } from '@/eval-data';
 import type {
-  BackupInfo, ChangeLogEntry, ImproveContext, ImproveOperation, ImproveState, OperationState, PlanItem, Proposal,
+  BackupInfo, ChangeLogEntry, ImproveContext, ImproveOperation, ImproveState, OperationState, PlanItem, Proposal, ReportHit, ReportImpact, ReportUse, ReportsSummary,
 } from '@/improve-data';
 import type { Client, PageProps } from '@/page-contracts';
 import type { Run, Section } from '@/review-data';
@@ -51,6 +51,30 @@ export const draftProposal = (overrides: Partial<ProposalPayload> = {}): Proposa
     target: 'Prep data for AI > Add AI instructions', title: 'AI instructions', text: 'Revenue means net sales without VAT.\nFiscal year starts in July.',
     steps: ['Open Prep data for AI', 'Choose Add AI instructions', 'Paste the text and select Apply'], warnings: ['Check every sentence before you paste it.'],
   }, ...overrides,
+});
+
+/** One use of a renamed column in a report: three visuals of its page Overview, and a filter. */
+export const reportUse = (overrides: Partial<ReportUse> = {}): ReportUse => ({
+  field: 'Sales[amt]', label: 'Sales[amt]', change: 'renamed to Sales[Amount]', effect: 'breaks', visuals: 3, pages: ['Overview'], shared: true, measures: [], ...overrides,
+});
+
+export const reportHit = (overrides: Partial<ReportHit> = {}): ReportHit => ({ id: 'r1', name: 'Sales overview', uses: [reportUse()], more: 0, ...overrides });
+
+/** What the server finds a change reaches: the renamed column, and the report that shows it (the worst effect is the first that any listed use has, as the server sorts them). */
+export const impact = (overrides: Partial<ReportImpact> = {}): ReportImpact => {
+  const made: ReportImpact = { targets: [{ label: 'Sales[amt]', change: 'renamed to Sales[Amount]', effect: 'breaks' }], unmapped: 0, reports: [reportHit()], moreReports: 0, ...overrides };
+  const worst = (['breaks', 'numbers', 'order', 'other'] as const).find((effect) => made.reports.some((hit) => hit.uses.some((use) => use.effect === effect)));
+  return worst && !('worst' in overrides) ? { ...made, worst } : made;
+};
+
+/** What the last reading of the workspace found: two reports use the model. */
+export const reportsSummary = (overrides: Partial<ReportsSummary> = {}): ReportsSummary => ({
+  checkedAt: '2026-11-11T09:45:00.000Z', workspaceReports: 3, inspected: 3, connected: 2, truncated: false, timedOut: false, unreadable: [], unreadableCount: 0, partial: 0,
+  list: [
+    { id: 'r1', name: 'Sales overview', format: 'PBIR', pages: 2, visuals: 6, fields: 9 },
+    { id: 'r2', name: 'Store ranking', format: 'PBIR', pages: 1, visuals: 3, fields: 4 },
+  ],
+  ...overrides,
 });
 
 export const backup = (overrides: Partial<BackupInfo> = {}): BackupInfo => ({
@@ -161,6 +185,7 @@ export type Backend = ReturnType<typeof createBackend>;
 export function createBackend(initial: Partial<StatePayload> = {}) {
   let sequence = 0;
   let stamped = 0;
+  const found: { summary: ReportsSummary; impactOf: (entry: ProposalPayload) => ReportImpact } = { summary: reportsSummary(), impactOf: () => impact() };
   const backend = {
     state: statePayload(initial),
     calls: [] as Call[],
@@ -180,6 +205,8 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     reloadAnswer: { matched: 'expected', message: 'The live model has the 2 changes you exported.' } as { matched: string; message: string },
     /** What evalSuggestContext answers. */
     suggestion: SUGGESTION,
+    /** What the reading of the reports finds: the summary of the workspace, and which reports each change that needs review reaches. */
+    found,
     functions: {} as Record<string, { invoke: ReturnType<typeof vi.fn> }>,
     named(name: string) { return backend.calls.filter((call) => call.name === name); },
   };
@@ -187,7 +214,12 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   const log = (kind: ChangeLogEntry['kind'], summary: string, extra: Partial<ChangeLogEntry> = {}) => {
     backend.state.changes = [change({ id: `c${++sequence + 1}`, at: new Date(Date.UTC(2026, 10, 11, 10, sequence)).toISOString(), kind, summary, detail: '', ...extra }), ...backend.state.changes];
   };
-  const answer = (extra: Record<string, unknown> = {}) => ({ state: structuredClone(backend.state), ...extra });
+  // Like the server: once the reports were read, a change that needs review says which of them it reaches, and a proposal made later says so too.
+  const answer = (extra: Record<string, unknown> = {}) => {
+    const state = structuredClone(backend.state);
+    if (state.reports) state.proposals = state.proposals.map((entry) => (entry.risk === 'review' && !entry.stale ? { ...entry, impact: backend.found.impactOf(entry) } : entry));
+    return { state, ...extra };
+  };
 
   /**
    * Like the server: each chosen proposal is identified by its id and the revision shown on the page.
@@ -290,6 +322,12 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
   define('improveReload', () => {
     log('reload', 'Reloaded the live model');
     return answer({ review: backend.review ?? REVIEW_AFTER, ...backend.reloadAnswer });
+  });
+  // Like the server: it reads the reports with the person's own identity, so it cannot answer without the token.
+  define('improveReports', (input) => {
+    if (typeof input.userToken !== 'string' || !input.userToken) throw new Error('Sign in with Microsoft first.');
+    backend.state.reports = structuredClone(backend.found.summary);
+    return answer();
   });
   // Like the server: it reads the model with the person's own identity, so it cannot answer without the token.
   define('evalSuggestContext', (input) => {

@@ -12,7 +12,7 @@ import {
   evalAcknowledge, evalDelete, evalExport, evalFinishRun, evalGenerate, evalRunQuestion, evalSaveQuestions, evalStartRun, evalState, evalSuggestContext,
 } from './eval.js';
 import {
-  improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore,
+  improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveReports, improveRestore,
   improveSaveContext, improveState,
 } from './improve.js';
 
@@ -70,3 +70,4 @@ udf.func('improveApply', async (runId: string, proposalIds: string[], confirm: s
 udf.func('improveAdvance', async (runId: string, operationId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveAdvance(ctx, runId, operationId, userToken)), []);
 udf.func('improveRestore', async (runId: string, backupId: string, confirm: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveRestore(ctx, runId, backupId, confirm, userToken)), []);
 udf.func('improveReload', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveReload(ctx, runId, userToken)), []);
+udf.func('improveReports', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => improveReports(ctx, runId, userToken)), []);

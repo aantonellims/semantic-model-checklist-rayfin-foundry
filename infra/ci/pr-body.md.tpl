@@ -19,6 +19,7 @@ Improves the semantic model **{{MODEL_NAME}}**: {{CHANGE_SUMMARY}}.
 ## Before you merge
 
 - [ ] I read the changes above, and the ones that need review in particular.
+- [ ] I know which reports use the names that change. The lists above cover only the reports of the model's workspace that the app could read; the lineage view of the workspace shows the others.
 - [ ] The pipeline is set up as `.smc/README.md` describes: variables, service principal, and an approval for the deployment environment.
 - [ ] The people who use this model know which names or numbers may change.
 

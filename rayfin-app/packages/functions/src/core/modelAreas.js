@@ -86,8 +86,11 @@ const PROPERTY = /^(?:(?:annotation|extendedProperty|changedProperty|isHidden|is
 const SPLIT_PROPERTY = /^([A-Za-z]\w*)\s*:\s*(.*)$/;
 const FENCE = /```/g;
 
-/** @param {Map<string, string>} files */
-function scan(files) {
+/**
+ * The tables, columns, measures (with their expressions) and relationships of a model, read from its TMDL files.
+ * @param {Map<string, string>} files
+ */
+export function scanModel(files) {
   /** @type {Map<string, ScannedTable>} */
   const tables = new Map();
   /** @type {ScannedRelationship[]} */
@@ -219,7 +222,7 @@ function mentionedIn(/** @type {string} */ context, /** @type {Area} */ area) {
  * @returns {ModelAreas}
  */
 export function modelAreas(files, { exposed } = {}) {
-  const { tables, relationships } = scan(files);
+  const { tables, relationships } = scanModel(files);
   const visible = exposed ? new Set(exposed.map(lower)) : undefined;
 
   // The relationships that filter: the many side filters nothing, the one side filters the many side.

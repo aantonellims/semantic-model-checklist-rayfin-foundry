@@ -781,15 +781,16 @@ test('the improvement plan is read in two rounds of database calls however many 
   const { slow, asked, answerRound } = slowDatabase(ctx);
 
   const state = improveState(slow, runId);
-  // Round one: the review, the stored model, the findings, the list of proposals, the backups, the change log, the operation and the answers of the user.
-  await answerRound(8);
-  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-index', 'AgentArtifact:improve-operation', 'AgentArtifact:model-definition']);
+  // Round one: the review, the stored model, the findings, the list of proposals, the backups, the change log, the operation, the answers of the user and the reports that were read.
+  await answerRound(9);
+  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-index', 'AgentArtifact:improve-operation', 'AgentArtifact:improve-report-usage', 'AgentArtifact:model-definition']);
   // Round two: the three proposals the list names, all at once.
   await answerRound(3);
   const body = JSON.parse(await state).state;
   assert.equal(body.proposals.length, 3);
   assert.deepEqual(body.plan.map((item) => item.itemId).sort(), ['i04', 'i09', 'i13', 'i30', 'i78']);
-  assert.equal(asked.length, 11, 'no read is made twice');
+  assert.equal(asked.length, 12, 'no read is made twice');
+  assert.equal(body.reports, undefined, 'a review whose reports were not read says nothing about them');
 });
 
 test('the stored model and the review are read together, and an unusable review is reported before anything about the stored model', async () => {

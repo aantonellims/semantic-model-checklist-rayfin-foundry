@@ -8,7 +8,10 @@ import { fingerprintParts } from './fingerprint.js';
 /**
  * @typedef {{ path: string, payload: string, payloadType?: string }} Part a definition part exactly as Fabric returns it (payload is base64)
  * @typedef {{ path: string, kind: string, risk: 'safe' | 'review', object: string }} BundleOp
- * @typedef {{ proposalId: string, itemId: string, title: string, route: string, risk: 'safe' | 'review', summary: string, ops: BundleOp[] }} BundleChange
+ * @typedef {{ field: string, effect: 'breaks' | 'numbers' | 'order' | 'other', change: string, via?: string, visuals: number }} BundleReportUse
+ * @typedef {{ name: string, uses: BundleReportUse[], more: number }} BundleReport
+ * @typedef {{ checkedAt: string, connected: number, targets: number, unmapped: number, unread: number, more: number, reports: BundleReport[] }} BundleReports which of the reports of the workspace use what a change touches, once they were read (`unread`: reports that could not be read, or not in full, or were not read; `more`: reports that use it and are not listed)
+ * @typedef {{ proposalId: string, itemId: string, title: string, route: string, risk: 'safe' | 'review', summary: string, ops: BundleOp[], reports?: BundleReports }} BundleChange
  */
 
 export const BUNDLE_VERSION = 1;
@@ -21,6 +24,8 @@ export const LIMITS = Object.freeze({
   totalBytes: 48_000_000,
   changes: 200,
   opsPerChange: 500,
+  reportsPerChange: 20,
+  usesPerReport: 8,
   skipped: 200,
   resourceChars: 1_500_000,
   // Past this many edits a file is written as a whole-file replacement: the cost of a line diff grows with the square of the number of edits, and the output must not depend on the speed of a machine.
@@ -41,6 +46,7 @@ export function isLocalOnly(path) {
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROUTES = new Set(['agent-editable', 'user-config', 'data-agent', 'service-only', 'process']);
 const RISKS = new Set(['safe', 'review']);
+const EFFECTS = new Set(['breaks', 'numbers', 'order', 'other']);
 const RESERVED_NAMES = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
 // Control characters, bidirectional overrides and zero-width characters: they make a text look like something it is not.
 const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
@@ -264,6 +270,31 @@ function checkModel(model) {
   return { workspaceId: model.workspaceId.toLowerCase(), modelId: model.modelId.toLowerCase(), displayName: requireText(model.displayName, 'the name of the model', 256) };
 }
 
+const count = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+
+/** What the reports of the workspace were found to use of what a change touches: the same facts as the page, bounded and stripped like every other text of the bundle. */
+function checkReports(reports) {
+  if (reports === undefined || reports === null) return undefined;
+  if (typeof reports !== 'object' || Array.isArray(reports)) throw new Error('The reports that a change reaches are not valid.');
+  const list = Array.isArray(reports.reports) ? reports.reports : [];
+  return {
+    checkedAt: cleanLine(reports.checkedAt, 40),
+    connected: count(reports.connected),
+    targets: count(reports.targets),
+    unmapped: count(reports.unmapped),
+    unread: count(reports.unread),
+    more: count(reports.more) + Math.max(0, list.length - LIMITS.reportsPerChange),
+    reports: list.slice(0, LIMITS.reportsPerChange).map((report) => ({
+      name: cleanLine(report?.name, 120),
+      uses: (Array.isArray(report?.uses) ? report.uses : []).slice(0, LIMITS.usesPerReport).map((use) => ({
+        field: cleanLine(use?.field, 120), effect: EFFECTS.has(use?.effect) ? use.effect : 'other', change: cleanLine(use?.change, 120),
+        ...(use?.via ? { via: cleanLine(use.via, 120) } : {}), visuals: count(use?.visuals),
+      })),
+      more: count(report?.more) + Math.max(0, (Array.isArray(report?.uses) ? report.uses.length : 0) - LIMITS.usesPerReport),
+    })),
+  };
+}
+
 function checkChanges(changes) {
   if (!Array.isArray(changes) || !changes.length) throw new Error('There is nothing to export: choose at least one change.');
   if (changes.length > LIMITS.changes) throw new Error(`A bundle can hold at most ${LIMITS.changes} changes.`);
@@ -278,7 +309,8 @@ function checkChanges(changes) {
       if (!op || !RISKS.has(op.risk)) throw new Error(`The change ${proposalId} has an edit that is blocked or has no risk: blocked edits are never exported.`);
       return { path: cleanLine(op.path, LIMITS.pathChars), kind: idText(op.kind), risk: op.risk, object: cleanLine(op.object, 120) };
     });
-    return { proposalId, itemId: idText(change.itemId), title: cleanLine(change.title, 200), route: change.route, risk: change.risk, summary: cleanLine(change.summary, 500), ops };
+    const reports = checkReports(change.reports);
+    return { proposalId, itemId: idText(change.itemId), title: cleanLine(change.title, 200), route: change.route, risk: change.risk, summary: cleanLine(change.summary, 500), ops, ...(reports ? { reports } : {}) };
   });
 }
 
@@ -371,13 +403,45 @@ function changesTable(changes) {
   return ['| Finding | Change | Route | Risk | Where |', '|---|---|---|---|---|', ...rows].join('\n');
 }
 
+const EFFECT_WORDS = { breaks: 'stops working', numbers: 'shows other numbers', order: 'may sort differently', other: 'may change' };
+
+/** Under a change that needs review: which reports of the workspace use what it changes, as far as the app could read them, and what it did not see. */
+function reportsLines(change) {
+  const found = change.reports;
+  if (!found) return '\n  - Which reports use these names was **not checked**: the reports of the workspace had not been read when this was exported. Look at the lineage view of the workspace before you merge.';
+  const read = found.checkedAt ? `read on ${found.checkedAt.slice(0, 10)}` : 'read earlier';
+  // "None found" never covers a report that could not be read, was read in part, or was not read at all.
+  const them = found.unread === 1 ? 'it' : 'they';
+  const unread = found.unread
+    ? `\n  - ${plural(found.unread, found.connected || found.reports.length ? 'other report' : 'report')} of the workspace could not be read in full, or ${found.unread === 1 ? 'was' : 'were'} not read, so ${them} may use what it changes: check ${found.unread === 1 ? 'it' : 'them'} too.`
+    : '';
+  if (found.reports.length) {
+    const rows = found.reports.map((report) => {
+      const uses = report.uses.slice(0, 3).map((use) => {
+        const what = use.via ? `shows other numbers (it is made of ${codeSpan(use.via, 60)})` : `${EFFECT_WORDS[use.effect]}${use.change ? ` (${mdText(use.change, 80)})` : ''}`;
+        return `${codeSpan(use.field, 60)} ${what}${use.visuals ? ` in ${plural(use.visuals, 'visual')}` : ''}`;
+      });
+      const more = report.uses.length - uses.length + report.more;
+      return `\n    - **${mdText(report.name, 80)}**: ${uses.join('; ')}${more > 0 ? `; and ${plural(more, 'more use')}` : ''}`;
+    });
+    const cut = found.more ? `\n    - and ${plural(found.more, 'more report')} that use it, which this list leaves out` : '';
+    const unknown = found.unmapped ? '\n  - Some of its changes could not be tied to a report, so others may be affected too.' : '';
+    return `\n  - Reports of the workspace that use what it changes (${read}; reports elsewhere are not covered). The pipeline cannot repair a report: when a name changes, the reports that use it have to be edited to use the new one.${rows.join('')}${cut}${unknown}${unread}`;
+  }
+  if (found.unmapped || !found.targets) return `\n  - The app could not tell which reports use all of these changes: treat every report that uses the model as possibly affected.${unread}`;
+  const head = found.connected
+    ? `None of the ${plural(found.connected, 'report')} connected to this model in the workspace uses a field that it can break or change (${read}).`
+    : `No report${found.unread ? ' that could be read' : ''} in the workspace is connected to this model (${read}).`;
+  return `\n  - ${head} Reports elsewhere (other workspaces, Excel, paginated reports) are not covered.${unread}`;
+}
+
 function reviewSection(changes) {
   const items = [];
   for (const change of changes) {
     const kinds = [...new Set(change.ops.filter((op) => op.risk === 'review').map((op) => op.kind))];
     if (change.risk !== 'review' && !kinds.length) continue;
     const notes = (kinds.length ? kinds : ['other']).map((kind) => REVIEW_NOTES[kind] ?? REVIEW_NOTES.other);
-    items.push(`- **${mdText(change.title, 200)}** (${codeSpan(change.itemId, 24)}): ${[...new Set(notes)].join('; ')}.`);
+    items.push(`- **${mdText(change.title, 200)}** (${codeSpan(change.itemId, 24)}): ${[...new Set(notes)].join('; ')}.${reportsLines(change)}`);
   }
   if (!items.length) return '';
   return `## Please look closely at these\n\nThese changes can change numbers or break reports that use the names involved. The rest only describe or format the model.\n\n${items.join('\n')}\n\n`;
