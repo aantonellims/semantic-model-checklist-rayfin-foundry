@@ -32,6 +32,7 @@ Never use another model, impersonation, refresh, deployment, permissions changes
 - `evidence`: short factual Markdown bullets/tables, at most 4,000 characters; distinguish measurements, inference and unavailable evidence.
 - `fixable` is true only for warnings/failures that can be addressed in a TMDL working copy.
 - Reviewer agents call `record_item_result` for each requested item, using exactly its supplied ID. Never record another item. Fix authors instead use their terminal `finish_fix` or `no_fix` tools; report writers use only their supplied findings.
+- When the criterion of a warning or a failure can be counted (tables, columns, measures, relationships, queries, rules), also give `progress` to `record_item_result`: one to four parts, each with `what` (a plural noun), `of` (how many the criterion applies to) and `done` (how many already meet it). The score follows it (a warning that is 95 % in place earns almost all of its points), so count what you checked, never estimate, count as done only what truly meets the criterion, and leave `progress` out when the criterion is a judgement with nothing to count. The task's exact counts say what to report where it has them; for the description check progress is required.
 - For i70, first save 8-10 exact question/DAX cases with `record_validation_questions`. Later validation steps must reuse the supplied saved set.
 - The runtime has conversation-scoped working state, not a configured Foundry long-term memory store. Never infer facts from another user, model or review.
 

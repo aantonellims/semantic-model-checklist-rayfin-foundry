@@ -18,6 +18,7 @@ export function renderReport({ sections, results, info, summary }) {
         continue;
       }
       out.push(`#### ${icon[r.status]} ${itemTitle(i)}`, '', r.headline || '', '');
+      if (r.progressText) out.push(`_${r.progressText}_`, '');
       if (r.recommendation) out.push('**What to do**', '', r.recommendation, '');
       if (r.evidence) out.push('**Technical evidence**', '', r.evidence, '');
     }

@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { STATUSES, type Finding } from './engine.js';
 import { requiredSecret } from './foundry.js';
+import { parseProgress } from './progress.js';
 import { ownerId, type StoreContext } from './store.js';
 
 /** What a check ended with. "error" is an execution failure: the review never counts it as an assessment. */
@@ -70,7 +71,8 @@ export function openVerdicts(ctx: StoreContext, runId: string, payload: unknown,
     const recommendation = text(entry.recommendation, 20_000);
     if (!itemId || !/^i\d{2}$/.test(itemId) || headline === undefined || evidence === undefined || recommendation === undefined
       || typeof entry.status !== 'string' || !statuses.includes(entry.status) || typeof entry.fixable !== 'boolean') throw new Error(REFUSED);
-    return { itemId, status: entry.status as Verdict['status'], headline, evidence, recommendation, fixable: entry.fixable };
+    const progress = parseProgress(entry.progress);
+    return { itemId, status: entry.status as Verdict['status'], headline, evidence, recommendation, fixable: entry.fixable, ...(progress ? { progress } : {}) };
   });
   const diagnostics = isRecord(parsed.diagnostics) && JSON.stringify(parsed.diagnostics).length <= MAX_DIAGNOSTICS ? parsed.diagnostics : {};
   const stamp = typeof parsed.producedAt === 'string' ? new Date(parsed.producedAt) : undefined;

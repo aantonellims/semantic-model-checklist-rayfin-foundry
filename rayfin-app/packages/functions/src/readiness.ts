@@ -1,4 +1,5 @@
 import type { EvaluationGate } from './eval.js';
+import { creditOf, parseProgress, progressPercent } from './progress.js';
 
 /**
  * How much a check weighs on whether the model can be enabled for Copilot. A showstopper stops the final approval while it fails; the others only
@@ -134,6 +135,9 @@ export interface TierSummary {
   points: number;
   /** What it is worth. */
   max: number;
+  /** Only when some warnings or failures counted what is already in place (see progress.ts): how many did, and how far along they are on average, in whole percent. */
+  counted?: number;
+  inPlace?: number;
 }
 export type ReadinessVerdict = 'incomplete' | 'blocked' | 'conditional' | 'ready';
 export type ReadinessBand = 'high' | 'medium' | 'low';
@@ -171,7 +175,8 @@ export interface Readiness {
 
 export interface ReadinessInput {
   sections: { items: TierItem[] }[];
-  findings: { itemId: string; status: string }[];
+  /** `progress` is what a warning or a failure counted as already in place: the parts, or the text that holds them in the database (see progress.ts). */
+  findings: { itemId: string; status: string; progress?: unknown }[];
   /** The sign-offs that still stand: a tick made against an older verdict has to be left out. */
   signoffs: { itemId: string; done: boolean }[];
   evaluation?: Pick<EvaluationGate, 'state' | 'score' | 'threshold'>;
@@ -194,17 +199,23 @@ const emptyTier = (tier: Tier, max: number): TierSummary => ({ tier, total: 0, a
 /**
  * Whether the model can be enabled for Copilot, and how confident the checks and the evaluation together make us (a guide, not a certificate).
  * A verdict is blocked while a showstopper fails (unless the person marked it done), incomplete while a check has no result, conditional when
- * something is still worth a look, and ready when nothing is. The score earns 45 points for the showstoppers, 35 for the evaluation of the model on
- * questions, 15 for the important checks and 5 for the nice-to-have ones; a warning earns half of a check's share, and so does a showstopper that
- * still fails but was marked done (the person's word, until a run confirms it). The number is held below the high band while a showstopper stops
+ * something is still worth a look, and ready when nothing is. The checks earn 30 points for the showstoppers, 15 for the important checks and 5 for
+ * the nice-to-have ones, and the evaluation of the model on questions the other 50. A pass earns the whole share of its check. A warning or a failure
+ * that counted what is already in place earns that much (a warning between half and 95 %, a failure up to 45 %: see progress.ts); one that counted
+ * nothing earns half for a warning and nothing for a failure, and a showstopper that still fails but was marked done earns at least half (the
+ * person's word, until a run confirms it). The number is held below the high band while a showstopper stops
  * the approval, is only cleared by a tick, or the last evaluation is below its threshold, and is never lowered further: what the evidence earned is shown.
  * A blocked model whose evaluation is good and that has few showstoppers left is `close`, and `potential` says what putting them right would be worth.
  */
 export function assessReadiness(input: ReadinessInput): Readiness {
   const items = input.sections.flatMap((section) => section.items);
   const statusOf = new Map(input.findings.map((finding) => [finding.itemId, finding.status]));
+  const progressOf = new Map(input.findings.map((finding) => [finding.itemId, parseProgress(finding.progress)]));
   const done = new Set(input.signoffs.filter((signoff) => signoff.done).map((signoff) => signoff.itemId));
   const credit = { showstopper: 0, important: 0, nice: 0 };
+  const inPlace = { showstopper: { checks: 0, percent: 0 }, important: { checks: 0, percent: 0 }, nice: { checks: 0, percent: 0 } };
+  /** What each check earned of its share, 0 to 1. */
+  const earnedBy = new Map<string, number>();
   const tiers: Record<Tier, TierSummary> = {
     showstopper: emptyTier('showstopper', POINTS.foundation), important: emptyTier('important', POINTS.quality), nice: emptyTier('nice', POINTS.polish),
   };
@@ -214,35 +225,42 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   for (const item of items) {
     const tier = tierOf(item);
     const status = statusOf.get(item.id);
+    const progress = progressOf.get(item.id);
     const summary = tiers[tier];
     summary.total += 1;
     let state: ShowstopperState;
+    let earned = 0;
     if (status === 'not_applicable') state = 'not_applicable';
     else {
       summary.applicable += 1;
-      if (status === 'pass') { summary.passed += 1; credit[tier] += 1; state = 'passed'; }
+      if (status === 'pass') { summary.passed += 1; earned = creditOf('pass'); state = 'passed'; }
       else if (status === 'fail') {
         summary.failed += 1;
         state = done.has(item.id) ? 'confirmed' : 'failing';
-        if (state === 'confirmed' && tier === 'showstopper') credit[tier] += 0.5;
+        earned = creditOf('fail', progress);
+        if (state === 'confirmed' && tier === 'showstopper') earned = Math.max(earned, 0.5);
       }
-      else if (status === 'warn' || status === 'manual') { summary.warned += 1; credit[tier] += 0.5; state = 'warning'; }
+      else if (status === 'warn' || status === 'manual') { summary.warned += 1; earned = creditOf(status, progress); state = 'warning'; }
       else {
         summary.notAssessed += 1;
         if (status === undefined) missing += 1; else errored += 1;
         state = 'not_assessed';
       }
+      if (progress && (status === 'warn' || status === 'fail')) { inPlace[tier].checks += 1; inPlace[tier].percent += progressPercent(progress); }
     }
+    credit[tier] += earned;
+    earnedBy.set(item.id, earned);
     if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY, gain: 0 });
   }
   for (const tier of TIERS) {
     const summary = tiers[tier];
     summary.points = tenth(summary.max * (summary.applicable ? credit[tier] / summary.applicable : 1));
+    if (inPlace[tier].checks) { summary.counted = inPlace[tier].checks; summary.inPlace = Math.round(inPlace[tier].percent / inPlace[tier].checks); }
   }
-  // Every showstopper that applies is worth the same share of the 45 points: a pass earns all of it, so a failure that is put right gains all of it and a warning half.
+  // Every showstopper that applies is worth the same share of the points: a pass earns all of it, so a failure that is put right gains what it did not earn yet.
   const share = tiers.showstopper.applicable ? POINTS.foundation / tiers.showstopper.applicable : 0;
-  const stillToEarn = { failing: 1, not_assessed: 1, warning: 0.5, confirmed: 0.5, passed: 0, not_applicable: 0 } as const;
-  for (const entry of showstoppers) entry.gain = tenth(share * stillToEarn[entry.state]);
+  const stillToEarn = (itemId: string) => share * (1 - (earnedBy.get(itemId) ?? 0));
+  for (const entry of showstoppers) entry.gain = entry.state === 'not_applicable' ? 0 : tenth(stillToEarn(entry.itemId));
 
   const gate = input.evaluation ?? { state: 'none' as const, threshold: HIGH_AT / 100 };
   const counted = (gate.state === 'ok' || gate.state === 'low') && typeof gate.score === 'number';
@@ -266,7 +284,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const band = checksOnly ? bandOf(Math.min(100, Math.round((raw / CHECKS_MAX) * 100))) : bandOf(score);
   // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
   const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
-  const potential = blocking.length ? Math.min(whole(raw + blocking.length * share), stillHeld ?? 100) : undefined;
+  const potential = blocking.length ? Math.min(whole(raw + blocking.reduce((sum, itemId) => sum + stillToEarn(itemId), 0)), stillHeld ?? 100) : undefined;
 
   const caveats: string[] = [];
   if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);

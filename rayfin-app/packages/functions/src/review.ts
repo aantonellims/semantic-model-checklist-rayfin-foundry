@@ -16,6 +16,7 @@ import { within } from './deadline.js';
 import { observeData, pool, withRetry, type DataObserver } from './resilience.js';
 import { describeTokenWindow } from './sessionToken.js';
 import { failedVerdict, keptEvidence, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
+import { parseProgress, progressLine, progressView, serializeProgress } from './progress.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
@@ -185,6 +186,13 @@ export async function loadModel(ctx: StoreContext, id: string, userToken: string
   return openModel(run, snapshot, userToken);
 }
 
+/** A finding as the page reads it: with what it counted as in place and what that earns, not the text that holds it in the database. */
+function forPage<T extends { status: string; progress?: unknown }>(row: T) {
+  const { progress, ...rest } = row;
+  const view = progressView(row.status, progress);
+  return view ? { ...rest, progress: view } : rest;
+}
+
 export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
   // The review, its findings and what the approval panel needs do not depend on each other, so they are asked for together; only the look for the
   // question set waits for the findings. A throttled capacity delays every round of requests by 20 s, so the rounds are what a page waits for.
@@ -197,7 +205,7 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediation) });
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0, ...(await remediation) });
 }
 
 /** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
@@ -369,7 +377,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
     const outdated = (await findings(ctx, id)).filter((finding) => /^i7[1-5]$/.test(finding.itemId));
     await pool(outdated, SAVE_LANES, (previous) => withRetry(`mark ${previous.itemId} as out of date`, () => data.ReviewFinding.update({ id: previous.id }, {
-      status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false,
+      status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false, progress: '',
       evidence: '- **Reason:** This result used an older set of questions.',
       recommendation: '- Re-run this check to validate the saved question set.', updatedAt: new Date(),
     }), { kind: 'write' }));
@@ -453,7 +461,7 @@ export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verd
     const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
       status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
-      recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
+      recommendation: finding.recommendation.slice(0, 3000), progress: serializeProgress(finding.progress), fixable: finding.fixable, updatedAt: new Date(),
     };
     return await withRetry(`save the verdict of ${finding.itemId}`, async (): Promise<'changed' | 'kept' | 'newer'> => {
       const [earlier] = await data.ReviewFinding.select(['id', 'status', 'evidence', 'updatedAt']).where({ id: { eq: findingId } }).first(1).execute();
@@ -522,7 +530,7 @@ export async function itemDetails(ctx: StoreContext, id: string, itemId: string)
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
   if (!item || !finding) throw new Error('Run this checklist item before opening its details.');
-  return renderItemHtml(item, finding);
+  return renderItemHtml(item, { ...finding, progressText: progressLine(finding.status, finding.progress) });
 }
 
 export async function summarizeReview(ctx: StoreContext, id: string): Promise<string> {
@@ -536,7 +544,7 @@ export async function summarizeReview(ctx: StoreContext, id: string): Promise<st
   if (rows.some((row) => !STATUSES.includes(row.status as Status))) throw new Error('Retry the failed checks before generating an executive summary.');
   const completed = rows.map((row): [string, Finding] => [row.itemId, {
     itemId: row.itemId, status: row.status as Status, headline: row.headline, evidence: row.evidence,
-    recommendation: row.recommendation, fixable: row.fixable,
+    recommendation: row.recommendation, fixable: row.fixable, ...(parseProgress(row.progress) ? { progress: parseProgress(row.progress) } : {}),
   }]);
   const summary = await summarizeFindings(foundryClient(ctx), {
     sections, info, timeoutMs: SUMMARY_TIMEOUT_MS,
@@ -556,7 +564,7 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
     ? await readArtifact(ctx, id, 'summary')
     : `### Partial review\n${rows.length} of ${total} checks have results. The executive summary is not yet available.`;
   const report = {
-    sections: scoped(run.dataAgentUrl), results: Object.fromEntries(rows.map((row) => [row.itemId, row])),
+    sections: scoped(run.dataAgentUrl), results: Object.fromEntries(rows.map((row) => [row.itemId, { ...row, progressText: progressLine(row.status, row.progress) }])),
     info: { displayName: run.displayName }, summary,
   };
   const { renderReport } = await import('./core/reportMarkdown.js');

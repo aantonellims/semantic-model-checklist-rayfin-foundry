@@ -64,6 +64,6 @@ export async function loadRun(ctx: StoreContext, id: string) {
 
 export async function findings(ctx: StoreContext, runId: string) {
   return await withRetry('read the findings', () => ctx.getDataClient().ReviewFinding.select([
-    'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'fixable', 'updatedAt',
+    'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'progress', 'fixable', 'updatedAt',
   ]).where({ runId: { eq: runId } }).first(100).execute());
 }

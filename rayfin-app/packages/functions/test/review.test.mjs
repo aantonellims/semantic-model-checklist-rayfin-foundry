@@ -331,6 +331,48 @@ test('re-running a check updates the same record and does not inflate counters o
   assert.equal(requests.filter(({ target }) => target.includes('getDefinition')).length, 1);
 });
 
+test('a verdict that counted what is in place is saved with it, reaches the page as parts with what they earn, is sealed with the rest, and is replaced when the check runs again', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const progress = [{ what: 'columns', done: 8, of: 10 }];
+  const counted = (status, extra) => tool('record_item_result', {
+    item_id: 'i01', status, headline: 'Finding i01', evidence: '- **Column:** A[ID]', recommendation: status === 'pass' ? '' : '- Use none for ID summarization.', fixable: false, ...extra,
+  });
+  output = [counted('warn', { progress })];
+  const state = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(rows.ReviewFinding[0].progress, '[{"what":"columns","done":8,"of":10}]', 'the database holds the parts as JSON text');
+  assert.deepEqual(state.results[0].progress, { parts: progress, percent: 80, earns: 80 }, 'the page is given the parts, how far along they are and what that earns, not the text');
+  assert.deepEqual([state.approval.readiness.tiers.important.counted, state.approval.readiness.tiers.important.inPlace], [1, 80]);
+  assert.equal(state.approval.readiness.tiers.showstopper.counted, undefined);
+
+  const { itemDetails } = await import('../dist/review.js');
+  assert.match(await itemDetails(ctx, run.id, 'i01'), /<p class="progress">In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\.<\/p>/);
+  const report = JSON.parse(await reviewReport(ctx, run.id));
+  assert.match(report.markdown, /_In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\._/);
+  assert.match(report.html, /In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\./);
+
+  // What a step could not save travels sealed back to the page: the parts are part of what the seal covers.
+  const sealed = sealVerdicts(ctx, run.id, [{ itemId: 'i02', status: 'fail', headline: 'Finding i02', evidence: '- x', recommendation: '- y', fixable: false, progress: [{ what: 'tables', done: 1, of: 4 }] }]);
+  const saved = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.deepEqual(saved.results.find((entry) => entry.itemId === 'i02').progress, { parts: [{ what: 'tables', done: 1, of: 4 }], percent: 25, earns: 25 });
+  await assert.rejects(saveReviewFindings(ctx, run.id, sealed.payload.replace('"done":1', '"done":3'), sealed.seal), /do not come from this review/, 'a count that was changed on the way is refused');
+
+  // A later run that counted nothing, a pass, or an execution error leaves no count behind.
+  for (const next of [counted('warn'), counted('pass')]) {
+    output = [next];
+    const again = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+    assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').progress, '');
+    assert.equal('progress' in again.results.find((entry) => entry.itemId === 'i01'), false);
+    output = [counted('warn', { progress })];
+    await runReviewItems(ctx, run.id, ['i01'], token);
+  }
+  assert.equal('progress' in JSON.parse(await reviewState(ctx, run.id)).results.find((entry) => entry.itemId === 'i01'), true);
+
+  // A row from before the column existed reads as a check that counted nothing.
+  delete rows.ReviewFinding.find((row) => row.itemId === 'i01').progress;
+  assert.equal('progress' in JSON.parse(await reviewState(ctx, run.id)).results.find((entry) => entry.itemId === 'i01'), false);
+});
+
 test('re-running a check withdraws a tick made against an older verdict, including when the question set changes', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));

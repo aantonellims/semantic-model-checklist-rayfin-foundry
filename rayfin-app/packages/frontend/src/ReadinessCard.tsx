@@ -60,10 +60,11 @@ const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
   evaluation: 'while the last evaluation is below its threshold.',
 };
 
-/** "14 of 36 pass, 8 warn, 2 fail": how a tier stands. */
+/** "14 of 36 pass, 8 warn, 2 fail": how a tier stands, and how far along its open checks are when some of them counted what is already in place. */
 function tierResult(tier: TierSummary): string {
   if (!tier.applicable) return tier.total ? 'None applies' : 'None in this review';
-  return [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])].join(', ');
+  const standing = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])].join(', ');
+  return tier.counted && tier.inPlace !== undefined ? `${standing} · ${tier.counted} counted what is in place: ${tier.inPlace} % on average` : standing;
 }
 
 const points = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
@@ -184,7 +185,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the score worked out?</summary>
             <p className="mt-2 leading-relaxed">
               The score has 100 points in two halves: the checks earn up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones) and the evaluation of the model on questions earns the other 50. Until you evaluate, the score is shown out of 50 and judged against that, so a model is not called low for not having been tested.
-              A check that passes earns its whole share, a warning half of it and a failure nothing (a showstopper that still fails but that you marked done also earns half, until a run confirms it); a check that does not apply is left out, and a check without a result earns nothing.
+              A check that passes earns its whole share. A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it). A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise; a showstopper that still fails but that you marked done earns at least half, until a run confirms it. A check that does not apply is left out, and a check without a result earns nothing.
               An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper still fails, while one is cleared only by your word,
               or while the last evaluation is below its threshold: it is held at {HIGH_AT - 1} then, and never lower than the points that were earned. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
             </p>
