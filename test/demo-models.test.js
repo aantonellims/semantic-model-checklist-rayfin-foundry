@@ -171,7 +171,7 @@ test('a visible measure that depends on something the AI cannot use is found, an
   const spec = aiReady.spec;
   const net = spec.tables.find((table) => table.name === 'Sales').measures.find((measure) => measure.name === 'Net Sales PY');
   const names = new Set(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => lower(measure.name))));
-  assert.deepEqual([...dependenciesOf(net.expression, spec.tables, names)].sort(), ['Date', "Date[Date]", '[Latest Sales Date]', '[Net Sales]'].sort());
+  assert.deepEqual([...dependenciesOf(net.expression, spec.tables, names)].sort(), ['Date', "Date[Date]", 'Date[Day of Week]', 'Date[Is Weekend]', '[Latest Sales Date]', '[Net Sales]'].sort());
 });
 
 test('reading a definition back is compared by what matters: dropped parts, descriptions, lineage tags and the Copilot parts', () => {
@@ -194,7 +194,7 @@ test('the instructions and the example prompts name only objects that exist, and
     if (owner ? !owner.columns.some((column) => column.name === name) : !measures.has(name)) unknown.push(match[0]);
   }
   assert.deepEqual(unknown, []);
-  for (const column of ['Year Month', 'Warehouse Name', 'Supplier Name', 'Unit Price', 'Unit Cost', 'List Price']) {
+  for (const column of ['Year Month', 'Month Name', 'Warehouse Name', 'Supplier Name', 'Category', 'Product SKU']) {
     assert.ok(spec.tables.some((table) => table.columns.some((candidate) => candidate.name === column && !candidate.hidden)), `${column} is in the instructions and must be visible`);
   }
 });
@@ -204,10 +204,11 @@ test('the reconciliation lists of the checks use measures and tables that exist'
     const measures = new Set(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => measure.name)));
     assert.deepEqual(checks.measures.filter((name) => !measures.has(name)), []);
     assert.deepEqual(Object.keys(checks.rowCounts), spec.tables.map((table) => table.name));
-    assert.ok(checks.reconcile.length >= 19 && checks.reconcile.every((check) => Number.isFinite(check.expected)));
+    const isDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+    assert.ok(checks.reconcile.length >= 19 && checks.reconcile.every((check) => Number.isFinite(check.expected) || isDate(check.expected)));
     const labels = [...checks.reconcile, ...(checks.filters ?? [])].map((check) => check.label);
     assert.equal(new Set(labels).size, labels.length, 'the labels of the checks are unique');
-    assert.ok((checks.filters ?? []).every((check) => check.expected === null || Number.isFinite(check.expected)));
+    assert.ok((checks.filters ?? []).every((check) => check.expected === null || Number.isFinite(check.expected) || isDate(check.expected)));
   }
   const labels = (checks) => new Set(checks.reconcile.map((check) => check.label));
   assert.ok(['Units sold', 'Orders'].every((label) => labels(generic.checks).has(label)) && labels(aiReady.checks).has('Orders'));
@@ -238,7 +239,7 @@ function withoutKeepFilters(expression) {
 }
 
 test('a filter of a measure on a column keeps the slicer of the user: the status and delivery measures use KEEPFILTERS, and no measure compares a column with a constant outside it', () => {
-  for (const name of ['Purchase Spend', 'Units Ordered', 'Open Units', 'On-Time PO Lines', 'Late PO Lines', 'Products Below Reorder Point']) {
+  for (const name of ['Purchase Spend', 'Units Ordered', 'Open Units', 'Open Purchase Orders', 'Next Expected Delivery Date', 'On-Time PO Lines', 'Late PO Lines', 'Products Below Reorder Point']) {
     assert.match(aiMeasure(name).expression, /KEEPFILTERS\('[^']+'\[[^\]]+\] (=|<>) ("[^"]*"|TRUE\(\))\)/, name);
   }
   const bare = aiMeasures.filter((measure) => /'[^']+'\[[^\]]+\]\s*(=|<>|<=|>=|<|>)\s*("[^"]*"|TRUE\(\)|FALSE\(\)|\d)/.test(withoutKeepFilters(measure.expression)));
@@ -281,13 +282,20 @@ test('what the AI reads never names a hidden date column: the instructions, the 
 test('the instructions send the questions that were mixed up to a named measure, and stay within the limit', () => {
   const instructions = instructionsOf(aiReadyDefinition);
   assert.ok(instructions.length <= 2500, `${instructions.length} characters`);
-  for (const [term, measure] of [['on-time delivery rate', 'On-Time Delivery %'], ['number of late deliveries', 'Late PO Lines'], ['purchase or supplier spend', 'Purchase Spend'], ['open purchase orders', 'Open Units'], ['return rate', 'Return Rate']]) {
+  for (const [term, measure] of [
+    ['on-time delivery rate (lines)', 'On-Time Delivery %'], ['late deliveries (lines)', 'Late PO Lines'], ['purchase or supplier spend', 'Purchase Spend'], ['open purchase orders (orders)', 'Open Purchase Orders'],
+    ['units still to receive', 'Open Units'], ['return rate', 'Return Rate'], ['sales before discounts', 'Gross Sales'],
+  ]) {
     assert.ok(instructions.includes(`${term} = [${measure}]`), `${term} is routed to [${measure}]`);
   }
-  assert.match(instructions, /"Order date" means Date\[Date\]: for sales the day the order was placed, for purchasing the day the purchase order was placed, for inventory the month-end count/);
-  assert.match(instructions, /With no period: sales use \[Net Sales Last 30 Days\], stock uses the latest snapshot, purchasing uses all dates/);
+  assert.match(instructions, /For sales and purchasing, "order date" means Date\[Date\], the day the order was placed\. Stock has no order date: it is "as of" a month-end snapshot, picked with Date\[Date\] or Year Month; the latest snapshot is the default/);
+  assert.match(instructions, /Period measures exist for net sales only: \[Net Sales YTD\], \[Net Sales QTD\], \[Net Sales MTD\], \[Net Sales PY\], \[Net Sales YoY %\], \[Net Sales Last 30 Days\]; filter any other measure by Year, Quarter, Month Name, Year Month or Date/);
+  assert.match(instructions, /With no period: sales use \[Net Sales Last 30 Days\], purchasing uses all dates/);
+  assert.match(instructions, /\[Next Expected Delivery Date\] for when open purchase orders are due/);
   assert.match(instructions, /Out of scope: [^.]*refund amounts \(only returned units are modelled\)/);
   assert.equal(/last 30 days up to/i.test(instructions), false, 'the default period is not a rule for every question');
+  assert.equal(/order date[^.]*(inventory|stock|snapshot)/i.test(instructions.replace(/Stock has no order date[^.]*\./, '')), false, 'an inventory snapshot date is never called an order date');
+  assert.equal(/list price/i.test(instructions), false, 'gross sales are not described as sales at list price');
 });
 
 test('Return Rate says in the part of its description that is read that it is the share of units returned and that refund amounts are not in the model', () => {
@@ -371,8 +379,10 @@ test('the expectations of the filter checks are the figures the app measured on 
 test('a visible measure that reads a hidden column is reported unless the model lists the column, and a listed column that no measure reads is reported', () => {
   assert.deepEqual(checkSpec(aiReady.spec, aiReadyDefinition), []);
   const accepted = acceptedDependencies(aiReady.spec);
-  assert.deepEqual([...accepted.keys()].sort(), ['Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Received Date]', 'Sales[Order Date]', 'Sales[Ship Date]']);
+  assert.deepEqual([...accepted.keys()].sort(), ['Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Expected Date]', 'Purchase Orders[Received Date]', 'Sales[Order Date]', 'Sales[Ship Date]']);
   assert.ok(accepted.get('Sales[Ship Date]').includes('Net Sales by Ship Date') && accepted.get('Purchase Orders[Received Date]').includes('Units Received by Receipt Date'));
+  assert.deepEqual(accepted.get('Purchase Orders[Expected Date]'), ['Next Expected Delivery Date']);
+  assert.equal(new Set([...accepted.values()].flat()).size, 13, 'the number of visible measures that read a hidden date column');
 
   const unlisted = buildAiReady(data);
   unlisted.spec.prep.hiddenDependencies = [];
@@ -382,6 +392,109 @@ test('a visible measure that reads a hidden column is reported unless the model 
   const stale = buildAiReady(data);
   stale.spec.prep.hiddenDependencies.push('Purchase Orders[PO Date]');
   assert.ok(checkSpec(stale.spec, buildDefinition(stale.spec)).some((problem) => /Purchase Orders\[PO Date\] is read by no visible measure/.test(problem)));
+});
+
+test('the period measures keep a weekday or weekend selection: it is captured with FILTERS and applied together with the date filter, and no hidden helper column is read', () => {
+  for (const [name, range] of [['Net Sales YTD', 'DATESYTD'], ['Net Sales QTD', 'DATESQTD'], ['Net Sales MTD', 'DATESMTD']]) {
+    const { expression } = aiMeasure(name);
+    assert.match(expression, /VAR _SelectedWeekdays = FILTERS\('Date'\[Day of Week\]\)/, name);
+    assert.match(expression, /VAR _SelectedWeekend = FILTERS\('Date'\[Is Weekend\]\)/, name);
+    assert.ok(expression.includes(`CALCULATE([Net Sales], ${range}('Date'[Date]), _SelectedWeekdays, _SelectedWeekend)`), `${name} applies the selection in the same CALCULATE as the range`);
+    assert.ok(expression.includes("KEEPFILTERS('Date'[Date] <= _LatestDate)"), `${name} is cut at the latest data date before the range is worked out`);
+  }
+  assert.match(aiMeasure('Net Sales Last 30 Days').expression, /DATESINPERIOD\('Date'\[Date\], \[Latest Sales Date\], -_WindowDays, DAY\),\s*_SelectedWeekdays,\s*_SelectedWeekend/);
+  assert.match(aiMeasure('Net Sales PY').expression, /CALCULATETABLE\(SAMEPERIODLASTYEAR\('Date'\[Date\]\), REMOVEFILTERS\('Date'\[Day of Week\]\), REMOVEFILTERS\('Date'\[Is Weekend\]\)\)/);
+  assert.equal(aiMeasures.some((measure) => measure.expression.includes('Day of Week Number')), false, 'the hidden sort helper of the weekday is not read');
+  // VALUES would return the weekday that a single day implies, and a daily trend would count one weekday of the range only: FILTERS returns what was selected, and every value when nothing was.
+  assert.equal(aiMeasures.some((measure) => /VALUES\('Date'\[(Day of Week|Is Weekend)\]\)/.test(measure.expression)), false);
+  for (const name of ['Net Sales YTD', 'Net Sales QTD', 'Net Sales MTD', 'Net Sales PY', 'Net Sales YoY %', 'Net Sales Last 30 Days']) assert.match(aiMeasure(name).description, /weekday or weekend/, name);
+  for (const label of ['Net Sales YTD on a single day', 'Net Sales QTD on a single day', 'Net Sales MTD on a single day', 'Net Sales PY on a single day', 'Net Sales Last 30 Days on a single day']) {
+    assert.equal(aiReady.checks.filters.filter((check) => check.label.startsWith(label)).length, 1, label);
+  }
+});
+
+test('the expectations for weekday and weekend selections are the figures that the app computed, and the prior year follows the same selection', () => {
+  const filter = (label) => {
+    const found = aiReady.checks.filters.filter((check) => check.label === label);
+    assert.equal(found.length, 1, label);
+    return found[0].expected;
+  };
+  // The cumulative range ends on the last selected day: 29 December for the weekends of 2024, 29 September for the Mondays of September 2025.
+  assert.equal(filter('Net Sales YTD, 2024 weekends'), 193701.06);
+  assert.equal(filter('Net Sales QTD, 2024 weekends'), 72945.07);
+  assert.equal(filter('Net Sales MTD, 2024 weekends'), 29818.28);
+  assert.equal(filter('Net Sales YTD, September 2025 Electronics Mondays'), 18184.59);
+  assert.equal(filter('Net Sales QTD, September 2025 Electronics Mondays'), 5432.16);
+  assert.equal(filter('Net Sales MTD, September 2025 Electronics Mondays'), 2896.38);
+  assert.notEqual(filter('Net Sales YTD, 2024 weekends'), 598928.08, 'not the figure of every day that the first version returned');
+
+  // The same figures from another path: the order lines of the weekend days, and of the Mondays of the Electronics products.
+  const weekend = new Set(data.tables.calendar.filter((day) => day.isWeekend).map((day) => day.date));
+  const monday = new Set(data.tables.calendar.filter((day) => day.dayOfWeek === 'Monday').map((day) => day.date));
+  const electronics = new Set(data.tables.products.filter((product) => product.category === 'Electronics').map((product) => product.key));
+  const net = (from, to, days, only = () => true) => data.tables.sales.filter((row) => row.orderDate >= from && row.orderDate <= to && days.has(row.orderDate) && only(row)).reduce((sum, row) => sum + Math.round(row.netAmount * 100), 0) / 100;
+  assert.equal(net('2024-01-01', '2024-12-29', weekend), 193701.06);
+  assert.equal(net('2025-01-01', '2025-09-29', monday, (row) => electronics.has(row.productKey)), 18184.59);
+  assert.equal(filter('Net Sales PY, 2024 weekends'), net('2023-01-01', '2023-12-31', weekend), 'the prior year is the weekends of the year before');
+  assert.equal(filter('Net Sales PY, September 2025 Electronics Mondays'), net('2024-09-01', '2024-09-30', monday, (row) => electronics.has(row.productKey)));
+  assert.equal(filter('Net Sales PY, 2025 weekends'), net('2024-01-01', '2024-09-30', weekend), 'an incomplete year is compared with the same days of the year before');
+  assert.ok(Math.abs(filter('Net Sales YoY %, 2024 weekends') - (net('2024-01-01', '2024-12-31', weekend) / net('2023-01-01', '2023-12-31', weekend) - 1)) < 1e-12);
+  // The 30 day window ignores the year of the selection and keeps the days.
+  assert.equal(filter('Net Sales Last 30 Days, weekends'), net('2025-09-01', '2025-09-30', weekend));
+  assert.equal(filter('Net Sales Last 30 Days, 2024 weekends (the year is ignored, the weekend selection is not)'), filter('Net Sales Last 30 Days, weekends'));
+  assert.equal(filter('Net Sales Last 30 Days, Electronics Mondays'), net('2025-09-01', '2025-09-30', monday, (row) => electronics.has(row.productKey)));
+  // Without any day selection the period measures keep the figures that were verified before.
+  assert.equal(filter('Net Sales YTD with a direct filter on the order date'), 428255.99);
+});
+
+test('orders, lines and units are told apart in the descriptions of the purchasing measures, and open orders have a measure of their own', () => {
+  const head = (name) => aiMeasure(name).description.slice(0, 200);
+  assert.equal(aiMeasure('Open Purchase Orders').expression, `CALCULATE(DISTINCTCOUNT('Purchase Orders'[PO Number]), KEEPFILTERS('Purchase Orders'[Status] = "Open"))`);
+  assert.match(head('Open Purchase Orders'), /^Number of distinct purchase orders \(orders, not lines or units\)/);
+  assert.match(head('Purchase Order Count'), /\(orders, not lines or units\)/);
+  assert.match(head('Open Units'), /^Units \(not orders or lines\)/);
+  assert.match(head('Units Ordered'), /^Units \(not lines or orders\)/);
+  assert.match(head('On-Time PO Lines'), /\(lines, not orders or units\)/);
+  assert.match(head('Late PO Lines'), /\(lines, not orders or units\)/);
+  assert.match(aiMeasure('On-Time Delivery %').description, /A line-level rate, not an order or unit rate/);
+  assert.ok(aiMeasure('Open Purchase Orders').synonyms.includes('open purchase orders'));
+  assert.equal(aiMeasure('Open Units').synonyms.some((synonym) => /open purchase orders|open pos/i.test(synonym)), false, 'open purchase orders are orders, not units');
+});
+
+test('Next Expected Delivery Date gives the earliest promised date of the open lines, and Purchase Orders[PO Date] is kept for the relationship only', () => {
+  const measure = aiMeasure('Next Expected Delivery Date');
+  assert.equal(measure.expression, `CALCULATE(MIN('Purchase Orders'[Expected Date]), KEEPFILTERS('Purchase Orders'[Status] = "Open"))`);
+  assert.ok(measure.synonyms.includes('expected delivery date'));
+  assert.match(measure.description.slice(0, 200), /^Earliest delivery date promised by the supplier among the open purchase order lines/);
+  assert.match(measure.description, /Not Yet Due/);
+  assert.ok(aiReady.checks.dateMeasures.includes('Next Expected Delivery Date'));
+  assert.match(instructionsOf(aiReadyDefinition), /\[Next Expected Delivery Date\]/);
+  const open = data.tables.purchaseOrders.filter((row) => row.status === 'Open');
+  assert.equal(aiReady.checks.reconcile.find((check) => check.label === 'Next Expected Delivery Date').expected, open.map((row) => row.expectedDate).sort()[0]);
+  assert.equal(aiReady.checks.reconcile.find((check) => check.label === 'Open Purchase Orders').expected, new Set(open.map((row) => row.poNumber)).size);
+  // The line that is still ahead: the lines that are open and not yet due.
+  const ahead = aiReady.checks.filters.find((check) => check.label === 'Next Expected Delivery Date with Delivery Status = Not Yet Due').expected;
+  assert.equal(ahead, open.filter((row) => row.deliveryStatus === 'Not Yet Due').map((row) => row.expectedDate).sort()[0]);
+  assert.ok(ahead > data.latestDate, 'the next delivery that is still ahead is after the latest data date');
+  // Purchase Orders[PO Date] is read by no measure.
+  const poDate = aiReady.spec.tables.find((table) => table.name === 'Purchase Orders').columns.find((column) => column.name === 'PO Date');
+  assert.ok(poDate.hidden && /kept only for the relationship/.test(poDate.description));
+  assert.equal(aiMeasures.some((candidate) => candidate.expression.includes('PO Date')), false);
+});
+
+test('Gross Sales is not described as sales at list price: the price charged on a line is its own column and differs from the list price of the product', () => {
+  const gross = aiMeasure('Gross Sales');
+  assert.match(gross.description, /unit price actually charged/);
+  assert.equal(/at list price/i.test(gross.description.replace('Not at list price', '')), false);
+  assert.equal(gross.synonyms.some((synonym) => /list price/i.test(synonym)), false);
+  const column = (table, name) => aiReady.spec.tables.find((candidate) => candidate.name === table).columns.find((candidate) => candidate.name === name);
+  assert.match(column('Sales', 'Unit Price').description, /actually charged/);
+  assert.match(column('Product', 'List Price').description, /attribute of the product/);
+  const list = new Map(data.tables.products.map((product) => [product.key, product.listPrice]));
+  assert.ok(data.tables.sales.some((row) => row.unitPrice !== list.get(row.productKey)), 'it is true in the data: lines were charged other prices than the current list price');
+  const ofYear = (year) => data.tables.sales.filter((row) => row.orderDate.startsWith(year));
+  assert.ok(ofYear('2025').every((row) => row.unitPrice === list.get(row.productKey)), 'the lines of 2025 were charged the list price');
+  assert.ok(ofYear('2023').every((row) => row.unitPrice < list.get(row.productKey)), 'the lines of 2023 were charged less than the current list price');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------

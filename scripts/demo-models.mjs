@@ -422,13 +422,15 @@ export async function verifyModel(api, id, built, say) {
     else if (checks.plausible?.[name] && (value < checks.plausible[name][0] || value > checks.plausible[name][1])) problems.push(`Measure [${name}] returns ${value}, outside the plausible range ${checks.plausible[name].join(' to ')}.`);
   }
 
-  // Each check evaluates one DAX expression against what the rows say; null stands for blank.
+  // Each check evaluates one DAX expression against what the rows say; null stands for blank, a string for a date (the model answers with a date and time).
   const compare = async (list) => {
     const evaluated = await evaluateScalars(api, id, list.map((check) => ({ key: check.label, dax: check.dax })));
     return list.map((check) => {
       const actual = evaluated.get(check.label);
       const tolerance = check.tolerance ?? 0.005;
-      const ok = check.expected === null ? actual === null : typeof actual === 'number' && Math.abs(actual - check.expected) <= tolerance;
+      const ok = check.expected === null ? actual === null
+        : typeof check.expected === 'string' ? typeof actual === 'string' && actual.startsWith(check.expected)
+          : typeof actual === 'number' && Math.abs(actual - check.expected) <= tolerance;
       const show = (value) => (value === null ? 'blank' : value);
       if (!ok) problems.push(`${check.label}: the model returns ${show(actual)}, the data says ${show(check.expected)}.`);
       return { label: check.label, expected: check.expected, actual, ok };
