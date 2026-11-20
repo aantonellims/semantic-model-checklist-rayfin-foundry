@@ -50,13 +50,14 @@ see only the workspaces and models their own account can see, and need no local 
   stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
 - **Copilot readiness: you do not need 100 %, and you do not need to restructure the model.** The review ends with a verdict and a score out of 100, so that a long
   list of findings does not worry anyone. A few checks are **showstoppers**, and they are the basics: clear names and descriptions (what Copilot reads first), the AI data
-  schema, measures that return the right numbers, queries that run. While one fails, the final approval stays locked, and you fix it or check it yourself and mark it done.
+  schema, measures that return the right numbers, queries that run. They are worth fixing first, but **nothing ever blocks the approval**: enabling the model is your decision.
   A **star schema is strongly recommended, never required**: many models answer well without one, and the evaluation shows whether yours does. Every other check is
-  **important** or **nice to have**: it moves the score but never stops you, and a nice-to-have check is never shown as a failure. The evaluation counts for 35 of the 100 points.
+  **important** or **nice to have**: it moves the score but never stops you, and a nice-to-have check is never shown as a failure. The checks alone earn up to 50 of the 100 points
+  (until you evaluate, the score is shown **out of 50**, so an untested model is not called low), and the evaluation (10 to 40 questions, at the levels of complexity you choose) the other 50.
   *Ready to enable*, *Can be enabled, with caveats*, *Almost ready* (a few showstoppers left, and the model answers its test questions well) and *Not ready yet* say where you
   stand, and why; while a showstopper fails the score is held below High, never lower than it earned, and the card says what fixing each showstopper is worth. See [Copilot readiness](docs/readiness.md).
-- **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and no showstopper fails, and it shows the
-  latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
+- **Final approval for Copilot.** The last step of the Review page, always available. It shows the
+  latest evaluation first, and what is worth knowing before you approve (a showstopper that still fails, an evaluation that is missing, out of date or low); none of it stops you. Then two
   settings of the model, each confirmed separately and recorded with who confirmed it and when: **Approved for Copilot** and **Copilot and
   Microsoft's MCP tools**. Power BI offers no way to read either back, so the app links to the model's settings page, where you turn them
   on, and never calls them verified. (The experimental *Apply automatically* for the second one is refused by Power BI when the app calls
@@ -75,7 +76,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![The Evaluate page: the confidence (97 %), the breakdown by difficulty, category and subject area, and the questions that need attention first, with the reason](docs/img/rayfin-15-evaluate-results.png)
 
-![The final approval once the three showstoppers were marked done: the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asks for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow; the approval waits for the showstoppers that fail, not for every open item](docs/img/rayfin-03-final-approval.png)
+![The final approval once the three showstoppers were marked done (the version before 2026-11-20): the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asked for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow. Today the approval is always available, and the acknowledgement is a note, "Worth knowing before you approve"](docs/img/rayfin-03-final-approval.png)
 
 <sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. More in [docs/usage.md](docs/usage.md).</sub>
 
