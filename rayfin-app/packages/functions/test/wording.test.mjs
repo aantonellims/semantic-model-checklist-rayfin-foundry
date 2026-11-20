@@ -21,15 +21,18 @@ test('every reworded row still matches the published text it replaces, so a chec
   }
 });
 
-test('only the reworded rows differ from the published checklist: ids, order and flags are unchanged', () => {
+test('only the reworded rows differ from the published checklist: ids and order are unchanged, and so are the flags apart from the three rows this edition decides', () => {
   const before = published();
   const after = served();
   assert.deepEqual(after.map((item) => item.id), before.map((item) => item.id));
   const reworded = new Set(AGENT_WORDING.map((wording) => wording.id));
+  // A star schema is only strongly recommended, and the names and the descriptions are required (see readiness.ts): `critical` says showstopper once the checklist is served.
+  const decided = new Map([['i01', false], ['i08', true], ['i09', true]]);
   for (const [index, item] of after.entries()) {
     const original = before[index];
-    assert.equal(item.critical, original.critical, item.id);
+    assert.equal(item.critical, decided.has(item.id) ? decided.get(item.id) : original.critical, item.id);
     if (reworded.has(item.id)) assert.notEqual(item.text, original.text, item.id);
+    else if (item.id === 'i01') assert.equal(item.text, original.text.replace(/^\u26A0\uFE0F?/u, ''), 'the warning sign of a row that is no longer critical is dropped, and nothing else');
     else assert.equal(item.text, original.text, item.id);
   }
 });

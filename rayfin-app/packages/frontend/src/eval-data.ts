@@ -1,10 +1,14 @@
-import { array, functionOutput, object, string } from '@/review-data';
+import { array, functionOutput, object, percentText, string } from '@/review-data';
 
 /** Types and defensive parsers for the Evaluate page. Everything the server sends is untrusted: shapes are checked and text is bounded. */
 
 export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
 export type Route = (typeof ROUTES)[number];
-export const DIFFICULTIES = ['simple', 'medium', 'complex'] as const;
+export const DIFFICULTIES = ['simple', 'medium', 'complex', 'very-complex'] as const;
+/** The sizes a person may ask for and the levels they may keep: the server writes the questions to match (core/questions.js). */
+export const SIZES = [10, 15, 25, 40] as const;
+export type EvalSettings = { size: number; levels: Difficulty[] };
+export const DEFAULT_SETTINGS: EvalSettings = { size: 25, levels: ['simple', 'medium', 'complex'] };
 export type Difficulty = (typeof DIFFICULTIES)[number];
 export const KINDS = ['answerable', 'unanswerable'] as const;
 export type QuestionKind = (typeof KINDS)[number];
@@ -601,7 +605,7 @@ const COLUMN_NAMES: Record<string, string[]> = {
 };
 const normalizeHeader = (name: string) => name.trim().toLowerCase().replace(/[\s-]+/g, '_');
 const DIFFICULTY_WORDS: Record<string, Difficulty> = {
-  simple: 'simple', easy: 'simple', medium: 'medium', moderate: 'medium', complex: 'complex', hard: 'complex', difficult: 'complex',
+  simple: 'simple', easy: 'simple', medium: 'medium', moderate: 'medium', complex: 'complex', hard: 'complex', difficult: 'complex', 'very complex': 'very-complex', very_complex: 'very-complex', 'very-complex': 'very-complex', expert: 'very-complex',
 };
 
 /**
@@ -678,7 +682,8 @@ export function labelFor(confidence: number): ConfidenceLabel {
   return confidence >= HIGH_AT ? 'high' : confidence >= MEDIUM_AT ? 'medium' : 'low';
 }
 export const percentOf = (ratioValue: number) => Math.round(ratioValue * 100);
-export const percent = (ratioValue: number) => `${percentOf(ratioValue)} %`;
+/** "86 %". Next to its label a score never rounds up to the bar it has not reached ("80 %" beside "medium" would contradict itself): it gets a decimal then, "79.6 %". */
+export const percent = (ratioValue: number) => percentText(ratioValue, ratioValue >= MEDIUM_AT ? HIGH_AT : MEDIUM_AT);
 export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 /**

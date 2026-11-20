@@ -1,0 +1,236 @@
+# Deploy from a Fabric notebook
+
+The [README](../README.md#deploy-it-in-your-tenant) and the [deployment guide](deployment.md) deploy from a terminal. This page describes the other way: a Fabric
+notebook, [`deploy/Deploy_Semantic_Model_Checklist.ipynb`](../deploy/Deploy_Semantic_Model_Checklist.ipynb), that you import into a Fabric workspace, set up in one cell
+and run with **Run all**. It installs what it needs in its own session, downloads this repository from GitHub, signs you in to Azure with a device code, and runs the same
+two scripts as the terminal route: `scripts/provision.mjs` (step 1: Azure, Microsoft Entra, Microsoft Foundry) and `scripts/deploy-rayfin.mjs` (step 2: the Fabric app).
+It does not re-implement them, so what [deployment.md](deployment.md) says about what each step creates still holds. The idea, and the way it downloads the project and
+updates it by running again, follow the deployment notebook of FUAM (Fabric Unified Admin Monitoring, in Microsoft's fabric-toolbox).
+
+## When to use it, and when to use the terminal
+
+| Use the notebook when | Use the terminal when |
+|---|---|
+| The person who deploys has a browser and a Fabric workspace, but no machine with Node.js, the Azure CLI and azd. | You have those tools, or can install them. |
+| You want a deployment that can be handed over: one cell of parameters, then Run all. | You deploy often, or several environments: your clone keeps the state of each. |
+| You are happy with the options in the table below. | You need an option the notebook does not have: your own names for the Azure resources, an existing workspace, another model. |
+| | You will want to remove the deployment, or update only the agents, later: both read the state that the first run recorded, and a notebook session does not keep it ([Update and remove](#update-and-remove)). |
+
+## What you need
+
+- **A Fabric workspace on a capacity**, where you can create a notebook. The notebook uses the Python runtime, not Spark, and needs no lakehouse. The self-test ran on the default size (2 vCores, 16 GB of memory); a
+  deployment was not tried on any size.
+- **Permissions of the person who signs in**, the same as for the terminal route: Owner of the Azure subscription (or Contributor with User Access Administrator), permission to
+  create Microsoft Entra app registrations, and an active Fabric capacity on which they can create a workspace and a Rayfin app. See [Permissions](deployment.md#permissions)
+  and [Capacity and quota](deployment.md#capacity-and-quota). A tenant administrator turns on the Fabric tenant setting described in [Tenant settings](deployment.md#tenant-settings),
+  and approves the app's sign-in once ([step 7](#steps)).
+- **Outbound internet access from the notebook session.** If your tenant restricts outbound traffic from workspaces (outbound access protection, managed private endpoints),
+  allow these addresses: `api.github.com` and `codeload.github.com` (the project), `nodejs.org` (Node.js), `pypi.org` and `files.pythonhosted.org` (the Azure CLI, installed with pip),
+  `azuresdkartifacts.z5.web.core.windows.net` (azd), `ms-feed-25.pkgs.visualstudio.com` (the npm packages of the Rayfin app, which the deployment installs), `login.microsoftonline.com`,
+  `management.azure.com`, `graph.microsoft.com` and `api.fabric.microsoft.com` (Microsoft), and the Foundry endpoint that the deployment creates. The first cell that does something tests
+  each address and names those it cannot reach.
+- **A GitHub token for a private fork**, kept in an Azure Key Vault secret that the person who runs the notebook can read ([Security](#security)). This repository is private for now,
+  so it applies to it too.
+- **Model quota** in the region, as for the terminal route. The check says how much is free.
+
+## Steps
+
+1. **Get the notebook.** Download `deploy/Deploy_Semantic_Model_Checklist.ipynb` from the repository (the raw file, or a release that carries it; it is the same file). For a private
+   repository, someone who can read it downloads the file.
+2. **Import it.** In Fabric, open a workspace that is on a capacity, choose **Import** and then **Notebook**, and select the file. It opens as a Python notebook.
+3. **Set the parameters.** Edit the second cell, the one with the parameters ([the table below](#the-parameters)). The first time, leave `mode = "check"` and fill in `subscription_id`.
+   For a private repository, also `github_token_secret`.
+4. **Select Run all.** The notebook checks the parameters, tests the network, downloads the project, installs the tools it lacks (a few minutes the first time, mostly the Azure CLI),
+   and then asks you to sign in: a box with an address and a code appears in the output. Open the address in a browser, enter the code and sign in with the account described above.
+   The code is valid for about 15 minutes, and the cell waits.
+5. **Read the check.** It prints the same list as `node scripts/preflight.mjs`, then a preview of the Azure part. Each line that fails says how to fix it. Nothing is created in this mode. When the
+   check is clean, set `mode = "deploy"` and select **Run all** again.
+6. **Wait for the deployment.** It runs the checks of both steps, then step 1 (about 12 to 16 minutes), then step 2 (about 7 to 8 minutes), and shows the output of the scripts as it comes. Keep the
+   tab open. If a step fails, the notebook stops there with that script's own message; fix the cause and run again, which continues where it stopped.
+7. **Read the summary and approve the sign-in.** The last cell gives the address of the app and the workspace, then what the deployment script printed at its end, including the address that a tenant
+   administrator opens once to approve the app's sign-in (or `grant_admin_consent = True` for an administrator who runs the notebook). The reasons are in [Approve the sign-in](deployment.md#approve-the-sign-in-once-a-tenant-administrator).
+
+## The parameters
+
+| Parameter | Default | What it is | Passed to the scripts as |
+|---|---|---|---|
+| `mode` | `"check"` | `"check"`, `"deploy"`, `"update-agents"` or `"selftest"`. See [the modes](#the-modes). | |
+| `environment` | `"smchecklist"` | 3 to 20 lowercase letters or digits. Every name the deployment creates starts from it, and it selects the state. | `--environment` |
+| `repo` | the project's repository | `owner/name` of the repository to download. A fork can be used. | |
+| `ref` | `"main"` | A branch, a tag or a commit. A new commit replaces the downloaded project in the session and keeps its deployment state. | |
+| `github_token_secret` | blank | The Azure Key Vault secret URL of a GitHub token, for a private repository, such as `https://<vault>.vault.azure.net/secrets/<name>`. Blank means an anonymous download. | |
+| `subscription_id` | blank | The Azure subscription that will hold the Foundry resources. Needed by `check` (without it the Azure preview is skipped) and by `deploy`. | `--subscription` |
+| `tenant_id` | blank | The tenant to sign in to. Blank means the tenant of the account that signs in. | `az login --tenant` |
+| `location` | `"swedencentral"` | The Azure region of the Foundry resources. | `--location` |
+| `model_capacity` | `500` | Thousand tokens per minute of the model deployment. The check says how much quota is free. | `--model-capacity` |
+| `fabric_capacity_name` | blank | The Fabric capacity on which the workspace is created. Blank means the only active capacity you can use; with several, the run stops and lists them, and you set this. The demo models, when asked for, are built on the same capacity. | `--capacity-name`, and `--capacity` of the demo-models script |
+| `model_writes` | `"disabled"` | `"enabled"` lets the Improve page apply approved changes to a model, after a backup ([Letting the Improve page write to a model](deployment.md#letting-the-improve-page-write-to-a-model)). It is passed on every run, so it is what the run sets. | `--model-writes` |
+| `grant_admin_consent` | `False` | `True` approves the app's sign-in permissions for the whole tenant. It needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator. | `--grant-admin-consent` |
+| `build_demo_models` | `False` | `True` also builds the two demo semantic models of the repository (the fictional retailer Aurora Retail, one model built generically and one prepared for AI) after a deployment, with the repository's demo-models script (`demo-models.mjs` in its `scripts` folder), when the downloaded version of the repository has it. Without the script the cell says so and does nothing. It applies to `mode = "deploy"` only. The account that signs in creates the workspace and becomes its Admin; nobody else is added. | |
+| `demo_workspace_name` | blank | The workspace of the demo models. Blank means the default name of the demo-models script (`SMC Demo - Aurora Retail`). The script creates the workspace when it does not exist, on the capacity of `fabric_capacity_name`, and uses one that exists as it is. | `--workspace-name` of the demo-models script |
+| `source_zip` | blank | Advanced. An `https` address, or a file of the session, of a zip of the repository, used instead of the GitHub download: a mirror, a release asset, a copy of a private fork. The GitHub token is never sent to it. | |
+| `sp_client_id_secret`, `sp_client_secret_secret` | blank | Advanced. Key Vault secret URLs that hold the client id and the client secret of a service principal. With both and `tenant_id`, the notebook signs in with it and asks nobody ([Signing in without a device code](#signing-in-without-a-device-code)). | |
+
+A parameter that is blank leaves its option out, so the default of the script applies. Names that the terminal route lets you choose (the resource group, the Foundry account and project,
+the service principal, the workspace and the app item) are not parameters: the notebook uses the defaults of [deployment.md](deployment.md#options).
+
+When the notebook is run by a pipeline, a schedule or the job API, Fabric overrides these values by name, because the second cell is tagged as the parameters cell.
+
+## The modes
+
+| `mode` | What it does | Creates something |
+|---|---|---|
+| `check` | Runs `node scripts/preflight.mjs` (the prerequisite checks of both steps) and `node scripts/provision.mjs --what-if` (a preview of the Azure part). Ends with an error when either finds a problem, so that the failure is visible. | No |
+| `deploy` | Runs the preflight, then step 1, then step 2, with the parameters. Stops at the first step that fails. Then, when `build_demo_models` is True, the demo models. | Yes |
+| `update-agents` | Runs `node scripts/deploy-agents.mjs`: only the Foundry Skills and agents. It needs the state of a deployment made in the same session, and says so when there is none. | Yes |
+| `selftest` | Needs no sign-in. Installs the tools, downloads the project, starts every script with `--help`, starts a device-code sign-in only to see that a code is issued, and shows a report: the runtime, the versions, what was found and the seconds each step took. The way the run ends is the verdict: a pass inside Fabric ends the run with the report as its exit value (`notebookutils.notebook.exit`), so a job completes; a problem, or a run outside Fabric, ends it with an error whose message is the report, so a job fails. | No |
+
+## What the notebook does, in order
+
+1. **Parameters and session.** Checks every parameter (a wrong one stops the run before anything is done), keeps the Azure CLI's sign-in in a temporary folder of the session, prints the runtime
+   (Python, CPU, memory, disk) and tests the addresses listed above.
+2. **The project.** Downloads the repository at `ref` as a zip through the GitHub API, like FUAM's notebook, or from `source_zip`, and unpacks it to a folder of the session. The GitHub token, if
+   there is one, is read with `notebookutils` and sent to `api.github.com` only. The notebook does not run `npm ci`: `scripts/deploy-rayfin.mjs` installs the app's dependencies itself, on the first run.
+3. **The tools.** Uses a Node.js of line 20, 22 or 24, an Azure CLI of 2.50 or newer and an azd of 1.37 or newer when the session has them. Otherwise it installs them in a folder of the session, without
+   administrator rights: Node.js from the portable archive of nodejs.org (its SHA-256 checked against nodejs.org's list), the Azure CLI with pip into a virtual environment of its own, azd from the
+   archive that `https://aka.ms/install-azd.sh` also uses. A rerun in the same session reuses them.
+4. **Sign in.** `az login --use-device-code`, with the code shown in a box. Then `az account set` for the subscription. azd has no sign-in of its own: `scripts/deploy-agents.mjs` configures it, in a profile inside
+   the project folder, to use the Azure CLI account, so your own azd settings are not touched.
+5. **The mode.** Runs the scripts of [the table above](#the-modes), with their output shown line by line as it arrives. A token that a tool might print is hidden.
+6. **Demo models, if asked.** Only after a deployment (`build_demo_models = True` and `mode = "deploy"`), and only when the downloaded repository has the demo-models script. The cell starts the script with `--help`
+   and passes only the options that its usage text names: `--capacity "<fabric_capacity_name>"` when that parameter is set (the same capacity as the deployment's workspace; when it is blank nothing is passed, and the
+   script uses the only Active capacity, or stops and lists them), and `--workspace-name "<demo_workspace_name>"` when that one is set. A version of the script that has no such option is run without it, and the output
+   says so. Before it starts the script, the cell says which workspace and which two models it is going to build, and that the account that is signed in creates the workspace and becomes its Admin: nobody else is added
+   (the script's own `--admin-id` and `--admin-group-id` are not parameters), and a workspace that exists is used as it is. The script builds, refreshes and checks the models itself; its guide in the repository,
+   `docs/demo-models.md`, says what it creates and checks.
+7. **Summary.** The address of the app, the workspace, the approval of the sign-in, where the state is kept, and how to update and remove.
+
+## Update and remove
+
+**Update.** Run the notebook again with the same parameters and `mode = "deploy"`. Every step of the scripts is safe to run again, and an update is a rerun, as in [Re-running](deployment.md#re-running).
+Set `ref` to the branch, tag or commit you want. In the same session, a rerun keeps the downloaded project and its state when the commit is the same, and carries the state over when it is another.
+In a new session nothing is kept: step 1 then finds what exists by its name and adds a new client secret to the existing app registration, as [Where state lives](deployment.md#where-state-lives) describes for a lost state
+file. That case is reasoned from the scripts, not tried ([What was tested](#what-was-tested)). `mode = "update-agents"` changes only the Foundry Skills and agents and works only in the session that deployed.
+
+**Remove.** The notebook never removes anything. To remove a deployment, run this in a new cell of the same notebook, in the session that deployed, with the environment you used:
+
+```python
+run(["node", "scripts/teardown.mjs", "--environment", "smchecklist", "--yes"], "teardown", cwd=REPO_DIR)
+```
+
+It is the command `node scripts/teardown.mjs --environment <environment> --yes`, which [Remove everything](deployment.md#remove-everything) describes (without `--yes` it only prints what it would delete). It reads the state
+file, so it works only while the session that deployed is still alive. After that, remove the deployment from a terminal, or by hand: the resource group `rg-<environment>-foundry` (and purge the soft-deleted Foundry account),
+the two app registrations `sp-<environment>-rayfin` and `sp-<environment>-rayfin-signin`, and the app item in the Fabric workspace.
+
+## Signing in without a device code
+
+A tenant that blocks the device-code flow, or a run that nobody attends, can sign in with a service principal. Put its client id and its client secret in two Azure Key Vault secrets that the person who runs the notebook
+can read, and set `sp_client_id_secret`, `sp_client_secret_secret` and `tenant_id` to their addresses and the tenant. The notebook then runs `az login --service-principal`, without showing the command, and asks nobody. The
+service principal needs the same Azure and Microsoft Entra rights as a person (creating app registrations needs Microsoft Graph application permissions), and your Fabric tenant has to let service principals use the Fabric APIs.
+This path was **not** tested, and the terminal route's [Non-interactive deployments](deployment.md#non-interactive-deployments) has the same warning.
+
+## Security
+
+- **Tokens and secrets are not printed.** The notebook shows no token, and hides the shape of a token (a JSON web token, a `Bearer` value) in the output of every command it runs. A Key Vault address is shown as the name of its
+  secret; the value is read, used and dropped. The command that signs in with a service principal is not shown.
+- **The device code** lets whoever enters it sign in as themselves to the session that asked for it: enter it only for yourself, and only for a code that the notebook printed to you.
+- **State stays in the session.** The deployment state, `infra/.deployment/<environment>/state.json`, holds the client secret of the Foundry service principal, and the Azure CLI's sign-in cache holds refresh tokens. Both live in
+  a temporary folder of the session, and are gone when it ends. The notebook never prints the state file; its summary reads only the fields that are safe to show. The secrets the app needs are kept as Rayfin secrets by step 2, as in the
+  terminal route. Anyone who can open the session while it runs, or run code in the notebook, has what it has: keep the workspace to the people who may deploy.
+- **A GitHub token for a private fork** is a secret too. Keep it in Azure Key Vault, with the least access that works (a fine-grained token that can only read this repository), and give the secret's address in `github_token_secret`. It
+  is read with `notebookutils.credentials.getSecret`, held in memory, and sent only to `api.github.com`; `source_zip` never receives it.
+- **Downloads are checked where a check exists:** Node.js against the SHA-256 list of nodejs.org. The Azure CLI comes from PyPI and azd from Microsoft's release archive over HTTPS; neither has a published checksum that the notebook checks.
+- **Administrator consent is never given unless you set `grant_admin_consent`.**
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| The first cell lists addresses as "NOT reachable" | The workspace cannot open outbound connections. Allow the addresses in [What you need](#what-you-need), or deploy from a terminal. |
+| `GitHub does not have ... or the repository is private` | The repository is private or `repo` and `ref` are wrong. For a private repository, set `github_token_secret` to a Key Vault secret that holds a token that can read it. |
+| `GitHub refused the download` | The limit on anonymous downloads from your network is used up. Set `github_token_secret`; a token raises the limit. |
+| `Key Vault secrets can be read only inside a Fabric notebook` | The notebook ran outside Fabric. `github_token_secret` and the service principal secrets need `notebookutils`. |
+| The device code expired, or `az login` stopped | The code is valid for about 15 minutes. Select **Run all** again, or run the sign-in cell again, and finish the sign-in sooner. |
+| The sign-in is refused by a policy | Your tenant may block the device-code flow for this account. Use [the service principal sign-in](#signing-in-without-a-device-code), or deploy from a terminal. |
+| `Node.js download` or `nodejs.org` is not reachable | Allow `nodejs.org`, or start the session from an environment that already has Node.js 20, 22 or 24 (the notebook uses it when it is there). |
+| `pip install azure-cli` fails | Look at the end of the output it shows. A blocked `pypi.org` or `files.pythonhosted.org` is the usual cause; a package index mirror set in the environment is the next. Then run again: it continues from the folder it made. |
+| The Azure CLI is installed but "too old" or "not working" | Remove the folder the cell names (or stop the session so that it starts empty) and run again. |
+| `No space left on device`, or the session runs out of memory during `npm ci` or the Rayfin build | The session's disk or memory is too small. The first cell prints the free disk and the memory; use a larger Python runtime for the notebook. |
+| The cell stops with `... did not finish within ... seconds`, or the session ends in the middle of a deployment | A notebook session has a time limit and an idle limit. Run the notebook again: every step of the scripts is safe to run again and continues where it stopped. Keep the tab open during a deployment. |
+| Step 2 stops and lists Fabric capacities | More than one active capacity can be used. Set `fabric_capacity_name` to one of the names listed. The check mode finds this before step 1 starts. |
+| The demo step stops and lists Fabric capacities | The workspace of the demo models has to be created, and no capacity is named while several are active (or none is). Set `fabric_capacity_name` to the capacity of the deployment and run again. A capacity that is not active is refused: the script never resumes one. |
+| The demo step says that the usage text of the script "does not mention --capacity" | The downloaded version of the demo-models script is older than the notebook expects, or its usage text could not be read. The script was run without the option, and chose the capacity itself. Use a newer `ref`. |
+| The check fails on model quota | `model_capacity` is more than the free quota in `location`. The line says the free amount: use it, another `location`, or ask for more quota. |
+| `update-agents needs the state that step 1 recorded` | The session has no state: it is a new session. Use `mode = "deploy"`, which brings the agents, the Skills and the app up to date. |
+| The scripts' own errors | They are the terminal route's errors: see [troubleshooting.md](troubleshooting.md). |
+
+## What was tested
+
+Tested while writing this page (2026-11-20), and what it showed:
+
+- **The tests of the repository** (`npm test`): the notebook is valid nbformat 4 with the Fabric metadata, every cell is Python, no cell holds a secret, the committed notebook is what the generator produces, the helpers
+  that cannot be tried without Fabric (versions, Node.js archive selection, Key Vault addresses, hiding of tokens, the command runner, keeping the state across a rerun) behave as intended, and every option the notebook
+  passes is accepted by the parser of the script that receives it, with the effect the parameter names. The demo step is tested against a stub of the demo-models script (options passed only when they are set and the
+  usage text names them, an older script that lacks `--capacity`, a script whose usage text cannot be read, a repository without the script) and against the real usage text and argument parser of `demo-models.mjs`.
+- **On a Windows ARM64 computer, with Python 3.12:** all cells, run in one namespace as a kernel would, in `selftest` mode (the tools were found, not installed; the project was unpacked from a zip of the repository; every
+  script started with `--help`; a device-code sign-in was started and stopped), and in `check` mode against a real subscription (the preflight and the Azure preview ran and created nothing; it correctly reported that the
+  subscription had less model quota free than the default asks for).
+- **In Fabric:** the self-test, run as a job in a demo workspace. It passed: the tools were installed in 55 s together, the project was downloaded and unpacked in 1 s, the five scripts started, and Microsoft Entra
+  issued a device code. [The Fabric self-test](#the-fabric-self-test) has the numbers.
+
+**Not tested**, and why:
+
+- A **device-code sign-in completed by a person**, and therefore everything after it: a `deploy` run (step 1 and step 2 from the notebook), `update-agents`, the summary of a real deployment, and the removal command. The scripts
+  they run are the ones the terminal route uses and has validated; what is new, and untried, is running them in a Fabric session.
+- The **service principal sign-in**, and a **GitHub token read from Azure Key Vault** (`github_token_secret`): no Key Vault was available. The self-test downloaded the private repository through `source_zip` instead.
+- A **rerun in a new session** (an update when the state of the first run is gone), and `rayfin up` finding an existing app without its local deployment record.
+- **`build_demo_models`, run for real**: no demo models were built from the notebook. What was tested is the command that the cell builds and what it says, against the real usage text and argument parser of the script and
+  against a stub of it, not the building of the models in Fabric.
+- The tool installation on **macOS or Windows**: the notebook installs tools on Linux only, the system of Fabric notebooks. On another system it uses the tools it finds.
+
+## The Fabric self-test
+
+The generated notebook was imported as a notebook item into a demo workspace on an F64 capacity and run as a job (`POST .../jobs/instances?jobType=RunNotebook`) with `mode = "selftest"`. The repository is
+private, so the job was given `source_zip`: the short-lived address that GitHub's API redirects an authorised request to (it expires within minutes). The download was therefore the real one, from GitHub, of
+the real repository, without a token in the notebook.
+
+The final run, on 2026-11-20, completed. The job took 87 s from start to end, of which about 28 s were the Python session starting and the run ending; the steps of the notebook took 59 s:
+
+| | What the run found |
+|---|---|
+| Runtime | The Fabric Python runtime (the job's Livy session says `jupyter1.0`; no Spark): Python 3.12.12, Linux x86_64, 2 vCPU, 15.6 GB of memory. `/tmp`, where the notebook works, is a disk (overlay) with 20 GB free, not memory, and programs can run from it. |
+| Network | All 11 addresses of the first cell answered, in 1.3 s. |
+| Project | Unpacked from the zip of GitHub: commit 8db1664, 5.3 MB zip, 567 files, 11.2 MB unpacked, 0.9 s. |
+| Node.js | Not in the runtime. v24.22.3 downloaded from nodejs.org and checked against its checksum: 3.3 s. |
+| Azure CLI | Not in the runtime. 2.93.0 installed with pip into a virtual environment: 49.8 s. |
+| azd | Not in the runtime. 1.39.1 downloaded: 1.7 s. |
+| Scripts | `--help` of `preflight`, `provision`, `deploy-rayfin`, `deploy-agents` and `deploy` all ended with exit code 0 (0.2 s in all). |
+| Sign-in | A device-code sign-in was started and stopped: Microsoft Entra issued a code, 0.3 s. |
+
+What the run showed about reading a result back from a job, which is why the self-test ends the way it does:
+
+- The failure message of a notebook job in the Python runtime is generic: `System_Cancelled_Session_Statements_Failed`, "System cancelled the Spark session due to statement execution failures". It does not carry
+  the text of the error, so a self-test that raises an error cannot hand its report back in `failureReason.message`.
+- Microsoft documents an `exitValue` in the job instance for a notebook that ends with `notebookutils.notebook.exit(...)`. The run did end that way and the job completed, but the job instance had no
+  `exitValue`.
+- What a job does give is its status. The self-test therefore lets the way it ends be the verdict: a pass ends the run (the job completes), a problem raises an error (the job fails). The report itself is in the
+  output of the run, which you see in the notebook, or in the snapshot of the run in the Monitoring hub.
+- To read the report back for this test, the test harness put one extra cell first in the notebook item that was run. The cell is not in the repository; it copies what the notebook prints and how it ends into a
+  cell at the end of that notebook item, which the harness then read. The other cells are those of the committed notebook.
+
+Not shown by this run: an install on a machine that is slower than the test's, and a runtime where `/tmp` is small. The first cell prints the free disk and the memory so that a failure there is recognised.
+
+The notebook was changed after this run: the demo step now passes `--capacity` and `--workspace-name` to the demo-models script, and there is a new parameter, `demo_workspace_name`. The self-test ends before that step and
+was not run again in Fabric; the change is covered by the tests described above.
+
+## Building the notebook
+
+The notebook is generated, so that a change is readable in a review. The source is [`deploy/notebook/deploy.cells.py`](../deploy/notebook/deploy.cells.py), Python in the "percent" format (`# %%` starts a code cell,
+`# %% [markdown]` a text cell, `# %% tags=["parameters"]` the parameters cell), and [`scripts/build-deploy-notebook.mjs`](../scripts/build-deploy-notebook.mjs) turns it into the notebook:
+
+```powershell
+node scripts/build-deploy-notebook.mjs            # writes deploy/Deploy_Semantic_Model_Checklist.ipynb
+node scripts/build-deploy-notebook.mjs --check    # changes nothing; fails when the committed notebook is not what the source produces
+```
+
+Edit the source, build, and commit both. `npm test` runs the same check. A code cell either only defines things (imports, constants, functions) or only does things; the tests import the first kind.

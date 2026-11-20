@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
+import { percentText, TIER_LABELS, verdictTitle, type Readiness, type ShowstopperState } from './readiness.js';
 import { findings, loadRun, scoped } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
@@ -69,7 +70,7 @@ export async function approvalSummary(
   const current = signoffs.map((row) => ({ ...row, done: row.done && row.statusAtSignoff === statusOf.get(row.itemId) }));
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   return {
-    ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current }),
+    ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current, evaluation }),
     evaluation, settingsUrl: settingsUrl(workspaceId, modelId), copilotSettingsUrl: copilotSettingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
   };
 }
@@ -92,15 +93,71 @@ function evaluationText(gate: Awaited<ReturnType<typeof evaluationGate>> | undef
   const percent = (value: number) => `${Math.round(value * 100)} %`;
   const accepted = gate.ackRequired && gate.acknowledged ? ', accepted by the reviewer' : '';
   if (gate.state === 'ok') return `${percent(gate.score ?? 0)} on the current model`;
-  if (gate.state === 'low') return `${percent(gate.score ?? 0)}, below the ${percent(gate.threshold)} threshold${accepted}`;
+  if (gate.state === 'low') return `${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold${accepted}`;
   if (gate.state === 'stale') return `${gate.score === undefined ? 'evaluated' : `${percent(gate.score)}`} before the model changed, so out of date${accepted}`;
   return `not evaluated${accepted}`;
 }
 
-/** The sign-off and approval trail appended to the exported report, so the file shows what was acted on and what was not. */
+const STATE_TEXT: Record<ShowstopperState, string> = {
+  passed: 'Passed', not_applicable: 'Not applicable', not_assessed: 'Not assessed', warning: 'Warning: worth a look', 
+  failing: 'Fails: worth fixing first', confirmed: 'Fails, marked done by the reviewer (not re-verified)',
+};
+const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '');
+
+/** How a tier stands, in a few words: "14 of 36 pass, 8 warn". When some warnings or failures counted what is already in place, it says how far along they are. */
+function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string {
+  if (!tier.applicable) return tier.total ? 'none applies' : 'none';
+  const parts = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])];
+  const counted = tier.counted && tier.inPlace !== undefined ? ` (${tier.counted} counted what is in place: ${tier.inPlace} % on average)` : '';
+  return `${parts.join(', ')}${counted}`;
+}
+
+const HELD_TEXT: Record<NonNullable<Readiness['cap']>['reason'], string> = {
+  blocked: 'while a showstopper still fails',
+  confirmed: 'until the showstoppers that were marked done are checked again',
+  evaluation: 'while the last evaluation is below its threshold',
+};
+
+/** The readiness for Copilot as the report states it: the verdict, where the score comes from, what to look at, and every showstopper. */
+export function readinessReport(
+  sections: { items: { id: string; text: string }[] }[], readiness: Readiness, evaluation: Awaited<ReturnType<typeof evaluationGate>> | undefined, summarised = false,
+): { markdown: string; html: string } {
+  const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
+  const held = readiness.cap ? ` The score is held at ${readiness.cap.at} ${HELD_TEXT[readiness.cap.reason]}.` : '';
+  // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %".
+  const scoreText = (value: number) => (readiness.checksOnly ? `${value} of ${readiness.checksMax ?? 50}` : `${value} %`);
+  const worth = readiness.potential === undefined || readiness.potential <= readiness.score ? ''
+    : ` Putting ${readiness.blocking.length === 1 ? 'that showstopper' : `those ${readiness.blocking.length} showstoppers`} right would lift it to about ${scoreText(readiness.potential)}.`;
+  const headline = `${verdictTitle(readiness)}: ${scoreText(readiness.score)}${readiness.checksOnly ? ' from the checks alone' : ''} (${readiness.band}).${held}${worth}`;
+  const parts = [
+    { name: `${TIER_LABELS.showstopper}s`, result: tierResult(readiness.tiers.showstopper), points: `${readiness.tiers.showstopper.points} of ${readiness.tiers.showstopper.max}` },
+    { name: 'Evaluation', result: evaluationText(evaluation), points: `${readiness.evaluation.points} of ${readiness.evaluation.max}` },
+    { name: `${TIER_LABELS.important} checks`, result: tierResult(readiness.tiers.important), points: `${readiness.tiers.important.points} of ${readiness.tiers.important.max}` },
+    { name: `${TIER_LABELS.nice} checks`, result: tierResult(readiness.tiers.nice), points: `${readiness.tiers.nice.points} of ${readiness.tiers.nice.max}` },
+  ];
+  const rows = readiness.showstoppers.map((entry) => ({ title: `${entry.itemId} ${text.get(entry.itemId) ?? ''}`.trim(), status: entry.status, state: STATE_TEXT[entry.state] }));
+  const note = 'The score is a guide, not a certification: a showstopper that fails is worth fixing first but never blocks the final approval, every other open item only lowers the score, and the evaluation is a simulation of an AI assistant.';
+  // The executive summary is written once, when the checks finish; sign-offs and evaluations come later, so the report says which of the two verdicts is the current one.
+  const dated = summarised ? 'The summary at the top of this report was written when the checks finished. This section says where the model stands now, with your sign-offs and the evaluation.' : '';
+  const markdown = [
+    '## Copilot readiness', '', `**${headline}**`, '',
+    ...(dated ? [`_${dated}_`, ''] : []),
+    '| Part | Result | Points |', '| --- | --- | ---: |', ...parts.map((part) => `| ${part.name} | ${part.result.replace(/\|/g, '\\|')} | ${part.points} |`), '',
+    ...(readiness.caveats.length ? ['Caveats:', '', ...readiness.caveats.map((caveat) => `- ${caveat}`), ''] : []),
+    ...(rows.length ? ['| Showstopper | Status | State |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.title.replace(/\|/g, '\\|')} | ${row.status} | ${row.state} |`), ''] : []),
+    `_${note}_`, '',
+  ].join('\n');
+  const html = `<section><h2>Copilot readiness</h2><p><strong>${escapeHtml(headline)}</strong></p>${dated ? `<p><em>${escapeHtml(dated)}</em></p>` : ''}<table><thead><tr><th>Part</th><th>Result</th><th>Points</th></tr></thead><tbody>${parts.map((part) => `<tr><td>${escapeHtml(part.name)}</td><td>${escapeHtml(part.result)}</td><td>${escapeHtml(part.points)}</td></tr>`).join('')}</tbody></table>${readiness.caveats.length
+    ? `<p>Caveats:</p><ul>${readiness.caveats.map((caveat) => `<li>${escapeHtml(caveat)}</li>`).join('')}</ul>` : ''}${rows.length
+    ? `<table><thead><tr><th>Showstopper</th><th>Status</th><th>State</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.state)}</td></tr>`).join('')}</tbody></table>` : ''}<p><em>${escapeHtml(note)}</em></p></section>`;
+  return { markdown, html };
+}
+
+/** The sign-off and approval trail appended to the exported report, so the file shows what was acted on and what was not. `summarised` says that the report opens with an executive summary. */
 export function remediationReport(
   sections: { items: { id: string; text: string }[] }[], results: Record<string, { status: string }>,
   state: { signoffs: Record<string, { done: boolean; updatedAt: string }>; approval: Omit<Awaited<ReturnType<typeof approvalSummary>>, 'signoffs'> },
+  summarised = false,
 ): { markdown: string; html: string } {
   const rows = sections.flatMap((section) => section.items).filter((item) => ACTIONABLE_STATUSES.has(results[item.id]?.status ?? ''))
     .map((item) => {
@@ -129,7 +186,9 @@ export function remediationReport(
   const html = `<section><h2>Remediation sign-off</h2><p>${escapeHtml(heading)}</p>${rows.length
     ? `<table><thead><tr><th>Item</th><th>Status</th><th>Remediation</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(`${row.id} ${row.text}`)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.remediation)}</td></tr>`).join('')}</tbody></table>`
     : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}<li>${escapeHtml(`Evaluation of the model with a simulated AI assistant: ${evaluation}`)}</li></ul><p><em>A done mark is the reviewer's own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot.</em></p></section>`;
-  return { markdown, html };
+  // A state that was built without the readiness (an older caller) is reported as it always was.
+  const readiness = state.approval.readiness ? readinessReport(sections, state.approval.readiness, state.approval.evaluation, summarised) : undefined;
+  return { markdown: `${readiness ? `${readiness.markdown}\n` : ''}${markdown}`, html: `${readiness?.html ?? ''}${html}` };
 }
 
 const signoffRowId = (runId: string, itemId: string) => deterministicId(`signoff:${runId}:${itemId}`);
@@ -167,11 +226,6 @@ export async function applyCopilotApproval(ctx: StoreContext, runId: string, set
   const identity = validateUserToken(userToken, requiredUserAuth(ctx));
   const stored = await requireRunIdentity(ctx, runId, identity);
   const run = await loadRun(ctx, runId);
-  const approval = (await remediationState(ctx, runId)).approval;
-  if (!approval.ready) throw new Error(`Final approval is not available yet. ${approval.reasons.join(' ')}`);
-  if (approval.evaluation.ackRequired && !approval.evaluation.acknowledged) {
-    throw new Error('Look at the evaluation of this model first: it is missing, out of date or below the threshold. Accept its result on the approval panel (or run the evaluation again) before you approve.');
-  }
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   // The claims were not signature-checked here, so prove the token is genuine (and still has access) before recording who acted.
   await verifyModelAccess(userToken, workspaceId, modelId);

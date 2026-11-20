@@ -36,7 +36,7 @@ test('the sections this edition adds follow the first one, AI Readiness needs no
   const sections = served();
   assert.deepEqual(sections.slice(0, 4).map((section) => section.title), ['Semantic Model Optimization', 'DAX Best Practices', 'Question-to-DAX Validation (run by the agent)', 'AI Readiness']);
   assert.deepEqual(sections[2].items.map((item) => item.id), ['i70', 'i71', 'i72', 'i73', 'i74', 'i75', 'i76', 'i77']);
-  assert.deepEqual(sections[3].items.map((item) => [item.id, item.critical]), [['i78', true], ['i79', false]]);
+  assert.deepEqual(sections[3].items.map((item) => [item.id, item.critical]), [['i78', false], ['i79', false]], 'the Q&A setting is important, not a showstopper: it is retiring and the app often cannot read it');
   assert.deepEqual(sections.filter((section) => section.scope === 'dataagent').map((section) => section.title), ['Data Agent Configuration', 'Testing and Validation']);
   assert.equal(sections[3].id, 's9', 'the new section is the ninth');
   assert.deepEqual(['s8', 's9'].map(agentForSection), ['dax', 'prepai'], 'the phrasing and value checks go to the DAX agent, the Q&A and visual title checks to the Prep for AI agent');

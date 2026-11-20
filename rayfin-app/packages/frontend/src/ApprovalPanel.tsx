@@ -1,7 +1,7 @@
 import { BadgeCheck, CircleAlert, CircleCheckBig, CircleDashed, ExternalLink, FlaskConical, Info, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { evaluationStatus, message, percentText, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
+import { evaluationStatus, message, percentText, readinessTitle, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
 import { SESSION_ENDED } from '@/session-recovery';
 import { button, callout, card, iconTile, primary } from '@/ui';
 
@@ -241,19 +241,17 @@ type Props = {
 export function ApprovalPanel({ approval, modelName, userName, extraPermissions, signedIn, disabled, itemText, onApply, onAcknowledgeEvaluation, onOpenEvaluate, onReconnect }: Props) {
   const headingId = useId();
   const gateId = useId();
-  const unverifiedKey = approval.unverified.map((entry) => `${entry.itemId}:${entry.status}`).join('|');
-  // Acknowledging is tied to the exact items shown, so a re-run that changes them asks again.
-  const [acknowledgedKey, setAcknowledgedKey] = useState<string>();
+  const { readiness } = approval;
+  // With the readiness, only a showstopper that still fails and was marked done asks for an acknowledgement: the other items that were ticked decide nothing here.
+  const unacknowledged = readiness ? approval.unverified.filter((entry) => readiness.confirmed.includes(entry.itemId)) : approval.unverified;
   const [request, setRequest] = useState<ApprovalRequest>();
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState('');
   const opener = useRef<HTMLElement | null>(null);
-  const needsAcknowledgement = approval.ready && approval.unverified.length > 0;
-  const acknowledged = acknowledgedKey === unverifiedKey;
+  const needsAcknowledgement = unacknowledged.length > 0;
   const { evaluation } = approval;
-  // An evaluation that is missing, old or below the threshold is the person's call; it never blocks once they accepted it, nor when it is fine.
-  const awaitingEvaluation = !!evaluation && evaluation.state !== 'ok' && evaluation.ackRequired && !evaluation.acknowledged;
-  const canAct = approval.ready && (!needsAcknowledgement || acknowledged) && !awaitingEvaluation && signedIn && !disabled;
+  // Nothing locks the approval: an evaluation that is missing, old or low, a failing showstopper and a check without a result are advice.
+  const canAct = signedIn && !disabled;
   const who = userName || 'your Microsoft account';
 
   function ask(setting: SettingKey, method: ApprovalMethod, trigger: HTMLElement) {
@@ -299,30 +297,34 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
       </div>
       <div className="space-y-5 px-6 py-5">
         <div id={gateId} className="space-y-3 text-sm">
-          {approval.ready
-            ? <p className={callout.success}><CircleCheckBig className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />Every check has a result and every item that needs action is marked done.</p>
+          {approval.reasons.length === 0
+            ? (
+              <p className={callout.success}>
+                <CircleCheckBig className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />
+                <span>
+                  {readiness ? 'Every check has a result and no showstopper fails.' : 'Every check has a result and every item that needs action is marked done.'}
+                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.checksOnly ? `${readiness.score} of ${readiness.checksMax ?? 50} from the checks alone` : `${readiness.score} %`} ({readiness.band}), {readinessTitle(readiness).toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
+                </span>
+              </p>
+            )
             : (
-              <div className={`${callout.warn} flex-col`}>
-                <p className="font-medium">Final approval is not available yet:</p>
+              <div className={`${callout.info} flex-col`}>
+                <p className="font-medium">Worth knowing before you approve (none of this stops you; enabling the model is your decision):</p>
                 <ul className="list-disc space-y-0.5 pl-5">{approval.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
               </div>
             )}
           {needsAcknowledgement && (
-            <div className={`${callout.warn} flex-col`}>
-              <p className="flex items-start gap-2 font-medium"><TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />These items are marked done, but their latest automated check still reports a problem:</p>
+            <div className={`${callout.info} flex-col`}>
+              <p className="flex items-start gap-2 font-medium"><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{readiness ? 'These showstoppers are marked done, but their latest automated check still reports a problem (this does not stop you):' : 'These items are marked done, but their latest automated check still reports a problem (this does not stop you):'}</p>
               <ul className="list-disc space-y-0.5 pl-5">
-                {approval.unverified.map((entry) => <li key={entry.itemId}>{entry.itemId}: {itemText(entry.itemId)} ({entry.status})</li>)}
+                {unacknowledged.map((entry) => <li key={entry.itemId}>{entry.itemId}: {itemText(entry.itemId)} ({entry.status})</li>)}
               </ul>
-              <label className="flex items-start gap-2">
-                <input type="checkbox" className="mt-0.5 size-4 accent-amber-600" checked={acknowledged} onChange={(event) => setAcknowledgedKey(event.target.checked ? unverifiedKey : undefined)} />
-                <span>I understand these items were not re-verified and I still want to continue.</span>
-              </label>
             </div>
           )}
           {evaluation && (
             <EvaluationRow gate={evaluation} signedIn={signedIn} disabled={disabled} onAcknowledge={onAcknowledgeEvaluation} onOpenEvaluate={onOpenEvaluate} onReconnect={onReconnect} />
           )}
-          {(approval.ready || awaitingEvaluation) && !signedIn && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to record an approval.</p>}
+          {!signedIn && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to record an approval.</p>}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
           <SettingCard title={LABELS.approvedForCopilot} who={who} setting={approval.settings.approvedForCopilot} icon={BadgeCheck}

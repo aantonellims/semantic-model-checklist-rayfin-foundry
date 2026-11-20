@@ -1,9 +1,11 @@
 import { History, Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
-import { ACTIONABLE, checkTitle, keptAfterFailedRerun, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, checkTitle, keptAfterFailedRerun, tierOf, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
+import { ProgressChip } from '@/ProgressChip';
 import { StatusBadge } from '@/status';
 import { assessedIn, sectionAnchor } from '@/sections';
+import { TierBadge } from '@/TierBadge';
 import { button, card, compact } from '@/ui';
 
 type Props = {
@@ -55,7 +57,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                   </td>
                   <td className="w-[45%] px-3 py-3.5">
                     <button type="button" className="text-left leading-snug text-slate-800 enabled:hover:text-primary enabled:hover:underline" disabled={!finding || busy} onClick={() => onOpen(item)}>
-                      {item.critical && <strong className="mr-2 inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 align-[1px] text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical<span className="sr-only">: </span></strong>}
+                      <TierBadge tier={tierOf(item)} recommended={!!item.recommended} className="mr-2" />
                       {checkTitle(item.text)}
                     </button>
                   </td>
@@ -65,6 +67,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge status={finding.status} />
+                            {finding.progress && (finding.status === 'warn' || finding.status === 'fail') && <ProgressChip progress={finding.progress} />}
                             {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
                             {keptAfterFailedRerun(finding) && (
                               <span title="The latest run of this check did not finish, so this is the result of an earlier run on this model. Re-run it to refresh the result."

@@ -55,7 +55,7 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
           </div>
           {errors > 0 && canRetry && (
             <div className={`${callout.warn} flex-wrap items-center`}>
-              <p className="min-w-0 flex-1">{`${plural(errors, 'question ended', 'questions ended')} in an error. That usually means the assistant could not finish, not that the model is wrong.`}</p>
+              <p className="min-w-0 flex-1">{`${plural(errors, 'question ended', 'questions ended')} in an error and ${errors === 1 ? 'is' : 'are'} not in the score. That usually means the assistant could not finish, not that the model is wrong.`}</p>
               <button type="button" className={button} disabled={busy} onClick={onRetryErrors}><RotateCw className="size-4" aria-hidden />{`Run ${errors === 1 ? 'it' : 'them'} again`}</button>
             </div>
           )}

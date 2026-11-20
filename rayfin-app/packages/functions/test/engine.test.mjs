@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, summarizeFindings } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings } from '../dist/engine.js';
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -64,7 +64,7 @@ test('every checklist item is restated for this runtime: queries use run_dax, no
       assert.ok(foundryGuidance(id).how.includes(to), `${id}: rewrite not applied`);
     }
   }
-  assert.equal(foundryGuidance('i13').how, `${guidanceFor('i13').how}${describeFixable('i13')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
+  assert.equal(foundryGuidance('i60').how, `${guidanceFor('i60').how}${describeFixable('i60')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
   assert.match(foundryGuidance('i74').how, /twice with run_dax/);
   // The prompt the agent actually receives uses the restated guidance, not the shared local-edition text.
   const dax = { id: 's8', title: 'DAX', scope: 'model', notes: [], items: [{ id: 'i74', text: 'Query speed', critical: false }, { id: 'i04', text: 'Partitions', critical: false }] };
@@ -120,6 +120,140 @@ test('a query that fails for another reason does not stop the step, and the verd
 });
 
 const REFUSED = "Power BI MCP: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+/** Runs the check once with the verdicts the agent records, one per round, and returns what the application kept and what it answered each time. */
+async function recordVerdicts(checkSection, verdicts) {
+  const outputs = [];
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    const next = verdicts[Math.min(calls, verdicts.length - 1)];
+    calls += 1;
+    return respond([tool('record_item_result', next, `record${calls}`)]);
+  };
+  const result = await reviewSection(client, { section: checkSection, itemIds: checkSection.items.map((item) => item.id), model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  return { result, outputs };
+}
+
+test('a warning or a failure that says nothing about what to do is sent back, and is recorded once it does', async () => {
+  const { result, outputs } = await recordVerdicts(section, [{ ...finding, recommendation: '  ' }, finding]);
+  assert.equal(outputs[0], NEEDS_RECOMMENDATION);
+  assert.equal(result.findings.get('i01').recommendation, finding.recommendation);
+  const failing = await recordVerdicts(section, [{ ...finding, status: 'fail', recommendation: '' }, { ...finding, status: 'fail' }]);
+  assert.equal(failing.outputs[0], NEEDS_RECOMMENDATION);
+  assert.equal(failing.result.findings.get('i01').status, 'fail');
+  const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false }]);
+  assert.deepEqual([passing.outputs.length, passing.result.findings.get('i01').status], [0, 'pass'], 'a pass has nothing to recommend');
+});
+
+test('a warning or a failure that counted what is in place is recorded with it, one that contradicts itself is sent back, and a pass or a check with nothing to count keeps none', async () => {
+  const progress = [{ what: 'columns', done: 8, of: 10 }];
+  const counted = await recordVerdicts(section, [{ ...finding, progress }]);
+  assert.deepEqual(counted.result.findings.get('i01').progress, progress);
+  assert.deepEqual(counted.outputs, [], 'the step ends once the verdict is recorded');
+  const failing = await recordVerdicts(section, [{ ...finding, status: 'fail', progress: [{ what: 'tables', done: 1, of: 4 }] }]);
+  assert.deepEqual([failing.result.findings.get('i01').status, failing.result.findings.get('i01').progress], ['fail', [{ what: 'tables', done: 1, of: 4 }]]);
+
+  const impossible = await recordVerdicts(section, [{ ...finding, progress: [{ what: 'columns', done: 11, of: 10 }] }, { ...finding, progress }]);
+  assert.match(impossible.outputs[0], /^The progress is not valid: columns: done \(11\) cannot be more than of \(10\)\. Call record_item_result for this item again with a valid progress, or without it when this check cannot be counted\.$/);
+  assert.deepEqual(impossible.result.findings.get('i01').progress, progress, 'and it is recorded once it is right');
+  const text = await recordVerdicts(section, [{ ...finding, progress: 'most of them' }, finding]);
+  assert.match(text.outputs[0], /^The progress is not valid: progress is a list of 1 to 4 parts/);
+  assert.equal('progress' in text.result.findings.get('i01'), false, 'a verdict without it is a verdict that counted nothing');
+
+  const complete = await recordVerdicts(section, [{ ...finding, progress: [{ what: 'columns', done: 10, of: 10 }, { what: 'tables', done: 3, of: 3 }] }, { ...finding, progress }]);
+  assert.equal(complete.outputs[0], PROGRESS_COMPLETE, 'a warning with everything in place is a pass, or something is missing and is not done');
+  assert.deepEqual(complete.result.findings.get('i01').progress, progress);
+
+  const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false, progress }]);
+  assert.deepEqual([passing.outputs.length, 'progress' in passing.result.findings.get('i01')], [0, false], 'a pass earns everything: what was counted is left out');
+  const absent = await recordVerdicts(section, [{ ...finding, status: 'not_applicable', recommendation: '', fixable: false, progress }]);
+  assert.equal('progress' in absent.result.findings.get('i01'), false);
+
+  const nice = await recordVerdicts({ ...section, items: [{ id: 'i24', text: 'Create verified answers for the most common questions', critical: false }] }, [{ ...finding, item_id: 'i24', status: 'fail', fixable: false, progress }]);
+  assert.deepEqual([nice.result.findings.get('i24').status, nice.result.findings.get('i24').progress], ['warn', progress], 'a nice-to-have check that would fail is a warning, and keeps what was counted');
+});
+
+test('the rules that decide a status, the tool the agent records with and the Skill all say how to count what is in place', () => {
+  assert.match(VERDICT_RULES, /- Progress: when the criterion is about objects that you can count .* a warn or a fail also says how far along the model is, in progress: one to four parts, each with what \(a plural noun such as "columns"\), of \(how many the criterion applies to\) and done \(how many of them already meet it\)\./);
+  assert.match(VERDICT_RULES, /a warning that is 95 % in place earns almost all the points of its check and one that is 55 % in place about half/);
+  assert.match(VERDICT_RULES, /Leave progress out when the criterion cannot be counted/);
+  assert.match(reviewPrompt(section, model, info, 'Workspace'), /Progress: when the criterion is about objects that you can count/);
+  const tools = JSON.parse(readFileSync(new URL('../../../../infra/agents/tools.json', import.meta.url), 'utf8'));
+  const record = tools.record.find((entry) => entry.name === 'record_item_result');
+  assert.deepEqual(record.parameters.required, ['item_id', 'status', 'headline', 'fixable', 'evidence'], 'progress is optional in the tool: the application requires it where it can check it');
+  const { progress } = record.parameters.properties;
+  assert.deepEqual([progress.type, progress.minItems, progress.maxItems], ['array', 1, 4]);
+  assert.deepEqual(Object.keys(progress.items.properties).sort(), ['done', 'of', 'what']);
+  assert.deepEqual(progress.items.required.sort(), ['done', 'of', 'what']);
+  assert.equal(progress.items.properties.of.minimum, 1);
+  assert.equal(progress.items.additionalProperties, false);
+  for (const file of ['../../../../infra/agents/native-common.md', '../../../../infra/foundry-native/smc-native-model-reviewer/skills/semantic-model-review/SKILL.md']) {
+    assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /`progress`/, file);
+  }
+});
+
+const DESCRIBED = new Map([['definition/tables/A.tmdl', ['/// The A table.', 'table A', '\t/// Identifier.', '\tcolumn ID', '\t\tdataType: int64', '', '\tcolumn Plain', '\t\tdataType: string', '', '\tmeasure Total = SUM(A[ID])', ''].join('\n')]]);
+
+test('the description check is recorded with the progress that the counts of the definition allow, and it cannot be recorded without it', async () => {
+  const descriptions = { ...section, items: [{ id: 'i09', text: 'Add descriptions to tables, columns, and measures', critical: true }] };
+  const own = { ...model, loadDefinition: async () => DESCRIBED };
+  const verdict = { ...finding, item_id: 'i09', headline: 'Some descriptions are missing' };
+  const record = async (verdicts) => {
+    const outputs = [];
+    let calls = 0;
+    globalThis.fetch = async (_url, init) => {
+      const input = JSON.parse(init.body).input;
+      if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+      return respond([tool('record_item_result', verdicts[Math.min(calls, verdicts.length - 1)], `record${++calls}`)]);
+    };
+    const result = await reviewSection(client, { section: descriptions, itemIds: ['i09'], model: own, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+    return { result, outputs };
+  };
+  const right = [{ what: 'measures', done: 0, of: 1 }, { what: 'Tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 2 }];
+
+  const none = await record([verdict, { ...verdict, progress: right }]);
+  assert.match(none.outputs[0], /^This check needs its progress, and it must fit the counts of the definition: progress is missing the tables\. In scope: tables \(of 1, done at most 1\), columns \(of 2, done at most 1\), measures \(of 1, done at most 0\)\. Call record_item_result for this item again with it\.$/);
+  assert.deepEqual(none.result.findings.get('i09').progress, [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 2 }, { what: 'measures', done: 0, of: 1 }], 'recorded once it fits, with the kinds in the order of the page');
+
+  const more = await record([{ ...verdict, progress: [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 2, of: 2 }, { what: 'measures', done: 0, of: 1 }] }, { ...verdict, progress: right }]);
+  assert.match(more.outputs[0], /columns: done is 2, but only 1 of the 2 have a description at all/);
+  const other = await record([{ ...verdict, progress: [{ what: 'tables', done: 1, of: 1 }, { what: 'columns', done: 1, of: 5 }, { what: 'measures', done: 0, of: 1 }] }, { ...verdict, progress: right }]);
+  assert.match(other.outputs[0], /columns: of is 5, but the number in scope is 2/, 'the number in scope is the definition\'s, not the agent\'s');
+
+  const passing = await record([{ ...verdict, status: 'pass', recommendation: '', fixable: false }]);
+  assert.deepEqual([passing.outputs.length, passing.result.findings.get('i09').status], [0, 'pass'], 'a pass needs no progress');
+});
+
+test('a nice-to-have check is never recorded as a failure, the prompt marks it, and a check that matters keeps its verdict', async () => {
+  const nice = { id: 'i24', text: 'Create verified answers for the most common questions', critical: false };
+  const polish = { ...section, items: [nice] };
+  assert.match(reviewPrompt(polish, model, info, 'Workspace'), /- i24 \[NICE TO HAVE\]: Create verified answers/);
+  assert.doesNotMatch(reviewPrompt(section, model, info, 'Workspace'), /\[NICE TO HAVE\]/, 'only the checks that are nice to have are marked');
+  assert.match(reviewPrompt(section, model, info, 'Workspace'), /An item marked NICE TO HAVE is polish that a model works without: record pass or warn for it, never fail\./);
+  const asked = await recordVerdicts(polish, [{ ...finding, item_id: 'i24', status: 'fail', fixable: false }]);
+  assert.equal(asked.result.findings.get('i24').status, 'warn');
+  assert.equal(asked.outputs[0], undefined, 'the step ends once the verdict is recorded');
+  const kept = await recordVerdicts(section, [{ ...finding, status: 'fail' }]);
+  assert.equal(kept.result.findings.get('i01').status, 'fail', 'a showstopper that fails is a failure');
+  const important = await recordVerdicts({ ...section, items: [{ id: 'i12', text: 'Check measures', critical: false }] }, [{ ...finding, item_id: 'i12', status: 'fail' }]);
+  assert.equal(important.result.findings.get('i12').status, 'fail', 'and so is an important check');
+});
+
+test('the rules that decide a status say that a result which looks wrong only because the data is incomplete is a warning at most, and a figure that is wrong for the dates the data covers is a failure', () => {
+  const prompt = reviewPrompt(section, model, info, 'Workspace');
+  assert.match(prompt, /A result that only looks unfavourable because the data is incomplete .* is a limit of the data, not a wrong measure: a warn at most\./);
+  assert.match(prompt, /A figure that is wrong for dates the data does cover \(a year-to-date that does not add up the days up to the last date of the data, for instance\) is a wrong result, whether or not the period is over\./);
+  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure for a month or a year that is not over yet/);
+  assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
+  assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
+  assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
+  assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
+  assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
+  assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
+  assert.match(foundryGuidance('i71').how, /fail = half of them or more do\. A wrong value of a key measure belongs to the check of the key measures \(i57\)/, 'one odd question must not stop the approval: the showstopper fails when half of the queries do');
+});
 
 test('a query that Fabric refuses because its capacity is over its limits ends the step at once: what was recorded before is kept, and the checks without a verdict say why', async (t) => {
   t.mock.method(console, 'error', () => {});
@@ -773,20 +907,27 @@ test('the summary prompt gives the route of every finding that asks for action a
   const sections = [{ id: 's1', title: 'Model', scope: 'model', notes: [], items: [
     { id: 'i08', text: 'Names are business friendly', critical: false }, { id: 'i30', text: 'AI instructions exist', critical: false },
     { id: 'i78', text: 'Q&A is on', critical: false }, { id: 'i02', text: 'Best practices', critical: true },
+    { id: 'i01', text: 'Use star schema with clear fact and dimension tables', critical: false, recommended: 'A star schema is the most reliable shape.' },
   ] }];
   const summary = await summarizeFindings(client, {
     sections, info, timeoutMs: 1000,
-    findings: new Map([result('i08', 'warn', true), result('i30', 'fail', false), result('i78', 'warn', false), result('i02', 'pass', false)]),
+    findings: new Map([result('i08', 'warn', true), result('i30', 'fail', false), result('i78', 'warn', false), result('i02', 'pass', false), result('i01', 'fail', false)]),
   });
   assert.match(summary, /The model is nearly ready/);
   assert.match(prompt, /i08 \| Model \| warn \| route agent-editable \| Names are business friendly/);
   assert.match(prompt, /i30 \| Model \| fail \| route user-config \| AI instructions exist/);
   assert.match(prompt, /i78 \| Model \| warn \| route service-only \| Q&A is on/);
-  assert.match(prompt, /i02 \| Model \| CRITICAL \| pass \| Best practices/, 'a check that passed has no route');
+  assert.match(prompt, /i02 \| Model \| SHOWSTOPPER \| pass \| Best practices/, 'a check that passed has no route');
+  assert.match(prompt, /i01 \| Model \| strongly recommended \| fail \| route [a-z-]+ \| Use star schema/, 'a strongly recommended check says so, and is not taken for a showstopper');
+  assert.match(prompt, /The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER/);
+  assert.match(prompt, /strongly recommended \(important, and worth doing early, but never required: many models answer well without it/);
+  assert.match(prompt, /It can when no SHOWSTOPPER fails, even if other items still need work/);
+  assert.match(prompt, /it has to be fixed first, or checked and marked done by the reviewer once they are sure of it/, 'a showstopper that fails can be fixed, or checked by the person: the summary says both');
+  assert.match(prompt, /a calm and practical tone: say what already works before what to fix/);
   for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);
   }
-  assert.match(prompt, /a weak star schema, wrong data types or missing measures come before names, descriptions and AI settings/);
+  assert.match(prompt, /the names and descriptions of the model are showstoppers because Copilot reads them before anything else and they are quick to write; then a weak star schema \(strongly recommended, never required\), wrong data types or missing measures/);
 });
 
 test('every deployed function tool has a matching engine handler and review tools expose no authoring mutations', () => {

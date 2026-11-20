@@ -1,4 +1,5 @@
 import { requireGuid } from './fabricItems.js';
+import { assessReadiness, type Readiness, type ReadinessInput } from './readiness.js';
 import { SIGN_IN_AGAIN } from './userAuth.js';
 
 /** Findings that ask the user to act: a verified problem or something only a person can confirm. */
@@ -20,33 +21,36 @@ export interface Gate {
   done: number;
   pendingItems: string[];
   unverified: { itemId: string; status: string }[];
+  readiness: Readiness;
 }
 
 /**
- * The final approval is available only when every in-scope check has a real result and every item that needs
- * action was confirmed done by the user. A "done" tick is the user's own statement, not evidence, so items
- * that were ticked but whose latest automated result is still a warning or failure are reported as unverified.
+ * The final approval is always available: it is the owner's decision. A showstopper that fails, a check without a result and an evaluation that is
+ * missing, old or low are listed as advice (`reasons`), never as a lock. The items that need action lower the readiness score (see readiness.ts). A "done" tick is the user's own statement, not evidence, so items that
+ * were ticked but whose latest automated result is still a warning or failure are reported as unverified.
  */
-export function evaluateGate(input: {
-  sections: { items: { id: string }[] }[]; findings: { itemId: string; status: string }[]; signoffs: { itemId: string; done: boolean }[];
-}): Gate {
+export function evaluateGate(input: ReadinessInput): Gate {
   const ids = input.sections.flatMap((section) => section.items.map((item) => item.id));
   const byItem = new Map(input.findings.map((finding) => [finding.itemId, finding.status]));
   const doneItems = new Set(input.signoffs.filter((signoff) => signoff.done).map((signoff) => signoff.itemId));
-  const notRun = ids.filter((id) => !byItem.has(id));
-  const errors = ids.filter((id) => byItem.get(id) === 'error');
   const actionable = ids.filter((id) => ACTIONABLE_STATUSES.has(byItem.get(id) ?? ''));
   const pendingItems = actionable.filter((id) => !doneItems.has(id));
   const unverified = actionable.filter((id) => doneItems.has(id) && ['warn', 'fail'].includes(byItem.get(id) ?? ''))
     .map((itemId) => ({ itemId, status: byItem.get(itemId) as string }));
+  const readiness = assessReadiness(input);
+  const { blocking, missing, errored } = readiness;
   const reasons: string[] = [];
   if (!ids.length) reasons.push('There are no checklist items for this review.');
-  if (notRun.length) reasons.push(`${notRun.length} check${notRun.length === 1 ? ' has' : 's have'} not been run yet.`);
-  if (errors.length) reasons.push(`${errors.length} check${errors.length === 1 ? ' could' : 's could'} not finish and must be re-run.`);
-  if (pendingItems.length) reasons.push(`${pendingItems.length} item${pendingItems.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
+  if (missing) reasons.push(`${missing} check${missing === 1 ? ' has' : 's have'} not been run yet.`);
+  if (errored) reasons.push(`${errored} check${errored === 1 ? ' could' : 's could'} not finish: run ${errored === 1 ? 'it' : 'them'} again to complete the picture.`);
+  if (blocking.length) {
+    const one = blocking.length === 1;
+    reasons.push(`${blocking.length} ${one ? 'showstopper still fails' : 'showstoppers still fail'} (${blocking.join(', ')}). Fixing ${one ? 'it' : 'them'} first makes Copilot's answers more reliable, but the decision is yours.`);
+  }
+  // Enabling a model for Copilot is the owner's decision and is never blocked: what is open is advice (`reasons`), shown next to the approval.
   return {
-    ready: reasons.length === 0, reasons, actionable: actionable.length,
-    done: actionable.length - pendingItems.length, pendingItems, unverified,
+    ready: true, reasons, actionable: actionable.length,
+    done: actionable.length - pendingItems.length, pendingItems, unverified, readiness,
   };
 }
 

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { parseModelUrl } from './core/fabric.js';
+import { CAPACITY_LIMIT_TEXT } from './core/capacity.js';
 import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
 import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
@@ -14,6 +15,7 @@ import { ciResources } from './ciKit.js';
 import { proposeFix } from './engine.js';
 import { publicError } from './errors.js';
 import { foundryClient } from './foundry.js';
+import { bundleReportsOf, impactFor, readStoredUsage, saveStoredUsage, scanReportUsage, summaryOf, toStoredUsage } from './improveReports.js';
 import { invalidateStaleSignoff, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { resourceDir } from './resources.js';
 import { agentBudget, loadSnapshot, reviewState } from './review.js';
@@ -104,7 +106,7 @@ const titleOf = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+
 // ---- State ----
 
 interface PlanItem {
-  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; proposable: boolean; proposalId?: string;
+  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; /** Strongly recommended, never required: see readiness.ts. */ recommended?: boolean; proposable: boolean; proposalId?: string;
 }
 
 type ProposalFinding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean; route?: Route };
@@ -137,11 +139,11 @@ function operationView(record: OperationRecord) {
 async function buildState(ctx: StoreContext, runId: string, options: { finishedOperation?: boolean } = {}) {
   // None of these reads depends on another, so they are all asked for at once: a database that answers slowly (a throttled capacity delays every
   // request by 20 s) then costs two waits however much there is to read, the second for the proposals that the index names, instead of one wait each.
-  const reads = Promise.all([findings(ctx, runId), listProposals(ctx, runId), listBackups(ctx, runId), listChanges(ctx, runId), loadOperation(ctx, runId), readContext(ctx, runId)]);
+  const reads = Promise.all([findings(ctx, runId), listProposals(ctx, runId), listBackups(ctx, runId), listChanges(ctx, runId), loadOperation(ctx, runId), readContext(ctx, runId), readStoredUsage(ctx, runId)]);
   reads.catch(() => undefined);
   const { run, files } = await loadSnapshot(ctx, runId);
   const current = fingerprintFiles(files);
-  const [rows, proposals, backups, changes, record, context] = await reads;
+  const [rows, proposals, backups, changes, record, context, usage] = await reads;
   const proposalOf = new Map(proposals.map((proposal) => [proposal.itemId, proposal]));
   const byItem = new Map(rows.map((row) => [row.itemId, withRoute(row)]));
   // A model that an update could harm is never changed from here: the page says why instead of offering it.
@@ -155,12 +157,19 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
       const proposal = proposalOf.get(item.id);
       plan.push({
         itemId: item.id, title: titleOf(item.text), status: finding.status as PlanItem['status'], headline: finding.headline.slice(0, 256), route: finding.route,
-        critical: item.critical, proposable: isProposable(finding.route, finding.fixable), ...(proposal ? { proposalId: proposal.id } : {}),
+        critical: item.critical, ...(item.recommended ? { recommended: true } : {}), proposable: isProposable(finding.route, finding.fixable), ...(proposal ? { proposalId: proposal.id } : {}),
       });
     }
   }
   return {
-    writes, context, plan, proposals: proposals.map((proposal) => publicProposal(proposal, current, byItem.get(proposal.itemId), context)), backups, changes,
+    writes, context, plan, backups, changes,
+    // What each proposal that needs review reaches in the reports of this workspace is only known once the reports were read (see improveReports).
+    proposals: proposals.map((proposal) => {
+      const shown = publicProposal(proposal, current, byItem.get(proposal.itemId), context);
+      const impact = usage && !shown.stale ? impactFor(proposal, files, current, usage) : undefined;
+      return impact ? { ...shown, impact } : shown;
+    }),
+    ...(usage ? { reports: summaryOf(usage) } : {}),
     ...(record && (!record.finalized || options.finishedOperation) ? { operation: operationView(record) } : {}),
   };
 }
@@ -353,21 +362,33 @@ async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, c
   return { chosen, skipped };
 }
 
-/** The edits of the chosen proposals replayed in order on the reviewed definition, all or nothing, and judged as one change. */
-function combine(files: Map<string, string>, chosen: StoredProposal[], hint: string): Map<string, string> {
+/**
+ * The edits of the chosen proposals replayed in order, as far as they fit together. Each proposal is made on its own, from the same version of the model, so one whose edits
+ * touch lines that an earlier one changed cannot be replayed after it (the text it replaces is no longer there). It is left out, with its reason, and the others go through:
+ * refusing the whole choice would make "apply the safe changes" fail on any model with many findings. The proposals that were left out are out of date once the others have
+ * gone in, so the page asks for them again. What goes in is judged as one change.
+ */
+function fit(files: Map<string, string>, chosen: StoredProposal[]): { replayed: Map<string, string>; used: StoredProposal[]; left: { proposalId: string; reason: string }[] } {
   let replayed = files;
-  const done: StoredProposal[] = [];
+  const used: StoredProposal[] = [];
+  const left: { proposalId: string; reason: string }[] = [];
   for (const proposal of chosen) {
     try {
       replayed = replayOps(replayed, proposal.edits).files;
+      used.push(proposal);
     } catch (error) {
-      const before = done.length ? ` after "${done.map((entry) => entry.title).join('", "')}"` : '';
-      throw new Error(`"${proposal.title}" cannot be combined with the proposals chosen before it: it changes lines that they also change${before} (${publicError(error).replace(/^Edit \d+ of \d+ \([^)]*\) could not be applied: /, '')}) ${hint}`);
+      const before = used.length ? `"${used.map((entry) => entry.title).join('", "')}"` : '';
+      left.push({
+        proposalId: proposal.id,
+        reason: before
+          ? `It changes lines that ${before} also change, so it cannot go in together with ${used.length === 1 ? 'it' : 'them'}. It is left for the next round: propose it again once ${used.length === 1 ? 'that change has' : 'those changes have'} gone through.`
+          : `It could not be applied to the model as reviewed (${publicError(error).replace(/^Edit \d+ of \d+ \([^)]*\) could not be applied: /, '')})`,
+      });
     }
-    done.push(proposal);
   }
+  if (!used.length) throw new Error(`None of the selected proposals can be used: ${left[0]?.reason ?? 'they change nothing'}`);
   if (maxRisk(classifyChange(files, replayed).map((change) => change.risk)) === 'blocked') throw new Error('The selected proposals include a change the app never makes automatically.');
-  return replayed;
+  return { replayed, used, left };
 }
 
 /** The live definition, which must still be the one that was reviewed: changes made since would make every proposal wrong. */
@@ -415,16 +436,20 @@ export async function improveBackupZip(ctx: StoreContext, runId: string, backupI
 export async function improveExport(ctx: StoreContext, runId: string, proposalIds: string[], userToken: string): Promise<string> {
   const { identity, workspaceId, modelId, info, files } = await reviewed(ctx, runId, userToken);
   const current = fingerprintFiles(files);
-  const { chosen, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
-  if (!chosen.length) throw new Error(`None of the selected proposals can be exported.${skipped.length ? ` ${skipped[0].reason}` : ''}`);
-  const replayed = combine(files, chosen, 'Export them separately.');
+  const { chosen: asked, skipped: refused } = await chosenProposals(ctx, runId, proposalIds, current);
+  if (!asked.length) throw new Error(`None of the selected proposals can be exported.${refused.length ? ` ${refused[0].reason}` : ''}`);
+  const { replayed, used: chosen, left } = fit(files, asked);
+  const skipped = [...refused, ...left];
   const live = await liveDefinition(userToken, workspaceId, modelId, current);
   const proposed = definition.filesToParts(replayed, live) as Part[];
+  // What the pull request says about the reports needs the reports to have been read; an export never waits for them, and never fails for them.
+  const usage = await readStoredUsage(ctx, runId).catch(() => undefined);
   const bundle = buildBundle({
     model: { workspaceId, modelId, displayName: info.displayName }, baseline: live as definition.Part[], proposed: proposed as definition.Part[], resources: ciResources(), now: new Date(clock()),
     changes: chosen.map((proposal) => ({
       proposalId: proposal.id, itemId: proposal.itemId, title: proposal.title, route: proposal.route, risk: proposal.risk === 'review' ? 'review' as const : 'safe' as const, summary: proposal.summary,
       ops: proposal.ops.filter((op) => op.risk !== 'blocked').map((op) => ({ path: op.path, kind: op.kind, risk: op.risk === 'review' ? 'review' as const : 'safe' as const, object: op.object })),
+      ...(usage && proposal.risk === 'review' ? { reports: bundleReportsOf(impactFor(proposal, files, current, usage), usage) } : {}),
     })),
     skipped,
   });
@@ -470,11 +495,12 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   const current = fingerprintFiles(files);
   const harm = modelRisksOf(current, files).blocked[0];
   if (harm) throw new Error(`${harm} Export the change for your pipeline instead.`);
-  const { chosen, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
+  const { chosen: asked, skipped } = await chosenProposals(ctx, runId, proposalIds, current);
   if (skipped.length) throw new Error(`${skipped[0].reason} Reload the page and choose again.`);
-  if (!chosen.length) throw new Error('Choose at least one proposal to apply.');
-  if (chosen.length > MAX_APPLY_PROPOSALS) throw new Error(`Apply at most ${MAX_APPLY_PROPOSALS} proposals at a time.`);
-  const replayed = combine(files, chosen, 'Apply them one at a time.');
+  if (!asked.length) throw new Error('Choose at least one proposal to apply.');
+  if (asked.length > MAX_APPLY_PROPOSALS) throw new Error(`Apply at most ${MAX_APPLY_PROPOSALS} proposals at a time.`);
+  const { replayed, used: chosen, left } = fit(files, asked);
+  const leftOut = left.length ? `; ${left.length} that change${left.length === 1 ? 's' : ''} the same lines ${left.length === 1 ? 'was' : 'were'} left for the next round` : '';
   const live = await liveDefinition(userToken, workspaceId, modelId, current);
   const target = definition.filesToParts(replayed, live) as Part[];
   const operation = definition.newOperation({
@@ -483,7 +509,7 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   await saveOperationTarget(ctx, runId, String(operation.id), packParts(target));
   await saveOperation(ctx, runId, {
     operation: withoutTarget(operation), kind: 'apply', actor: identity.name, items: chosen.map((proposal) => proposal.itemId), proposalIds: chosen.map((proposal) => proposal.id),
-    summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
+    summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}${leftOut}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
   });
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }
@@ -526,7 +552,7 @@ async function rebaseline(ctx: StoreContext, runId: string, identity: UserIdenti
     if (!row) continue;
     await data.ReviewFinding.update({ id }, {
       status: 'error', headline: STALE_FINDING, evidence: 'The model was changed from the Improve page after this check ran, so its result no longer describes the model.',
-      recommendation: '', fixable: false, updatedAt: new Date(),
+      recommendation: '', progress: '', fixable: false, updatedAt: new Date(),
     });
     await invalidateStaleSignoff(ctx, runId, itemId, 'error').catch(() => undefined);
   }
@@ -626,6 +652,27 @@ export async function improveAdvance(ctx: StoreContext, runId: string, operation
     await release().catch(() => undefined);
     throw error;
   }
+}
+
+// ---- Reports ----
+
+/**
+ * Reads the reports of the model's workspace with the user's own token and keeps which fields of the model each connected report uses, so that every
+ * proposal that needs review can say which reports it can break or change. Nothing is written anywhere but the result, which holds no token. A scan that
+ * cannot say anything (the reports could not be listed, or Fabric refuses to export them) is an error and leaves the earlier result as it was.
+ */
+export async function improveReports(ctx: StoreContext, runId: string, userToken: string): Promise<string> {
+  const { workspaceId, modelId } = await reviewed(ctx, runId, userToken);
+  const scan = await scanReportUsage({ workspaceId, modelId, token: userToken });
+  if (scan.capacityLimited) throw new Error(CAPACITY_LIMIT_TEXT);
+  if (scan.error) throw new Error(`The reports of this workspace could not be listed: ${scan.error}`);
+  // A scan that could read nothing says nothing about what the reports use, and must not replace an earlier one that did: "none found" would be a lie.
+  if (scan.inspected > 0 && scan.unreadable.length >= scan.inspected) {
+    const which = scan.inspected === 1 ? 'The report of this workspace could not be read, so nothing is known about what it uses.' : `None of the ${scan.inspected} reports of this workspace could be read, so nothing is known about what they use.`;
+    throw new Error(`${which} ${scan.unreadable[0].reason} Reading a report needs Read and Write permission on it. An earlier reading, if there is one, was kept.`);
+  }
+  await saveStoredUsage(ctx, runId, toStoredUsage(scan, { workspaceId, modelId, at: new Date(clock()).toISOString() }));
+  return JSON.stringify({ state: await buildState(ctx, runId) });
 }
 
 // ---- Reload ----

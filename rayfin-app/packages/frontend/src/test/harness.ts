@@ -3,7 +3,7 @@ import { createElement, useEffect } from 'react';
 import { vi } from 'vitest';
 import type { AuthSettings, UserAccount } from '@/auth';
 import type { PageProps } from '@/page-contracts';
-import type { Approval, Choice, EvaluationGate, Finding, Route, Run, Section, SettingKey, Signoffs } from '@/review-data';
+import type { Approval, Choice, EvaluationGate, Finding, Readiness, Route, Run, Section, SettingKey, Signoffs, Tier, TierSummary } from '@/review-data';
 
 // Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
 configure({ asyncUtilTimeout: 5_000 });
@@ -82,14 +82,31 @@ export const evaluation = (state: EvaluationGate['state'], extra: Partial<Evalua
   ...extra,
 });
 
+const tierSummary = (tier: Tier, over: Partial<TierSummary> = {}): TierSummary => ({ tier, total: 4, applicable: 4, passed: 4, warned: 0, failed: 0, notAssessed: 0, points: 10, max: 10, ...over });
+/** The readiness the server reports: a model that can be enabled with one caveat, unless overridden. */
+export const readiness = (over: Partial<Readiness> = {}): Readiness => ({
+  verdict: 'conditional', score: 74, band: 'medium',
+  tiers: {
+    showstopper: tierSummary('showstopper', { total: 2, applicable: 2, passed: 2, points: 45, max: 45 }),
+    important: tierSummary('important', { total: 10, applicable: 10, passed: 6, warned: 2, failed: 2, points: 10.5, max: 15 }),
+    nice: tierSummary('nice', { total: 8, applicable: 6, passed: 3, warned: 1, failed: 2, points: 2.5, max: 5 }),
+  },
+  evaluation: { state: 'none', counted: false, points: 0, max: 35 },
+  showstoppers: [{ itemId: 'i01', status: 'pass', state: 'passed', why: 'Copilot joins facts to dimensions through the relationships.', gain: 0 }],
+  blocking: [], confirmed: [], missing: 0, errored: 0, caveats: ['The model has not been tested with questions yet. Evaluate it to earn up to 35 more points.'],
+  ...over,
+});
+
 export type Saved = {
   sections: Section[]; run: Run; results: Finding[]; questionsReady: boolean; signoffs: Signoffs; settings: Approval['settings'];
   /** The evaluation gate the approval reports; none when the server does not report one. */
   evaluation?: EvaluationGate;
+  /** The readiness the approval reports; none when the server does not report it (the page then falls back to the plain gate, which asks for every item to be marked done). */
+  readiness?: Readiness;
 };
 const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
-export const store: { saved: Saved; tokens: number; user?: UserAccount } = {
-  saved: { sections, run, results: [], questionsReady: false, signoffs: {}, settings: freshSettings() }, tokens: 0, user: account,
+export const store: { saved: Saved; tokens: number; user?: UserAccount; /** The reviews of other models the fake server offers next to the last one; none unless a spec sets them. */ earlier: Run[] } = {
+  saved: { sections, run, results: [], questionsReady: false, signoffs: {}, settings: freshSettings() }, tokens: 0, user: account, earlier: [],
 };
 
 /** The same gate the backend computes, so sign-off and approval behaviour in the specs follows the real rules. */
@@ -106,12 +123,15 @@ export function gate(saved: Saved): Approval {
   const reasons: string[] = [];
   if (notRun.length) reasons.push(`${notRun.length} check${notRun.length === 1 ? ' has' : 's have'} not been run yet.`);
   if (errors.length) reasons.push(`${errors.length} check${errors.length === 1 ? ' could' : 's could'} not finish and must be re-run.`);
-  if (pending.length) reasons.push(`${pending.length} item${pending.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
+  // With a readiness the server only asks for the showstoppers that fail; without one, for every item that needs action.
+  if (saved.readiness?.blocking.length) reasons.push(`${saved.readiness.blocking.length} showstopper${saved.readiness.blocking.length === 1 ? ' still fails' : 's still fail'} (${saved.readiness.blocking.join(', ')}). Fix it, or mark it done once you have checked it yourself.`);
+  else if (pending.length && !saved.readiness) reasons.push(`${pending.length} item${pending.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
   return {
     ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, pendingItems: pending, unverified,
     settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`,
     copilotSettingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/settings/datasets/${guid(2)}?experience=power-bi`, settings: saved.settings,
     ...(saved.evaluation ? { evaluation: saved.evaluation } : {}),
+    ...(saved.readiness ? { readiness: saved.readiness } : {}),
   };
 }
 export const reviewJson = (saved: Saved) => ({
@@ -177,6 +197,7 @@ export function resetHarness() {
   vi.resetAllMocks();
   store.tokens = 0;
   store.user = account;
+  store.earlier = [];
   pages.improve = undefined;
   pages.evaluate = undefined;
   seed();
@@ -188,7 +209,7 @@ export function resetHarness() {
   userAuth.account.mockImplementation(() => store.user);
   userAuth.getToken.mockImplementation(async () => `test-token-${++store.tokens}`);
 
-  api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, owner: 'owner', auth: authSettings }));
+  api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, earlier: store.earlier, owner: 'owner', auth: authSettings }));
   api.foundryStatus.invoke.mockResolvedValue(health);
   // The capacity answers at once unless a test says otherwise.
   api.capacityCheck.invoke.mockResolvedValue({ state: 'ok', ms: 400 });

@@ -84,7 +84,7 @@ export function ConfirmDialog({ title, lead, steps, items, itemsLabel, caution, 
 
   // Rendered on the body, like the other dialogs: a card that animates would otherwise become the containing block of this full-screen layer.
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/50 p-4 backdrop-blur-sm sm:items-center">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/50 p-4 backdrop-blur-sm sm:items-center">
       <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={leadId} tabIndex={-1} onKeyDown={onKeyDown}
         className="rise my-auto w-full max-w-xl space-y-4 rounded-2xl bg-white p-6 shadow-2xl ring-1 ring-slate-900/10 outline-none">
         <div className="flex items-start gap-3">
@@ -95,7 +95,7 @@ export function ConfirmDialog({ title, lead, steps, items, itemsLabel, caution, 
           <p id={leadId}>{lead}</p>
           <ol className="list-decimal space-y-1 pl-5">{steps.map((step) => <li key={step}>{step}</li>)}</ol>
           {!!items?.length && (
-            <ul aria-label={itemsLabel} tabIndex={0} className="max-h-40 space-y-1.5 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+            <ul aria-label={itemsLabel} tabIndex={0} className="max-h-40 space-y-1.5 overflow-auto overscroll-contain rounded-xl border border-slate-200 bg-slate-50 p-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
               {items.map((item, index) => <li key={`${index}-${item.label}`} className="flex flex-wrap items-center gap-2"><RiskBadge risk={item.risk} /><span className="min-w-0 flex-1">{item.label}</span></li>)}
             </ul>
           )}

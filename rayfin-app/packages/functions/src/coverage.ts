@@ -1,7 +1,9 @@
 import { foundryGuidance } from './foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS } from './prepForAi.js';
+import { AI_FACT_ITEMS, AI_SCOPE_ITEMS } from './aiScope.js';
 import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS, type Item, type Section } from './engine.js';
 import { contractOf, wordsOf } from './core/fixContracts.js';
+import { TIER_LABELS, recommendedWhy, tierOf, type Tier } from './readiness.js';
 import { routeOf, type Route } from './routes.js';
 
 /**
@@ -25,7 +27,7 @@ export const LIMITS: Record<string, { note: string; says: RegExp }> = {
   i53: { note: 'Derived from this review\'s own verdicts, not from a history of iterations', says: /not from a history of earlier iterations/ },
   i54: { note: 'Deployment pipelines are not read, so only Git is verified', says: /use of deployment pipelines could not be verified/ },
   i76: { note: 'The agent writes the phrasings and the DAX itself: it shows how ambiguous the model is, not how much the real Data Agent varies between attempts', says: /not how much the real Data Agent varies from one attempt to the next/ },
-  i78: { note: 'Q&A retires in December 2026 and its replacement setting is not documented yet: re-assess then', says: /Q&A retires in December 2026/ },
+  i78: { note: 'Not applicable to a model on the Copilot tooling experience, where the service makes Q&A unavailable; otherwise Q&A is being retired (announced for February 2027)', says: /Copilot tooling experience[\s\S]*February 2027/ },
   i79: { note: 'Only the reports of the model\'s own workspace can be listed', says: /Reports in other workspaces cannot be listed from here: say so/ },
 };
 
@@ -42,6 +44,8 @@ export function evidenceSources(item: Pick<Item, 'id'>, section: Pick<Section, '
     'TMDL',
     ...(LIVE_PATTERN.test(how) ? ['live DAX'] : []),
     ...(PREP_FOR_AI_ITEMS.has(item.id) ? ['Prep for AI digest'] : []),
+    ...(AI_SCOPE_ITEMS.has(item.id) ? ['AI scope'] : []),
+    ...(AI_FACT_ITEMS.has(item.id) ? ['Computed facts'] : []),
     ...(section.scope === 'dataagent' || DATA_AGENT_ITEMS.has(item.id) ? ['Data Agent digest'] : []),
     ...(REPORT_ITEMS.has(item.id) || VISUAL_ITEMS.has(item.id) ? ['report scan'] : []),
     ...(GIT_ITEMS.has(item.id) ? ['Git'] : []),
@@ -50,7 +54,7 @@ export function evidenceSources(item: Pick<Item, 'id'>, section: Pick<Section, '
   ];
 }
 
-export interface CoverageRow { id: string; section: string; critical: boolean; text: string; how: string; sources: string[]; fix: string; limit: string }
+export interface CoverageRow { id: string; section: string; critical: boolean; tier: Tier; /** Strongly recommended: an important check with a label of its own. */ recommended: boolean; text: string; how: string; sources: string[]; fix: string; limit: string }
 
 const OTHER_FIXES: Record<Route, string> = {
   'agent-editable': '',
@@ -75,6 +79,8 @@ export function coverageRows(sections: Section[]): CoverageRow[] {
     id: item.id,
     section: section.title,
     critical: item.critical,
+    tier: tierOf(item),
+    recommended: !!recommendedWhy(item),
     text: item.text,
     how: foundryGuidance(item.id).how,
     sources: evidenceSources(item, section),
@@ -97,7 +103,9 @@ const excerpt = (text: string, max = 300) => {
 const SOURCES: [string, string][] = [
   ['TMDL', 'The agent reads the downloaded definition with `list_model_files`, `read_model_file` and `search_model`: the TMDL files, `definition.pbism` and the `Copilot/` parts of Prep for AI.'],
   ['live DAX', 'The agent queries the live model with `run_dax` (DAX and `INFO.*` functions, the returned `executionTimeMs`) with the signed-in user\'s token.'],
-  ['Prep for AI digest', 'The function summarises the `Copilot/` parts (AI instructions with their length against the limit, verified answers with their fields and trigger overlaps, AI data schema, example prompts, Q&A switch) and the storage mode of the tables in the task of every step that has such an item.'],
+  ['Prep for AI digest', 'The function summarises the `Copilot/` parts (AI instructions with their length against the limit, AI data schema, example prompts, Q&A switch) and the storage mode of the tables in the task of every step that has such an item. The verified answers come from Power BI\'s own export of them (the definition API does not return the ones created in Power BI), read when the model is loaded: the digest lists each with its trigger questions, its filters, its fields and the DAX query of its visual, and the trigger overlaps; when the export could not be read it says so, and no check says that there are none. For a model prepared with the Copilot tooling experience it states that Q&A does not apply (the service makes the switch unavailable), so no check recommends turning it on.'],
+  ['AI scope', 'For the checks that judge the model itself (`i01`-`i05`, `i07`-`i13`, `i15`, `i57`-`i77`) the function lists what the AI data schema leaves available and what it excludes, from the same view the evaluation of the model uses. Those checks judge what is in scope: an excluded object never lowers a verdict. `i06` (objects that nothing uses or that the tools generated) and the model-wide facts such as size judge the whole model.'],
+  ['Computed facts', 'For `i08`-`i13` the function counts, from the definition, the descriptions, the synonyms, the names that look technical, the row labels and the summarization of the objects in scope, so the agent judges exact counts instead of approximating them over a hundred kilobytes of TMDL.'],
   ['Data Agent digest', 'The function reads the definition of the supplied Data Agent once and summarises it (instructions, data sources and selected tables, few-shot examples, publishing details, the runtime it is configured for, comparison with the AI data schema) for the Data Agent sections, `i16` and `i22`.'],
   ['report scan', 'The function reads the reports of the model\'s workspace and lists their report-level measures (`i14`) and the titles of their visuals, hidden pages and visuals included (`i79`).'],
   ['Git', 'The function reads the Git connection of the model\'s and the Data Agent\'s workspaces through the Fabric API (`i54`).'],
@@ -127,9 +135,11 @@ export function renderCoverage(sections: Section[]): string {
     '',
     'The column *What the Improve page can propose* says which changes to the model definition count as a fix of the item (see [What counts as a fix of a check](architecture.md#what-counts-as-a-fix-of-a-check)): a proposal that changes anything else, or nothing of the kind, is not offered.',
     '',
-    '| Item | Section | Critical | Checklist item (as served) | How the agent verifies it | Evidence source | What the Improve page can propose | Limit stated in the finding |',
+    'The column *Tier* says how much the item weighs on enabling the model for Copilot: a **showstopper** must be right and stops the final approval while it fails, **important** and **nice to have** items only move the score, and a few important ones are **strongly recommended**, never required. See [Copilot readiness](readiness.md).',
+    '',
+    '| Item | Section | Tier | Checklist item (as served) | How the agent verifies it | Evidence source | What the Improve page can propose | Limit stated in the finding |',
     '|---|---|:---:|---|---|---|---|---|',
-    ...rows.map((row) => `| ${row.id} | ${cell(row.section)} | ${row.critical ? 'yes' : ''} | ${cell(row.text)} | ${cell(excerpt(row.how))} | ${row.sources.join(', ')} | ${cell(row.fix)} | ${cell(row.limit)} |`),
+    ...rows.map((row) => `| ${row.id} | ${cell(row.section)} | ${TIER_LABELS[row.tier]}${row.recommended ? ', strongly recommended' : ''} | ${cell(row.text)} | ${cell(excerpt(row.how))} | ${row.sources.join(', ')} | ${cell(row.fix)} | ${cell(row.limit)} |`),
     '',
   ].join('\n');
 }

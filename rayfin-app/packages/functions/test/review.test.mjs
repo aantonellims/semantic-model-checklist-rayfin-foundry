@@ -5,7 +5,7 @@ import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
-import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { hostedState, foundryStatus, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
 import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
@@ -27,15 +27,32 @@ let requests;
 let modelAccess;
 /** What the Power BI query service answers to every query; a service that is not told to refuse answers nothing the tests need. */
 let queryRefusal;
+/** What Power BI's export of the verified answers returns; undefined means that Power BI refuses it. */
+let verifiedExport;
+/** When set, the Power BI MCP refuses every request until that moment (in milliseconds), the way Power BI blocks a caller that asks too often. */
+let mcpBlockedUntil;
+const blockedWords = (moment) => {
+  const date = new Date(moment);
+  const hours = date.getUTCHours();
+  return `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${date.getUTCFullYear()} ${hours % 12 || 12}:${String(date.getUTCMinutes()).padStart(2, '0')}:${String(date.getUTCSeconds()).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
+};
 const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
 /** The Power BI MCP of the query service, as far as the app uses it: it connects to the model and refuses every query with `queryRefusal`. */
 function queryService(init) {
   const reply = (result, id) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'Content-Type': 'application/json' } });
   if (init.method === 'GET') return new Response(null, { status: 405 });
+  if (mcpBlockedUntil && Date.now() < mcpBlockedUntil) {
+    return new Response(JSON.stringify({ error: { code: -32002, message: `Request is blocked by the upstream service until: ${blockedWords(mcpBlockedUntil)} (UTC)`, data: { errorCode: 'RequestBlocked' } }, jsonrpc: '2.0', id: 0 }), { status: 429 });
+  }
   const body = JSON.parse(init.body);
   if (String(body.method).startsWith('notifications/')) return new Response(null, { status: 202 });
   if (body.method === 'initialize') return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }, body.id);
   const { name } = body.params;
+  if (name === 'model_operations') {
+    // The export of the verified answers is the export itself, not wrapped like the other operations; without `verifiedExport` Power BI refuses it.
+    const text = verifiedExport ?? JSON.stringify({ message: 'The export of the verified answers is not available in this test.' });
+    return reply({ content: [{ type: 'text', text }], isError: verifiedExport === undefined }, body.id);
+  }
   const failed = name === 'dax_query_operations';
   const data = name === 'connection_operations' ? { connectionName: 'pinned' } : name === 'database_operations' ? [{ id: url.split('/').at(-1), name: 'Test model' }] : {};
   return reply({ content: [{ type: 'text', text: JSON.stringify({ message: failed ? queryRefusal : 'OK', data }) }], isError: failed }, body.id);
@@ -45,6 +62,8 @@ beforeEach(() => {
   requests = [];
   modelAccess = 200;
   queryRefusal = 'DAX query execution failed: Query (1, 2) The syntax is incorrect.';
+  verifiedExport = undefined;
+  mcpBlockedUntil = undefined;
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
@@ -99,6 +118,7 @@ test('a missing Foundry secret is a health failure without hiding the saved app 
 test('the app is only offered a last review that this account can continue', async () => {
   const { ctx, rows } = testStore();
   assert.equal(JSON.parse(await hostedState(ctx)).run, null);
+  assert.deepEqual(JSON.parse(await hostedState(ctx)).earlier, [], 'no review, none to offer');
 
   // A review from before per-user sign-in records no account, so it can never be continued and must not look loaded.
   rows.ReviewRun.push({
@@ -123,6 +143,84 @@ test('the app is only offered a last review that this account can continue', asy
     stored.status = status;
     assert.equal(JSON.parse(await hostedState(ctx)).run.status, status);
   }
+});
+
+test('the app also offers the newest review of every other model that has results, and only the ones this account can continue', async () => {
+  const { ctx, rows } = testStore();
+  const urlOf = (digit) => `https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-00000000000${digit}`;
+  const start = async (digit, status, minute) => {
+    const { run } = JSON.parse(await prepareReview(ctx, urlOf(digit), '', token));
+    Object.assign(rows.ReviewRun.find((row) => row.id === run.id), { status, createdAt: new Date(`2026-11-20T10:${minute}:00Z`) });
+    return run.id;
+  };
+  const olderOfB = await start(3, 'complete', '00');
+  const a = await start(2, 'complete', '01');
+  const b = await start(3, 'partial', '02');
+  const c = await start(4, 'ready', '03');
+  const earlier = async () => JSON.parse(await hostedState(ctx)).earlier.map((entry) => entry.id);
+
+  // The last review is offered as before; the others are the newest of each other model that has results (a review nothing was checked in is not one).
+  assert.equal(JSON.parse(await hostedState(ctx)).run.id, c);
+  assert.deepEqual(await earlier(), [b, a], 'one review for each other model, newest first, and not the older review of the model that has a newer one');
+  const [first] = JSON.parse(await hostedState(ctx)).earlier;
+  assert.deepEqual(Object.keys(first).sort(), ['agentModel', 'createdAt', 'dataAgentUrl', 'displayName', 'id', 'modelUrl', 'status']);
+  assert.equal(first.modelUrl, urlOf(3));
+  assert.notEqual(olderOfB, b);
+
+  // The model of the last review is not offered twice, and an address written another way is still the same model.
+  const again = await start(2, 'complete', '04');
+  const state = JSON.parse(await hostedState(ctx));
+  assert.equal(state.run.id, again);
+  assert.deepEqual(state.earlier.map((entry) => entry.id), [b], 'the review of the model that is offered as the last one is not offered again');
+  rows.ReviewRun.find((row) => row.id === a).modelUrl = urlOf(2).replace('app.powerbi.com', 'app.fabric.microsoft.com').replace('/modeling/', '/semanticmodels/');
+  assert.deepEqual(await earlier(), [b]);
+
+  // A review from before per-user sign-in cannot be continued, so it is never offered, and it hides nothing behind it.
+  rows.ReviewRun.push({ id: 'legacy', owner_id: 'test-owner', modelUrl: urlOf(5), dataAgentUrl: '', agentModel: 'x', displayName: 'Old model', status: 'complete', createdAt: new Date('2026-11-20T10:30:00Z') });
+  const withLegacy = JSON.parse(await hostedState(ctx));
+  assert.equal(withLegacy.run, null);
+  assert.deepEqual(withLegacy.earlier.map((entry) => entry.id), [again, b]);
+
+  // At most five, however many models there are.
+  for (const digit of [6, 7, 8, 9]) await start(digit, 'complete', `1${digit}`);
+  rows.ReviewRun.find((row) => row.id === 'legacy').status = 'error';
+  assert.equal((await earlier()).length, 5);
+});
+
+test('a database that cannot tell about the earlier reviews does not stop the app from opening, and offers none', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const { ctx, rows } = testStore();
+  const urlOf = (digit) => `https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-00000000000${digit}`;
+  const ids = [];
+  for (const [digit, minute] of [[2, '00'], [3, '01']]) {
+    const { run } = JSON.parse(await prepareReview(ctx, urlOf(digit), '', token));
+    Object.assign(rows.ReviewRun.find((row) => row.id === run.id), { status: 'complete', createdAt: new Date(`2026-11-20T10:${minute}:00Z`) });
+    ids.push(run.id);
+  }
+  const data = ctx.getDataClient();
+  const real = data.AgentArtifact;
+  // The last review's account can be read; the one of the other model cannot.
+  const flaky = {
+    ...ctx,
+    getDataClient: () => ({
+      ...data,
+      AgentArtifact: {
+        ...real,
+        select: (fields) => {
+          const query = real.select(fields);
+          const where = query.where.bind(query);
+          query.where = (filter) => {
+            if (filter?.referenceId?.eq === ids[0]) throw new Error('HTTP Error 503');
+            return where(filter);
+          };
+          return query;
+        },
+      },
+    }),
+  };
+  const state = JSON.parse(await hostedState(flaky));
+  assert.equal(state.run.id, ids[1], 'the last review is still offered');
+  assert.deepEqual(state.earlier, [], 'and the others are left out instead of failing the page');
 });
 
 test('model preparation validates and normalizes inputs and the user token before reading or storing anything', async () => {
@@ -321,6 +419,48 @@ test('re-running a check updates the same record and does not inflate counters o
   assert.equal(rows.ReviewFinding[0].owner_id, 'test-owner');
   assert.ok(requests.every(({ target }) => !/updateDefinition|refresh|refreshes/.test(target)));
   assert.equal(requests.filter(({ target }) => target.includes('getDefinition')).length, 1);
+});
+
+test('a verdict that counted what is in place is saved with it, reaches the page as parts with what they earn, is sealed with the rest, and is replaced when the check runs again', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const progress = [{ what: 'columns', done: 8, of: 10 }];
+  const counted = (status, extra) => tool('record_item_result', {
+    item_id: 'i01', status, headline: 'Finding i01', evidence: '- **Column:** A[ID]', recommendation: status === 'pass' ? '' : '- Use none for ID summarization.', fixable: false, ...extra,
+  });
+  output = [counted('warn', { progress })];
+  const state = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal(rows.ReviewFinding[0].progress, '[{"what":"columns","done":8,"of":10}]', 'the database holds the parts as JSON text');
+  assert.deepEqual(state.results[0].progress, { parts: progress, percent: 80, earns: 80 }, 'the page is given the parts, how far along they are and what that earns, not the text');
+  assert.deepEqual([state.approval.readiness.tiers.important.counted, state.approval.readiness.tiers.important.inPlace], [1, 80]);
+  assert.equal(state.approval.readiness.tiers.showstopper.counted, undefined);
+
+  const { itemDetails } = await import('../dist/review.js');
+  assert.match(await itemDetails(ctx, run.id, 'i01'), /<p class="progress">In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\.<\/p>/);
+  const report = JSON.parse(await reviewReport(ctx, run.id));
+  assert.match(report.markdown, /_In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\._/);
+  assert.match(report.html, /In place: columns 8 of 10 \(80 %\)\. This check earns 80 % of its points\./);
+
+  // What a step could not save travels sealed back to the page: the parts are part of what the seal covers.
+  const sealed = sealVerdicts(ctx, run.id, [{ itemId: 'i02', status: 'fail', headline: 'Finding i02', evidence: '- x', recommendation: '- y', fixable: false, progress: [{ what: 'tables', done: 1, of: 4 }] }]);
+  const saved = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.deepEqual(saved.results.find((entry) => entry.itemId === 'i02').progress, { parts: [{ what: 'tables', done: 1, of: 4 }], percent: 25, earns: 25 });
+  await assert.rejects(saveReviewFindings(ctx, run.id, sealed.payload.replace('"done":1', '"done":3'), sealed.seal), /do not come from this review/, 'a count that was changed on the way is refused');
+
+  // A later run that counted nothing, a pass, or an execution error leaves no count behind.
+  for (const next of [counted('warn'), counted('pass')]) {
+    output = [next];
+    const again = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+    assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i01').progress, '');
+    assert.equal('progress' in again.results.find((entry) => entry.itemId === 'i01'), false);
+    output = [counted('warn', { progress })];
+    await runReviewItems(ctx, run.id, ['i01'], token);
+  }
+  assert.equal('progress' in JSON.parse(await reviewState(ctx, run.id)).results.find((entry) => entry.itemId === 'i01'), true);
+
+  // A row from before the column existed reads as a check that counted nothing.
+  delete rows.ReviewFinding.find((row) => row.itemId === 'i01').progress;
+  assert.equal('progress' in JSON.parse(await reviewState(ctx, run.id)).results.find((entry) => entry.itemId === 'i01'), false);
 });
 
 test('re-running a check withdraws a tick made against an older verdict, including when the question set changes', async () => {
@@ -823,6 +963,105 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   assert.ok(requests.every(({ target }) => !/updateDefinition|refresh|refreshes/.test(target)));
 });
 
+test('the verified answers that Power BI exports are kept next to the definition, never in it, and reach the agent of the checks that need them', async () => {
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?', 'Show the total'], status: 'translated', error: null, filters: [] }],
+  });
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length, kept.verifiedAnswers[0].questions], ['read', 1, ['What is the total?', 'Show the total']]);
+  const snapshot = await loadSnapshot(ctx, run.id, undefined, true);
+  assert.deepEqual([...snapshot.files.keys()], ['definition/tables/A.tmdl'], 'the definition is what Fabric returned and nothing else');
+  assert.equal(snapshot.service.verifiedAnswers[0].id, 'a1');
+  assert.equal((await loadSnapshot(ctx, run.id)).service, undefined, 'a caller that does not need it does not read it');
+  assert.ok(requests.some(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))), 'Power BI was asked');
+  output = [verdict('i24', 'pass')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: 1 configured \(0 read from the definition, 1 from Power BI's own export/);
+  assert.match(lastPrompt(), /"What is the total\?"; "Show the total"/);
+  assert.match(lastPrompt(), /DAX query of the visual .*`EVALUATE ROW\("v", \[Total\]\)`/);
+});
+
+test('a Power BI that cannot export the verified answers does not stop the model from loading, and the agent is told that they could not be read', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers, kept.reason], ['unavailable', [], 'Power BI MCP: The export of the verified answers is not available in this test.']);
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*could not be read \(Power BI MCP: The export of the verified answers is not available in this test\.\)/);
+  assert.ok(!/- Verified answers: none/.test(lastPrompt()));
+});
+
+test('a block of two minutes on Power BI is not waited for by the page: the step that needs the verified answers asks again, and keeps the answers for the next one', async () => {
+  const { ctx } = testStore();
+  mcpBlockedUntil = Date.now() + 120_000;
+  const started = Date.now();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  assert.ok(Date.now() - started < 10_000, 'the page does not wait for a block of two minutes');
+  const first = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.equal(first.state, 'unavailable');
+  assert.match(first.reason, /blocked by the upstream service until/);
+
+  // A minute or two later: the block is over (the moment it named has passed), and Power BI has one answer.
+  mcpBlockedUntil = undefined;
+  await writeArtifact(ctx, run.id, 'copilot-service', JSON.stringify({ ...first, reason: first.reason.replace(/until: .*? \(UTC\)/, `until: ${blockedWords(Date.now() - 60_000)} (UTC)`) }));
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?'], status: 'translated', error: null, filters: [] }],
+  });
+  const exports = () => requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i01', 'pass')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'copilot-service')).state, 'unavailable', 'a check that does not read the verified answers does not ask for them');
+  assert.equal(exports(), 0);
+
+  output = [verdict('i24', 'pass')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: 1 configured \(0 read from the definition, 1 from Power BI's own export/, 'the agent is told the truth, not that they could not be read');
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length], ['read', 1]);
+  assert.equal(exports(), 1);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the verified answers, which could not be read when the model was loaded, were read now \(1\)/);
+
+  output = [verdict('i25', 'warn')];
+  await runReviewItems(ctx, run.id, ['i25'], token);
+  assert.equal(exports(), 1, 'the next step uses what was kept and does not ask again');
+  assert.match(lastPrompt(), /- Verified answers: 1 configured/);
+});
+
+test('a block that ends within seconds is waited for while the model loads, and a block that is still on is not asked about by a step', async () => {
+  const { ctx } = testStore();
+  verifiedExport = JSON.stringify({ contractVersion: 1, verifiedAnswers: [] });
+  mcpBlockedUntil = Date.now() + 1_000;
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers], ['read', []], 'a few seconds of block do not leave the model without an answer');
+
+  // A review whose stored reading says that Power BI is blocked for two minutes: a step that needs the answers leaves Power BI alone and says so.
+  const second = testStore();
+  const loaded = JSON.parse(await prepareReview(second.ctx, url, '', token));
+  const reason = `Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: ${blockedWords(Date.now() + 120_000)} (UTC)"}}`;
+  await writeArtifact(second.ctx, loaded.run.id, 'copilot-service', JSON.stringify({ state: 'unavailable', reason, verifiedAnswers: [], at: new Date().toISOString() }));
+  const before = requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(second.ctx, loaded.run.id, ['i24'], token);
+  assert.equal(requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length, before, 'Power BI is not asked while it blocks');
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*blocked by the upstream service until/);
+  assert.match(JSON.parse(await readArtifact(second.ctx, loaded.run.id, 'step-trace')).events.join('\n'), /the verified answers could still not be read: Power BI blocks the export until \d\d:\d\d:\d\d UTC/);
+});
+
+test('a review that was loaded before the app read the verified answers says that it did not, instead of saying that there are none', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  rows.AgentArtifact.splice(0, rows.AgentArtifact.length, ...rows.AgentArtifact.filter((row) => row.name !== 'copilot-service'));
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*was not read for this review/);
+});
+
 test('the report-level measures of the connected reports are collected before the agent starts and reach the prompt of i14 only', async () => {
   const { ctx } = testStore();
   const reportId = '00000000-0000-0000-0000-0000000000aa';
@@ -934,6 +1173,6 @@ test('the Git connection and the findings recorded so far are collected for the 
 
   output = [verdict('i47', 'pass')];
   await runReviewItems(ctx, run.id, ['i47'], token);
-  assert.match(lastPrompt(), /i40 fail: Finding i40/);
-  assert.match(lastPrompt(), /2 checks recorded: 1 pass, 0 warn, 1 fail/);
+  assert.match(lastPrompt(), /i40 warn: Finding i40/, 'a check that is nice to have is recorded as a warning at most');
+  assert.match(lastPrompt(), /2 checks recorded: 1 pass, 1 warn, 0 fail/);
 });

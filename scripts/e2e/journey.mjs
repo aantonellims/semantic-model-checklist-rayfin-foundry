@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createReport } from './report.mjs';
-import { expect, groupBy, sleep, ui, waitFor } from './ui.mjs';
+import { expect, groupBy, readScore, sleep, ui, waitFor } from './ui.mjs';
 import { improvePhase } from './journey-improve.mjs';
 import { evaluatePhase } from './journey-evaluate.mjs';
 import { approvalPhase } from './journey-approval.mjs';
@@ -148,10 +148,15 @@ async function journeySteps(world) {
   let loaded = false;
   try {
     await step('The model is chosen from the lists and loaded', async (entry) => {
-      // Without the Review phase the journey needs the checks of an earlier review: the last one is resumed when it is of this model.
+      // Without the Review phase the journey needs the checks of an earlier review: the last one is resumed when it is of this model, otherwise the newest review of this model
+      // that the page lists among the reviews of other models. The page offers them once it has read them from the server, a moment after the agents are ready, so the buttons are waited for.
+      const named = target.modelName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const resume = page.getByRole('button', { name: /^Resume last review/ });
-      if (!phases.has('review') && await resume.count() && (await view.bodyText()).includes(`Last review: ${target.modelName}`)) {
-        await resume.click();
+      const resumeEarlier = page.getByRole('button', { name: new RegExp(`^Resume the review of ${named}(?: · started|$)`) });
+      if (!phases.has('review')) await waitFor(async () => (await resume.count()) > 0 || (await resumeEarlier.count()) > 0, { timeout: 30_000, every: 500, label: 'the buttons that resume a review' }).catch(() => undefined);
+      const lastIsOfThisModel = (await resume.count()) > 0 && new RegExp(`Last review: ${named}(?: · started|\\s|$)`).test(await view.bodyText());
+      if (!phases.has('review') && (lastIsOfThisModel || (await resumeEarlier.count()) > 0)) {
+        await (lastIsOfThisModel ? resume : resumeEarlier.first()).click();
         await waitFor(async () => /Loaded:/.test(await view.bodyText()), { timeout: 150_000, every: 2_000, label: 'the last review to come back' });
         const numbers = await view.reviewNumbers();
         expect(numbers.assessed > 0, 'the last review of this model has results to improve on');
@@ -199,9 +204,13 @@ async function endOfJourney(world) {
     const changed = truth.changedPaths(world.state.before, after);
     entry.detail = changed.length ? `${changed.length} parts differ: ${changed.slice(0, 4).join(', ')}` : 'byte-identical to what it was before';
     // An apply that was not restored leaves a model of someone's changed: the report says so first, and where the way back is.
-    const left = target.writable && world.state.applied === true && world.state.restored !== true;
+    const left = target.writable && world.state.applied === true && world.state.restored !== true && world.state.kept !== true;
     if (left) report.note(`THE MODEL WAS LEFT CHANGED: the journey applied changes and stopped before the restore. ${world.state.beforeFolder ? `Its definition before the journey is kept in ${world.state.beforeFolder}. ` : ''}The app's own backup is in the memory of the rig, and goes when the rig stops.`);
     expect(!left, 'the changes of the apply were put back (the journey stopped before the restore, so the model is left as the apply made it)');
+    if (world.state.kept) {
+      expect(changed.length > 0, 'the model keeps the changes of the apply, as it was asked to (--keep-applied)');
+      return;
+    }
     expect(changed.length === 0, target.writable ? `the model equals the original again after the restore (these differ: ${changed.join(', ')})` : `a read-only journey left the model unchanged (these parts differ: ${changed.join(', ')})`);
   });
   await step('The browser had nothing uncaught to complain about', async (entry) => {
@@ -293,5 +302,29 @@ export async function reviewPhase(world) {
     entry.detail = `${rows.length} verdicts, ${silent.length} without a headline`;
     expect(rows.length === state.reviewRows.length, `every check has a verdict (${state.reviewRows.length - rows.length} have none)`);
     expect(silent.length === 0, `every verdict has a headline (missing: ${silent.map((row) => row.id).join(', ')})`);
+  });
+
+  // The server works the readiness out from the same findings the table shows, so the two have to agree: a showstopper that fails (and that nobody has marked done yet) is "Not ready yet", or "Almost ready" when the evaluation is good, and the score is then held at 79.
+  await step('The readiness card agrees with the table: the showstoppers it lists, its verdict and its score', async (entry) => {
+    const card = page.getByRole('region', { name: /^(Ready to enable|Can be enabled, with caveats|Almost ready|Not ready yet|Finish the review)$/ });
+    expect((await card.count()) === 1, 'the Review page shows the readiness card once the checks have run');
+    const title = (await card.getByRole('heading', { level: 2 }).innerText()).trim();
+    const score = readScore(await card.getByText('Readiness score:').locator('xpath=..').innerText());
+    expect(score, 'the card shows its score ("74 %", or "37 of 50" before an evaluation counts)');
+    const listed = await card.getByRole('list', { name: 'Showstoppers' }).locator('li').evaluateAll((items) => items.map((item) => ({ id: item.getAttribute('data-item'), state: item.getAttribute('data-state') })));
+    const showstoppers = state.reviewRows.filter((row) => row.critical && row.status !== 'not_applicable');
+    expect(JSON.stringify(listed.map((item) => item.id).sort()) === JSON.stringify(showstoppers.map((row) => row.id).sort()), `the card lists the showstoppers of the table that apply (the table has ${showstoppers.map((row) => row.id).join(', ')}; the card lists ${listed.map((item) => item.id).join(', ')})`);
+    const failing = showstoppers.filter((row) => row.status === 'fail').map((row) => row.id);
+    const band = /\b(High|Medium|Low) confidence\b/.exec(await card.innerText())?.[1];
+    if (failing.length) {
+      expect(['Not ready yet', 'Almost ready'].includes(title) && score.points <= 79, `a showstopper fails (${failing.join(', ')}), so the card says "Not ready yet" or "Almost ready" with a score of 79 or less (it says "${title}", ${score.text})`);
+      expect(band !== 'High', `a showstopper fails (${failing.join(', ')}), so the card does not call the score "High" (it says "${band}")`);
+      expect(listed.filter((item) => item.state === 'failing').map((item) => item.id).sort().join() === failing.sort().join(), `the card marks the showstoppers that fail (${failing.join(', ')})`);
+    } else {
+      expect(!['Not ready yet', 'Almost ready'].includes(title), `no showstopper fails, so the card does not say "Not ready yet" or "Almost ready" (it says "${title}", ${score.text})`);
+    }
+    state.readiness = { title, score: score.points, failing };
+    report.metric('Readiness after the review: verdict and score', `${title}, ${score.text}`);
+    entry.detail = `${title}, ${score.text}; ${showstoppers.length} showstoppers apply, ${failing.length} fail${failing.length ? ` (${failing.join(', ')})` : ''}`;
   });
 }

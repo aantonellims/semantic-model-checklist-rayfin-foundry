@@ -40,6 +40,8 @@ const Q = {
   top2sorted: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] DESC',
   top2ascending: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] ASC',
   other: 'EVALUATE ROW("Other", 1)',
+  share: 'EVALUATE ROW("Share", [Large Share])',
+  sharePercent: 'EVALUATE ROW("Share", [Large Share] * 100)',
 };
 const REGIONS = [{ 'Geo[Region]': 'East', '[Sales]': 10 }, { 'Geo[Region]': 'West', '[Sales]': 20 }, { 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }];
 const ANSWERS = () => new Map([
@@ -47,6 +49,7 @@ const ANSWERS = () => new Map([
   [Q.top2, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
   [Q.top2sorted, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
   [Q.top2ascending, [{ 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }]],
+  [Q.share, [{ '[Share]': 0.25 }]], [Q.sharePercent, [{ '[Share]': 25 }]],
 ]);
 
 const question = (overrides = {}) => ({ text: 'What were total sales?', difficulty: 'simple', category: 'total', kind: 'answerable', ordered: false, referenceDax: Q.total, ...overrides });
@@ -55,6 +58,11 @@ const SET = [
   question(), question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
   question({ text: 'Sales by region?', difficulty: 'medium', category: 'group-by', referenceDax: Q.byRegion }),
 ];
+/** What Power BI listed as the verified answers when the model was loaded: the definition does not return the ones created in Power BI. */
+const SERVICE = {
+  state: 'read', at: '2026-03-01T09:00:00.000Z',
+  verifiedAnswers: [{ id: 'va-1', questions: ['Which regions sell the most?', 'Revenue by region'], dax: 'EVALUATE SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales])', status: 'translated', filters: [] }],
+};
 
 // ---- The environment: a review in the test store, and fakes for everything outside the app ----
 
@@ -157,7 +165,7 @@ test('a review that was never evaluated has an empty state with the limits and t
   assert.deepEqual(state.questions, []);
   assert.deepEqual(state.set, { approved: false, source: 'none', context: '', targetCount: 25, batchesDone: [] });
   assert.deepEqual([state.runs, state.results, state.latestRunId], [[], [], undefined]);
-  assert.deepEqual(state.gate, { state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false });
+  assert.deepEqual(state.gate, { state: 'none', threshold: 0.8, ackRequired: false, acknowledged: false });
   assert.deepEqual(state.limits, { maxQuestions: 60, concurrency: 2, batches: 5 });
   assert.equal(state.backend.id, 'simulated');
   assert.match(state.backend.note, /approximates Copilot; it is not Copilot/);
@@ -202,14 +210,14 @@ test('a business-context suggestion uses only model files, verifies quotes and d
   const env = await setup();
   const suggestion = { context: 'The model appears to track orders and sales.', evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'Every order line we sold.' }], unknowns: ['Who uses it?'] };
   env.agent = async ({ tools }) => {
-    assert.deepEqual(Object.keys(tools).sort(), ['list_model_files', 'read_model_file', 'record_business_context', 'search_model']);
+    assert.deepEqual(Object.keys(tools).sort(), ['list_model_files', 'read_model_file', 'record_business_context', 'run_dax', 'search_model']);
     await assert.rejects(tools.record_business_context({ ...suggestion, evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'invented text' }] }), /exact text/);
     await tools.record_business_context(suggestion);
   };
   const result = await json(env.h.evalSuggestContext(env.ctx, RUN, token));
   assert.deepEqual(result.suggestion, suggestion);
   assert.equal((await env.state()).sharedContext, '');
-  assert.equal(env.log.opened, 0);
+  assert.deepEqual([env.log.opened, env.log.closed], [1, 1], 'one connection is opened for the read-only probes and closed again');
   assert.equal(env.log.agents[0].agent, AGENT_NAMES.questions);
 });
 
@@ -1199,6 +1207,7 @@ test('what Fabric says about a failed export is not taken for a failure of the q
 test('starting a run closes one that was left open, and only the ten newest runs are kept', async () => {
   const env = await setup();
   await env.save(SET);
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify(SERVICE));
   const ids = [];
   for (let index = 0; index < 12; index += 1) ids.push(await env.start());
   const state = await env.state();
@@ -1208,13 +1217,45 @@ test('starting a run closes one that was left open, and only the ten newest runs
   assert.ok(state.runs.slice(1).every((run) => run.status === 'stopped'), 'a run that was left open is stopped when a new one starts');
   assert.equal(env.rows.EvalRun.length, 10);
   const names = env.rows.AgentArtifact.map((row) => row.name);
-  for (const gone of ids.slice(0, 2)) assert.ok(!names.some((name) => name.includes(gone)), 'the data of an older run is deleted');
-  for (const kept of ids.slice(2)) assert.ok(names.includes(`eval-definition-${kept}`) && names.includes(`eval-run-${kept}`));
+  for (const gone of ids.slice(0, 2)) assert.ok(!names.some((name) => name.includes(gone)), 'the data of an older run is deleted, what Power BI said about the verified answers included');
+  for (const kept of ids.slice(2)) assert.ok(names.includes(`eval-definition-${kept}`) && names.includes(`eval-run-${kept}`) && names.includes(`eval-copilot-${kept}`));
 });
 
 // ---- Running a question ----
 
 const AI_FILES = new Map([...FILES, ['definition/tables/Geo.tmdl', GEO]]);
+
+test('the assistant of a run is told the verified answers that Power BI listed when the model was loaded, kept with the run', async () => {
+  const env = await setup();
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify(SERVICE));
+  await env.save(SET);
+  const evalRunId = await env.start();
+  assert.deepEqual(JSON.parse(await readArtifact(env.ctx, RUN, `eval-copilot-${evalRunId}`)), SERVICE);
+  // What the review keeps later does not change what this run was started with.
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify({ ...SERVICE, verifiedAnswers: [] }));
+  let context = '';
+  env.agent = async (options) => {
+    context = await options.tools.get_ai_context({});
+    await options.tools.submit_answer({ status: 'answered', dax: Q.total, answer: '1,500', assumptions: 'All time.' });
+  };
+  await env.run(evalRunId, 'q01');
+  assert.match(context, /Verified answers \(a question like these is answered by a ready-made visual\):\n- "Which regions sell the most\?"; "Revenue by region" \(uses Geo\[Region\], Sales\[Total Sales\]\)/);
+});
+
+test('a run of a review that was loaded before the app asked Power BI has no verified answers to tell, and nothing fails', async () => {
+  const env = await setup();
+  await env.save(SET);
+  const evalRunId = await env.start();
+  assert.ok(!env.rows.AgentArtifact.some((row) => row.name === `eval-copilot-${evalRunId}`));
+  let context = '';
+  env.agent = async (options) => {
+    context = await options.tools.get_ai_context({});
+    await options.tools.submit_answer({ status: 'answered', dax: Q.total, answer: '1,500', assumptions: 'All time.' });
+  };
+  await env.run(evalRunId, 'q01');
+  assert.ok(!context.includes('Verified answers'));
+  assert.match(context, /Use \[Total Sales\] for revenue\./);
+});
 
 async function prepared(options = {}) {
   const env = await setup(options);
@@ -1363,23 +1404,31 @@ test('a wrong answer fails with a reason, tags and the changes that would help, 
   assert.deepEqual(result.actual.rows, [[1485]]);
 });
 
-test('an answer with extra rows or columns is partly right, with the reason', async () => {
+test('an answer with extra columns is right, an answer with extra rows is partly right, each with the reason', async () => {
   const { env, evalRunId } = await prepared();
   env.answers.set('EVALUATE ROW("Total", [Total Sales], "Orders", 42)', [{ '[Total]': 1500, '[Orders]': 42 }]);
   env.agent = submits('EVALUATE ROW("Total", [Total Sales], "Orders", 42)');
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.score], ['partial', 0.75]);
-  assert.match(result.hint, /also includes Orders/);
+  assert.deepEqual([result.verdict, result.score], ['pass', 1]);
+  assert.match(result.hint, /also shows Orders, which was not asked for: that does no harm/);
+  const other = await prepared();
+  other.env.answers.set('EVALUATE UNION(ROW("Total", [Total Sales]), ROW("Total", 7))', [{ '[Total]': 1500 }, { '[Total]': 7 }]);
+  other.env.agent = submits('EVALUATE UNION(ROW("Total", [Total Sales]), ROW("Total", 7))');
+  const surplus = await other.env.run(other.evalRunId, 'q01');
+  assert.deepEqual([surplus.result.verdict, surplus.result.score], ['partial', 0.75]);
+  assert.match(surplus.result.hint, /1 row came back that was not asked for/);
 });
 
-test('an answer that needs an object the AI data schema hides is traced to it', async () => {
+test('a refusal that the AI data schema explains is no failure of the model: it earns what an abstention earns, and says where to change the schema', async () => {
   const { env, evalRunId } = await prepared({ list: [question({ text: 'What did the sales cost us?', referenceDax: Q.cost })] });
   env.agent = answersWith({ status: 'cannot_answer', answer: 'There is no cost column I can use.' });
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.evaluatorStatus], ['fail', 'cannot_answer']);
-  assert.deepEqual(result.tags.sort(), ['hidden-from-ai', 'no-answer']);
+  assert.deepEqual([result.verdict, result.score, result.evaluatorStatus], ['abstained', 0.75, 'cannot_answer']);
+  assert.deepEqual(result.tags, ['hidden-from-ai']);
   assert.match(result.hint, /needs Sales\[Cost\], which the AI data schema hides/);
+  assert.match(result.hint, /could not have done otherwise/);
   assert.equal(result.fix.find((entry) => /AI data schema/.test(entry.text)).route, 'user-config');
+  assert.match(result.fix[0].text, /^Include Sales\[Cost\] in the AI data schema \(Prep data for AI\) if you want the assistant to answer this kind of question\.$/);
   assert.equal(result.expected.rows[0][0], 900);
   assert.equal(result.actual, undefined);
 });
@@ -1394,8 +1443,29 @@ test('the evaluator cannot use an object that the AI data schema hides, even tho
     await tools.submit_answer({ status: 'cannot_answer', answer: 'There is no cost column I can use.' });
   };
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.evaluatorStatus], ['fail', 'cannot_answer']);
+  assert.deepEqual([result.verdict, result.evaluatorStatus], ['abstained', 'cannot_answer']);
   assert.ok(result.tags.includes('hidden-from-ai'));
+});
+
+test('a question that needs nothing hidden is still failed when the assistant says that it cannot answer', async () => {
+  const { env, evalRunId } = await prepared({ list: [question({ text: 'How many orders?', referenceDax: Q.count })] });
+  env.agent = answersWith({ status: 'cannot_answer', answer: 'I cannot find orders.' });
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.score], ['fail', 0]);
+  assert.deepEqual(result.tags, ['no-answer']);
+});
+
+test('a question that asks for a percentage is passed with the percentage; the same figure for a question that does not ask for one is partly right', async () => {
+  const { env, evalRunId } = await prepared({ list: [
+    question({ text: 'What percentage of the orders were large?', category: 'ratio', referenceDax: Q.share }),
+    question({ text: 'How large was the share of large orders?', category: 'ratio', referenceDax: Q.share }),
+  ] });
+  env.agent = submits(Q.sharePercent);
+  const asked = (await env.run(evalRunId, 'q01')).result;
+  assert.deepEqual([asked.verdict, asked.score, asked.tags], ['pass', 1, []]);
+  assert.match(asked.hint, /It gives the figure as a percentage where the model holds a fraction/);
+  const unsaid = (await env.run(evalRunId, 'q02')).result;
+  assert.deepEqual([unsaid.verdict, unsaid.score, unsaid.tags], ['partial', 0.5, ['unit-mismatch']]);
 });
 
 test('a question the model cannot answer is passed by saying so, and answering anyway is a hallucination', async () => {
@@ -1558,6 +1628,47 @@ test('a query service that is too slow is reported as that, and is not tried aga
   const saved = await env.save([question()]);
   assert.equal(saved.state.questions[0].invalidReason, 'The reference query did not run: The Power BI query service took too long to answer.');
   assert.deepEqual([env.log.queries.length, env.log.sleeps], [1, []]);
+});
+
+test('a block that Power BI says ends within seconds is waited for before the second try, and a block of two minutes is not', async () => {
+  const blocked = (until) => `Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: ${until} (UTC)","data":{"errorCode":"RequestBlocked"}}}`;
+  const soon = await setup();
+  soon.transportError = blocked('3/1/2026 10:00:30 AM');
+  soon.flaky.set(Q.total, 1);
+  soon.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  const kept = await json(soon.h.evalGenerate(soon.ctx, RUN, 0, '', token));
+  assert.equal(kept.added, 1, 'the second try, after the block, worked');
+  assert.equal(soon.log.sleeps.length, 1);
+  assert.ok(soon.log.sleeps[0] > 10_000 && soon.log.sleeps[0] <= 31_000, `it waited for the end of the block (${soon.log.sleeps[0]} ms)`);
+
+  const long = await setup();
+  long.transportError = blocked('3/1/2026 10:02:00 AM');
+  long.flaky.set(Q.total, 2);
+  long.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  const lost = await json(long.h.evalGenerate(long.ctx, RUN, 0, '', token));
+  assert.equal(lost.added, 0);
+  assert.deepEqual(long.log.sleeps, [1500], 'two minutes is not waited for: the usual pause, one more try, then the plain reason');
+  assert.match(lost.dropped[0].reason, /did not answer/);
+});
+
+test('an assistant that gives up because the query service did not answer its queries has not failed the model: the question is an error, in no score', async () => {
+  const { env, evalRunId } = await prepared();
+  env.agent = async ({ tools }) => {
+    const signal = AbortSignal.timeout(10_000);
+    await tools.get_ai_context({});
+    env.flaky.set(Q.total, 2);
+    await assert.rejects(tools.run_dax({ query: Q.total }, signal), /did not answer/);
+    await tools.submit_answer({ status: 'cannot_answer', dax: '', answer: 'I could not run the query.', assumptions: '' });
+  };
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.equal(result.verdict, 'error', 'not a wrong answer, and not a "no answer"');
+  assert.match(result.hint, /^The Power BI query service did not answer\. Try again in a moment\. The assistant could not run its queries, so this question is not in the score\. Run the evaluation again\.$/);
+  assert.deepEqual(result.tags, []);
+
+  // An assistant that gave up for another reason has failed it as before.
+  const other = await prepared();
+  other.env.agent = answersWith({ status: 'cannot_answer', dax: '', answer: 'I do not know.', assumptions: '' });
+  assert.notEqual((await other.env.run(other.evalRunId, 'q01')).result.verdict, 'error');
 });
 
 test('the queries of the assistant get the same second try, and its final query is reported plainly when the service stays down', async () => {
@@ -1881,6 +1992,35 @@ test('a run in which nothing could be answered is an error, not a score of zero'
   assert.equal(env.rows.EvalRun[0].confidencePermille, -1);
 });
 
+test('a question that ended in an error is in no score, and a run in which fewer than half of the questions could be scored has none', async () => {
+  const gone = new Error('Power BI MCP: DAX query execution failed: The column was removed.');
+  const env = await setup();
+  await env.save(SET);
+  const evalRunId = await env.start();
+  env.answers.set(Q.total, gone);
+  for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.byRegion]]) {
+    env.agent = submits(dax);
+    await env.run(evalRunId, id);
+  }
+  const [run] = (await env.finish(evalRunId)).runs;
+  assert.deepEqual([run.status, run.confidence, run.answered, run.questionCount], ['complete', 1, 3, 3], 'the two that were scored decide, and the error does not count as a failure');
+  assert.deepEqual(run.counts, { pass: 2, partial: 0, fail: 0, error: 1, abstained: 0 });
+  assert.deepEqual(run.byDifficulty, { simple: { total: 1, passed: 1 }, medium: { total: 1, passed: 1 } }, 'and it is in no group');
+
+  const mostly = await setup();
+  await mostly.save(SET);
+  const mostlyRun = await mostly.start();
+  mostly.answers.set(Q.total, gone);
+  mostly.answers.set(Q.count, gone);
+  for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.byRegion]]) {
+    mostly.agent = submits(dax);
+    await mostly.run(mostlyRun, id);
+  }
+  const state = await mostly.finish(mostlyRun);
+  assert.deepEqual([state.runs[0].status, state.runs[0].confidence, state.runs[0].answered, state.gate.state], ['stopped', undefined, 3, 'none'], 'one question scored of three says too little: no confidence, and the approval does not use it');
+  assert.equal(mostly.rows.EvalRun[0].confidencePermille, -1);
+});
+
 test('finishing twice gives the same answer, and finishing an unknown run is refused', async () => {
   const env = await setup();
   const { evalRunId, state } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
@@ -1920,7 +2060,7 @@ test('the gate says "stale" when the model changed since the evaluation, and "no
   assert.equal((await env.h.evaluationGate(env.ctx, RUN)).state, 'ok');
   await env.writeSnapshot(CHANGED);
   const stale = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([stale.state, stale.runId, stale.ackRequired, stale.acknowledged, stale.score], ['stale', evalRunId, true, false, 1]);
+  assert.deepEqual([stale.state, stale.runId, stale.ackRequired, stale.acknowledged, stale.score], ['stale', evalRunId, false, false, 1]);
   const state = await env.state();
   assert.equal(state.runs[0].current, false);
   assert.equal(state.gate.state, 'stale');
@@ -1939,7 +2079,7 @@ test('the gate follows the threshold of 80 percent exactly', async () => {
   assert.deepEqual([high.state, high.ackRequired, high.score, high.finishedAt], ['ok', false, 1, '2026-02-01T01:00:00.000Z']);
   assert.equal((await gateFor(800)).state, 'ok', 'exactly the threshold is enough');
   const low = await gateFor(799);
-  assert.deepEqual([low.state, low.ackRequired, low.score], ['low', true, 0.799]);
+  assert.deepEqual([low.state, low.ackRequired, low.score], ['low', false, 0.799]);
   assert.equal((await gateFor(0)).state, 'low');
   assert.equal((await gateFor(1000, false)).state, 'stale', 'a changed model is stale whatever the score');
 });
@@ -1978,7 +2118,7 @@ test('a gate that cannot be read is the cautious one and never breaks the approv
   const env = await setup();
   const data = env.ctx.getDataClient();
   const broken = { ...env.ctx, getDataClient: () => ({ ...data, EvalRun: { select: () => { throw new Error('the table is missing'); } } }) };
-  assert.deepEqual(await env.h.evaluationGate(broken, RUN), { state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false });
+  assert.deepEqual(await env.h.evaluationGate(broken, RUN), { state: 'none', threshold: 0.8, ackRequired: false, acknowledged: false });
 });
 
 test('the page still loads when the stored snapshot cannot be read: the runs are then simply not current', async () => {
@@ -1993,64 +2133,36 @@ test('the page still loads when the stored snapshot cannot be read: the runs are
 
 // ---- Acknowledging ----
 
-test('an acknowledgment accepts one situation: this run (or none) in this state', async () => {
+test('an acknowledgment accepts nothing and records nothing: the approval never waits for the evaluation', async () => {
   const env = await setup();
   const gate = async () => (await json(env.h.evalAcknowledge(env.ctx, RUN, '', token))).gate;
   const none = await gate();
-  assert.deepEqual([none.state, none.ackRequired, none.acknowledged], ['none', true, true]);
-  const [row] = env.rows.ReviewApproval;
-  assert.deepEqual([row.setting, row.outcome, row.method, row.actor, row.runId, row.owner_id], ['evaluationAck', 'attested', 'manual', 'Test User', RUN, 'test-owner']);
-  assert.deepEqual(JSON.parse(row.message), { evalRunId: '', state: 'none' });
-  assert.equal(row.modelFingerprint, fingerprintFiles(FILES));
-  assert.match(row.id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual([none.state, none.ackRequired, none.acknowledged], ['none', false, false]);
   await gate();
-  assert.equal(env.rows.ReviewApproval.length, 1, 'accepting twice records once');
-  assert.equal((await env.h.evaluationGate(env.ctx, RUN)).acknowledged, true);
+  assert.equal(env.rows.ReviewApproval.length, 0);
+  assert.equal((await env.h.evaluationGate(env.ctx, RUN)).ackRequired, false);
 });
 
-test('an acknowledgment does not carry over to a different run or a different state', async () => {
+test('whatever the evaluation, the gate never requires an acknowledgment and nothing is recorded by accepting', async () => {
   const env = await setup();
-  await json(env.h.evalAcknowledge(env.ctx, RUN, '', token));
   const { evalRunId } = await evaluated(env, SET, { ...ANSWERS_ALL_RIGHT, 'What were total sales?': Q.net });
   const low = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([low.state, low.runId, low.ackRequired, low.acknowledged], ['low', evalRunId, true, false]);
+  assert.deepEqual([low.state, low.runId, low.ackRequired, low.acknowledged], ['low', evalRunId, false, false]);
   const accepted = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([accepted.state, accepted.acknowledged], ['low', true]);
-  assert.deepEqual(JSON.parse(env.rows.ReviewApproval.at(-1).message), { evalRunId, state: 'low', score: 0.75 });
+  assert.deepEqual([accepted.state, accepted.ackRequired, accepted.acknowledged], ['low', false, false]);
   await env.writeSnapshot(CHANGED);
   const stale = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([stale.state, stale.acknowledged], ['stale', false], 'the model changed: the old acceptance no longer applies');
+  assert.deepEqual([stale.state, stale.ackRequired, stale.acknowledged], ['stale', false, false]);
   const again = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([again.state, again.acknowledged], ['stale', true]);
-  assert.equal(env.rows.ReviewApproval.length, 3);
+  assert.deepEqual([again.state, again.ackRequired, again.acknowledged], ['stale', false, false]);
+  assert.equal(env.rows.ReviewApproval.length, 0);
 });
 
-test('an acceptance of an old result does not carry over to a model that changed again after it', async () => {
-  const env = await setup();
-  const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
-  await env.writeSnapshot(CHANGED);
-  const first = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([first.state, first.acknowledged], ['stale', true]);
-  await env.writeSnapshot(new Map([...CHANGED, ['definition/tables/Geo.tmdl', `${GEO}\tcolumn Country\n\tcolumn City\n`]]));
-  const later = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([later.state, later.runId, later.ackRequired, later.acknowledged], ['stale', evalRunId, true, false], 'the same state and the same run, but not the model that was accepted');
-  const second = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([second.state, second.acknowledged], ['stale', true]);
-  assert.equal(env.rows.ReviewApproval.length, 2);
-  assert.notEqual(env.rows.ReviewApproval[0].modelFingerprint, env.rows.ReviewApproval[1].modelFingerprint);
-  assert.equal((await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate.acknowledged, true);
-  assert.equal(env.rows.ReviewApproval.length, 2, 'accepting the same model twice records once');
-});
-
-test('there is nothing to accept when the evaluation is fine, and a stale page cannot accept a different situation', async () => {
+test('an acknowledgment request still needs a valid run id', async () => {
   const env = await setup();
   const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
   const ok = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
   assert.deepEqual([ok.state, ok.ackRequired, ok.acknowledged], ['ok', false, false]);
-  assert.equal(env.rows.ReviewApproval.length, 0);
-  await env.writeSnapshot(CHANGED);
-  await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, '', token), /evaluation changed while this page was open/);
-  await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, '30000000-0000-4000-8000-000000000009', token), /evaluation changed while this page was open/);
   await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, 'x', token), /not a valid identifier/);
   await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, 5, token), /not an evaluation run/);
   assert.equal(env.rows.ReviewApproval.length, 0);

@@ -91,6 +91,10 @@ const CASES = [
   ['a date-time at midnight is the date', table(['D'], ['2023-01-31']), table(['D'], ['2023-01-31T00:00:00']), {}, 'pass', 1],
   ['a date-time with a time is not the date', table(['D'], ['2023-01-31']), table(['D'], ['2023-01-31T10:30:00']), {}, 'fail', 0],
   ['a boolean written as text', table(['Flag'], [true]), table(['Flag'], ['TRUE']), {}, 'pass', 1],
+  ['a month written as year and month and as month and year', table(['M', 'Units'], ['2026-03', 288], ['2026-04', 371]), table(['Month', 'Units'], ['March 2026', 288], ['Apr-2026', 371]), {}, 'pass', 1],
+  ['a month in the other order, abbreviated', table(['M'], ['2026-09']), table(['M'], ['2026 Sept']), {}, 'pass', 1],
+  ['another month is another answer', table(['M'], ['2026-03']), table(['M'], ['April 2026']), {}, 'fail', 0],
+  ['text that only starts like a month is text', table(['M'], ['may 2026 target']), table(['M'], ['2026-05']), {}, 'fail', 0],
   // several rows and their order
   ['the same rows in the same order', sales(regions), sales(regions), {}, 'pass', 1],
   ['the same rows in another order when order does not matter', sales(regions), sales([...regions].reverse()), {}, 'pass', 1],
@@ -104,7 +108,13 @@ const CASES = [
   ['columns in another order', sales(regions), table(['[Sales]', 'Geo[Region]'], ...regions.map(([region, value]) => [value, region])), {}, 'pass', 1],
   ['underscores and spaces in a header are the same', table(['Total_Sales'], [5]), table(['Total Sales'], [5]), {}, 'pass', 1],
   ['other names for the same values', sales(regions), sales(regions, ['Area', 'Revenue']), {}, 'pass', 1],
-  ['an extra column next to everything expected', sales(regions), sales(regions.map(([region, value], rank) => [region, value, rank + 1]), ['Region', 'Sales', 'Rank']), {}, 'partial', 0.75],
+  ['an extra column next to everything expected does no harm', sales(regions), sales(regions.map(([region, value], rank) => [region, value, rank + 1]), ['Region', 'Sales', 'Rank']), {}, 'pass', 1],
+  ['an extra text column next to a small count that matched by its header', table(['[Orders]'], [5]), table(['Customer', 'Orders'], ['X', 5]), {}, 'pass', 1],
+  ['an extra number column next to a figure with decimals that matched only by its value', table(['[Share]'], [0.8512]), table(['[Part]', '[Pct]'], [3, 0.8512]), {}, 'pass', 1],
+  ['an extra number column next to several rows that matched by their values', table(['P', 'V'], ['A', 300], ['B', 200], ['C', 100]), table(['P', 'Units', 'Qty'], ['A', 9, 300], ['B', 8, 200], ['C', 7, 100]), {}, 'pass', 1],
+  ['an extra number column next to a count that shares a word with its name', table(['[Orders]'], [5]), table(['[Total Orders]', '[Revenue]'], [5, 900]), {}, 'pass', 1],
+  ['an extra number column next to a small count that matched only by its value could be the wrong one', table(['[Orders]'], [5]), table(['[Units]', '[Lines]'], [3, 5]), {}, 'partial', 0.75],
+  ['small ranks that matched only by their values could be the wrong column too', table(['P', 'V'], ['A', 3], ['B', 2], ['C', 1]), table(['P', 'Units', 'Qty'], ['A', 9, 3], ['B', 8, 2], ['C', 7, 1]), {}, 'partial', 0.75],
   ['an extra row next to everything expected', table(['Region', 'Sales'], ['East', 10]), sales(regions), {}, 'partial', 0.75],
   ['an extra row and an extra column', table(['Region', 'Sales'], ['East', 10]), sales(regions.map(([region, value]) => [region, value, 1]), ['Region', 'Sales', 'Rank']), {}, 'partial', 0.75],
   ['a missing number column', sales(regions), table(['Region'], ...regions.map(([region]) => [region])), {}, 'fail', 0],
@@ -123,11 +133,14 @@ const CASES = [
   ['no rows at all', table(['[Total]'], [1]), table(['[Total]']), {}, 'fail', 0],
   ['one wrong value among four', sales(regions), sales([['East', 10], ['West', 20], ['North', 31], ['South', 40]]), {}, 'partial', 0.5],
   ['other names, with a row missing', sales(regions), sales(regions.slice(0, 3), ['Area', 'Revenue']), {}, 'partial', 0.5],
-  // units
-  ['a fraction given as a percentage', table(['[Margin]'], [0.25]), table(['[Margin]'], [25]), {}, 'fail', 0],
-  ['a percentage given as a fraction', table(['[Margin]'], [25]), table(['[Margin]'], [0.25]), {}, 'fail', 0],
-  ['a percentage under another name', table(['[Margin]'], [0.25]), table(['[Margin %]'], [25]), {}, 'fail', 0],
-  ['every row scaled by 100', table(['P', 'M'], ['A', 0.1], ['B', 0.2]), table(['P', 'M'], ['A', 10], ['B', 20]), {}, 'fail', 0],
+  // units: the numbers are right up to a factor of 100, which is what the model leaves unsaid
+  ['a fraction given as a percentage', table(['[Margin]'], [0.25]), table(['[Margin]'], [25]), {}, 'partial', 0.5],
+  ['a percentage given as a fraction', table(['[Margin]'], [25]), table(['[Margin]'], [0.25]), {}, 'partial', 0.5],
+  ['a percentage under another name', table(['[Margin]'], [0.25]), table(['[Margin %]'], [25]), {}, 'partial', 0.5],
+  ['every row scaled by 100', table(['P', 'M'], ['A', 0.1], ['B', 0.2]), table(['P', 'M'], ['A', 10], ['B', 20]), {}, 'partial', 0.5],
+  ['a percentage given as text', table(['[Margin]'], [0.25]), table(['[Margin]'], ['25']), {}, 'partial', 0.5],
+  ['a percentage that comes with a number column missing', table(['[Margin]', '[Cost]'], [0.25, 10]), table(['[Margin]'], [25]), {}, 'fail', 0],
+  ['a scaled answer with a row that nothing expected is not only a matter of units', table(['M', 'V'], ['A', 0.1]), table(['M', 'V'], ['A', 10], ['Z', 3]), {}, 'fail', 0],
   ['a result that is not a pure scale', table(['P', 'M'], ['A', 0.1], ['B', 0.2]), table(['P', 'M'], ['A', 10], ['B', 0.3]), {}, 'fail', 0],
   ['the result of the query tool itself', table(['Geo[Region]', '[Sales]'], ['East', 10]), { rowCount: 1, rows: [{ 'Geo[Region]': 'East', '[Sales]': 10 }] }, {}, 'pass', 1],
   ['a number column under another name with other numbers', sales(regions), sales(regions.map(([region, value]) => [region, value + 1]), ['Region', 'Revenue']), {}, 'fail', 0],
@@ -153,6 +166,9 @@ test('a number that is off by exactly 100 times is a unit mismatch, and anything
   assert.equal(unit(table(['P', 'M'], ['A', 0.1], ['B', 0.2]), table(['P', 'M'], ['A', 10], ['B', 0.02])), null, 'one up, one down');
   assert.equal(unit(table(['P', 'M'], ['A', 1], ['B', 2], ['C', 3]), table(['P', 'M'], ['A', 100], ['B', 200], ['X', 5])), null, 'a row that does not fit the pattern');
   assert.equal(unit(table(['[M]'], ['abc']), table(['[M]'], ['abd'])), null, 'text');
+  const keys = Array.from({ length: 120 }, (_, index) => `k${index}`);
+  assert.equal(unit(table(['K', 'V'], ...keys.map((key, index) => [key, index + 1])), table(['K', 'V'], ...keys.map((key, index) => [key, (index + 1) * 100]))), null, 'a list of differences that was cut short is not claimed to be a pure scale');
+  assert.deepEqual(unit(table(['K', 'V'], ...keys.slice(0, 20).map((key, index) => [key, index + 1])), table(['K', 'V'], ...keys.slice(0, 20).map((key, index) => [key, (index + 1) * 100]))), { factor: 100 }, 'while a whole one is');
 });
 
 test('a comparison reports what matched, what is missing and what is extra', () => {
@@ -321,6 +337,24 @@ test('a right answer needs no explanation and a question with several readings m
   assert.deepEqual(abstained.fix, []);
 });
 
+test('a right answer that shows more than was asked is still right, and the hint says it does no harm', () => {
+  const scored = finish(sales(regions), table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank])));
+  assert.equal(scored.verdict, 'pass');
+  assert.deepEqual(diagnoseCase(scored), { tags: [], hint: 'The answer matches the expected result. It also shows Rank, which was not asked for: that does no harm.', fix: [] });
+  const entity = finish(table(['[Sales]'], [135007261.5]), table(['Customer Name', 'Sales'], ['Nordic Energy', 135007261.5]));
+  assert.equal(entity.verdict, 'pass', 'the entity that the question names next to its number');
+  const difference = finish(table(['[Change]'], [1233416069.75]), table(['Gross 2024', 'Gross 2025', 'Change'], [1748285379, 2981701448.75, 1233416069.75]));
+  assert.equal(difference.verdict, 'pass', 'the two figures next to their difference');
+});
+
+test('an answer whose numbers are right is not told to route to another measure, however it got there', () => {
+  const extraRow = finish(table(['[Sales]'], [5]), table(['[Sales]'], [5], [6]));
+  assert.equal(extraRow.verdict, 'partial');
+  const found = diagnoseCase({ ...extraRow, referenceDax: 'EVALUATE ROW("x", [Net Sales])', evaluatorDax: 'EVALUATE ROW("x", [Gross Sales])' });
+  assert.ok(!found.tags.includes('different-measure'));
+  assert.ok(!found.fix.some((entry) => /routes this kind of question|Improve the description/.test(entry.text)));
+});
+
 test('an answer that used another measure points at the measure the question needed', () => {
   const found = diagnoseCase({
     ...finish(table(['[Total]'], [100]), table(['[Total]'], [90])),
@@ -343,23 +377,40 @@ test('an answer that used another measure points at the measure the question nee
   assert.ok(!ownMeasure.tags.includes('different-measure'), 'a measure the query defines itself is not a different one');
 });
 
-test('an answer that needed something the AI data schema hides says so and says where to change it', () => {
+test('a refusal that needed something the AI data schema hides is an abstention that says so and says where to change it', () => {
   const hidden = { tables: ['Secret'], columns: ['Sales[Cost]'], measures: ['Sales[Margin]'] };
   const cases = [
     ['EVALUATE ROW("c", SUM(Sales[Cost]))', 'Sales[Cost]'], ['EVALUATE ROW("m", [Margin])', 'Sales[Margin]'], ['EVALUATE ROW("m", Sales[Margin])', 'Sales[Margin]'],
     ["EVALUATE ROW(\"n\", COUNTROWS('Secret'))", 'Secret'], ['EVALUATE ROW("n", COUNTROWS(secret))', 'Secret'],
   ];
   for (const [referenceDax, name] of cases) {
-    const found = diagnoseCase({ question: answerable, verdict: 'fail', status: 'cannot_answer', referenceDax, hidden });
-    assert.ok(found.tags.includes('hidden-from-ai'), referenceDax);
-    assert.ok(found.tags.includes('no-answer'), referenceDax);
+    const found = diagnoseCase({ question: answerable, verdict: 'abstained', status: 'cannot_answer', referenceDax, hidden });
+    assert.deepEqual(found.tags, ['hidden-from-ai'], referenceDax);
     assert.match(found.hint, new RegExp(`needs ${name.replace(/[[\]]/g, '\\$&')}`), referenceDax);
+    assert.match(found.hint, /it could not have done otherwise.*earns 75 %/, referenceDax);
     assert.equal(found.fix.find((entry) => /AI data schema/.test(entry.text)).route, 'user-config');
   }
+  // What is told apart: a question that needs nothing hidden is failed when the assistant cannot answer it, and a reading to ask about stays a clarification.
   const visible = diagnoseCase({ question: answerable, verdict: 'fail', status: 'cannot_answer', referenceDax: 'EVALUATE ROW("c", SUM(Sales[Amount]))', hidden });
   assert.ok(!visible.tags.includes('hidden-from-ai'));
+  assert.ok(visible.tags.includes('no-answer'));
   const text = diagnoseCase({ question: answerable, verdict: 'fail', status: 'cannot_answer', referenceDax: 'EVALUATE ROW("c", "Sales[Cost] and [Margin]")', hidden });
   assert.ok(!text.tags.includes('hidden-from-ai'), 'names inside a string are not references');
+  const asked = diagnoseCase({ question: answerable, verdict: 'abstained', status: 'needs_clarification', referenceDax: 'EVALUATE ROW("c", SUM(Sales[Cost]))', hidden });
+  assert.deepEqual(asked.tags, ['needs-clarification'], 'asking back about a reading is still asking back');
+  assert.deepEqual(asked.fix, []);
+});
+
+test('a question that needs what the AI data schema hides is abstained, not failed, when the assistant says that it cannot answer; any other answer is graded as usual', () => {
+  const ground = table(['[Total]'], [100]);
+  const asked = (question, answer) => scoreQuestion({ question: { kind: 'answerable', ...question }, grounds: [ground], answer });
+  assert.deepEqual(asked({ needsHidden: true }, { status: 'cannot_answer' }), { verdict: 'abstained', score: 0.75 });
+  assert.deepEqual(asked({ needsHidden: false }, { status: 'cannot_answer' }), { verdict: 'fail', score: 0 }, 'what the assistant could have used is held against it');
+  assert.deepEqual(asked({}, { status: 'cannot_answer' }), { verdict: 'fail', score: 0 });
+  assert.deepEqual(asked({ needsHidden: true }, { status: 'needs_clarification' }), { verdict: 'fail', score: 0 }, 'asking back about a question without readings is not a refusal');
+  assert.equal(asked({ needsHidden: true }, { status: 'answered', result: table(['[Total]'], [100]) }).verdict, 'pass', 'an answer that is right is right');
+  assert.equal(asked({ needsHidden: true }, { status: 'answered', result: table(['[Total]'], [7]) }).verdict, 'fail', 'and one that is wrong is wrong');
+  assert.equal(asked({ needsHidden: true }, { status: 'none' }).verdict, 'error');
 });
 
 test('a measure the AI data schema hides is not one the assistant could have chosen, so only the schema is blamed', () => {
@@ -428,16 +479,64 @@ test('a comparison turns into tags and a sentence about what is wrong', () => {
   assert.match(order.hint, /different order/);
   const extraColumn = diagnoseCase(finish(sales(regions), table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank]))));
   assert.deepEqual(extraColumn.tags, []);
-  assert.equal(extraColumn.hint, 'The answer is right but also includes Rank, which was not asked for.');
+  assert.equal(extraColumn.hint, 'The answer matches the expected result. It also shows Rank, which was not asked for: that does no harm.');
+  const extraRowAndColumn = diagnoseCase(finish(table(['Region', 'Sales'], ['East', 10]), table(['Region', 'Sales', 'Rank'], ...regions.map(([region, value], rank) => [region, value, rank]))));
+  assert.deepEqual(extraRowAndColumn.tags, ['extra-rows']);
+  assert.equal(extraRowAndColumn.hint, '3 rows came back that were not asked for.');
 });
 
-test('a unit mismatch is named as such, with the factor in the sentence and advice about the measure', () => {
+test('a unit mismatch is named as such, with the factor in the sentence and advice about the measure, and it is partly right', () => {
   const large = diagnoseCase(finish(table(['[Margin]'], [0.25]), table(['[Margin]'], [25])));
   assert.deepEqual(large.tags, ['unit-mismatch']);
   assert.match(large.hint, /100 times too large \(25 instead of 0\.25\)/);
   assert.deepEqual(large.fix.map((entry) => entry.route), ['agent-editable', 'user-config']);
   const small = diagnoseCase(finish(table(['[Margin]'], [25]), table(['[Margin]'], [0.25])));
   assert.match(small.hint, /100 times too small/);
+  assert.deepEqual([finish(table(['[Margin]'], [0.25]), table(['[Margin]'], [25])).verdict], ['partial']);
+});
+
+test('the same figures laid out in rows instead of columns, or the other way round, are the same answer; a coincidence of numbers is not', () => {
+  const wide = table(['Margin 2024', 'Margin 2025'], [0.3192774789544502, 0.3101998519560041]);
+  const long = table(['Year', 'Gross Profit Margin'], [2024, 0.3192774789544502], [2025, 0.3101998519560041]);
+  const asked = grade(wide, long);
+  assert.deepEqual([asked.verdict, asked.score, asked.comparison.reshaped], ['pass', 1, true], 'a column for each year, answered with a row for each year');
+  assert.deepEqual([grade(long, wide).verdict, grade(long, wide).comparison.reshaped], ['pass', true], 'and the other way round');
+  const byRegion = table(['Region', 'Sales'], ['East', 10], ['West', 20]);
+  assert.equal(grade(table(['Sales East', 'Sales West'], [10, 20]), byRegion).verdict, 'pass', 'labels that are words');
+  assert.equal(grade(wide, table(['Year', 'Margin', 'Rank'], [2025, 0.3101998519560041, 2], [2024, 0.3192774789544502, 1])).verdict, 'pass', 'in any order, with a column that was not asked for');
+  assert.equal(grade(wide, table(['Year', 'Margin'], [2024, 0.3192774789544502], [2025, 0.4])).verdict, 'fail', 'a figure that is not the expected one');
+  assert.equal(grade(wide, table(['Year', 'Margin'], [2023, 0.3192774789544502], [2025, 0.3101998519560041])).verdict, 'fail', 'a label that the header does not say');
+  assert.equal(grade(wide, table(['Year', 'Margin'], [2024, 0.3192774789544502], [2025, 0.3101998519560041], [2026, 0.2])).verdict, 'fail', 'another number of rows is not the same answer');
+  const unlabelled = grade(table(['A', 'B'], [1, 2]), table(['X', 'Y'], ['p', 1], ['q', 2]));
+  assert.deepEqual([unlabelled.comparison.reshaped, unlabelled.verdict === 'pass'], [false, false], 'nothing in the headers says what the figures are about');
+  assert.equal(grade(table(['Margin'], [0.3]), table(['Year', 'Margin'], [2024, 0.3])).comparison.reshaped, false, 'one figure is not a layout');
+  const note = diagnoseCase({ ...asked, question: answerable });
+  assert.deepEqual(note.tags, []);
+  assert.equal(note.hint, 'The answer matches the expected result. It lays the same figures out in rows where the expected result has columns, or the other way round: that does no harm.');
+});
+
+test('a question that asks for a percentage is passed with the percentage, and only in that direction', () => {
+  const ask = (expected, actual, question = {}) => scoreQuestion({ question: { kind: 'answerable', asksPercentage: true, ...question }, grounds: [expected], answer: { status: 'answered', result: actual } });
+  const asked = ask(table(['[Margin]'], [0.25]), table(['[Margin]'], [25]));
+  assert.deepEqual([asked.verdict, asked.score], ['pass', 1], '25 is the percentage that was asked for, where the model holds the fraction 0.25');
+  const rows = [['East', 0.25], ['West', 0.4]];
+  const byRegion = ask(table(['Region', '[Margin]'], ...rows), table(['Region', '[Margin]'], ...rows.map(([region, value]) => [region, value * 100])));
+  assert.deepEqual([byRegion.verdict, byRegion.score], ['pass', 1], 'for every row');
+  const fraction = ask(table(['[Margin]'], [25]), table(['[Margin]'], [0.25]));
+  assert.deepEqual([fraction.verdict, fraction.score], ['partial', 0.5], 'a fraction where the percentage is expected is still partly right');
+  const plain = scoreQuestion({ question: answerable, grounds: [table(['[Margin]'], [0.25])], answer: { status: 'answered', result: table(['[Margin]'], [25]) } });
+  assert.deepEqual([plain.verdict, plain.score], ['partial', 0.5], 'a question that does not ask for a percentage keeps the unit as what the model left unsaid');
+  const wrong = ask(table(['[Margin]'], [0.25]), table(['[Margin]'], [31]));
+  assert.equal(wrong.verdict, 'fail', 'a number that is not 100 times the expected one is wrong');
+  const mixed = ask(table(['Region', '[Margin]'], ...rows), table(['Region', '[Margin]'], ['East', 25], ['West', 0.4]));
+  assert.equal(mixed.verdict, 'partial', 'a figure in percent and one as a fraction mix the two units: that is not a percentage');
+  const zero = ask(table(['Region', '[Margin]'], ['East', 0.25], ['West', 0]), table(['Region', '[Margin]'], ['East', 25], ['West', 0]));
+  assert.equal(zero.verdict, 'pass', 'a zero has no scale, so a row of zero does not make the answer a mixed one');
+  const withOrders = ask(table(['Region', '[Orders]', '[Margin]'], ['East', 42, 0.25], ['West', 10, 0]), table(['Region', '[Orders]', '[Margin]'], ['East', 42, 25], ['West', 10, 0]));
+  assert.equal(withOrders.verdict, 'pass', 'the figures that are not percentages are matched as they are');
+  const note = diagnoseCase({ ...asked, question: answerable });
+  assert.deepEqual(note.tags, []);
+  assert.equal(note.hint, 'The answer matches the expected result. It gives the figure as a percentage where the model holds a fraction, which is what a question that asks for a percentage expects.');
 });
 
 test('the explanation stays within its limits for every kind of answer', () => {
@@ -525,17 +624,29 @@ test('the label follows the thresholds exactly', () => {
   assert.equal(run(0.7994).confidence, 0.799);
 });
 
-test('the counts by verdict, difficulty and category add up', () => {
+test('the counts by verdict, difficulty and category add up, and a question that ended in an error is counted as one but is in no score and no group', () => {
   const summary = summarizeRun([
     item('simple', 'total', 'pass', 1), item('simple', 'count', 'pass', 1), item('simple', 'count', 'error', 0), item('medium', 'ranking', 'abstained', 0.75),
     item('medium', 'ranking', 'partial', 0.75), item('complex', 'ratio', 'fail', 0), item('complex', 'ratio', 'pass', 1),
   ]);
   assert.deepEqual(summary.counts, { pass: 3, partial: 1, fail: 1, error: 1, abstained: 1 });
-  assert.deepEqual(summary.byDifficulty, { simple: { total: 3, passed: 2 }, medium: { total: 2, passed: 0 }, complex: { total: 2, passed: 1 } });
-  assert.deepEqual(summary.byCategory, { total: { total: 1, passed: 1 }, count: { total: 2, passed: 1 }, ranking: { total: 2, passed: 0 }, ratio: { total: 2, passed: 1 } });
+  assert.deepEqual(summary.byDifficulty, { simple: { total: 2, passed: 2 }, medium: { total: 2, passed: 0 }, complex: { total: 2, passed: 1 } });
+  assert.deepEqual(summary.byCategory, { total: { total: 1, passed: 1 }, count: { total: 1, passed: 1 }, ranking: { total: 2, passed: 0 }, ratio: { total: 2, passed: 1 } });
   assert.equal(Object.values(summary.counts).reduce((a, b) => a + b, 0), summary.total);
-  assert.equal(summary.confidence, round((1 + 1 + 0 + 2 * 0.75 + 2 * 0.75 + 0 + 3) / (1 + 1 + 1 + 2 + 2 + 3 + 3)));
-  assert.equal(summary.passRate, round((1 + 1 + 3) / 13));
+  assert.equal(summary.total, 7);
+  assert.equal(summary.confidence, round((1 + 1 + 2 * 0.75 + 2 * 0.75 + 0 + 3) / (1 + 1 + 2 + 2 + 3 + 3)));
+  assert.equal(summary.passRate, round((1 + 1 + 3) / 12));
+});
+
+test('an error does not lower the confidence: Power BI that did not answer says nothing about the model', () => {
+  const answered = [item('simple', 'total', 'pass', 1), item('medium', 'ranking', 'pass', 1), item('complex', 'ratio', 'pass', 1)];
+  const without = summarizeRun(answered);
+  const withErrors = summarizeRun([...answered, item('complex', 'time', 'error', 0), item('complex', 'comparison', 'error', 0)]);
+  assert.deepEqual([withErrors.confidence, withErrors.passRate, withErrors.label], [without.confidence, without.passRate, without.label]);
+  assert.deepEqual([withErrors.total, withErrors.counts.error], [5, 2]);
+  assert.deepEqual(withErrors.byDifficulty, without.byDifficulty, 'and the errors are in no group');
+  const allErrors = summarizeRun([item('simple', 'total', 'error', 0), item('complex', 'ratio', 'error', 0)]);
+  assert.deepEqual([allErrors.confidence, allErrors.passRate, allErrors.counts.error, allErrors.byDifficulty], [0, 0, 2, {}]);
 });
 
 function round(value) { return Math.round(value * 1000) / 1000; }

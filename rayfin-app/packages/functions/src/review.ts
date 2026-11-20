@@ -4,17 +4,20 @@ import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
-import { deterministicId, ownerId, readArtifact, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
+import { deterministicId, ownerId, readArtifact, readArtifactOptional, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
 import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
-import { PowerBiQueries } from './powerbi.js';
+import { PowerBiQueries, readServiceCopilotAfterBlock } from './powerbi.js';
+import { VERIFIED_ANSWER_ITEMS } from './prepForAi.js';
+import { blockedUntil, decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
 import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
 import { within } from './deadline.js';
 import { observeData, pool, withRetry, type DataObserver } from './resilience.js';
 import { describeTokenWindow } from './sessionToken.js';
 import { failedVerdict, keptEvidence, openVerdicts, sealVerdicts, type Verdict } from './verdicts.js';
+import { parseProgress, progressLine, progressView, serializeProgress } from './progress.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
 import { checklist, findings, loadRun, scoped } from './runs.js';
@@ -37,6 +40,12 @@ export const agentBudget = (invocationStartedAt: number, now = Date.now()) =>
 /** The checks that run queries and use the saved question set when there is one: the Data Agent testing checks, and the phrasing stability check (i76). */
 const TESTING_ITEMS = /^i(40|45|46|47|49|50|51|52|76)$/;
 const SUMMARY_TIMEOUT_MS = 150_000;
+/**
+ * Power BI refuses the export of the verified answers for a minute or two when it is asked too often, and says until when. A block that ends within this long is waited for
+ * while the model loads (a person is waiting), and within the second one when a step that needs the verified answers runs; a longer block is left to the steps, which ask again.
+ */
+const LOAD_BLOCK_WAIT_MS = 20_000;
+const STEP_BLOCK_WAIT_MS = 45_000;
 
 function decodeFiles(value: unknown): Map<string, string> {
   if (!Array.isArray(value) || value.length > 2000) throw new Error('Stored definition file list is invalid.');
@@ -54,11 +63,50 @@ const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODE
 
 export async function hostedState(ctx: StoreContext): Promise<string> {
   const runs = await withRetry('find the last review', () => ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
-    .orderBy({ createdAt: 'desc' }).first(1).execute());
+    .orderBy({ createdAt: 'desc' }).first(SCANNED_REVIEWS).execute());
   const latest = runs[0];
   // The app offers the last review for resuming only when it can be continued: it finished loading and records who started it.
   const resumable = !!latest && latest.status !== 'preparing' && latest.status !== 'error' && await hasRunIdentity(ctx, latest.id);
-  return JSON.stringify({ sections: checklist(), run: resumable ? latest : null, owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
+  const offered = resumable ? latest : undefined;
+  return JSON.stringify({ sections: checklist(), run: offered ?? null, earlier: await earlierReviews(ctx, runs, offered), owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
+}
+
+/** How many reviews of other models the app offers next to the last one, and how many of the newest reviews it looks through to find them. */
+const EARLIER_REVIEWS = 5;
+const SCANNED_REVIEWS = 40;
+
+/** The model a review is of, the same whichever address of it was pasted. */
+function modelKey(run: { modelUrl: string; dataAgentUrl: string }): string {
+  let model = run.modelUrl.trim().toLowerCase();
+  try {
+    const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
+    model = `${workspaceId}/${modelId}`.toLowerCase();
+  } catch { /* an address that cannot be read stays what it is */ }
+  return `${model}|${String(run.dataAgentUrl ?? '').trim().toLowerCase()}`;
+}
+
+/**
+ * The reviews of other models that this account can continue, one for each model (its newest review that has results), so that comparing two models or showing
+ * one after the other does not lose the review of the model that was not the last. A lookup that fails offers nothing: it must never stop the app from opening.
+ */
+async function earlierReviews<T extends { id: string; status: string; modelUrl: string; dataAgentUrl: string }>(ctx: StoreContext, runs: readonly T[], offered?: T): Promise<T[]> {
+  try {
+    const seen = new Set(offered ? [modelKey(offered)] : []);
+    const candidates: T[] = [];
+    for (const run of runs) {
+      if (run.id === offered?.id || (run.status !== 'partial' && run.status !== 'complete')) continue;
+      const key = modelKey(run);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(run);
+      if (candidates.length >= EARLIER_REVIEWS + 3) break;
+    }
+    const found = await pool(candidates, 4, async (run) => ((await hasRunIdentity(ctx, run.id)) ? run : undefined));
+    return found.filter((run): run is T => !!run).slice(0, EARLIER_REVIEWS);
+  } catch {
+    console.error('Could not list the reviews of other models.');
+    return [];
+  }
 }
 
 /** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential. */
@@ -94,7 +142,16 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   const model = modelClient(modelUrl, userToken);
   const info = await model.getInfo();
   if (!isRecord(info) || typeof info.id !== 'string' || typeof info.displayName !== 'string') throw new Error('Fabric returned invalid model metadata.');
-  const files = await model.loadDefinition();
+  // The definition API does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked at the same
+  // time as the definition is downloaded. It never fails the step: when Power BI cannot answer, the review records that the answers could not be read,
+  // and the checks that need them ask again when they run.
+  boundWorkspaceName(model);
+  const modelName = info.displayName;
+  const exporter = () => new PowerBiQueries({
+    workspaceId: model.workspaceId, modelId: model.modelId, modelName,
+    getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
+  });
+  const [files, service] = await Promise.all([model.loadDefinition(), readServiceCopilotAfterBlock(exporter, { waitUpToMs: LOAD_BLOCK_WAIT_MS, ms: 60_000 })]);
   const id = randomUUID();
   await ctx.getDataClient().ReviewRun.create({
     id, owner_id: ownerId(ctx), modelUrl, dataAgentUrl, agentModel: configuredModel(ctx).slice(0, 128),
@@ -104,6 +161,7 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
     const snapshot = JSON.stringify({ info, files: [...files] });
     if (snapshot.length > 8_000_000) throw new Error('The model definition exceeds the hosted review limit of eight million characters.');
     await writeArtifact(ctx, id, 'model-definition', Buffer.from(gzipSync(strToU8(snapshot))).toString('base64'));
+    await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(service));
     if (dataAgentUrl) {
       const agent = parseDataAgentUrl(dataAgentUrl);
       const agentFiles = await fetchItemDefinition({ ...agent, getToken: model.getToken, signal: model.signal });
@@ -118,25 +176,36 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   }
 }
 
-type Snapshot = { files: Map<string, string>; info: { id: string; displayName: string } };
+type Snapshot = { files: Map<string, string>; info: { id: string; displayName: string }; service?: ServiceCopilot };
 
-/** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. */
-export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>) {
+/** What Power BI's own export said about the verified answers when the model was loaded: a small artifact of its own, next to the stored definition. */
+export const COPILOT_SERVICE_ARTIFACT = 'copilot-service';
+
+/** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. `withService` also reads what Power BI said about the verified answers. */
+export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>, withService = false) {
   // The run and the stored copy do not depend on each other, so they are asked for together: a database that answers slowly costs one wait, not two.
   const stored = readArtifactStamped(ctx, id, 'model-definition');
   stored.catch(() => undefined);
+  const exported = withService ? readArtifactOptional(ctx, id, COPILOT_SERVICE_ARTIFACT).catch(() => undefined) : Promise.resolve(undefined);
   const run = known ?? await loadRun(ctx, id);
   const { content, stamp } = await stored;
   const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(content, 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
     throw new Error('Stored model definition is invalid.');
   }
+  let service: ServiceCopilot | undefined;
+  try {
+    const text = await exported;
+    service = text === undefined ? undefined : decodeServiceCopilot(JSON.parse(text));
+  } catch {
+    service = undefined;
+  }
   // `stamp` tells which stored copy these files are (see readArtifactStamped).
-  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp };
+  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp, service };
 }
 
 /** The model of a review as the checks and the agents read it: the stored copy, queried live with the signed-in user's own access. */
-function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Snapshot, userToken: string) {
+function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files, service }: Snapshot, userToken: string) {
   const model = modelClient(run.modelUrl, userToken);
   model.info = info;
   model.files = files;
@@ -148,6 +217,7 @@ function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Sn
   return {
     run, model: Object.assign(model, {
       executeDax: (query: string, maxRows?: number, signal?: AbortSignal) => queries.execute(query, maxRows, signal),
+      service,
     }),
     queries, info,
   };
@@ -156,6 +226,13 @@ function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Sn
 export async function loadModel(ctx: StoreContext, id: string, userToken: string) {
   const { run, ...snapshot } = await loadSnapshot(ctx, id);
   return openModel(run, snapshot, userToken);
+}
+
+/** A finding as the page reads it: with what it counted as in place and what that earns, not the text that holds it in the database. */
+function forPage<T extends { status: string; progress?: unknown }>(row: T) {
+  const { progress, ...rest } = row;
+  const view = progressView(row.status, progress);
+  return view ? { ...rest, progress: view } : rest;
 }
 
 export async function reviewState(ctx: StoreContext, id: string): Promise<string> {
@@ -170,7 +247,7 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map(withRoute), questionsReady: artifacts.length > 0, ...(await remediation) });
+  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0, ...(await remediation) });
 }
 
 /** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
@@ -267,7 +344,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // the stored model comes from the database: neither waits for the other, and nothing of the model is used before the check has passed.
   const known = await loadRun(ctx, id);
   const target = parseModelUrl(known.modelUrl);
-  const [, snapshot] = await Promise.all([verifyModelAccess(userToken, target.workspaceId, target.modelId), loadSnapshot(ctx, id, known)]);
+  const [, snapshot] = await Promise.all([verifyModelAccess(userToken, target.workspaceId, target.modelId), loadSnapshot(ctx, id, known, true)]);
   note('access confirmed');
   const { run, model, info, queries } = openModel(known, snapshot, userToken);
   note('model loaded');
@@ -319,9 +396,26 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     const workspaces = [...(agentWorkspace ? [{ id: agentWorkspace, label: 'Data Agent' }] : []), ...(agentWorkspace?.toLowerCase() === model.workspaceId.toLowerCase() ? [] : [{ id: model.workspaceId, label: 'Semantic model' }])];
     return await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
   };
+  // A first reading of the verified answers that Power BI refused (it blocks a caller that asks too often, for a minute or two) is asked again by a step that needs them, so that one
+  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow.
+  const renewService = async (): Promise<void> => {
+    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+    const again = await readServiceCopilotAfterBlock(() => new PowerBiQueries({
+      workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+      getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
+    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service.reason });
+    if (again.state !== 'read') {
+      const until = blockedUntil(again.reason);
+      note(`the verified answers could still not be read: ${until === undefined ? (again.reason ?? 'Power BI did not answer') : `Power BI blocks the export until ${new Date(until).toISOString().slice(11, 19)} UTC`}`.slice(0, 220), true);
+      return;
+    }
+    model.service = again;
+    note(`the verified answers, which could not be read when the model was loaded, were read now (${again.verifiedAnswers.length})`);
+    await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(again)).catch(() => console.error('Could not save the verified answers that were read again.'));
+  };
   const [, reportScan, git] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
-    scanReports(), readGit(),
+    scanReports(), readGit(), renewService(),
   ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
@@ -342,7 +436,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     await writeArtifact(ctx, id, 'validation-questions', JSON.stringify(result.questions));
     const outdated = (await findings(ctx, id)).filter((finding) => /^i7[1-5]$/.test(finding.itemId));
     await pool(outdated, SAVE_LANES, (previous) => withRetry(`mark ${previous.itemId} as out of date`, () => data.ReviewFinding.update({ id: previous.id }, {
-      status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false,
+      status: 'error', headline: 'The question set changed. Run this validation again.', fixable: false, progress: '',
       evidence: '- **Reason:** This result used an older set of questions.',
       recommendation: '- Re-run this check to validate the saved question set.', updatedAt: new Date(),
     }), { kind: 'write' }));
@@ -426,7 +520,7 @@ export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verd
     const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
       status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
-      recommendation: finding.recommendation.slice(0, 3000), fixable: finding.fixable, updatedAt: new Date(),
+      recommendation: finding.recommendation.slice(0, 3000), progress: serializeProgress(finding.progress), fixable: finding.fixable, updatedAt: new Date(),
     };
     return await withRetry(`save the verdict of ${finding.itemId}`, async (): Promise<'changed' | 'kept' | 'newer'> => {
       const [earlier] = await data.ReviewFinding.select(['id', 'status', 'evidence', 'updatedAt']).where({ id: { eq: findingId } }).first(1).execute();
@@ -495,7 +589,7 @@ export async function itemDetails(ctx: StoreContext, id: string, itemId: string)
   const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
   if (!item || !finding) throw new Error('Run this checklist item before opening its details.');
-  return renderItemHtml(item, finding);
+  return renderItemHtml(item, { ...finding, progressText: progressLine(finding.status, finding.progress) });
 }
 
 export async function summarizeReview(ctx: StoreContext, id: string): Promise<string> {
@@ -509,7 +603,7 @@ export async function summarizeReview(ctx: StoreContext, id: string): Promise<st
   if (rows.some((row) => !STATUSES.includes(row.status as Status))) throw new Error('Retry the failed checks before generating an executive summary.');
   const completed = rows.map((row): [string, Finding] => [row.itemId, {
     itemId: row.itemId, status: row.status as Status, headline: row.headline, evidence: row.evidence,
-    recommendation: row.recommendation, fixable: row.fixable,
+    recommendation: row.recommendation, fixable: row.fixable, ...(parseProgress(row.progress) ? { progress: parseProgress(row.progress) } : {}),
   }]);
   const summary = await summarizeFindings(foundryClient(ctx), {
     sections, info, timeoutMs: SUMMARY_TIMEOUT_MS,
@@ -529,11 +623,11 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
     ? await readArtifact(ctx, id, 'summary')
     : `### Partial review\n${rows.length} of ${total} checks have results. The executive summary is not yet available.`;
   const report = {
-    sections: scoped(run.dataAgentUrl), results: Object.fromEntries(rows.map((row) => [row.itemId, row])),
+    sections: scoped(run.dataAgentUrl), results: Object.fromEntries(rows.map((row) => [row.itemId, { ...row, progressText: progressLine(row.status, row.progress) }])),
     info: { displayName: run.displayName }, summary,
   };
   const { renderReport } = await import('./core/reportMarkdown.js');
-  const remediation = remediationReport(report.sections, report.results, await remediationState(ctx, id));
+  const remediation = remediationReport(report.sections, report.results, await remediationState(ctx, id), run.status === 'complete');
   const html = renderReportHtml(report);
   return JSON.stringify({
     html: html.includes('</body>') ? html.replace('</body>', `${remediation.html}</body>`) : `${html}${remediation.html}`,

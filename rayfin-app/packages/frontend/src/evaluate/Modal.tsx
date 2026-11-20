@@ -71,7 +71,7 @@ export function Modal({ title, icon: Icon, wide, busy, onClose, returnTo, fallba
           <h3 id={titleId} className="min-w-0 flex-1 pt-1 text-lg font-semibold text-slate-900">{title}</h3>
           <button type="button" className={`${button} px-2.5!`} aria-label="Close" disabled={busy} onClick={onClose}><X className="size-4" aria-hidden /></button>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-auto overscroll-contain px-6 py-5">{children}</div>
         <div className="flex flex-wrap items-center justify-end gap-3 rounded-b-2xl border-t border-slate-100 bg-slate-50/70 px-6 py-4">{footer}</div>
       </div>
     </div>,

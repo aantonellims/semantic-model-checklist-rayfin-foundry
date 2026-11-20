@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom,
+  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
+  type Readiness,
 } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
@@ -22,6 +23,18 @@ describe('server data decoding', () => {
   it('decodes decoded and JSON-encoded function outputs alike', () => {
     expect(functionOutput({ a: 1 })).toEqual({ a: 1 });
     expect(functionOutput('{"a":1}')).toEqual({ a: 1 });
+  });
+
+  it('reads the reviews of other models that the server offers, leaving out what is not a review and keeping the list short', () => {
+    const entry = (id: string, extra: Record<string, unknown> = {}) => ({ id, displayName: `Model ${id}`, modelUrl: `https://app.powerbi.com/groups/w/modeling/${id}`, dataAgentUrl: '', agentModel: 'm', status: 'complete', ...extra });
+    expect(earlierRunsFrom(undefined)).toEqual([]);
+    expect(earlierRunsFrom('nope')).toEqual([]);
+    expect(earlierRunsFrom({ id: 'x' })).toEqual([]);
+    expect(earlierRunsFrom([entry('a', { createdAt: '2026-11-01T09:12:00.000Z' }), null, 5, 'x', { id: 'b' }, { displayName: 'No id' }, entry('a'), entry('c', { status: 'partial' })])).toEqual([
+      { id: 'a', displayName: 'Model a', modelUrl: 'https://app.powerbi.com/groups/w/modeling/a', dataAgentUrl: '', agentModel: 'm', status: 'complete', createdAt: '2026-11-01T09:12:00.000Z' },
+      { id: 'c', displayName: 'Model c', modelUrl: 'https://app.powerbi.com/groups/w/modeling/c', dataAgentUrl: '', agentModel: 'm', status: 'partial' },
+    ]);
+    expect(earlierRunsFrom(Array.from({ length: 20 }, (_, index) => entry(`r${index}`)))).toHaveLength(MAX_EARLIER_REVIEWS);
   });
 
   it('decodes the approval contract, keeping optional setting fields only when present', () => {
@@ -354,7 +367,7 @@ describe('the evaluation gate', () => {
     expect(evaluationLabel(score)).toBe(label);
   });
 
-  it.each([[0.86, undefined, '86 %'], [0.5, undefined, '50 %'], [1, 0.8, '100 %'], [0.62, 0.8, '62 %'], [0.8, 0.8, '80 %'], [0.7996, 0.8, '79.9 %'], [0.796, 0.8, '79.6 %'], [0.7949, 0.8, '79 %']] as const)(
+  it.each([[0.86, undefined, '86 %'], [0.5, undefined, '50 %'], [1, 0.8, '100 %'], [0.62, 0.8, '62 %'], [0.8, 0.8, '80 %'], [0.7996, 0.8, '79.9 %'], [0.7999999, 0.8, '79.9 %'], [0.796, 0.8, '79.6 %'], [0.795, 0.8, '79.5 %'], [0.7949, 0.8, '79 %']] as const)(
     'writes a score of %s against a threshold of %s as "%s"', (score, threshold, text) => {
       expect(percentText(score, threshold)).toBe(text);
     },
@@ -419,5 +432,123 @@ describe('an approval that does not mention the evaluation', () => {
     const next = approvalFrom(approval());
     expect(carryEvaluation(next, approvalFrom(approval()))).toBe(next);
     expect(carryEvaluation(next, undefined)).toBe(next);
+  });
+});
+
+describe('findings that counted what is in place', () => {
+  const progress = { parts: [{ what: 'tables', done: 12, of: 13 }, { what: 'columns', done: 81, of: 83 }], percent: 95, earns: 95 };
+
+  it('keeps what a warning or a failure counted, with how far along it is and what it earns', () => {
+    const [counted] = findingsFrom([rawFinding({ progress })]);
+    expect(counted.progress).toEqual(progress);
+    expect(findingsFrom([rawFinding({ status: 'fail', progress: { ...progress, percent: 30.4, earns: 30.4 } })])[0].progress).toEqual({ ...progress, percent: 30, earns: 30 });
+  });
+
+  it('leaves the finding as it was when nothing was counted, and ignores anything that does not read as expected instead of stopping the page', () => {
+    const [plain] = findingsFrom([rawFinding()]);
+    expect(plain).not.toHaveProperty('progress');
+    for (const odd of [null, 'most', [], {}, { parts: [], percent: 50, earns: 50 }, { ...progress, parts: [{ what: 'tables', done: 5, of: 4 }] },
+      { ...progress, parts: [{ what: '', done: 1, of: 4 }] }, { ...progress, parts: [{ what: 'tables', done: 1.5, of: 4 }] }, { ...progress, parts: Array.from({ length: 5 }, () => ({ what: 'tables', done: 1, of: 4 })) },
+      { ...progress, percent: 101 }, { ...progress, earns: -1 }, { ...progress, percent: '95' }]) {
+      expect(findingsFrom([rawFinding({ progress: odd })])[0], JSON.stringify(odd)).toEqual(plain);
+    }
+  });
+});
+
+describe('the readiness', () => {
+  const rawTier = (tier: string, over: Record<string, unknown> = {}) => ({ tier, total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15, ...over });
+  const rawReadiness = (over: Record<string, unknown> = {}) => ({
+    verdict: 'conditional', score: 74, band: 'medium',
+    tiers: { showstopper: rawTier('showstopper', { max: 45, points: 45 }), important: rawTier('important'), nice: rawTier('nice', { max: 5, points: 2.5 }) },
+    evaluation: { state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 },
+    showstoppers: [{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }],
+    blocking: [], confirmed: ['i57'], missing: 0, errored: 0, caveats: ['One thing.'], ...over,
+  });
+
+  it('is read from the approval, with the score, the points of each part and the showstoppers', () => {
+    const readiness = approvalFrom(approval({ readiness: rawReadiness() })).readiness;
+    expect(readiness).toMatchObject({ verdict: 'conditional', score: 74, band: 'medium', blocking: [], confirmed: ['i57'], caveats: ['One thing.'] });
+    expect(readiness?.cap).toBeUndefined();
+    expect(approvalFrom(approval({ readiness: rawReadiness({ cap: { at: 79, reason: 'confirmed' } }) })).readiness?.cap).toEqual({ at: 79, reason: 'confirmed' });
+    expect(approvalFrom(approval({ readiness: rawReadiness({ cap: { at: 79, reason: 'evaluation' } }) })).readiness?.cap).toEqual({ at: 79, reason: 'evaluation' });
+    expect(readiness?.tiers.important).toEqual({ tier: 'important', total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15 });
+    expect(readiness?.evaluation).toEqual({ state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 });
+    expect(readiness?.showstoppers).toEqual([{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.', gain: 0 }]);
+  });
+
+  it('says what the fixes are worth and whether the model is close, and reads a server that says neither', () => {
+    const blocked = approvalFrom(approval({ readiness: rawReadiness({
+      verdict: 'blocked', potential: 92, close: true, showstoppers: [{ itemId: 'i57', status: 'fail', state: 'failing', why: 'Because.', gain: 7.5 }],
+    }) })).readiness;
+    expect([blocked?.potential, blocked?.close, blocked?.showstoppers[0].gain]).toEqual([92, true, 7.5]);
+    expect(readinessTitle(blocked as Readiness)).toBe('Almost ready');
+    const plain = approvalFrom(approval({ readiness: rawReadiness({ verdict: 'blocked' }) })).readiness as Readiness;
+    expect([plain.potential, plain.close, plain.showstoppers[0].gain]).toEqual([undefined, undefined, 0]);
+    expect(readinessTitle(plain)).toBe('Not ready yet');
+    expect(readinessTitle({ verdict: 'conditional' })).toBe('Can be enabled, with caveats');
+    expect(approvalFrom(approval({ readiness: rawReadiness({ close: 'yes', potential: null }) })).readiness).not.toHaveProperty('close');
+  });
+
+  it('is absent when the server does not report one, as with an older deployment', () => {
+    expect(approvalFrom(approval()).readiness).toBeUndefined();
+    expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('says how many checks of a tier counted what is in place and how far along they are, and leaves a tier that did not say so alone', () => {
+    const counted = approvalFrom(approval({ readiness: rawReadiness({ tiers: {
+      showstopper: rawTier('showstopper', { counted: 3, inPlace: 88.4 }), important: rawTier('important'), nice: rawTier('nice', { counted: 0, inPlace: 90 }),
+    } }) })).readiness;
+    expect([counted?.tiers.showstopper.counted, counted?.tiers.showstopper.inPlace]).toEqual([3, 88]);
+    expect(counted?.tiers.important).not.toHaveProperty('counted');
+    expect(counted?.tiers.nice, 'a count of nothing says nothing').not.toHaveProperty('counted');
+    const odd = approvalFrom(approval({ readiness: rawReadiness({ tiers: {
+      showstopper: rawTier('showstopper', { counted: 2, inPlace: 140 }), important: rawTier('important', { counted: 'some', inPlace: 50 }), nice: rawTier('nice', { counted: 1 }),
+    } }) })).readiness;
+    expect(odd, 'a decoration that cannot be read does not take the card with it').toBeDefined();
+    expect(odd?.tiers.showstopper).not.toHaveProperty('counted');
+    expect(odd?.tiers.important).not.toHaveProperty('counted');
+    expect(odd?.tiers.nice).not.toHaveProperty('counted');
+  });
+
+  it('is left out when it cannot be read, and the gate that decides on its own stays', () => {
+    const broken = [
+      rawReadiness({ verdict: 'fine' }), rawReadiness({ band: 'great' }), rawReadiness({ score: -1 }), rawReadiness({ score: '74' }),
+      rawReadiness({ tiers: { showstopper: rawTier('showstopper') } }), rawReadiness({ tiers: { showstopper: rawTier('showstopper'), important: rawTier('important'), nice: rawTier('nice', { points: 'many' }) } }),
+      rawReadiness({ evaluation: { state: 'later', counted: false, points: 0, max: 35 } }), rawReadiness({ evaluation: { state: 'ok', score: 3, counted: true, points: 0, max: 35 } }),
+      rawReadiness({ showstoppers: [{ itemId: 'i01', status: 'warn', state: 'worrying', why: 'x' }] }), rawReadiness({ blocking: 'i01' }), rawReadiness({ missing: -2 }),
+      rawReadiness({ cap: { at: 59, reason: 'because' } }), rawReadiness({ cap: { at: 'low', reason: 'blocked' } }),
+    ];
+    for (const readiness of broken) {
+      const parsed = approvalFrom(approval({ readiness }));
+      expect(parsed.readiness).toBeUndefined();
+      expect(parsed.ready).toBe(true);
+    }
+  });
+
+  it('is carried along with the evaluation it was worked out from, when a reply mentions neither', () => {
+    const known = approvalFrom(approval({ evaluation: rawGate({ state: 'ok', score: 0.9 }), readiness: rawReadiness() }));
+    const next = approvalFrom(approval({ done: 1 }));
+    expect(carryEvaluation(next, known)).toEqual({ ...next, evaluation: known.evaluation, readiness: known.readiness });
+    const fresh = approvalFrom(approval({ readiness: rawReadiness({ score: 80 }) }));
+    expect(carryEvaluation(fresh, known)).toEqual({ ...fresh, evaluation: known.evaluation });
+    expect(carryEvaluation(fresh, known).readiness?.score).toBe(80);
+  });
+
+  it('reads the tier of a check, and lets the critical mark decide when the server says none', () => {
+    const [section] = sectionsFrom([{ id: 's1', title: 'T', scope: 'model', items: [
+      { id: 'i01', text: 'A', critical: true, tier: 'showstopper' }, { id: 'i02', text: 'B', critical: false, tier: 'nice' },
+      { id: 'i03', text: 'C', critical: true }, { id: 'i04', text: 'D', critical: false, tier: 'sometimes' },
+    ] }]);
+    expect(section.items.map((item) => item.tier)).toEqual(['showstopper', 'nice', undefined, undefined]);
+    expect(section.items.map(tierOf)).toEqual(['showstopper', 'nice', 'showstopper', 'important']);
+  });
+
+  it('reads why a check is strongly recommended when the server says so, and ignores anything that is not a sentence', () => {
+    const [section] = sectionsFrom([{ id: 's1', title: 'T', scope: 'model', items: [
+      { id: 'i01', text: 'A', critical: false, tier: 'important', recommended: 'It never stops you.' }, { id: 'i02', text: 'B', critical: false, tier: 'important' },
+      { id: 'i03', text: 'C', critical: false, tier: 'important', recommended: true }, { id: 'i04', text: 'D', critical: false, tier: 'important', recommended: '' },
+      { id: 'i05', text: 'E', critical: false, tier: 'important', recommended: 'x'.repeat(900) },
+    ] }]);
+    expect(section.items.map((item) => item.recommended)).toEqual(['It never stops you.', undefined, undefined, undefined, 'x'.repeat(500)]);
   });
 });

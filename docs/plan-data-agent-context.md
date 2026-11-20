@@ -11,7 +11,7 @@ Branch `feat/data-agent-context`, one per repository. Prepared 2026-11-03.
 1. **The published checklist has not changed; the product has.** The bundled `checklist.md` is identical to upstream `main` (last upstream change 2026-01-12, compared 2026-11-03). Every gap below is *beyond* the published checklist.
 2. **We are strong where Microsoft is stable:** model design, Prep for AI (AI data schema, AI instructions, verified answers), DAX quality, agent-level Data Agent configuration, and a question-to-DAX validation that runs real queries. All 75 items are executed by an agent.
 3. **Some of our guidance will become wrong.** Today the DAX tool reads only Prep for AI and Learn says data source instructions and descriptions are not supported for semantic models, so we tell people never to put model-specific instructions at agent level (critical item `i44`) and to select the same tables in both places (`i22`, `i39`). When semantic-model configuration reaches public preview (target: end of November or early December 2026), the right answer depends on which configuration is in force.
-4. **Several checkable things are not checked:** the runtime, instance value indexing and the Q&A retirement (December 2026), descriptive report visual titles, example queries, query templates, topics, and splitting one broad model into domain agents.
+4. **Several checkable things are not checked:** the runtime, instance value indexing and the Q&A retirement (February 2027, extended from December 2026), descriptive report visual titles, example queries, query templates, topics, and splitting one broad model into domain agents.
 5. **The biggest upgrade is to produce and test, not only grade.** The speakers demonstrated instructions drafted then verified after saving, example queries, and templates validated with parameter variations. Our agents already write, run and time DAX; we do not yet produce the Data Agent context itself, nor ask the real published agent (it is an MCP server) instead of simulating it.
 6. **Enablers first:** the counts 75, 57 and 18 are hard-coded in the READMEs, the guides and several tests of both editions, the Rayfin edition has no generated per-item coverage matrix, and the two editions keep ported copies of the same digests and guidance.
 
@@ -110,7 +110,7 @@ V is the video (time m:ss), D is Learn. **Covered**, **Partly** or **Missing** d
 | V12 | Clean star schema, business-friendly names, descriptions, synonyms, remove noise, scope the schema (39:14-42:16) | **Covered**: `i01`, `i06`-`i10`, `i15`, `i17`-`i20` | None |
 | V13 | Start with the Fabric IQ plugin in M365 Copilot (no Fabric capacity needed; works with Pro or trial), then a curated data agent (43:03-45:20) | Not a check | E8-1 |
 | V14 | Capacity: data agent use is a background job smoothed over 24 hours; dedicated Copilot capacity; F0 on demand; policies on who may create data agents; a model setting restricts Copilot and data agents (46:09-50:22) | **Partly**: Rayfin approval panel can request the model setting, with no read-back | E0-3, E8-1, E8-2 |
-| D1 | Instance value indexing needs the model's Q&A setting; Q&A retires in December 2026 and a replacement setting is promised | **Partly**: `qnaEnabled` and `indexingEnabled` are read and shown, not judged | E2-2, E2-3, E0-4 |
+| D1 | Instance value indexing needs the model's Q&A setting; Q&A retires in February 2027 (extended from December 2026) and a replacement setting is promised | **Partly**: `qnaEnabled` and `indexingEnabled` are read and shown; `i78` judges the switch, except for a model on the Copilot tooling experience, where the service makes it unavailable | E2-2, E2-3, E0-4 |
 | D2 | Prepare report visuals: descriptive titles, including hidden pages and visuals; visual metadata feeds DAX generation | **Missing**: the report scan only lists report-level measures (`i14`) | E7-1 |
 | D3 | Verified answers act as context for DAX generation; the visual is not returned in a data agent | **Partly**: wording | E1-3 |
 | D4 | A published data agent is an MCP server (one tool; the publishing description is the tool description) | **Missing**: our Data Agent tests simulate the agent | E0-5, E6-0 |
@@ -274,7 +274,7 @@ Out of scope: writing to the source model or the original Data Agent by default;
 | 1 Adapt when previews land | end of November to December 2026 | E0-2 to E0-4, E1-2, E1-3, E2-1, E2-3, E3-1 to E3-4, E3-6 to E3-8, E4, E5-4, E6, E7-2, E9-4 to E9-8 | Items `i81`-`i84`, `i86`; configuration pack; real-agent probe; evaluation notebook; history |
 | 2 Hardening | Q1 2027 | E3-5, E4-4, E8 | Topics for semantic models; optional apply-as-copy; governance advisories |
 
-Gates (Microsoft's stated targets): standard runtime update (early November); semantic-model configuration in the data agent and query templates in public preview (end of November or early December); Q&A retirement (December 2026); publication of the context-authoring skill (date unknown).
+Gates (Microsoft's stated targets): standard runtime update (early November); semantic-model configuration in the data agent and query templates in public preview (end of November or early December); Q&A retirement (February 2027, extended from December 2026); publication of the context-authoring skill (date unknown).
 
 First week: E0-1 and E0-5 (they unlock the most), E9-1, E1-1, E1-4, E5-5, E2-2, E7-1.
 
@@ -286,7 +286,7 @@ First week: E0-1 and E0-5 (they unlock the most), E9-1, E1-1, E1-4, E5-5, E2-2, 
 
 1. How is *agent-configured mode* marked in the definition, and does importing from Prep for AI copy or reference it?
 2. Where is the runtime flag, and is it copied when publishing?
-3. What replaces the Q&A setting for instance value indexing after December 2026, and is it `indexingEnabled`?
+3. What replaces the Q&A setting for instance value indexing after February 2027, and is it `indexingEnabled`?
 4. Are query templates and topics stored per data source in the agent definition, on the semantic model (a new `Copilot/` part, which our Prep for AI reader would then need to read), or both?
 5. Is there a read-back for the model's Copilot access setting?
 6. Does the Data Agent MCP endpoint accept the Power BI-audience token our sign-in produces, or only a Fabric `.default` token, and does it return the DAX?

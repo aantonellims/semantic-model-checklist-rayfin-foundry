@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { loadChecklist } from './core/checklist.js';
 import { HEAVY_ITEMS } from './foundryGuidance.js';
 import type { Item, Section } from './engine.js';
+import { recommendedWhy, tierOf } from './readiness.js';
 import { resourceDir } from './resources.js';
 import { withRetry } from './resilience.js';
 import type { StoreContext } from './store.js';
@@ -19,11 +20,14 @@ export const AGENT_WORDING: readonly { id: string; published: RegExp; text: stri
   { id: 'i52', published: /download and review the diagnostics logs/i, text: 'Debug failing or wrong Data Agent answers (the agent reproduces them; the diagnostics logs are not available to this app)' },
 ];
 
+/** The warning sign that the checklist source puts in front of the text of a critical row (the other one marks "do not"). */
+const WARNING_SIGN = /^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u;
+
 export const withAgentWording = (item: Item): Item => {
   const wording = AGENT_WORDING.find((candidate) => candidate.id === item.id && candidate.published.test(item.text));
   if (!wording) return item;
   // The checklist marks critical rows with a warning sign in front of the text; it stays where it was.
-  const marker = /^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u.exec(item.text)?.[0] ?? '';
+  const marker = WARNING_SIGN.exec(item.text)?.[0] ?? '';
   return { ...item, text: `${marker}${wording.text}` };
 };
 
@@ -32,7 +36,17 @@ export const checklist = (): Section[] => {
   const sections = loadChecklist(join(dir, 'checklist.md'), join(dir, 'checklist-extra.md')) as Section[];
   // The app sizes its backend steps from this flag, so the knowledge of which checks are expensive stays next to their guidance.
   return sections.map((section) => ({
-    ...section, items: section.items.map((item) => withAgentWording(HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item)),
+    ...section,
+    items: section.items.map((item) => {
+      const worded = withAgentWording(HEAVY_ITEMS.has(item.id) ? { ...item, heavy: true } : item);
+      const tier = tierOf(worded);
+      const critical = tier === 'showstopper';
+      const recommended = recommendedWhy(worded);
+      // From here on `critical` says "showstopper" (the plan, the prompts and the reports read it), so a row that the checklist marks critical and this
+      // edition only recommends loses its warning sign, and the checklist's own marks decide nothing else than the rows this edition left alone.
+      const text = worded.critical && !critical ? worded.text.replace(WARNING_SIGN, '') : worded.text;
+      return { ...worded, text, critical, tier, ...(recommended ? { recommended } : {}) };
+    }),
   }));
 };
 /** Data Agent checks are only in scope when the review was started with a Data Agent. */
@@ -50,6 +64,6 @@ export async function loadRun(ctx: StoreContext, id: string) {
 
 export async function findings(ctx: StoreContext, runId: string) {
   return await withRetry('read the findings', () => ctx.getDataClient().ReviewFinding.select([
-    'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'fixable', 'updatedAt',
+    'id', 'runId', 'itemId', 'status', 'headline', 'evidence', 'recommendation', 'progress', 'fixable', 'updatedAt',
   ]).where({ runId: { eq: runId } }).first(100).execute());
 }

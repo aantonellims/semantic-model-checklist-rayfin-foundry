@@ -10,7 +10,7 @@ export const VERDICT_HELP: Record<Verdict, string> = {
   partial: 'Part of the expected result was right, for example some extra rows, or a column that is missing.',
   fail: 'The assistant returned something different, or answered a question the model cannot answer.',
   error: 'The assistant could not finish, or its query failed. This says little about the model: run the question again.',
-  abstained: 'The question can be read in more than one way, so the assistant asked what was meant. That earns 75 %.',
+  abstained: 'The assistant did not give an answer, and that is acceptable: the question can be read in more than one way (it asked what was meant), or what it needs is left out of the AI data schema (it said it could not answer). That earns 75 %.',
 };
 
 export const TAG_INFO: Record<string, { label: string; help: string }> = {
@@ -44,7 +44,7 @@ export const SOURCE_LABEL: Record<SetSource, string> = {
 };
 
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-export const difficultyLabel = capital;
+export const difficultyLabel = (text: string) => capital(text.replace(/-/g, ' '));
 export const categoryLabel = (category: string) => capital(category.replace(/-/g, ' '));
 export const backendLabel = (backend: string) => (backend === 'simulated' ? 'Simulated assistant' : capital(backend));
 

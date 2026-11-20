@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Runs checklist items through the deployed Foundry agents from your machine, using your Azure CLI sign-in.
 // Useful to debug agents without Rayfin:  node scripts/review.mjs "<model url>" i09,i13 [--environment smchecklist]
+// A warning or a failure that counted what is already in place prints it next to its headline, and `validation.json` (with --report-dir) keeps it in `results[].progress`.
 // Requires: `npm run functions:build` in rayfin-app (compiled engine) and Azure AI User on the Foundry project.
+// With --rest-dax the queries of the agents go through the Power BI REST API instead of the Power BI MCP (models in a Premium Per User workspace).
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -10,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [url, itemList, ...rest] = process.argv.slice(2);
-const USAGE = 'Usage: node scripts/review.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--summary] [--report-dir <path>] [--step-seconds <n>]';
+const USAGE = 'Usage: node scripts/review.mjs "<semantic model url>" i09,i13|all [--data-agent "<Data Agent url>"] [--environment <name>] [--foundry-service-principal] [--rest-dax] [--summary] [--report-dir <path>] [--step-seconds <n>]';
 if (process.argv.slice(2).includes('--help')) {
   console.log(USAGE);
   process.exit(0);
@@ -24,7 +26,7 @@ const state = JSON.parse(fs.readFileSync(path.join(root, 'infra', '.deployment',
 const dist = path.join(root, 'rayfin-app', 'packages', 'functions');
 const load = (name) => import(pathToFileURL(path.join(dist, 'dist', name)).href);
 const engine = await load('engine.js');
-const { PowerBiQueries } = await load('powerbi.js');
+const { PowerBiQueries, readOnlyDax, readServiceCopilot } = await load('powerbi.js');
 const { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'fabric.js')).href);
 
 const tokens = new Map();
@@ -36,6 +38,7 @@ const az = (resource) => {
   return value;
 };
 const { foundryClient, AGENT_NAMES } = await load('foundry.js');
+const { describeProgress, progressPercent } = await load('progress.js');
 const { HEAVY_ITEMS } = await load('foundryGuidance.js');
 const { scanReportMeasures } = await load('reports.js');
 const { readGitConnection } = await load('evidence.js');
@@ -48,11 +51,42 @@ const client = rest.includes('--foundry-service-principal') ? foundryClient({ Se
 } }) : { endpoint: state.azure.projectEndpoint, runtime: 'copilot', getToken: async () => az('https://ai.azure.com') };
 const model = new SemanticModelClient({ ...parseModelUrl(url), getToken: async (resource) => az(resource) });
 const info = await model.getInfo();
-const queries = new PowerBiQueries({
+// A model in a Premium Per User workspace cannot be reached through the Power BI MCP (it answers 401): --rest-dax sends the queries of the agents through the
+// Power BI REST API (executeQueries) with your Azure CLI sign-in instead, for the same read-only DAX.
+const restQueries = {
+  async execute(query, maxRows = 100, signal = AbortSignal.timeout(180_000)) {
+    const dax = readOnlyDax(query);
+    const started = Date.now();
+    const response = await fetch(`https://api.powerbi.com/v1.0/myorg/groups/${model.workspaceId}/datasets/${model.modelId}/executeQueries`, {
+      method: 'POST', signal, headers: { Authorization: `Bearer ${az('https://analysis.windows.net/powerbi/api')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ queries: [{ query: dax }], serializerSettings: { includeNulls: true } }),
+    });
+    const body = await response.json().catch(() => ({}));
+    const failure = body.results?.[0]?.error ?? body.error;
+    if (!response.ok || failure) {
+      const detail = failure?.['pbi.error']?.details?.find((entry) => entry.code === 'DetailsMessage')?.detail?.value ?? failure?.message ?? `HTTP ${response.status}`;
+      throw new Error(`Power BI: ${String(detail).slice(0, 600)}`);
+    }
+    const rows = body.results?.[0]?.tables?.[0]?.rows ?? [];
+    const elapsed = Date.now() - started;
+    return { rowCount: rows.length, rows: rows.slice(0, maxRows), isTruncated: rows.length > maxRows, executionTimeMs: elapsed, requestTimeMs: elapsed };
+  },
+  async close() {},
+};
+const makeQueries = () => (rest.includes('--rest-dax') ? restQueries : new PowerBiQueries({
+  workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+  getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
+}));
+let queries = makeQueries();
+model.executeDax = (query, maxRows, signal) => queries.execute(query, maxRows, signal);
+// Mirrors the app: the definition does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked once, when the model is read.
+const exporter = new PowerBiQueries({
   workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
   getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
 });
-model.executeDax = (query, maxRows, signal) => queries.execute(query, maxRows, signal);
+model.service = await readServiceCopilot(exporter);
+await exporter.close();
+console.log(`Verified answers (Power BI's export): ${model.service.state === 'read' ? `${model.service.verifiedAnswers.length} found` : `could not be read (${model.service.reason})`}`);
 const dataAgentUrl = rest.includes('--data-agent') ? rest[rest.indexOf('--data-agent') + 1] : undefined;
 // Mirrors the app: with a Data Agent the Data Agent sections are in scope, and its definition is read with the signed-in user's access.
 const dataAgent = dataAgentUrl ? await (async () => {
@@ -92,6 +126,9 @@ try {
     for (let offset = 0; offset < light.length; offset += 3) batches.push(light.slice(offset, offset + 3));
     for (const id of heavy) batches.push([id]);
     const runBatch = async (batch) => {
+      // Mirrors the app: every step opens its own Power BI query session, so one that Power BI has ended cannot fail the steps that follow it.
+      await queries.close().catch(() => undefined);
+      queries = makeQueries();
       const started = Date.now();
       const result = await engine.reviewSection(client, {
         section, itemIds: batch, model, info, skillsDir: path.join(dist, 'resources', 'skills'), timeoutMs: stepSeconds * 1000, questions, reportScan, git,
@@ -105,7 +142,7 @@ try {
       for (const [id, finding] of result.findings) {
         findings.set(id, finding);
         failures.delete(id);
-        console.log(`  ${id} ${finding.status}${finding.fixable ? ' (fixable)' : ''}: ${finding.headline}`);
+        console.log(`  ${id} ${finding.status}${finding.fixable ? ' (fixable)' : ''}: ${finding.headline}${finding.progress ? ` [${progressPercent(finding.progress)} % in place: ${describeProgress(finding.progress)}]` : ''}`);
       }
       const missing = batch.filter((id) => !result.findings.has(id));
       for (const id of missing) failures.set(id, result.failures.get(id) || 'No verdict was recorded.');

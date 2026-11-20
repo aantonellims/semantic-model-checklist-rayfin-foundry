@@ -1,4 +1,5 @@
 import { aiSchemaSelection, readPrepForAi, type FieldRef } from './prepForAi.js';
+import type { ServiceCopilot } from './serviceCopilot.js';
 
 /**
  * What a model exposes to AI assistants, built from its definition files: the tables, columns and measures the AI data schema leaves available,
@@ -39,7 +40,8 @@ const MAX_ANSWERS = 50;
 const MAX_PROMPTS = 30;
 
 const lower = (value: string) => value.toLowerCase();
-const oneLine = (value: string, max: number) => {
+/** A name as the AI context shows it: control characters and runs of white space become one space, and a long name is cut. */
+export const oneLine = (value: string, max: number) => {
   const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 };
@@ -47,9 +49,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
 
 // ---- A light TMDL scan: names, descriptions, data types, format strings, hidden flags and relationships. ----
 
-interface Scanned { name: string; description: string; hidden: boolean; lineageTag: string; dataType: string; formatString: string }
-interface ScannedTable extends Scanned { columns: Scanned[]; measures: Scanned[] }
-interface ScannedRelationship { from?: { table: string; column: string }; to?: { table: string; column: string }; active: boolean; crossFilter: string }
+/** One scanned object. The last three properties are not part of the AI context; the checks' facts (aiScope.ts) read them. */
+export interface Scanned {
+  name: string; description: string; hidden: boolean; lineageTag: string; dataType: string; formatString: string;
+  summarizeBy: string; isKey: boolean; isDefaultLabel: boolean;
+}
+export interface ScannedTable extends Scanned { columns: Scanned[]; measures: Scanned[] }
+export interface ScannedRelationship { from?: { table: string; column: string }; to?: { table: string; column: string }; active: boolean; crossFilter: string; fromCardinality?: string; toCardinality?: string }
 
 /** A TMDL name: bare, or in single quotes with '' standing for a quote. Everything after the name (an `=` and an expression) is ignored. */
 function tmdlName(raw: string): string {
@@ -93,34 +99,55 @@ function indentLevel(line: string): number {
 }
 
 const HIDDEN_PROPERTY = /^isHidden(?:\s*[:=]\s*(true|false))?$/i;
+const KEY_PROPERTY = /^isKey(?:\s*[:=]\s*(true|false))?$/i;
+const DEFAULT_LABEL_PROPERTY = /^isDefaultLabel(?:\s*[:=]\s*(true|false))?$/i;
+const DISCOURAGE_IMPLICIT = /^discourageImplicitMeasures(?:\s*[:=]\s*(true|false))?$/i;
 const PROPERTY = /^([A-Za-z]\w*)\s*:\s*(.*)$/;
 
-const emptyObject = (name: string, description: string): Scanned => ({ name, description, hidden: false, lineageTag: '', dataType: '', formatString: '' });
+const emptyObject = (name: string, description: string): Scanned => ({
+  name, description, hidden: false, lineageTag: '', dataType: '', formatString: '', summarizeBy: '', isKey: false, isDefaultLabel: false,
+});
 
-/** Applies one property line to an object; only the properties the AI context uses are kept, never an expression. */
+/** Applies one property line to an object; only the properties the AI context and the facts use are kept, never an expression. */
 function applyProperty(target: Scanned, line: string): void {
   const hidden = HIDDEN_PROPERTY.exec(line);
   if (hidden) {
     target.hidden = hidden[1]?.toLowerCase() !== 'false';
     return;
   }
+  const key = KEY_PROPERTY.exec(line);
+  if (key) {
+    target.isKey = key[1]?.toLowerCase() !== 'false';
+    return;
+  }
+  const defaultLabel = DEFAULT_LABEL_PROPERTY.exec(line);
+  if (defaultLabel) {
+    target.isDefaultLabel = defaultLabel[1]?.toLowerCase() !== 'false';
+    return;
+  }
   const property = PROPERTY.exec(line);
   if (!property) return;
   const value = property[2].trim();
-  const key = lower(property[1]);
-  if (key === 'lineagetag') target.lineageTag = value;
-  else if (key === 'datatype') target.dataType = value;
-  else if (key === 'formatstring') target.formatString = /^"[^"]*"$/.test(value) ? value.slice(1, -1) : value;
+  const name = lower(property[1]);
+  if (name === 'lineagetag') target.lineageTag = value;
+  else if (name === 'datatype') target.dataType = value;
+  else if (name === 'formatstring') target.formatString = /^"[^"]*"$/.test(value) ? value.slice(1, -1) : value;
+  else if (name === 'summarizeby') target.summarizeBy = lower(value);
 }
 
-function scanDefinition(files: Map<string, string>): { tables: Map<string, ScannedTable>; relationships: ScannedRelationship[] } {
+/** What a scan of the TMDL files found. `discourageImplicitMeasures` is the model's own flag: the model asks that its numeric columns are not aggregated implicitly. */
+export interface DefinitionScan { tables: Map<string, ScannedTable>; relationships: ScannedRelationship[]; discourageImplicitMeasures: boolean }
+
+export function scanDefinition(files: Map<string, string>): DefinitionScan {
   const tables = new Map<string, ScannedTable>();
   const relationships: ScannedRelationship[] = [];
+  let discourageImplicitMeasures = false;
   for (const [path, content] of files) {
     if (!/\.tmdl$/i.test(path)) continue;
     let table: ScannedTable | undefined;
     let child: Scanned | undefined;
     let relationship: ScannedRelationship | undefined;
+    let inModel = false;
     let description: string[] = [];
     let fenced = false;
     for (const raw of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
@@ -141,6 +168,7 @@ function scanDefinition(files: Map<string, string>): { tables: Map<string, Scann
       if (level === 0) {
         child = undefined;
         relationship = undefined;
+        inModel = /^model\b/.test(line);
         const header = /^table\s+(.+)$/.exec(line);
         if (header) {
           const name = tmdlName(header[1]);
@@ -154,6 +182,9 @@ function scanDefinition(files: Map<string, string>): { tables: Map<string, Scann
             relationships.push(relationship);
           }
         }
+      } else if (level === 1 && inModel) {
+        const flag = DISCOURAGE_IMPLICIT.exec(line);
+        if (flag) discourageImplicitMeasures = flag[1]?.toLowerCase() !== 'false';
       } else if (level === 1 && relationship) {
         const property = PROPERTY.exec(line);
         const value = property?.[2].trim() ?? '';
@@ -162,6 +193,8 @@ function scanDefinition(files: Map<string, string>): { tables: Map<string, Scann
         else if (key === 'tocolumn') relationship.to = qualified(value);
         else if (key === 'isactive') relationship.active = lower(value) !== 'false';
         else if (key === 'crossfilteringbehavior') relationship.crossFilter = value;
+        else if (key === 'fromcardinality') relationship.fromCardinality = lower(value);
+        else if (key === 'tocardinality') relationship.toCardinality = lower(value);
       } else if (level === 1 && table) {
         child = undefined;
         const declaration = /^(column|measure)\b\s*(.*)$/.exec(line);
@@ -175,7 +208,7 @@ function scanDefinition(files: Map<string, string>): { tables: Map<string, Scann
       } else if (level === 2 && child) applyProperty(child, line);
     }
   }
-  return { tables, relationships };
+  return { tables, relationships, discourageImplicitMeasures };
 }
 
 // ---- Synonyms and the other Prep for AI settings ----
@@ -221,16 +254,17 @@ const fieldLabel = (field: FieldRef) => `${field.table}[${field.name}]`;
 
 /**
  * Builds what the model exposes to AI assistants. Objects the AI data schema excludes are left out (with no saved schema, the objects hidden in
- * the model are); their names are returned in `hidden`. Measure expressions are never read into the result.
+ * the model are); their names are returned in `hidden`. Measure expressions are never read into the result. `service` is Power BI's own export of
+ * the verified answers, which the definition does not return when they were created in Power BI.
  */
-export function buildAiContext(files: Map<string, string>, info: { displayName: string }): AiContext {
+export function buildAiContext(files: Map<string, string>, info: { displayName: string }, service?: ServiceCopilot): AiContext {
   let selection: ReturnType<typeof aiSchemaSelection>;
   try {
     selection = aiSchemaSelection(files);
   } catch {
     selection = { saved: false, tables: new Map() };
   }
-  const prep = readPrepForAi(files);
+  const prep = readPrepForAi(files, service);
   const scanned = scanDefinition(files);
   const synonyms = readSynonyms(files);
   const hidden: AiHidden = { tables: [], columns: [], measures: [] };

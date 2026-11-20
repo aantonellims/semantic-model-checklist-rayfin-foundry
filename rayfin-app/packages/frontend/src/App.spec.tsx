@@ -6,7 +6,7 @@ import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { ROUTE_TONES } from '@/status-tones';
 import {
-  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
+  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, readiness, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -289,6 +289,61 @@ describe('Foundry-backed Fabric checklist', () => {
     await screen.findByRole('listbox', { name: 'Workspace' });
     expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+  });
+
+  it('also offers the newest review of each other model, and resumes the one that is chosen instead of the last', async () => {
+    const other = { ...run, id: 'run-other', displayName: 'Other model', status: 'complete', createdAt: '2026-11-01T09:12:00.000Z' };
+    store.saved.results = [finding('i01')];
+    store.earlier = [other, { ...other, id: 'run-partial', displayName: 'Half-checked model', status: 'partial' }];
+    render(<App />);
+    expect(await screen.findByRole('group', { name: 'Last review' })).toHaveTextContent('Last review: Sample model');
+    const list = screen.getByRole('group', { name: 'Reviews of other models' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+    expect(list).toHaveTextContent(/Other model · started .*2026.* · every check has a result/);
+    expect(list).toHaveTextContent('Half-checked model');
+    expect(list).toHaveTextContent('partly checked');
+    expect(api.reviewState.invoke).not.toHaveBeenCalled();
+
+    fireEvent.click(within(list).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByText('Finding for i01')).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenCalledWith({ runId: 'run-other' }, { timeoutMs: 90_000 });
+    expect(api.reviewState.invoke).not.toHaveBeenCalledWith({ runId: run.id }, expect.anything());
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Change model' })).toBeVisible();
+  });
+
+  it('offers the earlier reviews even when the last one cannot be resumed, and keeps them when a chosen one cannot be restored', async () => {
+    const other = { ...run, id: 'run-other', displayName: 'Other model', status: 'complete' };
+    api.getHostedState.invoke.mockResolvedValue({ sections, run: { ...run, status: 'error' }, earlier: [other], auth: authSettings });
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('Data service unavailable'));
+    render(<App />);
+    const list = await screen.findByRole('group', { name: 'Reviews of other models' });
+    expect(within(list).getByText('Earlier reviews')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+    fireEvent.click(within(list).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
+    expect(screen.getByRole('group', { name: 'Reviews of other models' })).toBeVisible();
+    fireEvent.click(within(screen.getByRole('group', { name: 'Reviews of other models' })).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByRole('button', { name: 'Change model' })).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenLastCalledWith({ runId: 'run-other' }, { timeoutMs: 90_000 });
+  });
+
+  it('ignores a list of earlier reviews that is not a list of reviews, and drops it once a model is loaded', async () => {
+    for (const earlier of ['nope', [null, 5, { id: '', displayName: '' }], undefined]) {
+      api.getHostedState.invoke.mockResolvedValue({ sections, run: null, earlier, auth: authSettings });
+      const view = render(<App />);
+      await screen.findByRole('listbox', { name: 'Workspace' });
+      expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+      view.unmount();
+    }
+    store.earlier = [{ ...run, id: 'run-other', displayName: 'Other model', status: 'complete' }];
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, earlier: store.earlier, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    await screen.findByRole('group', { name: 'Reviews of other models' });
+    await loadChosenModel(guid(1), guid(11));
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
   });
 
   it('does not offer a review that is still being prepared or ended in an error', async () => {
@@ -1289,7 +1344,7 @@ describe('the evaluation gate, read again', () => {
     await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
     expect(approvalPanel().getByText('Not evaluated')).toBeInTheDocument();
     expect(acceptButton()).toBeEnabled();
-    for (const action of settingButtons()) expect(action).toBeDisabled();
+    for (const action of settingButtons()) expect(action).toBeEnabled();
     expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
   });
 
@@ -1447,7 +1502,7 @@ describe('the evaluation gate, read again', () => {
       expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
       const panel = within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
       expect(panel.getByRole('button', { name: 'I accept this evaluation result' })).toBeEnabled();
-      for (const action of settingButtons()) expect(action).toBeDisabled();
+      for (const action of settingButtons()) expect(action).toBeEnabled();
     });
 
     it('does so when a page sends the person back, too', async () => {
@@ -1513,6 +1568,113 @@ describe('the evaluation gate, read again', () => {
       await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
       expect(api.approvalState.invoke).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('the readiness on the Review page', () => {
+  const CARD = /Ready to enable|Can be enabled, with caveats|Almost ready|Not ready yet|Finish the review/;
+  const stepper = () => within(screen.getByRole('navigation', { name: 'Review progress' }));
+  const approvalPanel = () => within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
+
+  it('shows the readiness between the run bar and the next steps once the server reports one', async () => {
+    store.saved.results = [finding('i01', 'pass')];
+    store.saved.readiness = readiness({ verdict: 'ready', score: 91, band: 'high', caveats: [] });
+    await openSavedReview();
+    const card = screen.getByRole('region', { name: CARD });
+    expect(within(card).getByRole('heading', { name: 'Ready to enable' })).toBeVisible();
+    expect(within(card).getByText('Readiness score:').parentElement).toHaveTextContent('91 %');
+    const next = screen.getByRole('region', { name: 'Improve the model, then test it with questions' });
+    expect(card.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('shows nothing of it for a server that does not report it, and the review still works', async () => {
+    store.saved.results = [finding('i01', 'pass')];
+    await openSavedReview();
+    expect(screen.queryByRole('region', { name: CARD })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Final approval – Copilot readiness' })).toBeVisible();
+  });
+
+  it('says in the rail that a showstopper has to be fixed, and that none stops the approval once none does', async () => {
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.readiness = readiness({ verdict: 'blocked', score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.', gain: 7.5 }] });
+    await openSavedReview();
+    expect(stepper().getByText('1 showstopper to fix')).toBeVisible();
+    expect(approvalPanel().getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
+    expect(approvalPanel().queryByText('Final approval is not available yet:')).toBeNull();
+    expect(approvalPanel().getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
+    // What the server will say once the tick is saved.
+    store.saved.readiness = readiness({ verdict: 'conditional', blocking: [], confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
+    await waitFor(() => expect(stepper().getByText('No showstopper stops you')).toBeVisible());
+    expect(approvalPanel().getByText(/no showstopper fails/)).toBeVisible();
+  });
+
+  it('opens the finding of a showstopper from the card, with the reason it stops the approval', async () => {
+    store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.readiness = readiness({
+      verdict: 'blocked', score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, blocking: ['i01'], caveats: [],
+      showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Copilot joins facts to dimensions through the relationships.', gain: 7.5 }],
+    });
+    api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
+    await openSavedReview();
+    fireEvent.click(within(screen.getByRole('region', { name: CARD })).getByRole('button', { name: 'Open the finding of i01' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(drawer).getByText('Showstopper')).toBeVisible();
+    expect(within(drawer).getByText('Copilot joins facts to dimensions through the relationships.')).toBeVisible();
+    expect(api.itemDetails.invoke).toHaveBeenCalledWith({ runId: run.id, itemId: 'i01' });
+  });
+
+  it('marks a showstopper and a nice-to-have check on their rows, and an important one with nothing', async () => {
+    store.saved.sections = [{ ...sections[0], items: [
+      { id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }, { id: 'i02', text: 'Fix data types', critical: false, tier: 'important' },
+      { id: 'i03', text: 'Add synonyms', critical: false, tier: 'nice' },
+    ] }];
+    store.saved.results = [finding('i01', 'pass'), finding('i02', 'pass'), finding('i03', 'pass')];
+    await openSavedReview();
+    const row = (id: string) => screen.getByRole('checkbox', { name: `Select ${id}` }).closest('tr') as HTMLElement;
+    expect(within(row('i01')).getByText('Showstopper')).toBeVisible();
+    expect(within(row('i02')).queryByText(/Showstopper|Nice to have/)).toBeNull();
+    expect(within(row('i03')).getByText('Nice to have')).toBeVisible();
+    expect(within(row('i01')).queryByText('Critical')).toBeNull();
+  });
+
+  it('marks a strongly recommended check on its row and in its drawer, with the reason, and never as a showstopper', async () => {
+    const why = 'A clear star schema gives the most reliable numbers. It never stops you.';
+    store.saved.sections = [{ ...sections[0], items: [
+      { id: 'i01', text: 'Use a star schema', critical: false, tier: 'important', recommended: why }, { id: 'i02', text: 'Fix data types', critical: false, tier: 'important' },
+    ] }];
+    store.saved.results = [finding('i01', 'fail'), finding('i02', 'pass')];
+    api.itemDetails.invoke.mockResolvedValue('<p>The finding.</p>');
+    await openSavedReview();
+    const row = (id: string) => screen.getByRole('checkbox', { name: `Select ${id}` }).closest('tr') as HTMLElement;
+    expect(within(row('i01')).getByText('Strongly recommended')).toBeVisible();
+    expect(within(row('i01')).queryByText('Showstopper')).toBeNull();
+    expect(within(row('i02')).queryByText(/Strongly recommended|Showstopper|Nice to have/)).toBeNull();
+    fireEvent.click(within(row('i01')).getByRole('button', { name: /Use a star schema/ }));
+    const drawer = await screen.findByRole('dialog', { name: 'Finding details' });
+    expect(within(drawer).getByText('Strongly recommended')).toBeVisible();
+    expect(within(drawer).getByText(why)).toBeVisible();
+    expect(within(drawer).queryByText('Showstopper')).toBeNull();
+  });
+
+  it('lists a showstopper that was marked done by its title, without the warning sign of the checklist source', async () => {
+    store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
+    store.saved.results = [finding('i01', 'fail')];
+    store.saved.signoffs = { i01: { done: true, updatedAt: '2026-11-18T12:00:00.000Z' } };
+    store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
+    await openSavedReview();
+    expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem (this does not stop you):')).toBeVisible();
+    expect(approvalPanel().getByText('i01: Use a star schema (fail)')).toBeVisible();
+  });
+
+  it('tells in the remediation summary that only a failing showstopper has to be marked done', async () => {
+    store.saved.results = [finding('i01', 'warn')];
+    store.saved.readiness = readiness();
+    await openSavedReview();
+    const summary = within(screen.getByRole('region', { name: 'Remediation' }));
+    expect(summary.getByText('Remediation: 0 of 1 actionable items marked done')).toBeVisible();
+    expect(summary.getByText(/Only a failing showstopper has to be marked done before the final approval/)).toBeVisible();
   });
 });
 

@@ -16,13 +16,14 @@ import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
 import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
+import { ReadinessCard } from '@/ReadinessCard';
 import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, validateResults,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
 } from '@/review-data';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -30,6 +31,7 @@ import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
 import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
+import { TierBadge } from '@/TierBadge';
 import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
 
@@ -74,6 +76,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [sections, setSections] = useState<Section[]>([]);
   const [run, setRun] = useState<Run>();
   const [resumable, setResumable] = useState<Run>();
+  /** The newest review of each other model that has results, to resume one of them instead of the last (the server sends none for an older server). */
+  const [earlier, setEarlier] = useState<Run[]>([]);
   const [results, setResults] = useState<Finding[]>([]);
   const [signoffs, setSignoffs] = useState<Signoffs>({});
   const [approval, setApproval] = useState<Approval>();
@@ -276,6 +280,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const previous = state.run ? runFrom(state.run) : undefined;
         const offered = previous && !['preparing', 'error'].includes(previous.status) && !currentRun.current ? previous : undefined;
         setResumable(offered);
+        setEarlier(currentRun.current ? [] : earlierRunsFrom(state.earlier).filter((other) => other.id !== offered?.id));
         // A review interrupted by a lost session only carries on for the account that can still continue it.
         if (interrupted.current && offered?.id !== interrupted.current) {
           interrupted.current = undefined;
@@ -312,34 +317,37 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     restoreInterrupted();
   }, [client, resumable, busy]);
 
-  async function resumeReview(afterLostSession = false) {
-    if (!client || !resumable || busy || operation.current) return;
+  async function resumeReview(afterLostSession = false, chosen?: Run) {
+    const target = chosen ?? resumable;
+    if (!client || !target || busy || operation.current) return;
     operation.current = true;
     setError('');
     setNotice('');
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
-    setBusy('Restoring your last review...');
+    const restoring = chosen ? `Restoring the review of ${chosen.displayName}...` : 'Restoring your last review...';
+    setBusy(restoring);
     try {
       // The review is read again, with waits, when the server does not answer: it only reads, and the database is usually just busy.
-      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: resumable.id }, { timeoutMs }), undefined, {
+      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: target.id }, { timeoutMs }), undefined, {
         shouldRetry: didNotAnswer,
-        onWait: ({ attempt, tries }) => setBusy(`Restoring your last review... The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
+        onWait: ({ attempt, tries }) => setBusy(`${restoring} The server is slow to answer: trying again (try ${attempt + 1} of ${tries}).`),
       }));
       // A resumed review was not loaded through the pickers in this visit, so changing it starts from an empty choice.
       setResumable(undefined);
+      setEarlier([]);
       setLoaded(undefined);
       setChanging(false);
       setSelection({});
       setSelected(new Set());
       if (afterLostSession) {
-        carryOn.current = resumable.id;
+        carryOn.current = target.id;
         setReconnected(true);
       }
     } catch (failure) {
       // The session is still not back: keep the marker, so the next reconnect restores this review too.
-      if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(resumable.id);
+      if (afterLostSession && isSessionLost(failure)) rememberInterruptedReview(target.id);
       setError(didNotAnswer(failure) ? `${message(failure)} ${SLOW_DATABASE}` : message(failure));
     } finally {
       operation.current = false;
@@ -363,6 +371,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         modelUrl, dataAgentUrl, userToken,
       }, { timeoutMs: 240_000 })));
       setResumable(undefined);
+      setEarlier([]);
       setLoaded({ modelUrl, dataAgentUrl });
       setChanging(true);
       setSelected(new Set());
@@ -902,6 +911,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   function rerunItems(itemIds: string[]) {
     goToPage('review', { rerun: itemIds });
   }
+  // The readiness card opens the finding of a showstopper where it stands.
+  function openItemById(itemId: string) {
+    const item = sections.flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+    if (item && results.some((result) => result.itemId === itemId)) void openDetails(item);
+  }
 
   const total = sections.reduce((count, section) => count + section.items.length, 0);
   const assessed = results.filter((result) => result.status !== 'error');
@@ -919,8 +933,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const countOf = (status: string) => results.filter((result) => result.status === status).length;
   const percent = Math.round((assessed.length / (total || 1)) * 100);
   const everythingAssessed = !!run && total > 0 && !missing.length;
-  const remediated = !!approval && approval.pendingItems.length === 0;
+  const remediated = !!approval && (approval.readiness ? approval.readiness.blocking.length === 0 : approval.pendingItems.length === 0);
   const settingsRecorded = !!approval && Object.values(approval.settings).every((setting) => setting.state !== 'not_requested');
+  // What the step says: with the readiness, only the showstoppers have to be dealt with; a server that does not report it still counts every item.
+  const signoffCaption = !approval || !results.length ? 'After the checks'
+    : approval.readiness ? (approval.readiness.blocking.length ? `${approval.readiness.blocking.length} showstopper${approval.readiness.blocking.length === 1 ? '' : 's'} to fix` : 'No showstopper stops you')
+      : `${approval.done} of ${approval.actionable} done`;
   // A review restored after a lost session carries on with the checks it had not finished, as soon as the checks can run again.
   const continueReview = useEffectEvent(() => {
     carryOn.current = undefined;
@@ -933,7 +951,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const steps: Step[] = [
     { title: 'Choose a model', caption: run ? 'Model loaded' : 'From your own access', state: run ? 'done' : 'current' },
     { title: 'Run the checks', caption: run ? `${assessed.length} of ${total} assessed` : 'Needs a model first', state: !run ? 'todo' : everythingAssessed ? 'done' : 'current' },
-    { title: 'Fix and sign off', caption: approval && results.length ? `${approval.done} of ${approval.actionable} done` : 'After the checks', state: !everythingAssessed ? 'todo' : remediated ? 'done' : 'current' },
+    { title: 'Fix and sign off', caption: signoffCaption, state: !everythingAssessed ? 'todo' : remediated ? 'done' : 'current' },
     { title: 'Approve for Copilot', caption: settingsRecorded ? 'Recorded' : 'The final step', state: !everythingAssessed || !remediated ? 'todo' : settingsRecorded ? 'done' : 'current' },
   ];
   const detailFinding = detail && results.find((result) => result.itemId === detail.item.id);
@@ -984,6 +1002,21 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                     <span className="grid size-8 place-items-center rounded-lg bg-white text-slate-500 ring-1 ring-inset ring-slate-200"><History className="size-4" aria-hidden /></span>
                     <p className="min-w-0 flex-1 text-slate-600">Last review: <strong className="font-semibold text-slate-900">{resumable.displayName}</strong>{startedOn(resumable.createdAt)}</p>
                     <button type="button" className={button} disabled={!!busy} onClick={() => void resumeReview()}>Resume last review</button>
+                  </div>
+                )}
+                {!run && earlier.length > 0 && (
+                  <div role="group" aria-label="Reviews of other models" className="rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 text-sm">
+                    <p className="font-medium text-slate-700">{resumable ? 'Reviews of other models' : 'Earlier reviews'}</p>
+                    <ul className="mt-2 space-y-2">
+                      {earlier.map((entry) => (
+                        <li key={entry.id} className="flex flex-wrap items-center gap-3">
+                          <p className="min-w-0 flex-1 text-slate-600">
+                            <strong className="font-semibold text-slate-900">{entry.displayName}</strong>{startedOn(entry.createdAt)} · {entry.status === 'complete' ? 'every check has a result' : 'partly checked'}
+                          </p>
+                          <button type="button" className={button} disabled={!!busy} aria-label={`Resume the review of ${entry.displayName}${startedOn(entry.createdAt)}`} onClick={() => void resumeReview(false, entry)}>Resume</button>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
               </>
@@ -1066,6 +1099,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             </div>
           </div>
         </section>
+        {approval?.readiness && !!results.length && (
+          <ReadinessCard readiness={approval.readiness} sections={sections} onOpenItem={openItemById} onOpenEvaluate={() => showPage('evaluate')} />
+        )}
         {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
         {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
@@ -1082,7 +1118,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {run && approval && !!results.length && (
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
             extraPermissions={authSettings?.approvalScopes.map((scope) => scope.split('/').pop() ?? scope) ?? []}
-            itemText={(itemId) => sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId}
+            itemText={(itemId) => checkTitle(sections.flatMap((section) => section.items).find((item) => item.id === itemId)?.text ?? itemId)}
             onApply={applyApproval} onAcknowledgeEvaluation={acknowledgeEvaluation} onOpenEvaluate={() => showPage('evaluate')} onReconnect={reconnectAndResume} />
         )}
         </PageTabPanel>
@@ -1111,14 +1147,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <div className="flex flex-wrap items-center gap-2">
                   {detailFinding && <StatusBadge status={detailFinding.status} />}
                   {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <RouteBadge route={detailFinding.route} />}
-                  {detail.item.critical && <span className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical check</span>}
+                  <TierBadge tier={tierOf(detail.item)} recommended={!!detail.item.recommended} />
                 </div>
                 <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
+                {tierOf(detail.item) === 'showstopper' && <p className="text-sm text-slate-600">{approval?.readiness?.showstoppers.find((entry) => entry.itemId === detail.item.id)?.why ?? 'The checklist marks this check as critical.'}</p>}
+                {tierOf(detail.item) === 'important' && !!detail.item.recommended && <p className="text-sm text-slate-600">{detail.item.recommended}</p>}
                 {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <p className="text-sm text-slate-600">{ROUTE_TONES[detailFinding.route].hint}</p>}
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
+            <div className="min-h-0 flex-1 overflow-auto overscroll-contain px-6 py-5">
               <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
               {previewLabel && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}>{detailFinding?.fixable ? <Sparkles className="size-4" aria-hidden /> : <PenLine className="size-4" aria-hidden />}{previewLabel}</button>}
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}

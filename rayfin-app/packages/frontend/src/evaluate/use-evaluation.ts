@@ -3,7 +3,7 @@ import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '@/capacity';
 import {
   beyondRoutine, contextSuggestionFrom, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
   serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
-  type ContextSuggestion, type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalState, type GenerateOutput, type Verdict,
+  type ContextSuggestion, type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalSettings, type EvalState, type GenerateOutput, type Verdict, DEFAULT_SETTINGS,
 } from '@/eval-data';
 import { improveEnvelopeFrom } from '@/improve-data';
 import { downloadFile } from '@/evaluate/dom';
@@ -247,13 +247,13 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
     });
   }
 
-  async function generateBatch(batch: number, context: string, before: EvalState, announce: (text: string) => void): Promise<GenerateOutput> {
+  async function generateBatch(batch: number, context: string, before: EvalState, announce: (text: string) => void, settings: EvalSettings): Promise<GenerateOutput> {
     for (let tries = 1; ; tries++) {
       // The step is sent with the session as it is now, and the server cannot renew it.
       await renewSessionBeforeLongCall(client.auth);
       const startedAt = recoveryTiming.now();
       try {
-        return generateOutputFrom(await withToken({}, (userToken) => client.functions.evalGenerate.invoke({ runId, batch, businessContext: context, userToken }, { timeoutMs: STEP_TIMEOUT_MS })));
+        return generateOutputFrom(await withToken({}, (userToken) => client.functions.evalGenerate.invoke({ runId, batch, businessContext: context, userToken, settings: JSON.stringify(settings) }, { timeoutMs: STEP_TIMEOUT_MS })));
       } catch (failure) {
         if (!isStepLost(failure)) throw failure;
         const wasDone = before.set.batchesDone.includes(batch);
@@ -279,7 +279,7 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
    * Writes the batches that are not written yet, one call each, until done or stopped. The server writes each batch only once, so a whole new set
    * (`fresh`) starts by emptying the set, which is what lets every batch be written again.
    */
-  const generate = (context: string, fresh = false) => exclusive('write', 'Writing the questions...', async () => {
+  const generate = (context: string, fresh = false, settings: EvalSettings = DEFAULT_SETTINGS) => exclusive('write', 'Writing the questions...', async () => {
     if (!state) return;
     wantStopWriting.current = false;
     setWriteReport(undefined);
@@ -302,7 +302,7 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
       for (const [position, batch] of plan.entries()) {
         if (wantStopWriting.current || !alive.current) break;
         setGeneration({ batch, position, total: plan.length, added, stopping: false, waiting: '' });
-        const output = await track('write', () => generateBatch(batch, context, latest, announce));
+        const output = await track('write', () => generateBatch(batch, context, latest, announce, settings));
         latest = output.state;
         apply(latest);
         added += output.added;

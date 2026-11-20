@@ -18,7 +18,7 @@ function Code({ label, text }: { label: string; text: string }) {
   return (
     <div className="space-y-1">
       <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</p>
-      <pre role="region" aria-label={label} tabIndex={0} className="max-h-48 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
+      <pre role="region" aria-label={label} tabIndex={0} className="overflow-x-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
     </div>
   );
 }

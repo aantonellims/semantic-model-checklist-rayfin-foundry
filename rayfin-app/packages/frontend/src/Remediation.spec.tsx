@@ -208,33 +208,30 @@ describe('final approval panel', () => {
     expect(screen.getByText(/^Remediation:/)).toBeVisible();
   });
 
-  it('lists why approval is not available yet and keeps every action disabled', async () => {
+  it('lists what is worth knowing before approving as advice, and keeps every action enabled', async () => {
     seedReview({ i01: 'warn', i03: 'manual', i04: 'pass' });
     store.saved.sections[0].items.push(items[4]);
     await openReview();
     const panel = within(finalApproval());
-    expect(panel.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(panel.getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
+    expect(panel.queryByText('Final approval is not available yet:')).toBeNull();
     expect(panel.getByText('1 check has not been run yet.')).toBeVisible();
     expect(panel.getByText('2 items still need to be marked done.')).toBeVisible();
     for (const button of [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })]) {
-      expect(button).toBeDisabled();
+      expect(button).toBeEnabled();
     }
   });
 
-  it('asks the user to acknowledge items that were ticked but not re-verified before any action', async () => {
+  it('only informs about items that were ticked but not re-verified, with no checkbox and no hold on any action', async () => {
     seedReview({ i01: 'warn', i03: 'manual' }, ['i01', 'i03']);
     await openReview();
     const panel = within(finalApproval());
     expect(panel.queryByText('Final approval is not available yet:')).toBeNull();
     expect(panel.getByText(/marked done, but their latest automated check still reports a problem/)).toBeVisible();
     expect(panel.getByText('i01: Check i01 (warn)')).toBeVisible();
-    const acknowledge = panel.getByRole('checkbox', { name: /I understand these items were not re-verified/ });
+    expect(panel.queryByRole('checkbox')).toBeNull();
     const actions = [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })];
-    for (const button of actions) expect(button).toBeDisabled();
-    fireEvent.click(acknowledge);
     for (const button of actions) expect(button).toBeEnabled();
-    fireEvent.click(acknowledge);
-    for (const button of actions) expect(button).toBeDisabled();
   });
 
   it('needs no acknowledgement when every ticked item is a manual check', async () => {
@@ -437,10 +434,9 @@ describe('the evaluation in the final approval', () => {
     const panel = within(finalApproval());
     return [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })];
   };
-  const expectHeld = (held: boolean) => {
-    for (const action of actions()) {
-      if (held) expect(action).toBeDisabled(); else expect(action).toBeEnabled();
-    }
+  // The evaluation is advice: no state of it ever holds an approval action.
+  const expectNeverHeld = () => {
+    for (const action of actions()) expect(action).toBeEnabled();
   };
   async function openApproval(gateState?: EvaluationGate) {
     seedReview({ i01: 'pass', i03: 'manual' }, ['i03']);
@@ -452,41 +448,43 @@ describe('the evaluation in the final approval', () => {
   it('asks for nothing when the server reports no evaluation', async () => {
     await openApproval();
     expect(within(finalApproval()).queryByText('Evaluation:')).toBeNull();
-    expectHeld(false);
+    expectNeverHeld();
   });
 
-  it('holds the approval for a model that was never evaluated, and says what that means', async () => {
+  it('never holds the approval for a model that was never evaluated, and says what that means', async () => {
     await openApproval(evaluation('none'));
     const panel = within(finalApproval());
     expect(panel.getByText('Not evaluated')).toBeVisible();
     expect(panel.getByText(/has not been tested with questions yet/)).toBeVisible();
-    expectHeld(true);
+    expectNeverHeld();
   });
 
   it.each([
     ['below the threshold', evaluation('low'), '62 %, below the 80 % threshold'],
     ['made before the model changed', evaluation('stale'), 'The model changed since the last evaluation'],
-  ])('holds the approval for an evaluation that is %s', async (_name, gateState, text) => {
+  ])('never holds the approval for an evaluation that is %s', async (_name, gateState, text) => {
     await openApproval(gateState);
     expect(within(finalApproval()).getByText(text)).toBeVisible();
-    expectHeld(true);
+    expectNeverHeld();
   });
 
   it('lets a model that was evaluated and is fine go ahead without asking', async () => {
     await openApproval(evaluation('ok'));
     expect(within(finalApproval()).getByText('86 % (high) on the current model')).toBeVisible();
     expect(within(finalApproval()).queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
-    expectHeld(false);
+    expectNeverHeld();
   });
 
-  it('shows the evaluation, and asks for the acceptance, while the other checks are still open', async () => {
+  it('shows the evaluation next to the advisory reasons while the other checks are still open, and holds nothing', async () => {
     seedReview({ i01: 'warn', i03: 'manual' });
     store.saved.evaluation = evaluation('none');
     await openReview();
     const panel = within(finalApproval());
-    expect(panel.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(panel.getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
+    expect(panel.queryByText('Final approval is not available yet:')).toBeNull();
     expect(panel.getByText('Not evaluated')).toBeVisible();
     expect(accept()).toBeEnabled();
+    expectNeverHeld();
   });
 
   it('records the acceptance with the token of the person, for the evaluation shown, then reads the approval again and lets it go ahead', async () => {
@@ -497,7 +495,7 @@ describe('the evaluation in the final approval', () => {
     expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: 'run-id' }, { timeoutMs: 60_000 });
     expect(userAuth.getToken).toHaveBeenLastCalledWith(authSettings.scopes, undefined);
     expect(within(finalApproval()).queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
-    expectHeld(false);
+    expectNeverHeld();
   });
 
   it('names no evaluation run when the model was never evaluated', async () => {
@@ -522,7 +520,7 @@ describe('the evaluation in the final approval', () => {
     await act(async () => { finish(); });
     expect(await accepted()).toBeVisible();
     expect(screen.queryByText('Recording your confirmation...')).toBeNull();
-    expectHeld(false);
+    expectNeverHeld();
   });
 
   it('goes on to record the approval itself as before once the evaluation was accepted, and keeps what was accepted', async () => {
@@ -549,7 +547,7 @@ describe('the evaluation in the final approval', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Re-run' })[0]);
     expect(await within(finalApproval()).findByText('The model changed since the last evaluation')).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectHeld(true);
+    expectNeverHeld();
   });
 
   it('shows why recording failed next to the button, not at the top of the page, and lets the person try again', async () => {
@@ -559,7 +557,7 @@ describe('the evaluation in the final approval', () => {
     expect(await within(finalApproval()).findByRole('alert')).toHaveTextContent('The data service is unavailable.');
     expect(screen.getAllByRole('alert')).toHaveLength(1);
     expect(accept()).toBeEnabled();
-    expectHeld(true);
+    expectNeverHeld();
     fireEvent.click(accept());
     expect(await accepted()).toBeVisible();
     expect(api.evalAcknowledge.invoke).toHaveBeenCalledTimes(2);
@@ -604,7 +602,7 @@ describe('the evaluation in the final approval', () => {
     await openApproval(evaluation('none'));
     fireEvent.click(accept());
     expect(await accepted()).toBeVisible();
-    expectHeld(false);
+    expectNeverHeld();
   });
 
   it('refuses an approval it cannot read after the acceptance, rather than showing a guess', async () => {
@@ -613,7 +611,7 @@ describe('the evaluation in the final approval', () => {
     fireEvent.click(accept());
     expect(await within(finalApproval()).findByRole('alert')).toHaveTextContent('The server returned an invalid response.');
     expect(accept()).toBeEnabled();
-    expectHeld(true);
+    expectNeverHeld();
   });
 
   it('holds the acceptance while another operation is running', async () => {
@@ -655,7 +653,7 @@ describe('the evaluation in the final approval', () => {
     expect(await within(finalApproval()).findByText('Every check has a result and every item that needs action is marked done.')).toBeVisible();
     expect(within(finalApproval()).getByText('Not evaluated')).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectHeld(true);
+    expectNeverHeld();
 
     fireEvent.click(accept());
     await accepted();

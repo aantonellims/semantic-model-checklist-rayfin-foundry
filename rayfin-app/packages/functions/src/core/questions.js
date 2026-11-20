@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
  * text of a result. Pure JavaScript with no dependency, so the same rules hold wherever a question set is read or written.
  */
 
-export const DIFFICULTIES = ['simple', 'medium', 'complex'];
+export const DIFFICULTIES = ['simple', 'medium', 'complex', 'very-complex'];
 export const KINDS = ['answerable', 'unanswerable'];
 export const CATEGORIES = ['total', 'count', 'group-by', 'filter', 'ranking', 'time', 'comparison', 'ratio', 'multi-step', 'ambiguous', 'unanswerable', 'other'];
 export const ORIGINS = ['generated', 'user', 'imported'];
@@ -22,7 +22,7 @@ export const MAX_CONTEXT = 2000;
 export const MAX_CSV_CHARS = 1_000_000;
 
 /**
- * @typedef {'simple' | 'medium' | 'complex'} Difficulty
+ * @typedef {'simple' | 'medium' | 'complex' | 'very-complex'} Difficulty
  * @typedef {'answerable' | 'unanswerable'} Kind
  * @typedef {'generated' | 'user' | 'imported'} Origin
  * @typedef {{ id: string, text: string, difficulty: Difficulty, category: string, kind: Kind, ordered: boolean, referenceDax: string, variantDax: string[], crosscheckDax: string, origin: Origin, expectedAnswer?: string, approveExpected?: boolean, approveReference?: boolean, refreshReference?: boolean }} CleanQuestion
@@ -87,20 +87,106 @@ const BRIEFS = {
   unanswerable: 'a plausible business question about a metric or attribute the model does NOT contain (kind unanswerable, no DAX)',
 };
 
+/** What the question writer is told for a question of the hardest level: the category says the kind of question, this says how much harder it is. */
+const VERY_COMPLEX_BRIEFS = {
+  total: 'a single figure that needs two or more measures combined with a filter and a period (for example a margin on one product line in one quarter)',
+  'group-by': 'a breakdown by two attributes of a measure that itself needs date logic or a filter, for a named period',
+  ranking: 'a top N or bottom N by a computed ratio or growth rate, restricted by a threshold on another measure; state N and set ordered to true',
+  time: 'a rolling window, a moving average or a year-over-year change by month over a named range, with a filter',
+  comparison: 'a comparison of two periods or groups on a ratio or on several measures at once, with the difference and the percentage change',
+  ratio: 'a ratio of two filtered measures compared across groups, or a share of a share (percentage of a subtotal within a total), for a named period',
+  'multi-step': 'a question with two or more dependent steps: a threshold on a grouped computed measure, then a count or an average of the result',
+};
+
 /** @param {Slot} slot */
 function briefFor(slot) {
+  if (slot.difficulty === 'very-complex') {
+    const hard = /** @type {Record<string, string>} */ (VERY_COMPLEX_BRIEFS)[slot.category];
+    if (hard) return hard;
+  }
   const brief = /** @type {Record<string, string | Record<string, string>>} */ (BRIEFS)[slot.category];
   if (typeof brief === 'string') return brief;
-  return brief?.[slot.difficulty] ?? 'a question of this kind';
+  return brief?.[slot.difficulty] ?? brief?.complex ?? 'a question of this kind';
 }
 
 /** What the question writer is told to produce for one batch: how many questions, and what each one must be like. */
-export function describeBatch(/** @type {number} */ index) {
-  const batch = BATCH_PLAN[index];
+export function describeBatch(/** @type {number} */ index, /** @type {typeof BATCH_PLAN} */ plan = BATCH_PLAN) {
+  const batch = plan[index];
   if (!batch) throw new RangeError(`There is no question batch ${index}.`);
   const lines = batch.questions.map((slot, position) =>
     `${position + 1}. difficulty ${slot.difficulty}, category ${slot.category}, kind ${slot.kind}: ${briefFor(slot)}`);
   return { index, title: batch.title, count: batch.questions.length, lines };
+}
+
+// ---- How many questions, and how hard ----
+
+/** The sizes of a set that a person may ask for, and the levels they may keep. */
+export const SIZES = [10, 15, 25, 40];
+export const LEVELS = DIFFICULTIES;
+/** @typedef {{ size: number, levels: string[] }} EvalSettings */
+/** @type {EvalSettings} */
+export const DEFAULT_SETTINGS = { size: TARGET_COUNT, levels: ['simple', 'medium', 'complex'] };
+
+/**
+ * The settings of a set, as the page sends them: anything missing or unknown is the default, so that a call without settings writes the usual 25 questions.
+ * @param {unknown} raw JSON text or an object
+ * @returns {EvalSettings}
+ */
+export function normalizeSettings(raw) {
+  let value = raw;
+  if (typeof raw === 'string') {
+    try { value = raw.trim() ? JSON.parse(raw) : undefined; } catch { value = undefined; }
+  }
+  if (!value || typeof value !== 'object') return { size: DEFAULT_SETTINGS.size, levels: [...DEFAULT_SETTINGS.levels] };
+  const given = /** @type {{ size?: unknown, levels?: unknown }} */ (value);
+  const size = SIZES.includes(/** @type {number} */ (given.size)) ? /** @type {number} */ (given.size) : DEFAULT_SETTINGS.size;
+  const chosen = Array.isArray(given.levels) ? LEVELS.filter((level) => /** @type {unknown[]} */ (given.levels).includes(level)) : [];
+  return { size, levels: chosen.length ? chosen : [...DEFAULT_SETTINGS.levels] };
+}
+
+/** The categories each level draws its questions from, in the order they are used. */
+const LEVEL_POOLS = {
+  simple: ['total', 'count', 'group-by', 'total', 'count', 'filter', 'group-by', 'group-by'],
+  medium: ['group-by', 'ranking', 'time', 'comparison', 'group-by', 'ranking', 'time'],
+  complex: ['ratio', 'multi-step', 'comparison', 'time', 'ratio', 'multi-step', 'comparison'],
+  'very-complex': ['multi-step', 'ratio', 'comparison', 'time', 'ranking', 'group-by', 'total'],
+};
+/** The batches of a set are always five, whatever its size: the page asks for each one in turn. */
+const BATCH_COUNT = 5;
+
+/**
+ * The batches for a set of this size and these levels. The usual settings give the usual plan; otherwise the answerable questions are spread over the chosen
+ * levels, and a few questions about a metric the model does not have and one with two readings are always part of it (at the lowest chosen level), so that the
+ * score still says whether the assistant knows what it cannot answer.
+ * @param {EvalSettings} settings
+ * @returns {typeof BATCH_PLAN}
+ */
+export function planFor(settings) {
+  const { size, levels } = normalizeSettings(settings);
+  if (size === DEFAULT_SETTINGS.size && levels.join() === DEFAULT_SETTINGS.levels.join()) return BATCH_PLAN;
+  const unanswerable = size >= 25 ? 2 : 1;
+  const answerable = size - unanswerable - 1;
+  const lowest = /** @type {Difficulty} */ (levels[0]);
+  /** @type {Slot[]} */
+  const slots = [];
+  const used = new Map();
+  for (let position = 0; position < answerable; position += 1) {
+    const level = /** @type {Difficulty} */ (levels[position % levels.length]);
+    const pool = /** @type {Record<string, string[]>} */ (LEVEL_POOLS)[level];
+    const turn = used.get(level) ?? 0;
+    used.set(level, turn + 1);
+    slots.push({ difficulty: level, category: pool[turn % pool.length], kind: 'answerable' });
+  }
+  /** @type {Slot[]} */
+  const extras = [{ difficulty: lowest, category: 'ambiguous', kind: 'answerable' }];
+  for (let count = 0; count < unanswerable; count += 1) extras.push({ difficulty: lowest, category: 'unanswerable', kind: 'unanswerable' });
+  const per = Math.ceil(size / BATCH_COUNT);
+  const all = [...slots, ...extras];
+  return Array.from({ length: BATCH_COUNT }, (_, index) => ({
+    index,
+    title: index === BATCH_COUNT - 1 ? 'The last questions, with an ambiguous one and the ones the model cannot answer' : `Questions ${index * per + 1} to ${Math.min(size, (index + 1) * per)} (${levels.join(', ')})`,
+    questions: all.slice(index * per, (index + 1) * per),
+  }));
 }
 
 // ---- Small text helpers ----
@@ -165,6 +251,15 @@ const PERIOD_PATTERNS = [
 export function namesPeriod(text) {
   const value = String(text ?? '');
   return PERIOD_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+/**
+ * Whether a question asks for a percentage ("what percentage of...", "the percent of...", "...%"). Its answer is then right as a percentage (38.5) as
+ * well as as the fraction that a measure holds (0.385).
+ * @param {unknown} text
+ */
+export function asksPercentage(text) {
+  return /\b(?:percent|percentage|per\s?cent)\b|%/i.test(String(text ?? ''));
 }
 
 /**

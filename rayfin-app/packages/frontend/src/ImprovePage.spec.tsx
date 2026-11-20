@@ -616,16 +616,36 @@ describe('step 2: the plan', () => {
     expect(within(legend).getByText('These need a decision or an owner, not a change to the model.')).toBeVisible();
   });
 
-  it('shows for each item its verdict, its title, a critical badge when it is critical, and what was found', async () => {
+  it('shows for each item its verdict, its title, a showstopper badge when it is critical, and what was found', async () => {
     await ready();
     const group = within(plan().getByRole('region', { name: GROUP_TITLES[0] }));
     const [first, second] = group.getAllByRole('listitem');
     expect(within(first).getByText('warn')).toBeVisible();
-    expect(within(first).getByText('Critical')).toBeVisible();
+    expect(within(first).getByText('Showstopper')).toBeVisible();
     expect(within(first).getByText('Measures have descriptions')).toBeVisible();
     expect(within(first).getByText('4 measures have no description')).toBeVisible();
     expect(within(second).getByText('fail')).toBeVisible();
-    expect(within(second).queryByText('Critical')).toBeNull();
+    expect(within(second).queryByText('Showstopper')).toBeNull();
+  });
+
+  it('marks an item that is only strongly recommended in blue and in words, and never as a showstopper', async () => {
+    await ready({ plan: [planItem({ itemId: 'i17', title: 'Use a star schema', status: 'fail', headline: 'The model is a snowflake', recommended: true }), planItem({ itemId: 'i22', title: 'Fix data types' })] });
+    const group = within(plan().getByRole('region', { name: 'Semantic Model Optimization · 2' }));
+    const [star, other] = group.getAllByRole('listitem');
+    expect(within(star).getByText('Strongly recommended')).toBeVisible();
+    expect(within(star).queryByText('Showstopper')).toBeNull();
+    expect(within(other).queryByText(/Strongly recommended|Showstopper/)).toBeNull();
+  });
+
+  it('says first which showstoppers fail, wherever the checklist puts them, and says nothing when none of them fails', async () => {
+    await ready();
+    expect(plan().queryByText(/Start with the/)).toBeNull();
+    cleanup();
+    await ready({ plan: [planItem({ itemId: 'i57', title: 'Measures return correct results', status: 'fail', critical: true }), planItem({ itemId: 'i17', title: 'Select only relevant fields', status: 'fail', critical: true }), planItem({ itemId: 'i22', title: 'Fix data types' })] });
+    expect(plan().getByText('Start with the 2 showstoppers that fail (i57, i17): they are the checks worth getting right before the model is enabled, and they are marked below. Everything else can wait.')).toBeVisible();
+    cleanup();
+    await ready({ plan: [planItem({ itemId: 'i57', title: 'Measures return correct results', status: 'fail', critical: true }), planItem({ itemId: 'i17', title: 'Select only relevant fields', status: 'warn', critical: true })] });
+    expect(plan().getByText('Start with the showstopper that fails (i57): it is a check worth getting right before the model is enabled, and it is marked below. Everything else can wait.')).toBeVisible();
   });
 
   it('turns the Propose button off, with the reason in words, for an item the agent cannot work on, and offers to open the finding', async () => {
@@ -816,7 +836,9 @@ describe('step 3: reviewing the proposals', () => {
     await ready(withProposals(stray, draftProposal(), reviewProposal(), proposal()));
     const review = within(screen.getByRole('region', { name: 'Review the proposals' }));
     const AI_INSTRUCTIONS = 'AI Instructions (Prep for AI > Add AI instructions) · 1';
-    expect(review.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual(['Semantic Model Optimization · 2', AI_INSTRUCTIONS, 'Other checks · 1']);
+    expect(review.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)).toEqual([
+      'Reports that use this model', 'Semantic Model Optimization · 2', AI_INSTRUCTIONS, 'Other checks · 1',
+    ]);
     const [measures, columns] = within(review.getByRole('region', { name: 'Semantic Model Optimization · 2' })).getAllByRole('article');
     expect(measures).toHaveAccessibleName('Describe 4 measures');
     expect(columns).toHaveAccessibleName('Rename 2 columns');

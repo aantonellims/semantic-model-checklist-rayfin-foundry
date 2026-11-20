@@ -1,7 +1,7 @@
 import { ListChecks, LoaderCircle, Sparkles, Square } from 'lucide-react';
 import { useEffect, useId, useRef } from 'react';
 import { groupPlanBySection, hasNoFix, isQuickWin, proposalFor, QUICK_ROUTES, ROUTE_TEXT, ROUTES, type PlanItem, type Proposal } from '@/improve-data';
-import { CheckGroup, CriticalBadge, ErrorCallout, NoFixChip, NoteLine, RouteChip, StepCard } from '@/improve/parts';
+import { CheckGroup, ErrorCallout, NoFixChip, NoteLine, RecommendedBadge, RouteChip, ShowstopperBadge, StepCard } from '@/improve/parts';
 import type { Progress } from '@/improve/use-improve';
 import { checkTitle, type Section } from '@/review-data';
 import { StatusBadge } from '@/status';
@@ -40,7 +40,8 @@ function Row({ item, proposal, working, disabled, canPropose, onPropose, onView,
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge status={item.status} />
           {hasNoFix(item, proposal) ? <NoFixChip /> : <RouteChip route={item.route} />}
-          {item.critical && <CriticalBadge />}
+          {item.critical && <ShowstopperBadge />}
+          {!item.critical && item.recommended && <RecommendedBadge />}
           {proposal?.stale && <span className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-900 ring-1 ring-inset ring-amber-300">Proposal is out of date</span>}
         </div>
         <p className="break-words font-medium leading-snug text-slate-900">{title}</p>
@@ -82,6 +83,8 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
   const headingId = useId();
   const groups = groupPlanBySection(plan, sections);
   const quick = plan.filter((item) => isQuickWin(item, proposals));
+  // The showstoppers that fail are the way to a model that can be enabled: they are said first, wherever the checklist puts them (the page does not know which of them were marked done).
+  const blockers = plan.filter((item) => item.critical && item.status === 'fail').map((item) => item.itemId);
   const workable = plan.some((item) => item.proposable && QUICK_ROUTES.includes(item.route));
   const proposing = !!progress;
   const stopButton = useRef<HTMLButtonElement>(null);
@@ -130,6 +133,13 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
             ? <button ref={stopButton} type="button" className={stop} disabled={stopping} onClick={onStop}><Square className="size-3.5" aria-hidden />{stopping ? 'Stopping after this one...' : 'Stop after this one'}</button>
             : <button ref={allButton} type="button" className={primary} disabled={disabled || !canPropose || !quick.length} onClick={() => onProposeAll(quick)}><Sparkles className="size-4" aria-hidden />Propose all quick wins</button>}
         </div>
+      )}
+      {!!blockers.length && (
+        <p className={callout.info}>
+          {blockers.length === 1
+            ? `Start with the showstopper that fails (${blockers[0]}): it is a check worth getting right before the model is enabled, and it is marked below. Everything else can wait.`
+            : `Start with the ${blockers.length} showstoppers that fail (${blockers.join(', ')}): they are the checks worth getting right before the model is enabled, and they are marked below. Everything else can wait.`}
+        </p>
       )}
       {!!plan.length && <RouteLegend />}
       {groups.map(({ section, items }) => (

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  BATCH_PLAN, CATEGORIES, DIFFICULTIES, KINDS, MAX_DAX, MAX_QUESTIONS, MAX_TEXT, TARGET_COUNT, UNANSWERABLE_EXPECTED,
-  cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, namesPeriod, normalizeQuestionSet, parseQuestionCsv,
+  BATCH_PLAN, CATEGORIES, DEFAULT_SETTINGS, DIFFICULTIES, KINDS, LEVELS, MAX_DAX, MAX_QUESTIONS, MAX_TEXT, SIZES, TARGET_COUNT, UNANSWERABLE_EXPECTED,
+  asksPercentage, cleanColumnName, csvCell, describeBatch, formatCell, formatQuestionId, isReadOnlyDax, namesPeriod, normalizeQuestionSet, normalizeSettings, parseQuestionCsv, planFor,
   questionKey, questionSignature, renderResultText, toCsv, toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput,
 } from '../src/core/questions.js';
 
@@ -75,6 +75,16 @@ test('the period of a question is named by a year, a quarter, a month, a window 
   ]) assert.equal(namesPeriod(text), false, String(text));
 });
 
+test('a question asks for a percentage when it says so', () => {
+  for (const text of [
+    'What percentage of orders were late?', 'What percent of inventory is below its reorder point?', 'The per cent of scrap by plant', 'Which plants were below 100%?',
+    'Margin %, by product', 'what PERCENTAGE of units were good',
+  ]) assert.equal(asksPercentage(text), true, text);
+  for (const text of ['How many units were scrapped?', 'What is the scrap rate?', 'Which plants had the highest yield?', 'Compare the share of sales by region', '', undefined, null, 42]) {
+    assert.equal(asksPercentage(text), false, String(text));
+  }
+});
+
 test('two questions with the same words are the same question, whatever the case, punctuation or spacing', () => {
   assert.equal(questionKey('What were total sales in 2023?'), questionKey('  what WERE total-sales in 2023 '));
   assert.notEqual(questionKey('Total sales in 2023'), questionKey('Total sales in 2024'));
@@ -138,9 +148,54 @@ test('anything that is not an object is refused', () => {
 test('difficulty and kind must come from the known words, in any case, and an empty value takes the default', () => {
   assert.equal(valid({ text: 'q', difficulty: ' COMPLEX ' }).difficulty, 'complex');
   assert.equal(valid({ text: 'q', kind: 'Unanswerable' }).kind, 'unanswerable');
-  assert.match(invalid({ text: 'q', difficulty: 'hard' }), /difficulty must be simple, medium, complex \(got "hard"\)/);
+  assert.equal(valid({ text: 'q', difficulty: ' Very-Complex ' }).difficulty, 'very-complex');
+  assert.match(invalid({ text: 'q', difficulty: 'hard' }), /difficulty must be simple, medium, complex, very-complex \(got "hard"\)/);
   assert.match(invalid({ text: 'q', kind: 'maybe' }), /kind must be answerable or unanswerable/);
   assert.match(invalid({ text: 'q', difficulty: 'x'.repeat(100) }), /got "x{20}"/, 'the echoed word is bounded');
+});
+
+test('the default settings reproduce the batch plan exactly, and unknown settings fall back to them', () => {
+  assert.deepEqual(DEFAULT_SETTINGS, { size: 25, levels: ['simple', 'medium', 'complex'] });
+  assert.deepEqual(planFor(DEFAULT_SETTINGS), BATCH_PLAN);
+  assert.deepEqual(planFor(undefined), BATCH_PLAN);
+  assert.deepEqual(planFor({ size: 25, levels: ['complex', 'simple', 'medium', 'simple'] }), BATCH_PLAN, 'the order and duplicates of the levels do not matter');
+  assert.deepEqual(normalizeSettings('{"size":15,"levels":["medium"]}'), { size: 15, levels: ['medium'] });
+  for (const raw of [undefined, null, '', 'not json', 7, [], { size: 7 }, { levels: 'simple' }]) assert.deepEqual(normalizeSettings(raw), DEFAULT_SETTINGS, JSON.stringify(raw));
+  assert.deepEqual(normalizeSettings({ size: 40, levels: ['very-complex', 'bogus', 'simple'] }), { size: 40, levels: ['simple', 'very-complex'] }, 'unknown levels are dropped and the rest keep the order of LEVELS');
+});
+
+test('at least one level is always enforced, so that a plan is never empty', () => {
+  assert.deepEqual(LEVELS, DIFFICULTIES);
+  for (const levels of [[], ['bogus'], 'simple', null]) assert.deepEqual(normalizeSettings({ size: 10, levels }), { size: 10, levels: DEFAULT_SETTINGS.levels });
+  assert.deepEqual(normalizeSettings({ size: 10, levels: ['complex'] }).levels, ['complex']);
+});
+
+test('a plan of the hardest level only has five batches that add up to the size asked for, with the unanswerable and the ambiguous questions kept', () => {
+  for (const size of SIZES) {
+    const plan = planFor({ size, levels: ['very-complex'] });
+    assert.equal(plan.length, 5, `size ${size}`);
+    assert.ok(plan.every((batch, index) => batch.index === index && batch.title));
+    const all = plan.flatMap((batch) => batch.questions);
+    assert.equal(all.length, size, `size ${size}: the batches add up to the size`);
+    assert.ok(all.length <= MAX_QUESTIONS);
+    assert.ok(plan.every((batch) => batch.questions.length >= 1 && batch.questions.length <= 8), `size ${size}: no batch is too big for one agent step`);
+    assert.ok(all.every((slot) => slot.difficulty === 'very-complex' && KINDS.includes(slot.kind) && CATEGORIES.includes(slot.category)));
+    assert.equal(all.filter((slot) => slot.kind === 'unanswerable').length, size >= 25 ? 2 : 1);
+    assert.equal(all.filter((slot) => slot.category === 'ambiguous').length, 1);
+    assert.ok(all.every((slot) => slot.kind === 'unanswerable' ? slot.category === 'unanswerable' : slot.category !== 'unanswerable'));
+  }
+  const plan = planFor({ size: 25, levels: ['very-complex'] });
+  assert.deepEqual(plan.map((batch) => batch.questions.length), [5, 5, 5, 5, 5]);
+  assert.match(describeBatch(0, plan).lines[0], /difficulty very-complex, category multi-step, kind answerable: a question with two or more dependent steps/, 'the hardest level has its own brief');
+  assert.throws(() => describeBatch(5, plan), /no question batch 5/);
+});
+
+test('several levels share the answerable questions, and the extras take the lowest level', () => {
+  const all = planFor({ size: 25, levels: ['medium', 'very-complex'] }).flatMap((batch) => batch.questions);
+  assert.equal(all.length, 25);
+  const count = (difficulty) => all.filter((slot) => slot.difficulty === difficulty && slot.kind === 'answerable' && slot.category !== 'ambiguous').length;
+  assert.deepEqual([count('medium'), count('very-complex')], [11, 11]);
+  assert.deepEqual(all.filter((slot) => slot.category === 'ambiguous' || slot.kind === 'unanswerable').map((slot) => slot.difficulty), ['medium', 'medium', 'medium']);
 });
 
 test('categories are matched loosely, and unknown ones become "other" instead of failing the question', () => {
@@ -378,4 +433,12 @@ test('a column header is shown without its table and brackets', () => {
   for (const [header, expected] of [['Sales[Region]', 'Region'], ["'Dim Date'[Year]", 'Year'], ['[Total Sales]', 'Total Sales'], ['Total', 'Total'], ["'It''s'[A]]B]", 'A]B'], ['  Sales[ Amount ] ', 'Amount']]) {
     assert.equal(cleanColumnName(header), expected, header);
   }
+});
+
+test('the question writer can record every level that the app accepts: the tool deployed with the agent lists the same levels', async () => {
+  const { readFileSync } = await import('node:fs');
+  const tools = JSON.parse(readFileSync(new URL('../../../../infra/agents/tools.json', import.meta.url), 'utf8'));
+  const record = Object.values(tools).flat().find((tool) => tool.name === 'record_eval_questions');
+  // A level that the tool does not list can never be written: the agent picks the nearest one (found when a run of "very complex" only came back as "complex").
+  assert.deepEqual(record.parameters.properties.cases.items.properties.difficulty.enum, [...DIFFICULTIES]);
 });
