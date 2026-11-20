@@ -18,7 +18,7 @@ describe('reading the state of the Improve page', () => {
     expect(state.writes).toEqual({ enabled: true, reason: '' });
     expect(state.context).toEqual({ consumption: 'reports', stability: 'stable', business: 'Retail sales.' });
     expect(state.plan).toHaveLength(6);
-    expect(state.plan[0]).toMatchObject({ itemId: 'i16', route: 'agent-editable', critical: true, proposable: true });
+    expect(state.plan[0]).toMatchObject({ itemId: 'i16', route: 'agent-editable', critical: true, recommended: false, proposable: true });
     expect(state.proposals.map((entry) => entry.id)).toEqual(['p-i16', 'p-i17', 'p-i30']);
     expect(state.proposals[0]).toMatchObject({ risk: 'safe', stale: false, diffTooLarge: false });
     expect(state.proposals[0].ops[0]).toEqual({ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe', object: '[Total Sales]', note: 'Adds a description' });
@@ -35,6 +35,15 @@ describe('reading the state of the Improve page', () => {
     expect(state.plan[0].proposalId).toBeUndefined();
     expect(parsed().draft).toBeUndefined();
     expect(parsed().noChange).toBeUndefined();
+  });
+
+  it('reads whether an item of the plan is strongly recommended as a flag that an older server leaves off, and refuses anything that is not a flag', () => {
+    expect(planItemFrom({ ...planItem(), recommended: true }).recommended).toBe(true);
+    expect(planItemFrom({ ...planItem(), recommended: false }).recommended).toBe(false);
+    const older: Record<string, unknown> = { ...planItem() };
+    delete older.recommended;
+    expect(planItemFrom(older).recommended).toBe(false);
+    expect(() => planItemFrom({ ...planItem(), recommended: 'yes' })).toThrow('invalid flag');
   });
 
   it('reads the same answer whether Rayfin hands over a JSON string or the decoded object', () => {

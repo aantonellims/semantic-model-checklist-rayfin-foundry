@@ -64,14 +64,14 @@ export function ui(page, { shotDir, downloadDir }) {
     };
   };
 
-  /** Every row of the checklist: id, status, whether it is a showstopper (a critical check), and the headline of its finding. */
+  /** Every row of the checklist: id, status, whether it is a showstopper (a check that must be right), and the headline of its finding. */
   const reviewRows = () => page.evaluate(() => {
     const text = (element) => (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
     return [...document.querySelectorAll('tbody tr')].flatMap((row) => {
       const id = row.querySelector('input[aria-label^="Select "]')?.getAttribute('aria-label')?.replace('Select ', '');
       if (!id) return [];
       const cells = row.querySelectorAll('td');
-      return [{ id, status: row.dataset.status ?? '', critical: /Showstopper/.test(text(cells[1]?.querySelector('strong'))), title: text(cells[1]?.querySelector('button')).replace(/^(Showstopper|Nice to have):?\s*/, ''), headline: row.dataset.status ? text(cells[2]?.querySelector('p')) : '' }];
+      return [{ id, status: row.dataset.status ?? '', critical: /Showstopper/.test(text(cells[1]?.querySelector('strong'))), title: text(cells[1]?.querySelector('button')).replace(/^(Showstopper|Strongly recommended|Nice to have):?\s*/, ''), headline: row.dataset.status ? text(cells[2]?.querySelector('p')) : '' }];
     });
   });
 

@@ -159,6 +159,19 @@ test('the Improve state lists what the findings ask for by route, with what can 
   assert.deepEqual([state.proposals, state.backups, state.changes, state.operation], [[], [], [], undefined]);
 });
 
+test('the plan tells the showstoppers (the names and the descriptions among them) from a star schema that is only strongly recommended', async () => {
+  const { ctx, rows, runId, addFinding } = await reviewed({ writes: null });
+  rows.ReviewFinding.find((row) => row.itemId === 'i01').status = 'fail';
+  addFinding('i08', 'warn', true);
+  const plan = (await stateOf(ctx, runId)).plan;
+  const flags = (id) => { const item = plan.find((entry) => entry.itemId === id); return [item.critical, item.recommended]; };
+  assert.deepEqual(flags('i01'), [false, true], 'strongly recommended, and never a showstopper');
+  assert.deepEqual(flags('i08'), [true, undefined]);
+  assert.deepEqual(flags('i09'), [true, undefined]);
+  assert.deepEqual(flags('i13'), [false, undefined], 'an ordinary important check carries neither');
+  assert.equal(plan.find((item) => item.itemId === 'i01').title.startsWith('Use star schema'), true, 'and its title has no warning sign');
+});
+
 test('the business context is validated and kept per review', async () => {
   const { ctx, runId } = await reviewed();
   const saved = JSON.parse(await improveSaveContext(ctx, runId, JSON.stringify({ consumption: 'conversational', stability: 'stable', business: 'Sales are in EUR.' }))).state;

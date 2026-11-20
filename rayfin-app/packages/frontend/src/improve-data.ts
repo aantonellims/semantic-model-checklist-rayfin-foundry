@@ -50,7 +50,7 @@ export type Proposal = {
   draft?: Draft; noChange?: string; createdAt: string; revision?: string; stale: boolean;
 };
 export type PlanItem = {
-  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; proposable: boolean; proposalId?: string;
+  itemId: string; title: string; status: 'warn' | 'fail' | 'manual'; headline: string; route: Route; critical: boolean; /** Strongly recommended, never required. */ recommended: boolean; proposable: boolean; proposalId?: string;
 };
 export type BackupInfo = { id: string; label: string; reason: BackupReason; fingerprint: string; partCount: number; bytes: number; createdAt: string; pristine: boolean };
 export type ChangeLogEntry = { id: string; at: string; actor: string; kind: ChangeKind; outcome: ChangeOutcome; summary: string; detail: string; backupId?: string };
@@ -219,7 +219,7 @@ export function planItemFrom(value: unknown): PlanItem {
   const proposalId = optionalIdent(item.proposalId);
   return {
     itemId: ident(item.itemId), title: text(item.title, 400), status: pick(item.status, ['warn', 'fail', 'manual'], 'finding status'),
-    headline: text(item.headline, 800), route: pick(item.route, ROUTES, 'route'), critical: flag(item.critical), proposable: flag(item.proposable),
+    headline: text(item.headline, 800), route: pick(item.route, ROUTES, 'route'), critical: flag(item.critical), recommended: optionalFlag(item.recommended), proposable: flag(item.proposable),
     ...(proposalId ? { proposalId } : {}),
   };
 }

@@ -1,8 +1,10 @@
 import type { EvaluationGate } from './eval.js';
 
 /**
- * How much a check weighs on whether the model can be enabled for Copilot. A showstopper (a check the checklist marks critical) stops the final
- * approval while it fails; the others only move the score, so a person never has to reach 100 % to enable a model.
+ * How much a check weighs on whether the model can be enabled for Copilot. A showstopper stops the final approval while it fails; the others only
+ * move the score, so a person never has to reach 100 % to enable a model. The showstoppers are the checks the checklist marks critical, with two
+ * changes of this edition: what Copilot reads first (the names and the descriptions) is required (REQUIRED), and a star schema is strongly
+ * recommended and no more (STRONGLY_RECOMMENDED).
  */
 export type Tier = 'showstopper' | 'important' | 'nice';
 export const TIERS: readonly Tier[] = ['showstopper', 'important', 'nice'];
@@ -52,9 +54,32 @@ export const NICE_TO_HAVE: Readonly<Record<string, { published: RegExp; why: str
   i56: { published: /publishing instructions/i, why: 'Only matters when the agent is used in Microsoft 365 Copilot.' },
 };
 
+/**
+ * The checks this edition requires although the checklist does not mark them critical: what things are called and what they mean is the first thing
+ * Copilot reads, and the quickest thing to put right (the Improve tab writes the descriptions for you). Each is matched by the words of its row, like
+ * the nice-to-have checks, so a checklist update that moves the ids can never make another row a showstopper.
+ */
+export const REQUIRED: Readonly<Record<string, RegExp>> = {
+  i08: /clear, business-friendly names/i,
+  i09: /Add descriptions to tables, columns, and measures/i,
+};
+
+/**
+ * The checks the checklist marks critical and this edition only recommends, strongly. A star schema gives the most reliable numbers, but many models
+ * answer well without one, and restructuring a model is the one change nobody makes in an afternoon: it must not be the first thing a person meets.
+ * The evaluation shows whether a model answers well as it is. Matched by the words of the row, like the others.
+ */
+export const STRONGLY_RECOMMENDED: Readonly<Record<string, { published: RegExp; why: string }>> = {
+  i01: {
+    published: /star schema/i,
+    why: 'Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you.',
+  },
+};
+
 /** Why a showstopper stops the approval, in the words shown next to it. */
 export const SHOWSTOPPER_WHY: Readonly<Record<string, string>> = {
-  i01: 'Copilot joins facts to dimensions through the relationships. A flat, pivoted or tangled structure gives wrong numbers without any error.',
+  i08: 'Copilot reads names literally. It cannot tell what TR_AMT or CustName stand for, so it picks the wrong field, or none.',
+  i09: 'Descriptions are what Copilot reads to tell similar fields apart and to know what a measure means. Without them it guesses from the name.',
   i17: 'It decides which tables, columns and measures Copilot can use. Technical, duplicate or irrelevant fields in it make wrong picks likely.',
   i22: 'The Data Agent and Prep for AI must expose the same tables, or the agent answers from objects the model owner left out.',
   i25: 'A verified answer returns a fixed answer when a question matches. Weak trigger questions bring back the wrong answer, or none.',
@@ -68,12 +93,18 @@ const GENERIC_SHOWSTOPPER_WHY = 'The checklist marks this check as critical: Cop
 
 export interface TierItem { id: string; text?: string; critical?: boolean; tier?: Tier }
 
-/** A critical check is a showstopper; a nice-to-have is matched by its words; every other check is important. */
+const hasWords = (item: TierItem, published: RegExp | undefined) => !!published && typeof item.text === 'string' && published.test(item.text);
+
+/** Why a check is strongly recommended, when it is one: it is still an important check, with a label of its own and a reason. */
+export const recommendedWhy = (item: TierItem): string | undefined => (hasWords(item, STRONGLY_RECOMMENDED[item.id]?.published) ? STRONGLY_RECOMMENDED[item.id].why : undefined);
+
+/** A required check, or a critical one that is not only recommended, is a showstopper; a nice-to-have is matched by its words; every other check is important. */
 export function tierOf(item: TierItem): Tier {
   if (item.tier) return item.tier;
-  if (item.critical) return 'showstopper';
+  if (hasWords(item, REQUIRED[item.id])) return 'showstopper';
+  if (item.critical && !recommendedWhy(item)) return 'showstopper';
   const nice = NICE_TO_HAVE[item.id];
-  return nice && typeof item.text === 'string' && nice.published.test(item.text) ? 'nice' : 'important';
+  return nice && hasWords(item, nice.published) ? 'nice' : 'important';
 }
 
 export type ShowstopperState = 'passed' | 'not_applicable' | 'warning' | 'failing' | 'confirmed' | 'not_assessed';

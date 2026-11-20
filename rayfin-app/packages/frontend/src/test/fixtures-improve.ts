@@ -25,7 +25,7 @@ export const DIFF_HTML = '<style>.file{border:1px solid #d0d7de}</style><details
   + '<tr class="ctx"><td class="ln">3</td><td class="ln">5</td><td class="sg"></td><td class="tx">measure &#39;Total Sales&#39; = SUM(Sales[Amount])</td></tr></table></details>';
 
 export const planItem = (overrides: Partial<PlanItem> = {}): PlanItem => ({
-  itemId: 'i16', title: 'Measures have descriptions', status: 'warn', headline: '4 measures have no description', route: 'agent-editable', critical: false, proposable: true, ...overrides,
+  itemId: 'i16', title: 'Measures have descriptions', status: 'warn', headline: '4 measures have no description', route: 'agent-editable', critical: false, recommended: false, proposable: true, ...overrides,
 });
 
 export const proposal = (overrides: Partial<ProposalPayload> = {}): ProposalPayload => ({

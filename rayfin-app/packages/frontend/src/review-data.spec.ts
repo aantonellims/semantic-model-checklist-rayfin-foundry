@@ -479,4 +479,13 @@ describe('the readiness', () => {
     expect(section.items.map((item) => item.tier)).toEqual(['showstopper', 'nice', undefined, undefined]);
     expect(section.items.map(tierOf)).toEqual(['showstopper', 'nice', 'showstopper', 'important']);
   });
+
+  it('reads why a check is strongly recommended when the server says so, and ignores anything that is not a sentence', () => {
+    const [section] = sectionsFrom([{ id: 's1', title: 'T', scope: 'model', items: [
+      { id: 'i01', text: 'A', critical: false, tier: 'important', recommended: 'It never stops you.' }, { id: 'i02', text: 'B', critical: false, tier: 'important' },
+      { id: 'i03', text: 'C', critical: false, tier: 'important', recommended: true }, { id: 'i04', text: 'D', critical: false, tier: 'important', recommended: '' },
+      { id: 'i05', text: 'E', critical: false, tier: 'important', recommended: 'x'.repeat(900) },
+    ] }]);
+    expect(section.items.map((item) => item.recommended)).toEqual(['It never stops you.', undefined, undefined, undefined, 'x'.repeat(500)]);
+  });
 });

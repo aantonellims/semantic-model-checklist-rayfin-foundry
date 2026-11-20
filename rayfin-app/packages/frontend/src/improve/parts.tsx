@@ -70,9 +70,14 @@ export function CheckGroup({ title, count, children }: { title: string; count: n
   );
 }
 
-/** A showstopper (a check the checklist marks critical) in the plan, marked the way the Review page marks it. */
+/** A showstopper in the plan, marked the way the Review page marks it. */
 export function ShowstopperBadge() {
   return <TierBadge tier="showstopper" />;
+}
+
+/** A strongly recommended check in the plan, marked the way the Review page marks it. */
+export function RecommendedBadge() {
+  return <TierBadge tier="important" recommended />;
 }
 
 /** A failure next to the action that caused it; a session that ended also offers to reconnect, the way the Review page does. */

@@ -773,23 +773,27 @@ test('the summary prompt gives the route of every finding that asks for action a
   const sections = [{ id: 's1', title: 'Model', scope: 'model', notes: [], items: [
     { id: 'i08', text: 'Names are business friendly', critical: false }, { id: 'i30', text: 'AI instructions exist', critical: false },
     { id: 'i78', text: 'Q&A is on', critical: false }, { id: 'i02', text: 'Best practices', critical: true },
+    { id: 'i01', text: 'Use star schema with clear fact and dimension tables', critical: false, recommended: 'A star schema is the most reliable shape.' },
   ] }];
   const summary = await summarizeFindings(client, {
     sections, info, timeoutMs: 1000,
-    findings: new Map([result('i08', 'warn', true), result('i30', 'fail', false), result('i78', 'warn', false), result('i02', 'pass', false)]),
+    findings: new Map([result('i08', 'warn', true), result('i30', 'fail', false), result('i78', 'warn', false), result('i02', 'pass', false), result('i01', 'fail', false)]),
   });
   assert.match(summary, /The model is nearly ready/);
   assert.match(prompt, /i08 \| Model \| warn \| route agent-editable \| Names are business friendly/);
   assert.match(prompt, /i30 \| Model \| fail \| route user-config \| AI instructions exist/);
   assert.match(prompt, /i78 \| Model \| warn \| route service-only \| Q&A is on/);
   assert.match(prompt, /i02 \| Model \| SHOWSTOPPER \| pass \| Best practices/, 'a check that passed has no route');
+  assert.match(prompt, /i01 \| Model \| strongly recommended \| fail \| route [a-z-]+ \| Use star schema/, 'a strongly recommended check says so, and is not taken for a showstopper');
   assert.match(prompt, /The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER/);
+  assert.match(prompt, /strongly recommended \(important, and worth doing early, but never required: many models answer well without it/);
   assert.match(prompt, /It can when no SHOWSTOPPER fails, even if other items still need work/);
   assert.match(prompt, /it has to be fixed first, or checked and marked done by the reviewer once they are sure of it/, 'a showstopper that fails can be fixed, or checked by the person: the summary says both');
+  assert.match(prompt, /a calm and practical tone: say what already works before what to fix/);
   for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);
   }
-  assert.match(prompt, /a weak star schema, wrong data types or missing measures come before names, descriptions and AI settings/);
+  assert.match(prompt, /the names and descriptions of the model are showstoppers because Copilot reads them before anything else and they are quick to write; then a weak star schema \(strongly recommended, never required\), wrong data types or missing measures/);
 });
 
 test('every deployed function tool has a matching engine handler and review tools expose no authoring mutations', () => {

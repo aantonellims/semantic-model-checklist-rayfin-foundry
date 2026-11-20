@@ -76,23 +76,35 @@ test('only actionable findings can be marked done, and marking is idempotent per
 });
 
 test('review state carries the sign-offs and the approval gate so a reload restores them', async () => {
-  const { ctx, runId } = await seed({ i01: 'fail' });
+  const { ctx, runId } = await seed({ i57: 'fail' });
   const before = JSON.parse(await reviewState(ctx, runId));
   assert.deepEqual(before.signoffs, {});
   assert.equal(before.approval.ready, false);
   assert.equal(before.approval.readiness.verdict, 'blocked');
-  assert.deepEqual(before.approval.readiness.blocking, ['i01']);
+  assert.deepEqual(before.approval.readiness.blocking, ['i57']);
   assert.deepEqual(before.approval.settings, { approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
   assert.equal(before.approval.settingsUrl, `https://app.fabric.microsoft.com/groups/${WS}/datasets/${MODEL}/details?experience=power-bi`);
   assert.equal(before.approval.copilotSettingsUrl, `https://app.fabric.microsoft.com/groups/${WS}/settings/datasets/${MODEL}?experience=power-bi`);
-  assert.equal(before.sections.flatMap((section) => section.items).find((item) => item.id === 'i01').tier, 'showstopper', 'the page learns the tier of each check');
-  await setItemSignoff(ctx, runId, 'i01', true);
+  assert.equal(before.sections.flatMap((section) => section.items).find((item) => item.id === 'i57').tier, 'showstopper', 'the page learns the tier of each check');
+  await setItemSignoff(ctx, runId, 'i57', true);
   const after = JSON.parse(await reviewState(ctx, runId));
-  assert.equal(after.signoffs.i01.done, true);
+  assert.equal(after.signoffs.i57.done, true);
   assert.equal(after.approval.ready, true);
   assert.equal(after.approval.readiness.verdict, 'conditional');
-  assert.deepEqual(after.approval.readiness.confirmed, ['i01']);
+  assert.deepEqual(after.approval.readiness.confirmed, ['i57']);
   assert.deepEqual(JSON.parse(await approvalState(ctx, runId)), after.approval);
+});
+
+test('the page learns that a star schema is strongly recommended, and that it never stops the approval however it fails', async () => {
+  const { ctx, runId } = await seed({ i01: 'fail' });
+  const state = JSON.parse(await reviewState(ctx, runId));
+  const star = state.sections.flatMap((section) => section.items).find((item) => item.id === 'i01');
+  assert.deepEqual([star.tier, star.critical, typeof star.recommended], ['important', false, 'string']);
+  assert.deepEqual(state.approval.readiness.blocking, [], 'a failing star schema blocks nothing');
+  assert.equal(state.approval.ready, true);
+  assert.equal(state.approval.readiness.verdict, 'conditional');
+  assert.equal(state.approval.readiness.showstoppers.some((entry) => entry.itemId === 'i01'), false);
+  assert.deepEqual(state.approval.reasons, []);
 });
 
 test('a Done tick is withdrawn when a re-run changes the verdict and does not come back if the verdict changes back', async () => {
@@ -121,35 +133,46 @@ test('a Done tick is withdrawn when a re-run changes the verdict and does not co
 });
 
 test('a showstopper that fails stops the approval until it is fixed or marked done, and a tick made against an older verdict does not count', async () => {
-  const { ctx, rows, runId } = await seed({ i01: 'fail', i02: 'fail', i03: 'warn' });
+  const { ctx, rows, runId } = await seed({ i57: 'fail', i02: 'fail', i03: 'warn' });
   const blocked = (await remediationState(ctx, runId)).approval;
   assert.equal(blocked.ready, false);
-  assert.deepEqual(blocked.reasons, ['1 showstopper still fails (i01). Fix it, or mark it done once you have checked it yourself.']);
-  assert.deepEqual(blocked.pendingItems, ['i01', 'i02', 'i03'], 'the items that are not showstoppers wait for a tick too, but nobody has to give it');
+  assert.deepEqual(blocked.reasons, ['1 showstopper still fails (i57). Fix it, or mark it done once you have checked it yourself.']);
+  assert.deepEqual(blocked.pendingItems, ['i02', 'i03', 'i57'], 'the items that are not showstoppers wait for a tick too, but nobody has to give it');
 
-  await setItemSignoff(ctx, runId, 'i01', true);
+  await setItemSignoff(ctx, runId, 'i57', true);
   const marked = (await remediationState(ctx, runId)).approval;
   assert.equal(marked.ready, true, 'the other items that need action do not stop the approval');
-  assert.deepEqual(marked.unverified, [{ itemId: 'i01', status: 'fail' }]);
+  assert.deepEqual(marked.unverified, [{ itemId: 'i57', status: 'fail' }]);
 
-  const finding = rows.ReviewFinding.find((row) => row.itemId === 'i01');
+  const finding = rows.ReviewFinding.find((row) => row.itemId === 'i57');
   finding.status = 'pass';
   finding.updatedAt = new Date();
-  await invalidateStaleSignoff(ctx, runId, 'i01', 'pass');
+  await invalidateStaleSignoff(ctx, runId, 'i57', 'pass');
   const fixed = (await remediationState(ctx, runId)).approval;
   assert.deepEqual([fixed.ready, fixed.readiness.confirmed, fixed.readiness.blocking], [true, [], []]);
 
   finding.status = 'fail';
   finding.updatedAt = new Date();
-  await invalidateStaleSignoff(ctx, runId, 'i01', 'fail');
+  await invalidateStaleSignoff(ctx, runId, 'i57', 'fail');
   const again = (await remediationState(ctx, runId)).approval;
-  assert.deepEqual([again.ready, again.readiness.blocking], [false, ['i01']], 'the old tick was withdrawn when the verdict changed, so it does not come back');
+  assert.deepEqual([again.ready, again.readiness.blocking], [false, ['i57']], 'the old tick was withdrawn when the verdict changed, so it does not come back');
+});
+
+test('the names and the descriptions of the model are showstoppers: while one fails the approval waits, whatever the star schema looks like', async () => {
+  const { ctx, runId } = await seed({ i08: 'fail', i09: 'warn', i01: 'fail' });
+  const gate = (await remediationState(ctx, runId)).approval;
+  assert.equal(gate.ready, false);
+  assert.deepEqual(gate.readiness.blocking, ['i08'], 'a warning does not stop the approval, and neither does the star schema');
+  assert.deepEqual(gate.reasons, ['1 showstopper still fails (i08). Fix it, or mark it done once you have checked it yourself.']);
+  assert.match(gate.readiness.showstoppers.find((entry) => entry.itemId === 'i08').why, /Copilot reads names literally/);
+  await setItemSignoff(ctx, runId, 'i08', true);
+  assert.equal((await remediationState(ctx, runId)).approval.ready, true);
 });
 
 test('final approval is refused until the gate is satisfied and the identity matches the review', async () => {
-  const { ctx, rows, runId } = await seed({ i01: 'fail' });
-  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /not available yet.*1 showstopper still fails \(i01\)/);
-  await setItemSignoff(ctx, runId, 'i01', true);
+  const { ctx, rows, runId } = await seed({ i57: 'fail' });
+  await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', token), /not available yet.*1 showstopper still fails \(i57\)/);
+  await setItemSignoff(ctx, runId, 'i57', true);
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', userToken({ oid: '44444444-4444-4444-8444-444444444444' })), /different Microsoft account/);
   await assert.rejects(applyCopilotApproval(ctx, runId, 'approvedForCopilot', 'attest', ''), /Sign in again/);
   await assert.rejects(applyCopilotApproval(ctx, runId, 'somethingElse', 'attest', token), /supported setting/);
@@ -234,34 +257,34 @@ test('Approved for Copilot has no API route, refused before any network call, an
 });
 
 test('a report that opens with the executive summary says that the summary is older than the readiness that follows it', async () => {
-  const { ctx, rows, runId } = await seed({ i01: 'fail' });
+  const { ctx, rows, runId } = await seed({ i57: 'fail' });
   rows.ReviewRun[0].status = 'complete';
-  await writeArtifact(ctx, runId, 'summary', '### Verdict\n**The model should not be enabled for Copilot yet.** i01 has to be fixed first.');
+  await writeArtifact(ctx, runId, 'summary', '### Verdict\n**The model should not be enabled for Copilot yet.** i57 has to be fixed first.');
   const before = JSON.parse(await reviewReport(ctx, runId));
   assert.match(before.markdown, /should not be enabled for Copilot yet/);
   assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 59 % \(low\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
   assert.match(before.html, /<p><em>The summary at the top of this report was written when the checks finished\. This section says where the model stands now/);
 
-  await setItemSignoff(ctx, runId, 'i01', true);
+  await setItemSignoff(ctx, runId, 'i57', true);
   const after = JSON.parse(await reviewReport(ctx, runId));
   assert.match(after.markdown, /should not be enabled for Copilot yet/, 'the summary is the one written when the checks finished');
   assert.match(after.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: /, 'and the readiness is the one of now');
 });
 
 test('the exported report lists what was remediated, what is pending, the approval trail and the evaluation', async () => {
-  const { ctx, runId } = await seed({ i01: 'warn', i02: 'manual' });
-  await setItemSignoff(ctx, runId, 'i01', true);
+  const { ctx, runId } = await seed({ i57: 'warn', i02: 'manual' });
+  await setItemSignoff(ctx, runId, 'i57', true);
   const report = JSON.parse(await reviewReport(ctx, runId));
   assert.match(report.markdown, /## Remediation sign-off/);
   assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 62 % \(medium\)\.\*\*/);
-  assert.match(report.markdown, /\| Showstoppers \| 6 of 7 pass, 1 warn \| 41\.8 of 45 \|/);
+  assert.match(report.markdown, /\| Showstoppers \| 7 of 8 pass, 1 warn \| 42\.2 of 45 \|/);
   assert.match(report.markdown, /\| Evaluation \| not evaluated \| 0 of 35 \|/);
-  assert.match(report.markdown, /\| i01 .* \| warn \| Warning: does not stop the approval \|/);
-  assert.match(report.markdown, /- 1 showstopper has a warning \(i01\)/);
+  assert.match(report.markdown, /\| i57 .* \| warn \| Warning: does not stop the approval \|/);
+  assert.match(report.markdown, /- 1 showstopper has a warning \(i57\)/);
   assert.match(report.html, /<h2>Copilot readiness<\/h2>/);
   assert.doesNotMatch(report.markdown, /written when the checks finished/, 'a partial review has no executive summary to set the readiness against');
   assert.match(report.markdown, /1 of 2 actionable items marked done/);
-  assert.match(report.markdown, /\| i01 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
+  assert.match(report.markdown, /\| i57 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
   assert.match(report.markdown, /\| i02 .* \| manual \| Pending \|/);
   assert.match(report.markdown, /Approved for Copilot: not requested/);
   assert.match(report.markdown, /- Evaluation of the model with a simulated AI assistant: not evaluated\n/);

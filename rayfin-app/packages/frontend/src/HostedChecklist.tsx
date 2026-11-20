@@ -1125,10 +1125,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                 <div className="flex flex-wrap items-center gap-2">
                   {detailFinding && <StatusBadge status={detailFinding.status} />}
                   {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <RouteBadge route={detailFinding.route} />}
-                  <TierBadge tier={tierOf(detail.item)} />
+                  <TierBadge tier={tierOf(detail.item)} recommended={!!detail.item.recommended} />
                 </div>
                 <h2 className="text-lg font-semibold leading-snug text-slate-900">{checkTitle(detail.item.text)}</h2>
                 {tierOf(detail.item) === 'showstopper' && <p className="text-sm text-slate-600">{approval?.readiness?.showstoppers.find((entry) => entry.itemId === detail.item.id)?.why ?? 'The checklist marks this check as critical.'}</p>}
+                {tierOf(detail.item) === 'important' && !!detail.item.recommended && <p className="text-sm text-slate-600">{detail.item.recommended}</p>}
                 {detailFinding?.route && ACTIONABLE.includes(detailFinding.status) && <p className="text-sm text-slate-600">{ROUTE_TONES[detailFinding.route].hint}</p>}
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
