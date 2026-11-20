@@ -32,7 +32,7 @@ describe('the readiness card', () => {
     expect(card.getByText(/Nothing stops you from enabling this model\. There is one caveat below/)).toBeVisible();
     const caveats = card.getByRole('group', { name: 'Worth a look' });
     expect(within(caveats).getByText(/has not been tested with questions yet/)).toBeVisible();
-    expect(card.getByText(/You do not need 100 %\. Only a failing showstopper stops the final approval/)).toBeVisible();
+    expect(card.getByText(/You do not need 100 %\. Nothing stops you from enabling the model/)).toBeVisible();
   });
 
   it('says that the score is low, next to a verdict that nothing stops the model, so that the two never seem to disagree', () => {
@@ -85,11 +85,11 @@ describe('the readiness card', () => {
       showstoppers: [entry('i01', 'passed', 'pass'), entry('i57', 'failing', 'fail', 'If key measures return errors, every answer built on them is wrong.', 7.5)],
     }));
     expect(screen.getByRole('heading', { name: 'Not ready yet' })).toBeVisible();
-    expect(card.getByText(/1 showstopper must be fixed first, or checked and marked done by you\. Everything else can wait/)).toBeVisible();
+    expect(card.getByText(/1 showstopper is worth fixing first, or checking and marking done\. Everything else can wait, and nothing here stops you from enabling the model/)).toBeVisible();
     const list = card.getByRole('list', { name: 'Showstoppers' });
     const failing = within(list).getAllByRole('listitem').find((item) => item.getAttribute('data-state') === 'failing');
     expect(failing).toHaveTextContent('Measures return correct results');
-    expect(failing).toHaveTextContent('Fails: stops the final approval · worth about 7.5 points');
+    expect(failing).toHaveTextContent('Fails: worth fixing first · worth about 7.5 points');
     expect(failing).toHaveTextContent('If key measures return errors, every answer built on them is wrong.');
     fireEvent.click(within(failing as HTMLElement).getByRole('button', { name: 'Open the finding of i57' }));
     expect(onOpenItem).toHaveBeenCalledExactlyOnceWith('i57');
@@ -107,11 +107,11 @@ describe('the readiness card', () => {
     }));
     expect(screen.getByRole('heading', { name: 'Almost ready' })).toBeVisible();
     expect(screen.getByRole('region', { name: 'Almost ready' })).toHaveAttribute('data-verdict', 'blocked');
-    expect(card.getByText('On its test questions the model scored 90 %. One showstopper still stops the final approval: fix it, or check it and mark it done. Putting it right would lift the score to about 92 %.')).toBeVisible();
+    expect(card.getByText('On its test questions the model scored 90 %. One showstopper is still open: fix it, or check it and mark it done. You can enable the model at any time. Putting it right would lift the score to about 92 %.')).toBeVisible();
     expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('79 %');
     expect(card.getByText('Medium')).toBeVisible();
-    expect(card.getByText('Held at 79 while a showstopper stops the final approval.')).toBeVisible();
-    expect(card.getByText(/Fails: stops the final approval · worth about 7\.5 points/)).toBeVisible();
+    expect(card.getByText('Held at 79 while a showstopper fails.')).toBeVisible();
+    expect(card.getByText(/Fails: worth fixing first · worth about 7\.5 points/)).toBeVisible();
   });
 
   it('says that a score that no test questions stand behind is provisional', () => {
@@ -119,7 +119,7 @@ describe('the readiness card', () => {
       verdict: 'blocked', score: 38, band: 'low', blocking: ['i57', 'i17'], caveats: [], evaluation: { state: 'none', counted: false, points: 0, max: 35 },
       showstoppers: [entry('i57', 'failing', 'fail', 'Why.', 7.5), entry('i17', 'failing', 'fail', 'Why.', 7.5)],
     }));
-    expect(card.getByText('2 showstoppers must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval. The score is provisional: no test questions stand behind it yet, and Evaluate is worth up to 35 more points.')).toBeVisible();
+    expect(card.getByText('2 showstoppers are worth fixing first, or checking and marking done. Everything else can wait, and nothing here stops you from enabling the model: it is your decision. The score is provisional: no test questions stand behind it yet, and Evaluate is worth up to 35 more points.')).toBeVisible();
   });
 
   it('no longer says so once the model was tested', () => {
@@ -127,7 +127,7 @@ describe('the readiness card', () => {
       verdict: 'blocked', score: 59, band: 'low', blocking: ['i57', 'i17'], caveats: [], evaluation: { state: 'low', score: 0.6, counted: true, points: 21, max: 35 },
       showstoppers: [entry('i57', 'failing', 'fail', 'Why.', 7.5), entry('i17', 'failing', 'fail', 'Why.', 7.5)],
     }));
-    expect(card.getByText(/2 showstoppers must be fixed first/)).toBeVisible();
+    expect(card.getByText(/2 showstoppers are worth fixing first/)).toBeVisible();
     expect(card.queryByText(/The score is provisional/)).toBeNull();
   });
 
@@ -137,7 +137,7 @@ describe('the readiness card', () => {
       evaluation: { state: 'ok', score: 0.93, counted: true, points: 32.6, max: 35 },
       showstoppers: [entry('i57', 'failing', 'fail', 'Why.', 7.5), entry('i70', 'failing', 'fail', 'Why.', 7.5)],
     }));
-    expect(card.getByText(/On its test questions the model scored 93 %\. 2 showstoppers still stop the final approval: fix them, or check them and mark them done\. Putting them right would lift the score to about 96 %\./)).toBeVisible();
+    expect(card.getByText(/On its test questions the model scored 93 %\. 2 showstoppers are still open: fix them, or check them and mark them done\. You can enable the model at any time\. Putting them right would lift the score to about 96 %\./)).toBeVisible();
   });
 
   it('does not promise a lift that the score could not show, and does not repeat what it earned', () => {
@@ -145,7 +145,7 @@ describe('the readiness card', () => {
       verdict: 'blocked', close: true, score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, potential: 79, blocking: ['i57'], caveats: [],
       evaluation: { state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 }, showstoppers: [entry('i57', 'failing', 'fail', 'Why.', 7.5)],
     }));
-    expect(card.getByText('On its test questions the model scored 90 %. One showstopper still stops the final approval: fix it, or check it and mark it done.')).toBeVisible();
+    expect(card.getByText('On its test questions the model scored 90 %. One showstopper is still open: fix it, or check it and mark it done. You can enable the model at any time.')).toBeVisible();
     expect(card.queryByText(/would lift the score/)).toBeNull();
   });
 
@@ -161,7 +161,7 @@ describe('the readiness card', () => {
   it('says that a score is held until the showstoppers that were marked done are checked again, or while the evaluation is below its threshold', () => {
     const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'confirmed' }, confirmed: ['i57'], showstoppers: [entry('i57', 'confirmed', 'fail')] }));
     expect(card.getByText('Held at 79 until the showstoppers you marked done are checked again.')).toBeVisible();
-    expect(card.queryByText(/while a showstopper stops the final approval/)).toBeNull();
+    expect(card.queryByText(/while a showstopper fails/)).toBeNull();
   });
 
   it('says that a score is held while the last evaluation is below its threshold', () => {
@@ -195,10 +195,23 @@ describe('the readiness card', () => {
     expect(card.getByText('Provisional until every check has a result.')).toBeVisible();
   });
 
+  it('shows the score out of 50, with a note, while no evaluation counts yet', () => {
+    const { card } = setup(readinessOf({ score: 41, band: 'medium', checksOnly: true, checksMax: 50 }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('Readiness score: 41 of 50');
+    expect(card.getByText(/From the checks alone: the evaluation can add up to \d+ more points, and none of it is needed to enable the model\./)).toBeVisible();
+  });
+
+  it('shows the score as a percentage once an evaluation counts', () => {
+    const { card } = setup(readinessOf({ score: 74, band: 'medium' }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('Readiness score: 74 %');
+    expect(card.queryByText(/From the checks alone/)).toBeNull();
+  });
+
   it('explains how the score is worked out', () => {
     const { card } = setup(readinessOf());
     const how = card.getByText('How is the score worked out?').closest('details') as HTMLElement;
-    expect(how).toHaveTextContent('45 for the showstoppers, 35 for the evaluation');
+    expect(how).toHaveTextContent('up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones)');
+    expect(how).toHaveTextContent('the evaluation of the model on questions earns the other 50');
     expect(how).toHaveTextContent('it is held at 79 then, and never lower than the points that were earned');
   });
 });
@@ -206,7 +219,7 @@ describe('the readiness card', () => {
 describe('the tier badge', () => {
   it('marks a showstopper and a nice-to-have check with words, and leaves an important one without a badge', () => {
     const { container } = render(<><TierBadge tier="showstopper" /><TierBadge tier="nice" /><TierBadge tier="important" /></>);
-    expect(screen.getByText('Showstopper')).toHaveAttribute('title', expect.stringContaining('the final approval stays locked'));
+    expect(screen.getByText('Showstopper')).toHaveAttribute('title', expect.stringContaining('It never stops you from enabling the model.'));
     expect(screen.getByText('Nice to have')).toHaveAttribute('title', expect.stringContaining('never stops the final approval'));
     expect(container.textContent).toBe('Showstopper: Nice to have: ');
   });

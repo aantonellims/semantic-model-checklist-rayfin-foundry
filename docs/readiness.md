@@ -9,14 +9,15 @@ every check that is a showstopper, strongly recommended or nice to have, with th
 
 - A **showstopper** is a check that, when it fails, makes Copilot give wrong or misleading answers without any warning. There are ten in the checklist (eight when
   no Data Agent is chosen), and they are the basics: **clear names and descriptions** (what Copilot reads first), the **AI data schema**, **measures and queries that
-  work**, and, when you use a Data Agent or verified answers, that these agree with the model. While one fails, the final approval stays locked. You fix it, or you
-  check it yourself and mark it done.
+  work**, and, when you use a Data Agent or verified answers, that these agree with the model. They are worth fixing first, but **nothing ever blocks the approval**:
+  enabling the model for Copilot is always your decision, and the app only tells you what is worth knowing before you take it.
 - A **star schema is strongly recommended, never required.** It gives the most reliable numbers, but many models answer well without one and restructuring a model
-  takes time: it never stops the approval, and the evaluation shows whether your model needs it.
-- Every other check is **important** (it improves accuracy, speed or trust) or **nice to have** (polish, or only useful in some setups). They never
-  stop the approval: they move the score, and you improve them in the order that suits you.
+  takes time: the evaluation shows whether your model needs it.
+- Every other check is **important** (it improves accuracy, speed or trust) or **nice to have** (polish, or only useful in some setups). They move the score,
+  and you improve them in the order that suits you.
 - The **evaluation** (the Evaluate tab) is the other half of the confidence: it shows how a simulated assistant answers real questions on your model.
-  Not having run it never blocks you either, but it caps the score, because nothing has been tested yet.
+  The checks alone give **up to 50 points**; the evaluation brings the score to 100. Until you have evaluated, the score is shown **out of 50** and judged against that, so a model is not called low for not having been tested.
+  You choose how many questions are asked (10, 15, 25 or 40) and which levels of complexity (simple, medium, complex, very complex).
 - The score is **a guide, not a certificate**. It says how much evidence there is that the model will do well; the judgement stays with the person who owns it.
 
 ## Why so few must-haves
@@ -29,9 +30,9 @@ model into one can take days, and a model that is not one can still answer well,
 
 ## The kinds of checks
 
-| Kind | What it means | Stops the final approval? | Where it counts |
+| Kind | What it means | Blocks the final approval? | Where it counts |
 |---|---|---|---|
-| **Showstopper** | If it fails, answers are wrong or misleading and nobody notices. Most are the checks the checklist marks critical; this edition also requires the names and the descriptions of the model. | Yes, while it fails (until fixed, or marked done by you) | 45 points |
+| **Showstopper** | If it fails, answers are wrong or misleading and nobody notices. Most are the checks the checklist marks critical; this edition also requires the names and the descriptions of the model. | Never; it is worth fixing first | 30 points |
 | **Important** | Improves how accurate, fast and trustworthy the answers are. A few are **strongly recommended**: worth doing early, never required. | No | 15 points |
 | **Nice to have** | Polish, a way of working, or only useful in some setups. | No | 5 points |
 
@@ -42,15 +43,15 @@ the 79 checks is in the *Tier* column of [the task coverage](task-coverage.md#it
 
 | Verdict | When | Final approval |
 |---|---|---|
-| **Finish the review** | A check has no result yet, or could not finish. The score is provisional. | Locked |
-| **Almost ready** | A showstopper fails and you have not marked it done, **but** every check has a result, the latest evaluation of the current model scored 80 % or more and no more than two showstoppers stand in the way. The card says how the model did on its test questions, which showstoppers are left and what fixing them is worth. | Locked until they are fixed, or marked done by you |
-| **Not ready yet** | A showstopper fails and you have not marked it done, and the evaluation is missing, out of date or below 80 %, or more than two showstoppers fail. | Locked |
+| **Finish the review** | A check has no result yet, or could not finish. The score is provisional. | Available |
+| **Almost ready** | A showstopper fails and you have not marked it done, **but** every check has a result, the latest evaluation of the current model scored 80 % or more and no more than two showstoppers stand in the way. The card says how the model did on its test questions, which showstoppers are left and what fixing them is worth. | Available |
+| **Not ready yet** | A showstopper fails and you have not marked it done, and the evaluation is missing, out of date or below 80 %, or more than two showstoppers fail. | Available |
 | **Can be enabled, with caveats** | No showstopper stops you, but something is worth a look: a showstopper has a warning, one is cleared only because you marked it done, the evaluation is missing, out of date or below 80 %, or the score is below 80. The caveats are listed. | Available |
 | **Ready to enable** | Every showstopper passes (or does not apply), the evaluation of the current model scored 80 % or more, and the score is 80 or more. | Available |
 
-*Almost ready* is a way of saying *Not ready yet* that does not hide what is good (the server calls both `blocked`): the approval is locked in both, for the same reason. A model whose test questions are
+*Almost ready* is a way of saying *Not ready yet* that does not hide what is good (the server calls both `blocked`): the approval stays available in both. A model whose test questions are
 answered correctly nine times in ten, and that has one showstopper left, is not in the same place as one that has not been tested and has four, and the card says so. Before the model has been
-tested with questions, the card says that the score is **provisional**: a third of the points (35 of 100) are only earned by the evaluation, so a first review without one cannot read higher than 65.
+tested with questions, the card shows the score **out of 50** (the checks earn up to 50 of the 100 points) and says that the evaluation adds the rest.
 
 ![The card of a model prepared for AI that answered its test questions well (a picture of 2026-11-20, from a scratch copy of ManufacturingOpsAIReady on a Premium Per User capacity, reviewed and evaluated through a local rig with the real Foundry agents: no Fabric capacity was running to deploy the app to): Almost ready, 71 % (Medium); it leads with the 96 % of the evaluation, says that one showstopper still stops the final approval and what putting it right would lift the score to, and lists each showstopper with what it is worth](img/rayfin-24-readiness-almost-ready.png)
 
@@ -83,33 +84,36 @@ The score has 100 points, earned in four parts:
 
 | Part | Points | What earns them |
 |---|---:|---|
-| **Showstoppers** | 45 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing; a failure that you marked done earns half too, until a run confirms it. |
-| **Evaluation** | 35 | The confidence of the latest evaluation of the current model (a score of 90 % earns 31.5 points). An evaluation made before the model changed earns nothing. |
+| **Showstoppers** | 30 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing; a failure that you marked done earns half too, until a run confirms it. |
+| **Evaluation** | 50 | The confidence of the latest evaluation of the current model (a score of 90 % earns 45 points). An evaluation made before the model changed earns nothing. |
 | **Important checks** | 15 | The same share, over the important checks. |
 | **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
+
+The checks together can earn **50 points**. While no evaluation counts, the card shows the score **out of 50** and judges the band against that (30 of 50 is *Medium*, 40 of 50 is *High*), so a model that
+has not been tested is not called low for that. The evaluation is the other 50 points.
 
 A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
 either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
 
-- While a showstopper stops the approval, the score is **held at 79** at most, so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
+- While a showstopper still fails, the score is **held at 79** at most, so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
   earned: a model whose test questions are answered correctly nine times in ten is not shown as *Low* because one fix is open. (Before 2026-11-20 it was held at 59, and a model that answered 90 % of its questions
   correctly showed 59 % *Low*.)
 - While a showstopper is cleared only because you marked it done, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
   low evaluation is a caveat, but neither takes the score into High.
 - A score below 100 is never rounded up to 100, and an evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
 
-While a showstopper stops the approval, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 45 points (7.5 points of 45 when six apply), and the
-score the model would have once they pass is shown ("Putting it right would lift the score to about 87 %"). The showstoppers are listed with the ones that stop you first.
+While a showstopper fails, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 30 points (5 points of 30 when six apply), and the
+score the model would have once they pass is shown. The showstoppers are listed with the ones that fail first.
 
 Two examples, for a review of 61 checks without a Data Agent (six of the eight showstoppers apply: a model without verified answers or a Data Agent has nothing for `i22` and `i25` to compare):
 
-- All six showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
-  as **87 % (High), Ready to enable**, although many items are still open. The open important and nice-to-have checks are worth 10 more points at most.
-- The same model with one failing showstopper: 37.5 + 31.5 + 7.5 + 2.5 = 79 points, shown as **79 % (Medium), Almost ready**: the model answers nine questions in ten, one showstopper stands in the way,
-  and putting it right would lift the score to about 87 %. Marked done, the showstopper earns half (41.3 + 31.5 + 7.5 + 2.5 = 82.8 points) and the model **can be enabled, with caveats**, shown as
-  **79 % (Medium)** (held there); once a run makes it pass, it is **87 % (High), Ready to enable**.
+- All six showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 30 + 45 + 7.5 + 2.5 = 85, shown
+  as **85 % (High), Ready to enable**, although many items are still open.
+- The same model with one failing showstopper: 25 + 45 + 7.5 + 2.5 = 80 points, held at **79 % (Medium), Almost ready**: the model answers nine questions in ten, one showstopper stands in the way,
+  and putting it right would lift the score to about 85 %. Marked done, the showstopper earns half and the model **can be enabled, with caveats**; once a run makes it pass, it is **85 % (High), Ready to enable**.
+- Before any evaluation, the same checks earn 30 + 7.5 + 2.5 = 40 points: shown as **40 of 50**, which is *High* for the checks alone.
 
-Without an evaluation the most a model can earn is 65 points: the app says so, and **Evaluate** is the quickest way up. After a change to the model (an
+Without an evaluation the most a model can earn is 50 points: the app says so, and **Evaluate** is the way to the rest. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
 
 ## The showstoppers
@@ -119,7 +123,7 @@ Eight of these are marked critical in the checklist: five by Microsoft's own mar
 Copilot reads first and the quickest things to put right. Each is shown with its reason on the Review page and in the report. The checks about a Data Agent (`i22`, `i39`, `i44`)
 only apply when a Data Agent was chosen, and `i22` and `i25` are not applicable when there is nothing to compare or no verified answer.
 
-| Check | Why it stops the approval |
+| Check | Why it is worth fixing first |
 |---|---|
 | i08 Use clear, business-friendly names for tables, columns and measures | Copilot reads names literally. It cannot tell what TR_AMT or CustName stand for, so it picks the wrong field, or none. |
 | i09 Add descriptions to tables, columns and measures | Descriptions are what Copilot reads to tell similar fields apart and to know what a measure means. Without them it guesses from the name. |
@@ -203,8 +207,8 @@ Copilot, and an agent can judge a check wrongly: that is why the sign-off is you
 ## Where it is in the code
 
 The tiers, the points and the verdicts are in [`rayfin-app/packages/functions/src/readiness.ts`](../rayfin-app/packages/functions/src/readiness.ts), computed on the
-server with the findings, your sign-offs and the evaluation, so the page and the final approval always agree. The final approval is refused by the
-server as well while a showstopper stops it. The two decisions of this edition (the names and descriptions are required, a star schema is only strongly recommended)
+server with the findings, your sign-offs and the evaluation, so the page and the final approval always agree. The final approval is never refused for a failing
+showstopper or a missing evaluation: the server only gives advice (`approval.ts`) and checks who you are. The two decisions of this edition (the names and descriptions are required, a star schema is only strongly recommended)
 are two short lists in that file, matched by the words of each row like the nice-to-have checks, so the checklist file itself stays as Microsoft publishes it. Tests pin the
 lists of showstoppers, strongly recommended and nice-to-have checks and this page. See
 [Final approval](architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval) for how the approval is recorded.

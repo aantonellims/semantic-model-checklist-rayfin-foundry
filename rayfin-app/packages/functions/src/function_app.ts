@@ -50,7 +50,7 @@ udf.func('applyCopilotApproval', async (runId: string, setting: string, method: 
 
 udf.func('evalState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalState(ctx, runId)), []);
 udf.func('evalSuggestContext', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalSuggestContext(ctx, runId, userToken)), []);
-udf.func('evalGenerate', async (runId: string, batch: number, businessContext: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalGenerate(ctx, runId, batch, businessContext, userToken)), []);
+udf.func('evalGenerate', async (runId: string, batch: number, businessContext: string, userToken: string, settings: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalGenerate(ctx, runId, batch, businessContext, userToken, settings)), []);
 udf.func('evalSaveQuestions', async (runId: string, questions: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalSaveQuestions(ctx, runId, questions, userToken)), []);
 udf.func('evalStartRun', async (runId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalStartRun(ctx, runId, userToken)), []);
 udf.func('evalRunQuestion', async (runId: string, evalRunId: string, questionId: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => evalRunQuestion(ctx, runId, evalRunId, questionId, userToken)), []);

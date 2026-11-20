@@ -25,7 +25,7 @@ export function Chip({ tone = 'slate', icon: Icon, title, children }: { tone?: C
   );
 }
 
-const DIFFICULTY_TONE: Record<Difficulty, ChipTone> = { simple: 'sky', medium: 'indigo', complex: 'violet' };
+const DIFFICULTY_TONE: Record<Difficulty, ChipTone> = { simple: 'sky', medium: 'indigo', complex: 'violet', 'very-complex': 'violet' };
 export const DifficultyChip = ({ difficulty }: { difficulty: Difficulty }) => <Chip tone={DIFFICULTY_TONE[difficulty]}>{difficultyLabel(difficulty)}</Chip>;
 
 /** Marks a question the model should refuse to answer: it passes only when the assistant says so. */

@@ -44,7 +44,7 @@ export const SOURCE_LABEL: Record<SetSource, string> = {
 };
 
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-export const difficultyLabel = capital;
+export const difficultyLabel = (text: string) => capital(text.replace(/-/g, ' '));
 export const categoryLabel = (category: string) => capital(category.replace(/-/g, ' '));
 export const backendLabel = (backend: string) => (backend === 'simulated' ? 'Simulated assistant' : capital(backend));
 

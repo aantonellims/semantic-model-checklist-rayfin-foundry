@@ -101,7 +101,7 @@ export function finishedState(verdicts: Verdict[], over: Partial<EvalState> = {}
 }
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-const WEIGHT = { simple: 1, medium: 2, complex: 3 } as const;
+const WEIGHT = { simple: 1, medium: 2, complex: 3, 'very-complex': 4 } as const;
 
 /**
  * The server as the page sees it: every function answers from one state that the calls change, the way the real ones do.

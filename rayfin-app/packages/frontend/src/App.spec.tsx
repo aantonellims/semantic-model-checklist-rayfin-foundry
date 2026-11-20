@@ -1289,7 +1289,7 @@ describe('the evaluation gate, read again', () => {
     await waitFor(() => expect(tab('Evaluate')).toHaveAccessibleDescription(NOT_RUN));
     expect(approvalPanel().getByText('Not evaluated')).toBeInTheDocument();
     expect(acceptButton()).toBeEnabled();
-    for (const action of settingButtons()) expect(action).toBeDisabled();
+    for (const action of settingButtons()) expect(action).toBeEnabled();
     expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
   });
 
@@ -1447,7 +1447,7 @@ describe('the evaluation gate, read again', () => {
       expect(api.approvalState.invoke).toHaveBeenCalledExactlyOnceWith({ runId: run.id }, { timeoutMs: 60_000 });
       const panel = within(screen.getByRole('region', { name: 'Final approval – Copilot readiness' }));
       expect(panel.getByRole('button', { name: 'I accept this evaluation result' })).toBeEnabled();
-      for (const action of settingButtons()) expect(action).toBeDisabled();
+      for (const action of settingButtons()) expect(action).toBeEnabled();
     });
 
     it('does so when a page sends the person back, too', async () => {
@@ -1544,13 +1544,14 @@ describe('the readiness on the Review page', () => {
     store.saved.readiness = readiness({ verdict: 'blocked', score: 79, band: 'medium', cap: { at: 79, reason: 'blocked' }, blocking: ['i01'], caveats: [], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'failing', why: 'Because.', gain: 7.5 }] });
     await openSavedReview();
     expect(stepper().getByText('1 showstopper to fix')).toBeVisible();
-    expect(approvalPanel().getByText('Final approval is not available yet:')).toBeVisible();
+    expect(approvalPanel().getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
+    expect(approvalPanel().queryByText('Final approval is not available yet:')).toBeNull();
     expect(approvalPanel().getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
     // What the server will say once the tick is saved.
     store.saved.readiness = readiness({ verdict: 'conditional', blocking: [], confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
     await waitFor(() => expect(stepper().getByText('No showstopper stops you')).toBeVisible());
-    expect(approvalPanel().getByText(/no showstopper stops the approval/)).toBeVisible();
+    expect(approvalPanel().getByText(/no showstopper fails/)).toBeVisible();
   });
 
   it('opens the finding of a showstopper from the card, with the reason it stops the approval', async () => {
@@ -1608,7 +1609,7 @@ describe('the readiness on the Review page', () => {
     store.saved.signoffs = { i01: { done: true, updatedAt: '2026-11-18T12:00:00.000Z' } };
     store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
     await openSavedReview();
-    expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem:')).toBeVisible();
+    expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem (this does not stop you):')).toBeVisible();
     expect(approvalPanel().getByText('i01: Use a star schema (fail)')).toBeVisible();
   });
 

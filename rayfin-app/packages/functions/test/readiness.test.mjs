@@ -89,7 +89,7 @@ test('a row whose words changed is never given a tier by its id alone: it stays 
   assert.equal(recommendedWhy({ id: 'i02', text: 'Use star schema' }), undefined);
 });
 
-// Two showstoppers (22.5 points each at best), four important checks (3.75 each) and two nice-to-have ones (2.5 each).
+// Two showstoppers (15 points each at best), four important checks (3.75 each) and two nice-to-have ones (2.5 each).
 const item = (id, over = {}) => ({ id, text: `Check ${id}`, critical: false, ...over });
 const small = [{ items: [
   item('i01', { critical: true }), item('i17', { critical: true }),
@@ -102,7 +102,7 @@ const evaluated = (score, state = 'ok') => ({ state, score, threshold: 0.8 });
 const assess = (overrides, extra = {}) => assessReadiness({ sections: small, findings: results(overrides), signoffs: [], ...extra });
 const points = (readiness) => [readiness.tiers.showstopper.points, readiness.evaluation.points, readiness.tiers.important.points, readiness.tiers.nice.points];
 
-// Five showstoppers (9 points each at best): enough of them for one that fails to leave a score high enough to be held back.
+// Five showstoppers (6 points each at best): enough of them for one that fails to leave a score high enough to be held back.
 const wide = [{ items: [
   ...['i01', 'i17', 'i22', 'i57', 'i70'].map((id) => item(id, { critical: true })),
   item('i02'), item('i05'), item('i06'), item('i08'),
@@ -113,38 +113,38 @@ const assessWide = (overrides = {}, extra = {}) => assessReadiness({
   findings: wide[0].items.map(({ id }) => ({ itemId: id, status: overrides[id] ?? 'pass' })).filter((entry) => entry.status !== 'not run'),
 });
 
-test('the score is 100 points: 45 for the showstoppers, 35 for the evaluation, 15 for the important checks and 5 for the nice-to-have ones', () => {
-  assert.deepEqual(POINTS, { foundation: 45, tested: 35, quality: 15, polish: 5 });
+test('the score is 100 points: 30 for the showstoppers, 50 for the evaluation, 15 for the important checks and 5 for the nice-to-have ones', () => {
+  assert.deepEqual(POINTS, { foundation: 30, tested: 50, quality: 15, polish: 5 });
   const perfect = assess({}, { evaluation: evaluated(1) });
   assert.deepEqual([perfect.verdict, perfect.score, perfect.band, perfect.caveats], ['ready', 100, 'high', []]);
-  assert.deepEqual(points(perfect), [45, 35, 15, 5]);
+  assert.deepEqual(points(perfect), [30, 50, 15, 5]);
 
   // Nothing but the evaluation changes: a warning earns half of its share, a failure nothing, and what does not apply is left out.
   const mixed = assess({ i02: 'warn', i05: 'fail', i03: 'warn', i04: 'not_applicable' }, { evaluation: evaluated(0.8) });
-  assert.deepEqual(points(mixed), [45, 28, 9.4, 2.5]);
+  assert.deepEqual(points(mixed), [30, 40, 9.4, 2.5]);
   assert.deepEqual([mixed.tiers.important.passed, mixed.tiers.important.warned, mixed.tiers.important.failed, mixed.tiers.important.applicable], [2, 1, 1, 4]);
   assert.deepEqual([mixed.tiers.nice.total, mixed.tiers.nice.applicable], [2, 1], 'a check that does not apply is not in the denominator');
-  assert.equal(mixed.score, 85);
+  assert.equal(mixed.score, 82);
 });
 
 test('a showstopper that fails blocks the verdict and keeps the score out of the high band, but never lower than the points that were earned', () => {
   assert.deepEqual([BLOCKED_CAP, CONFIRMED_CAP, EVALUATION_CAP], [79, 79, 79], 'one below the high band');
   const blocked = assessWide({ i01: 'fail' }, { evaluation: evaluated(0.9) });
   assert.deepEqual([blocked.verdict, blocked.blocking, blocked.cap, blocked.score, blocked.band], ['blocked', ['i01'], { at: BLOCKED_CAP, reason: 'blocked' }, BLOCKED_CAP, 'medium']);
-  assert.equal(points(blocked)[0], 36, 'the points are still earned honestly: only the number shown is held');
+  assert.equal(points(blocked)[0], 24, 'the points are still earned honestly: only the number shown is held');
   assert.equal(blocked.showstoppers.find((entry) => entry.itemId === 'i01').state, 'failing');
 
   const modest = assess({ i01: 'fail' }, { evaluation: evaluated(0.8) });
-  assert.deepEqual([modest.verdict, modest.cap, modest.score, modest.band], ['blocked', undefined, 71, 'medium'], 'a score that is under the cap is shown as it is: a model that answers well is not shown as Low');
+  assert.deepEqual([modest.verdict, modest.cap, modest.score, modest.band], ['blocked', undefined, 75, 'medium'], 'a score that is under the cap is shown as it is: a model that answers well is not shown as Low');
 
   const done = assess({ i01: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i01', done: true }] });
-  assert.equal(points(done)[0], 33.8, 'a showstopper that still fails but was marked done earns half, like a warning, until a run confirms it');
+  assert.equal(points(done)[0], 22.5, 'a showstopper that still fails but was marked done earns half, like a warning, until a run confirms it');
   assert.deepEqual([done.verdict, done.blocking, done.confirmed, done.cap, done.score, done.band], ['conditional', [], ['i01'], { at: CONFIRMED_CAP, reason: 'confirmed' }, CONFIRMED_CAP, 'medium'], 'the person\'s word cannot take the score into the high band');
   assert.match(done.caveats.join(' '), /still reports a problem and is cleared only because you marked it done \(i01\)/);
   assert.equal(done.showstoppers.find((entry) => entry.itemId === 'i01').state, 'confirmed');
 
   const low = assess({ i01: 'fail', i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }, { evaluation: evaluated(0.6, 'low'), signoffs: [{ itemId: 'i01', done: true }] });
-  assert.deepEqual([low.cap, low.score, low.band], [undefined, 60, 'medium'], 'a score that is under the cap anyway is shown as it is');
+  assert.deepEqual([low.cap, low.score, low.band], [undefined, 58, 'low'], 'a score that is under the cap anyway is shown as it is');
 
   const others = assess({ i02: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i02', done: true }] });
   assert.equal(others.tiers.important.points, 11.3, 'a tick on a check that is not a showstopper earns nothing: only results do');
@@ -153,12 +153,12 @@ test('a showstopper that fails blocks the verdict and keeps the score out of the
 test('a blocked model says what its showstoppers are worth, and is almost ready when its evaluation is good and few of them stand in the way', () => {
   assert.deepEqual([CLOSE_TITLE, CLOSE_BLOCKERS], ['Almost ready', 2]);
   const blocked = assessWide({ i01: 'fail', i17: 'warn' }, { evaluation: evaluated(0.9) });
-  assert.deepEqual(blocked.showstoppers.map((entry) => [entry.itemId, entry.state, entry.gain]), [['i01', 'failing', 9], ['i17', 'warning', 4.5], ['i22', 'passed', 0], ['i57', 'passed', 0], ['i70', 'passed', 0]],
-    'a failure that is put right gains the whole share of 45 points, a warning half of it, and what passes nothing');
-  assert.deepEqual([blocked.score, blocked.potential, blocked.close, verdictTitle(blocked), blocked.verdict], [79, 92, true, 'Almost ready', 'blocked'], 'almost ready is still blocked: the approval waits for the showstopper');
+  assert.deepEqual(blocked.showstoppers.map((entry) => [entry.itemId, entry.state, entry.gain]), [['i01', 'failing', 6], ['i17', 'warning', 3], ['i22', 'passed', 0], ['i57', 'passed', 0], ['i70', 'passed', 0]],
+    'a failure that is put right gains the whole share of 30 points, a warning half of it, and what passes nothing');
+  assert.deepEqual([blocked.score, blocked.potential, blocked.close, verdictTitle(blocked), blocked.verdict], [79, 92, true, 'Almost ready', 'blocked'], 'almost ready is still blocked: the verdict waits for the showstopper, the approval never does');
   assert.equal(VERDICT_TITLES.blocked, 'Not ready yet');
   const marked = assessWide({ i01: 'fail' }, { evaluation: evaluated(0.9), signoffs: [{ itemId: 'i01', done: true }] });
-  assert.equal(marked.showstoppers[0].gain, 4.5, 'a showstopper that was only marked done still has half of its share to earn');
+  assert.equal(marked.showstoppers[0].gain, 3, 'a showstopper that was only marked done still has half of its share to earn');
   assert.deepEqual([marked.potential, marked.close], [undefined, undefined], 'and nothing blocks the model any more');
   const held = assessWide({ i01: 'fail', i17: 'fail' }, { evaluation: evaluated(0.9), signoffs: [{ itemId: 'i17', done: true }] });
   assert.deepEqual([held.verdict, held.score, held.potential], ['blocked', 79, 79], 'the score that fixing the showstopper would show keeps the caps that still hold: a showstopper that is only marked done');
@@ -183,31 +183,31 @@ test('a blocked model says what its showstoppers are worth, and is almost ready 
 
 test('a last evaluation below its threshold keeps the score out of the high band too, so that the number and the caveat say the same', () => {
   const low = assessWide({}, { evaluation: evaluated(0.6, 'low') });
-  assert.deepEqual([low.verdict, low.cap, low.score, low.band, low.evaluation.points], ['conditional', { at: EVALUATION_CAP, reason: 'evaluation' }, EVALUATION_CAP, 'medium', 21]);
+  assert.deepEqual([low.verdict, low.cap, low.score, low.band, low.evaluation.points], ['conditional', { at: EVALUATION_CAP, reason: 'evaluation' }, EVALUATION_CAP, 'medium', 30]);
   assert.match(low.caveats[0], /scored 60 %, below the 80 % threshold/);
   assert.match(assessWide({}, { evaluation: evaluated(0.796, 'low') }).caveats[0], /scored 79\.6 %, below the 80 % threshold/, 'a score below the threshold is never rounded up to it');
   assert.match(assessWide({}, { evaluation: evaluated(0.58, 'low') }).caveats[0], /scored 58 %, below/, 'and a score that is not near it is a whole number');
   const fine = assessWide({}, { evaluation: evaluated(0.8) });
-  assert.deepEqual([fine.verdict, fine.cap, fine.score, fine.band], ['ready', undefined, 93, 'high']);
+  assert.deepEqual([fine.verdict, fine.cap, fine.score, fine.band], ['ready', undefined, 90, 'high']);
   const modest = assessWide({ i01: 'fail' }, { evaluation: evaluated(0.79, 'low') });
   assert.deepEqual([modest.cap, modest.score], [{ at: BLOCKED_CAP, reason: 'blocked' }, BLOCKED_CAP], 'a failing showstopper is what is said first');
 });
 
-test('a showstopper with a warning is a caveat, and so is a missing, old or low evaluation; none of them stops the approval', () => {
+test('a showstopper with a warning is a caveat, and so is a missing, old or low evaluation; none of them blocks the approval, which is never blocked', () => {
   const warning = assess({ i01: 'warn' }, { evaluation: evaluated(0.9) });
-  assert.deepEqual([warning.verdict, warning.blocking, warning.score, warning.band], ['conditional', [], 85, 'high']);
+  assert.deepEqual([warning.verdict, warning.blocking, warning.score, warning.band], ['conditional', [], 88, 'high']);
   assert.match(warning.caveats.join(' '), /1 showstopper has a warning \(i01\)/);
 
   const untested = assess({});
-  assert.deepEqual([untested.verdict, untested.score, untested.band, untested.evaluation.counted], ['conditional', 65, 'medium', false]);
-  assert.match(untested.caveats[0], /has not been tested with questions yet.*up to 35 more points/);
+  assert.deepEqual([untested.verdict, untested.score, untested.band, untested.evaluation.counted], ['conditional', 50, 'high', false]);
+  assert.match(untested.caveats[0], /has not been tested with questions yet.*up to 50 more points/);
 
   const stale = assess({}, { evaluation: evaluated(0.95, 'stale') });
-  assert.deepEqual([stale.evaluation.counted, stale.evaluation.points, stale.score], [false, 0, 65], 'an evaluation of an older version of the model earns nothing');
+  assert.deepEqual([stale.evaluation.counted, stale.evaluation.points, stale.score], [false, 0, 50], 'an evaluation of an older version of the model earns nothing');
   assert.match(stale.caveats[0], /changed since its last evaluation \(95 %\), so that result does not count until you evaluate it again/);
 
   const low = assess({}, { evaluation: evaluated(0.6, 'low') });
-  assert.deepEqual([low.verdict, low.evaluation.counted, low.evaluation.points, low.score], ['conditional', true, 21, EVALUATION_CAP]);
+  assert.deepEqual([low.verdict, low.evaluation.counted, low.evaluation.points, low.score], ['conditional', true, 30, EVALUATION_CAP]);
   assert.match(low.caveats[0], /scored 60 %, below the 80 % threshold/);
 });
 
@@ -215,10 +215,29 @@ test('ready needs the showstoppers to pass, an evaluation of the current model a
   assert.equal(assess({}, { evaluation: evaluated(0.8) }).verdict, 'ready');
   assert.equal(assess({}, { evaluation: evaluated(0.79, 'low') }).verdict, 'conditional');
   const careful = assess({ i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }, { evaluation: evaluated(0.8) });
-  assert.deepEqual([careful.verdict, careful.score], ['conditional', 45 + 28 + 0 + 5]);
-  assert.match(careful.caveats[0], /The score is 78 % \(medium\)/, 'when the score is the only reason, it says so');
+  assert.deepEqual([careful.verdict, careful.score], ['conditional', 30 + 40 + 0 + 5]);
+  assert.match(careful.caveats[0], /The score is 75 % \(medium\)/, 'when the score is the only reason, it says so');
   const nearly = assessReadiness({ sections: small, findings: results(), signoffs: [], evaluation: evaluated(0.9886) });
   assert.equal(nearly.score, 99, 'a score below 100 points is never rounded up to 100');
+});
+
+test('without an evaluation that counts the checks are scored out of 50 and the band judges the score against that', () => {
+  const perfect = assess({});
+  assert.deepEqual([perfect.checksOnly, perfect.checksMax, perfect.score, perfect.band], [true, 50, 50, 'high'], 'a model with perfect checks is not "Low" for not having been tested yet');
+  // i02 and i05 fail: important earns 7.5 of 15, so raw is 30 + 7.5 + 5 = 42.5 and 42.5 / 50 = 85 %.
+  const good = assess({ i02: 'fail', i05: 'fail' });
+  assert.deepEqual([good.score, good.band, good.checksOnly], [43, 'high', true]);
+  // i02, i05, i06 fail: raw 30 + 3.8 + 5 = 38.8 -> 78 % medium. All four fail: raw 35 -> 70 % medium. Showstoppers warn and others fail: raw 15 + 0 + 5 -> 40 % low.
+  assert.deepEqual([assess({ i02: 'fail', i05: 'fail', i06: 'fail' }).band, assess({ i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }).band], ['medium', 'medium']);
+  const weak = assess({ i01: 'warn', i17: 'warn', i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail', i03: 'fail', i04: 'fail' });
+  assert.deepEqual([weak.score, weak.band], [15, 'low']);
+  for (const state of ['none', 'stale']) {
+    const readiness = assess({}, { evaluation: { state, score: 0.9, threshold: 0.8 } });
+    assert.deepEqual([readiness.checksOnly, readiness.checksMax, readiness.evaluation.counted], [true, 50, false], state);
+  }
+  const tested = assess({}, { evaluation: evaluated(0.9) });
+  assert.deepEqual([tested.checksOnly, tested.checksMax], [undefined, undefined], 'once an evaluation counts, the score is out of 100 and has no checksOnly marker');
+  assert.equal(assess({ i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }, { evaluation: evaluated(0) }).band, 'low', 'a counted evaluation of 0 % is judged out of 100: 35 points is Low');
 });
 
 test('a review that is not complete is incomplete, a failing showstopper still wins, and an empty checklist is incomplete too', () => {
@@ -234,10 +253,10 @@ test('a review that is not complete is incomplete, a failing showstopper still w
 test('a showstopper that does not apply is shown as such and leaves the others their full share; manual counts as a warning', () => {
   const noAgent = assess({ i01: 'not_applicable', i17: 'pass' });
   assert.equal(noAgent.showstoppers.find((entry) => entry.itemId === 'i01').state, 'not_applicable');
-  assert.equal(noAgent.tiers.showstopper.points, 45);
+  assert.equal(noAgent.tiers.showstopper.points, 30);
   const everything = assess({ i01: 'not_applicable', i17: 'not_applicable' });
-  assert.deepEqual([everything.tiers.showstopper.applicable, everything.tiers.showstopper.points], [0, 45], 'nothing to fail is nothing lost');
-  assert.deepEqual(points(assess({ i02: 'manual' }, { evaluation: evaluated(1) })), [45, 35, 13.1, 5]);
+  assert.deepEqual([everything.tiers.showstopper.applicable, everything.tiers.showstopper.points], [0, 30], 'nothing to fail is nothing lost');
+  assert.deepEqual(points(assess({ i02: 'manual' }, { evaluation: evaluated(1) })), [30, 50, 13.1, 5]);
   assert.equal(assess({ i01: 'manual' }).showstoppers[0].state, 'warning');
 });
 

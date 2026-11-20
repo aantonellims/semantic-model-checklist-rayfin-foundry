@@ -25,9 +25,8 @@ export interface Gate {
 }
 
 /**
- * The final approval is available when every in-scope check has a real result and no showstopper (a critical check) fails: a showstopper that
- * fails has to be fixed, or marked done by the user once they have checked it themselves. The other items that need action do not stop the
- * approval, they only lower the readiness score (see readiness.ts). A "done" tick is the user's own statement, not evidence, so items that
+ * The final approval is always available: it is the owner's decision. A showstopper that fails, a check without a result and an evaluation that is
+ * missing, old or low are listed as advice (`reasons`), never as a lock. The items that need action lower the readiness score (see readiness.ts). A "done" tick is the user's own statement, not evidence, so items that
  * were ticked but whose latest automated result is still a warning or failure are reported as unverified.
  */
 export function evaluateGate(input: ReadinessInput): Gate {
@@ -43,13 +42,14 @@ export function evaluateGate(input: ReadinessInput): Gate {
   const reasons: string[] = [];
   if (!ids.length) reasons.push('There are no checklist items for this review.');
   if (missing) reasons.push(`${missing} check${missing === 1 ? ' has' : 's have'} not been run yet.`);
-  if (errored) reasons.push(`${errored} check${errored === 1 ? ' could' : 's could'} not finish and must be re-run.`);
+  if (errored) reasons.push(`${errored} check${errored === 1 ? ' could' : 's could'} not finish: run ${errored === 1 ? 'it' : 'them'} again to complete the picture.`);
   if (blocking.length) {
     const one = blocking.length === 1;
-    reasons.push(`${blocking.length} ${one ? 'showstopper still fails' : 'showstoppers still fail'} (${blocking.join(', ')}). Fix ${one ? 'it' : 'them'}, or mark ${one ? 'it' : 'them'} done once you have checked ${one ? 'it' : 'them'} yourself.`);
+    reasons.push(`${blocking.length} ${one ? 'showstopper still fails' : 'showstoppers still fail'} (${blocking.join(', ')}). Fixing ${one ? 'it' : 'them'} first makes Copilot's answers more reliable, but the decision is yours.`);
   }
+  // Enabling a model for Copilot is the owner's decision and is never blocked: what is open is advice (`reasons`), shown next to the approval.
   return {
-    ready: reasons.length === 0, reasons, actionable: actionable.length,
+    ready: true, reasons, actionable: actionable.length,
     done: actionable.length - pendingItems.length, pendingItems, unverified, readiness,
   };
 }

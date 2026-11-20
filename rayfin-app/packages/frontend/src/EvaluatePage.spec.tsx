@@ -217,12 +217,37 @@ describe('writing the questions', () => {
     await held.release(4);
     expect(await screen.findByText('Done: the assistant added 25 questions.')).toBeVisible();
     expect(batchesAsked(fake)).toEqual(ALL_BATCHES);
-    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith({ runId: run.id, batch: 0, businessContext: '', userToken: tokenPattern }, { timeoutMs: 245_000 });
+    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith({ runId: run.id, batch: 0, businessContext: '', userToken: tokenPattern, settings: '{"size":25,"levels":["simple","medium","complex"]}' }, { timeoutMs: 245_000 });
     expect(new Set(fake.functions.evalGenerate.invoke.mock.calls.map(([input]) => input.userToken)).size).toBe(5);
     expect(rows()).toHaveLength(25);
     expect(screen.queryByText('Batch 5 of 5')).toBeNull();
     expect(screen.getByRole('button', { name: 'Write a new set of questions' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Run evaluation' })).toBeEnabled();
+  });
+
+  it('passes the chosen number of questions and complexity levels to every batch, and names the size on the button', async () => {
+    const { fake } = await open();
+    const held = holdBatches(fake);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Number of questions' }), { target: { value: '40' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Very complex' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Simple' }));
+    expect(screen.getByRole('checkbox', { name: 'Very complex' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Simple' })).not.toBeChecked();
+    press('Generate 40 questions');
+    expect(await screen.findByText('Batch 1 of 5')).toBeVisible();
+    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ batch: 0, settings: '{"size":40,"levels":["medium","complex","very-complex"]}' }), { timeoutMs: 245_000 },
+    );
+    await held.release(0);
+  });
+
+  it('never lets the last complexity level be unchecked', async () => {
+    await open();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Simple' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Medium' }));
+    const last = screen.getByRole('checkbox', { name: 'Complex' });
+    expect(last).toBeChecked();
+    expect(last).toBeDisabled();
   });
 
   it('moves the reader to the report when the questions are written, and offers the next step', async () => {

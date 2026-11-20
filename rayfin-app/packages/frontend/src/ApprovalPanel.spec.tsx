@@ -64,13 +64,20 @@ describe('the evaluation in the final approval', () => {
     ['not evaluated', NONE, 'Not evaluated', /has not been tested with questions yet.*accept this result/],
     ['evaluated before the model changed', STALE, 'The model changed since the last evaluation', /The last evaluation, which scored 86 %, was made before the model changed\. Test it again, or accept this result to continue\./],
     ['below the threshold', LOW, '62 %, below the 80 % threshold', /questions the assistant got wrong.*accept this result/i],
-  ])('asks the person to accept a model that is %s, and holds the approval until they do', (_name, evaluation, status, help) => {
+  ])('offers to accept a model that is %s when the server asks, and never holds the approval', (_name, evaluation, status, help) => {
     setup({ evaluation });
     expect(screen.getByText('Evaluation:')).toBeVisible();
     expect(screen.getByText(status)).toBeVisible();
     expect(screen.getByText(help)).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectActions(false);
+    expectActions(true);
+  });
+
+  it.each([['not evaluated', NONE], ['evaluated before the model changed', STALE], ['below the threshold', LOW]])('does not ask for any acceptance of a model that is %s when the server says none is needed', (_name, evaluation) => {
+    setup({ evaluation: { ...evaluation, ackRequired: false } });
+    expect(screen.getByText('Evaluation:')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expectActions(true);
   });
 
   it('tells a person whose old evaluation has no score what to do too', () => {
@@ -78,9 +85,12 @@ describe('the evaluation in the final approval', () => {
     expect(screen.getByText('The last evaluation was made before the model changed. Test it again, or accept this result to continue.')).toBeVisible();
   });
 
-  it('describes why the approval is held, on every button it holds', () => {
+  it('leaves every approval button enabled and without a hold description when the evaluation is missing', () => {
     setup({ evaluation: NONE });
-    for (const action of approvalActions()) expect(action).toHaveAccessibleDescription(/Evaluation: Not evaluated/);
+    for (const action of approvalActions()) {
+      expect(action).toBeEnabled();
+      expect(action).not.toHaveAttribute('aria-describedby');
+    }
   });
 
   it('links to the Evaluate tab from every state', () => {
@@ -113,18 +123,19 @@ describe('the evaluation in the final approval', () => {
     expectActions(true);
   });
 
-  it('shows the evaluation, and asks for the acceptance, before the other checks are done too', () => {
+  it('shows the evaluation and the other reasons as advice before the other checks are done too', () => {
     setup({ ready: false, reasons: ['3 checks have not been run yet.'], evaluation: NONE });
-    expect(screen.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(screen.getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
+    expect(screen.getByText('3 checks have not been run yet.')).toBeVisible();
     expect(screen.getByText('Not evaluated')).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectActions(false);
+    expectActions(true);
   });
 
-  it('still wants the other acknowledgment as well', () => {
+  it('only informs about items marked done that still report a problem, with no checkbox, and never holds the approval', () => {
     setup({ unverified: [{ itemId: 'i01', status: 'warn' }], evaluation: { ...NONE, acknowledged: true } });
-    expectActions(false);
-    fireEvent.click(screen.getByRole('checkbox', { name: /I understand these items were not re-verified/ }));
+    expect(screen.getByText(/marked done, but their latest automated check still reports a problem \(this does not stop you\)/)).toBeVisible();
+    expect(screen.queryByRole('checkbox')).toBeNull();
     expectActions(true);
   });
 
@@ -182,7 +193,7 @@ describe('the evaluation in the final approval', () => {
     expect(alert).toHaveTextContent('The data service is unavailable.');
     expect(within(alert).queryByRole('button', { name: 'Reconnect and resume' })).toBeNull();
     expect(accept()).toBeEnabled();
-    expectActions(false);
+    expectActions(true);
     await act(async () => { fireEvent.click(accept()); });
     expect(onAcknowledgeEvaluation).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('alert')).toBeNull();
@@ -213,11 +224,11 @@ describe('the evaluation in the final approval', () => {
     rerender({ evaluation: NONE });
     expect(screen.getByText('Not evaluated')).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectActions(false);
+    expectActions(true);
     rerender({ evaluation: STALE });
     expect(screen.getByText('The model changed since the last evaluation')).toBeVisible();
     expect(accept()).toBeEnabled();
-    expectActions(false);
+    expectActions(true);
     rerender({ evaluation: OK });
     expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
     expectActions(true);
@@ -242,9 +253,9 @@ describe('the final approval with the readiness', () => {
     showstoppers: [], blocking: [], confirmed: [], missing: 0, errored: 0, caveats: [], ...over,
   });
 
-  it('says that no showstopper stops the approval, and what the readiness is, in place of asking for every item to be marked done', () => {
+  it('says what the readiness is, in place of asking for every item to be marked done', () => {
     setup({ evaluation: OK, actionable: 12, done: 0, pendingItems: ['i02', 'i03'], readiness: readiness() });
-    expect(screen.getByText(/Every check has a result and no showstopper stops the approval\./)).toBeVisible();
+    expect(screen.getByText(/Every check has a result and no showstopper fails\./)).toBeVisible();
     expect(screen.getByText('74 % (medium), can be enabled, with caveats.')).toBeVisible();
     expect(screen.getByText(/The other open items only lower the score; none of them stops you\./)).toBeVisible();
     expect(screen.queryByText(/The score is low/)).toBeNull();
@@ -260,34 +271,35 @@ describe('the final approval with the readiness', () => {
     expectActions(true);
   });
 
-  it('explains a locked approval with the reasons of the server, which name the showstoppers that fail', () => {
+  it('shows the reasons of the server, which name the showstoppers that fail, as advice that never holds the approval', () => {
     setup({ ready: false, reasons: ['1 showstopper still fails (i01). Fix it, or mark it done once you have checked it yourself.'], evaluation: OK, readiness: readiness({ verdict: 'blocked', blocking: ['i01'] }) });
-    expect(screen.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(screen.getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();
     expect(screen.getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
-    expectActions(false);
+    expect(screen.queryByText('Final approval is not available yet:')).toBeNull();
+    expectActions(true);
   });
 
-  it('asks for an acknowledgement only for a showstopper that still fails and was marked done, and not for the other items that were ticked', () => {
+  it('only informs about a showstopper that still fails and was marked done, not about the other items that were ticked', () => {
     setup({
       evaluation: OK, unverified: [{ itemId: 'i01', status: 'fail' }, { itemId: 'i02', status: 'warn' }], readiness: readiness({ confirmed: ['i01'] }),
     });
-    expect(screen.getByText('These showstoppers are marked done, but their latest automated check still reports a problem:')).toBeVisible();
+    expect(screen.getByText(/These showstoppers are marked done, but their latest automated check still reports a problem \(this does not stop you\):/)).toBeVisible();
     expect(screen.getByText('i01: i01 (fail)')).toBeVisible();
     expect(screen.queryByText(/i02: i02/)).toBeNull();
-    expectActions(false);
-    fireEvent.click(screen.getByRole('checkbox', { name: /I understand these items were not re-verified/ }));
+    expect(screen.queryByRole('checkbox')).toBeNull();
     expectActions(true);
   });
 
-  it('asks for nothing when the only items that were ticked and still report a problem are not showstoppers', () => {
+  it('shows nothing when the only items that were ticked and still report a problem are not showstoppers', () => {
     setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }], readiness: readiness() });
-    expect(screen.queryByRole('checkbox', { name: /I understand these items were not re-verified/ })).toBeNull();
+    expect(screen.queryByText(/marked done, but their latest automated check/)).toBeNull();
     expectActions(true);
   });
 
-  it('keeps asking about every ticked item when the server reports no readiness', () => {
+  it('informs about every ticked item when the server reports no readiness, without a checkbox', () => {
     setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }] });
-    expect(screen.getByText('These items are marked done, but their latest automated check still reports a problem:')).toBeVisible();
-    expectActions(false);
+    expect(screen.getByText(/These items are marked done, but their latest automated check still reports a problem \(this does not stop you\):/)).toBeVisible();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expectActions(true);
   });
 });

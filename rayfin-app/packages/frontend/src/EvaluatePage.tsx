@@ -1,6 +1,6 @@
 import { CircleAlert, Info, LoaderCircle, RotateCw, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { latestRunOf, percent, plural, validQuestions, type EvalQuestion } from '@/eval-data';
+import { DEFAULT_SETTINGS, latestRunOf, percent, plural, validQuestions, type EvalQuestion, type EvalSettings } from '@/eval-data';
 import { ConfirmDialog } from '@/evaluate/ConfirmDialog';
 import { bringIntoView, stepAnchor } from '@/evaluate/dom';
 import { forgetSavedContext, keepContext, keptContext } from '@/evaluate/draft';
@@ -44,6 +44,7 @@ function Evaluation(props: PageProps) {
   // What was typed in step 1 survives leaving the page: the Evaluate tab is unmounted whenever another one is shown.
   const [draftContext, setDraftContext] = useState<string | undefined>(() => keptContext(run.id));
   const [dialog, setDialog] = useState<Dialog>();
+  const [settings, setSettings] = useState<EvalSettings>(DEFAULT_SETTINGS);
   const shownFinish = useRef(0);
   const { state } = ev;
   const typeContext = (text: string) => {
@@ -75,7 +76,7 @@ function Evaluation(props: PageProps) {
   useEffect(() => {
     if (!stoppedWaiting.current || !ev.caughtUp) return;
     stoppedWaiting.current = false;
-    caughtUpNote.current?.focus();
+    caughtUpNote.current?.focus({ preventScroll: true });
   }, [ev.caughtUp]);
   const stopWaiting = () => {
     stoppedWaiting.current = true;
@@ -165,7 +166,7 @@ function Evaluation(props: PageProps) {
         suggestion={ev.contextSuggestion} contextNotice={ev.contextNotice} onSuggest={() => void ev.suggestBusinessContext()}
         onSaveContext={() => saveContext(draftContext ?? state.sharedContext ?? state.set.context)}
         problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onStop={ev.stopWriting}
-        onGenerate={() => void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches)}
+        onGenerate={() => void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches, settings)} settings={settings} onSettings={setSettings}
         onReplace={(opener) => setDialog({ kind: 'replace', opener })}
         onAdd={(opener) => edit(undefined, opener)} onImport={(file) => void ev.importFile(file)} onReview={() => bringIntoView(stepHeading('review'))} onReconnect={ev.reconnect} />
       <ReviewStep state={state} canEdit={canEdit} busy={busy} notice={ev.reviewNotice} problem={ev.problem} onEdit={edit} onDelete={(question, opener) => setDialog({ kind: 'delete', question, opener })}
@@ -188,7 +189,7 @@ function Evaluation(props: PageProps) {
         <ConfirmDialog title="Replace all the questions?" confirmLabel="Replace and write new questions" busyLabel="Starting..." onClose={closeDialog} returnTo={dialog.opener}
           fallbackFocus={() => stepHeading('write') ?? null}
           onConfirm={async () => {
-            void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, true);
+            void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, true, settings);
             return { kind: 'done', value: undefined } as const;
           }}>
           <p>{`This deletes the ${plural(state.questions.length, 'question')} in the test set, including the ones you added or changed. The assistant then writes a new set from your model, which takes a few minutes.`}</p>

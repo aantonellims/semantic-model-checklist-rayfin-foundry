@@ -48,14 +48,14 @@ function lead(readiness: Readiness): string {
       ? `Nothing stops you from enabling this model, but the score is low: there is little evidence yet that Copilot will answer well. Read ${one ? 'the caveat' : 'the caveats'} below, then decide.`
       : `Nothing stops you from enabling this model. ${one ? 'There is one caveat' : 'There are some caveats'} below: read ${one ? 'it' : 'them'}, then decide.`;
     case 'blocked': return readiness.close && evaluation.score !== undefined
-      ? `On its test questions the model scored ${percentText(evaluation.score)}. ${blocking.length === 1 ? 'One showstopper still stops' : `${plural(blocking.length, 'showstopper')} still stop`} the final approval: fix ${it}, or check ${it} and mark ${it} done.${lift}`
-      : `${plural(blocking.length, 'showstopper')} must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval.${lift}${untested}`;
+      ? `On its test questions the model scored ${percentText(evaluation.score)}. ${blocking.length === 1 ? 'One showstopper is still open' : `${plural(blocking.length, 'showstopper')} are still open`}: fix ${it}, or check ${it} and mark ${it} done. You can enable the model at any time.${lift}`
+      : `${plural(blocking.length, 'showstopper')} ${blocking.length === 1 ? 'is' : 'are'} worth fixing first, or checking and marking done. Everything else can wait, and nothing here stops you from enabling the model: it is your decision.${lift}${untested}`;
     case 'incomplete': return `${plural(missing + errored, 'check')} ${missing + errored === 1 ? 'has' : 'have'} no result yet, so the score is provisional.`;
   }
 }
 
 const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
-  blocked: 'while a showstopper stops the final approval.',
+  blocked: 'while a showstopper fails.',
   confirmed: 'until the showstoppers you marked done are checked again.',
   evaluation: 'while the last evaluation is below its threshold.',
 };
@@ -86,7 +86,7 @@ const SHOWSTOPPER_LOOK: Record<ShowstopperState, { icon: LucideIcon; tone: strin
   passed: { icon: CircleCheck, tone: 'text-emerald-600', text: 'Passed' },
   not_applicable: { icon: CircleDashed, tone: 'text-slate-400', text: 'Does not apply' },
   warning: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Warning: does not stop you' },
-  failing: { icon: CircleX, tone: 'text-rose-600', text: 'Fails: stops the final approval' },
+  failing: { icon: CircleX, tone: 'text-rose-600', text: 'Fails: worth fixing first' },
   confirmed: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Fails, but you marked it done: not re-verified' },
   not_assessed: { icon: CircleDashed, tone: 'text-slate-500', text: 'No result yet' },
 };
@@ -119,14 +119,15 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
       <div className="grid gap-6 px-6 py-5 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
         <div className="space-y-2.5">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Score</p>
-          <p className="text-5xl font-semibold tabular-nums text-slate-900"><span className="sr-only">Readiness score:</span>{' '}{readiness.score} %</p>
+          <p className="text-5xl font-semibold tabular-nums text-slate-900"><span className="sr-only">Readiness score:</span>{' '}{readiness.score}{readiness.checksOnly ? <span className="text-2xl font-medium text-slate-500"> of {readiness.checksMax ?? 50}</span> : ' %'}</p>
+          {readiness.checksOnly && <p className="text-sm text-slate-600">From the checks alone: the evaluation can add up to {readiness.evaluation.max} more points, and none of it is needed to enable the model.</p>}
           <LabelChip label={readiness.band} />
           {readiness.verdict === 'incomplete' && <p className="text-sm text-slate-600">Provisional until every check has a result.</p>}
           <div className="relative pt-1">
             <div className="flex h-3 overflow-hidden rounded-full" aria-hidden>
               <div className="w-[60%] bg-rose-200" /><div className="w-[20%] bg-amber-200" /><div className="flex-1 bg-emerald-200" />
             </div>
-            <div aria-hidden className="absolute top-0 h-5 w-1 -translate-x-1/2 rounded bg-slate-900 ring-2 ring-white" style={{ left: `${Math.min(readiness.score, 100)}%` }} />
+            <div aria-hidden className="absolute top-0 h-5 w-1 -translate-x-1/2 rounded bg-slate-900 ring-2 ring-white" style={{ left: `${Math.min(readiness.checksOnly ? (readiness.score / (readiness.checksMax ?? 50)) * 100 : readiness.score, 100)}%` }} />
           </div>
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
             {ZONES.map((zone) => (
@@ -178,13 +179,13 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               {!!notApplicable.length && <p className="pt-1 text-xs text-slate-500">Does not apply to this review: {notApplicable.join(', ')}.</p>}
             </div>
           )}
-          <p className="text-sm leading-relaxed text-slate-600">You do not need 100 %. Only a failing showstopper stops the final approval; every other open item only lowers the score. It is a guide, not a certificate.</p>
+          <p className="text-sm leading-relaxed text-slate-600">You do not need 100 %. Nothing stops you from enabling the model: a failing showstopper is the first thing to fix, and every other open item only lowers the score. It is a guide, not a certificate.</p>
           <details className="text-sm text-slate-700">
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the score worked out?</summary>
             <p className="mt-2 leading-relaxed">
-              The score has 100 points: 45 for the showstoppers, 35 for the evaluation of the model on questions, 15 for the important checks and 5 for the nice-to-have ones.
+              The score has 100 points in two halves: the checks earn up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones) and the evaluation of the model on questions earns the other 50. Until you evaluate, the score is shown out of 50 and judged against that, so a model is not called low for not having been tested.
               A check that passes earns its whole share, a warning half of it and a failure nothing (a showstopper that still fails but that you marked done also earns half, until a run confirms it); a check that does not apply is left out, and a check without a result earns nothing.
-              An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper stops the approval, while one is cleared only by your word,
+              An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper still fails, while one is cleared only by your word,
               or while the last evaluation is below its threshold: it is held at {HIGH_AT - 1} then, and never lower than the points that were earned. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
             </p>
           </details>

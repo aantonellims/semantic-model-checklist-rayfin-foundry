@@ -160,7 +160,7 @@ test('a review that was never evaluated has an empty state with the limits and t
   assert.deepEqual(state.questions, []);
   assert.deepEqual(state.set, { approved: false, source: 'none', context: '', targetCount: 25, batchesDone: [] });
   assert.deepEqual([state.runs, state.results, state.latestRunId], [[], [], undefined]);
-  assert.deepEqual(state.gate, { state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false });
+  assert.deepEqual(state.gate, { state: 'none', threshold: 0.8, ackRequired: false, acknowledged: false });
   assert.deepEqual(state.limits, { maxQuestions: 60, concurrency: 2, batches: 5 });
   assert.equal(state.backend.id, 'simulated');
   assert.match(state.backend.note, /approximates Copilot; it is not Copilot/);
@@ -205,14 +205,14 @@ test('a business-context suggestion uses only model files, verifies quotes and d
   const env = await setup();
   const suggestion = { context: 'The model appears to track orders and sales.', evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'Every order line we sold.' }], unknowns: ['Who uses it?'] };
   env.agent = async ({ tools }) => {
-    assert.deepEqual(Object.keys(tools).sort(), ['list_model_files', 'read_model_file', 'record_business_context', 'search_model']);
+    assert.deepEqual(Object.keys(tools).sort(), ['list_model_files', 'read_model_file', 'record_business_context', 'run_dax', 'search_model']);
     await assert.rejects(tools.record_business_context({ ...suggestion, evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'invented text' }] }), /exact text/);
     await tools.record_business_context(suggestion);
   };
   const result = await json(env.h.evalSuggestContext(env.ctx, RUN, token));
   assert.deepEqual(result.suggestion, suggestion);
   assert.equal((await env.state()).sharedContext, '');
-  assert.equal(env.log.opened, 0);
+  assert.deepEqual([env.log.opened, env.log.closed], [1, 1], 'one connection is opened for the read-only probes and closed again');
   assert.equal(env.log.agents[0].agent, AGENT_NAMES.questions);
 });
 
@@ -1952,7 +1952,7 @@ test('the gate says "stale" when the model changed since the evaluation, and "no
   assert.equal((await env.h.evaluationGate(env.ctx, RUN)).state, 'ok');
   await env.writeSnapshot(CHANGED);
   const stale = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([stale.state, stale.runId, stale.ackRequired, stale.acknowledged, stale.score], ['stale', evalRunId, true, false, 1]);
+  assert.deepEqual([stale.state, stale.runId, stale.ackRequired, stale.acknowledged, stale.score], ['stale', evalRunId, false, false, 1]);
   const state = await env.state();
   assert.equal(state.runs[0].current, false);
   assert.equal(state.gate.state, 'stale');
@@ -1971,7 +1971,7 @@ test('the gate follows the threshold of 80 percent exactly', async () => {
   assert.deepEqual([high.state, high.ackRequired, high.score, high.finishedAt], ['ok', false, 1, '2026-02-01T01:00:00.000Z']);
   assert.equal((await gateFor(800)).state, 'ok', 'exactly the threshold is enough');
   const low = await gateFor(799);
-  assert.deepEqual([low.state, low.ackRequired, low.score], ['low', true, 0.799]);
+  assert.deepEqual([low.state, low.ackRequired, low.score], ['low', false, 0.799]);
   assert.equal((await gateFor(0)).state, 'low');
   assert.equal((await gateFor(1000, false)).state, 'stale', 'a changed model is stale whatever the score');
 });
@@ -2010,7 +2010,7 @@ test('a gate that cannot be read is the cautious one and never breaks the approv
   const env = await setup();
   const data = env.ctx.getDataClient();
   const broken = { ...env.ctx, getDataClient: () => ({ ...data, EvalRun: { select: () => { throw new Error('the table is missing'); } } }) };
-  assert.deepEqual(await env.h.evaluationGate(broken, RUN), { state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false });
+  assert.deepEqual(await env.h.evaluationGate(broken, RUN), { state: 'none', threshold: 0.8, ackRequired: false, acknowledged: false });
 });
 
 test('the page still loads when the stored snapshot cannot be read: the runs are then simply not current', async () => {
@@ -2025,64 +2025,36 @@ test('the page still loads when the stored snapshot cannot be read: the runs are
 
 // ---- Acknowledging ----
 
-test('an acknowledgment accepts one situation: this run (or none) in this state', async () => {
+test('an acknowledgment accepts nothing and records nothing: the approval never waits for the evaluation', async () => {
   const env = await setup();
   const gate = async () => (await json(env.h.evalAcknowledge(env.ctx, RUN, '', token))).gate;
   const none = await gate();
-  assert.deepEqual([none.state, none.ackRequired, none.acknowledged], ['none', true, true]);
-  const [row] = env.rows.ReviewApproval;
-  assert.deepEqual([row.setting, row.outcome, row.method, row.actor, row.runId, row.owner_id], ['evaluationAck', 'attested', 'manual', 'Test User', RUN, 'test-owner']);
-  assert.deepEqual(JSON.parse(row.message), { evalRunId: '', state: 'none' });
-  assert.equal(row.modelFingerprint, fingerprintFiles(FILES));
-  assert.match(row.id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual([none.state, none.ackRequired, none.acknowledged], ['none', false, false]);
   await gate();
-  assert.equal(env.rows.ReviewApproval.length, 1, 'accepting twice records once');
-  assert.equal((await env.h.evaluationGate(env.ctx, RUN)).acknowledged, true);
+  assert.equal(env.rows.ReviewApproval.length, 0);
+  assert.equal((await env.h.evaluationGate(env.ctx, RUN)).ackRequired, false);
 });
 
-test('an acknowledgment does not carry over to a different run or a different state', async () => {
+test('whatever the evaluation, the gate never requires an acknowledgment and nothing is recorded by accepting', async () => {
   const env = await setup();
-  await json(env.h.evalAcknowledge(env.ctx, RUN, '', token));
   const { evalRunId } = await evaluated(env, SET, { ...ANSWERS_ALL_RIGHT, 'What were total sales?': Q.net });
   const low = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([low.state, low.runId, low.ackRequired, low.acknowledged], ['low', evalRunId, true, false]);
+  assert.deepEqual([low.state, low.runId, low.ackRequired, low.acknowledged], ['low', evalRunId, false, false]);
   const accepted = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([accepted.state, accepted.acknowledged], ['low', true]);
-  assert.deepEqual(JSON.parse(env.rows.ReviewApproval.at(-1).message), { evalRunId, state: 'low', score: 0.75 });
+  assert.deepEqual([accepted.state, accepted.ackRequired, accepted.acknowledged], ['low', false, false]);
   await env.writeSnapshot(CHANGED);
   const stale = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([stale.state, stale.acknowledged], ['stale', false], 'the model changed: the old acceptance no longer applies');
+  assert.deepEqual([stale.state, stale.ackRequired, stale.acknowledged], ['stale', false, false]);
   const again = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([again.state, again.acknowledged], ['stale', true]);
-  assert.equal(env.rows.ReviewApproval.length, 3);
+  assert.deepEqual([again.state, again.ackRequired, again.acknowledged], ['stale', false, false]);
+  assert.equal(env.rows.ReviewApproval.length, 0);
 });
 
-test('an acceptance of an old result does not carry over to a model that changed again after it', async () => {
-  const env = await setup();
-  const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
-  await env.writeSnapshot(CHANGED);
-  const first = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([first.state, first.acknowledged], ['stale', true]);
-  await env.writeSnapshot(new Map([...CHANGED, ['definition/tables/Geo.tmdl', `${GEO}\tcolumn Country\n\tcolumn City\n`]]));
-  const later = await env.h.evaluationGate(env.ctx, RUN);
-  assert.deepEqual([later.state, later.runId, later.ackRequired, later.acknowledged], ['stale', evalRunId, true, false], 'the same state and the same run, but not the model that was accepted');
-  const second = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
-  assert.deepEqual([second.state, second.acknowledged], ['stale', true]);
-  assert.equal(env.rows.ReviewApproval.length, 2);
-  assert.notEqual(env.rows.ReviewApproval[0].modelFingerprint, env.rows.ReviewApproval[1].modelFingerprint);
-  assert.equal((await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate.acknowledged, true);
-  assert.equal(env.rows.ReviewApproval.length, 2, 'accepting the same model twice records once');
-});
-
-test('there is nothing to accept when the evaluation is fine, and a stale page cannot accept a different situation', async () => {
+test('an acknowledgment request still needs a valid run id', async () => {
   const env = await setup();
   const { evalRunId } = await evaluated(env, SET, ANSWERS_ALL_RIGHT);
   const ok = (await json(env.h.evalAcknowledge(env.ctx, RUN, evalRunId, token))).gate;
   assert.deepEqual([ok.state, ok.ackRequired, ok.acknowledged], ['ok', false, false]);
-  assert.equal(env.rows.ReviewApproval.length, 0);
-  await env.writeSnapshot(CHANGED);
-  await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, '', token), /evaluation changed while this page was open/);
-  await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, '30000000-0000-4000-8000-000000000009', token), /evaluation changed while this page was open/);
   await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, 'x', token), /not a valid identifier/);
   await assert.rejects(env.h.evalAcknowledge(env.ctx, RUN, 5, token), /not an evaluation run/);
   assert.equal(env.rows.ReviewApproval.length, 0);

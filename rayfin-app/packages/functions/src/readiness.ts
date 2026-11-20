@@ -10,8 +10,10 @@ export type Tier = 'showstopper' | 'important' | 'nice';
 export const TIERS: readonly Tier[] = ['showstopper', 'important', 'nice'];
 export const TIER_LABELS: Record<Tier, string> = { showstopper: 'Showstopper', important: 'Important', nice: 'Nice to have' };
 
-/** The score is 100 points, earned in four parts. */
-export const POINTS = { foundation: 45, tested: 35, quality: 15, polish: 5 } as const;
+/** The score is 100 points, in two halves: the checks (showstoppers, important, nice to have) earn up to 50, and the evaluation of the model on questions earns the other 50. */
+export const POINTS = { foundation: 30, tested: 50, quality: 15, polish: 5 } as const;
+/** What the checks can earn without an evaluation. */
+export const CHECKS_MAX = POINTS.foundation + POINTS.quality + POINTS.polish;
 export const HIGH_AT = 80;
 export const MEDIUM_AT = 60;
 /**
@@ -145,6 +147,10 @@ export interface Readiness {
   /** 0 to 100, whole points. */
   score: number;
   band: ReadinessBand;
+  /** Only when true: no evaluation counts yet, so the score is what the checks earned, out of `checksMax`, and the band judges it against that. The evaluation adds the rest. */
+  checksOnly?: true;
+  checksMax?: number;
+  /** The score was held at a cap instead of the points earned; it keeps the score out of the high band and nothing more. */
   cap?: ScoreCap;
   /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes (the caps that would still hold are kept), so that the number says what the fixes are worth. */
   potential?: number;
@@ -255,7 +261,9 @@ export function assessReadiness(input: ReadinessInput): Readiness {
     ?? (confirmed.length ? held('confirmed', CONFIRMED_CAP) : undefined)
     ?? (gate.state === 'low' ? held('evaluation', EVALUATION_CAP) : undefined);
   const score = cap ? cap.at : rounded;
-  const band = bandOf(score);
+  // Without an evaluation that counts, only the checks earn points (at most CHECKS_MAX of 100): the band judges them against what they can earn, so that a model is not called "Low" for not having been tested yet.
+  const checksOnly = !counted;
+  const band = checksOnly ? bandOf(Math.min(100, Math.round((raw / CHECKS_MAX) * 100))) : bandOf(score);
   // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
   const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
   const potential = blocking.length ? Math.min(whole(raw + blocking.length * share), stillHeld ?? 100) : undefined;
@@ -266,7 +274,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
   else if (gate.state === 'stale') caveats.push(`The model changed since its last evaluation${typeof gate.score === 'number' ? ` (${percent(gate.score)})` : ''}, so that result does not count until you evaluate it again.`);
   else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
-  if (!caveats.length && score < HIGH_AT) caveats.push(`The score is ${score} % (${band}): the open important checks keep it from High.`);
+  if (!caveats.length && !checksOnly && score < HIGH_AT) caveats.push(`The score is ${score} % (${band}): the open important checks keep it from High.`);
 
   let verdict: ReadinessVerdict = 'conditional';
   if (blocking.length) verdict = 'blocked';
@@ -275,7 +283,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const close = verdict === 'blocked' && gate.state === 'ok' && blocking.length <= CLOSE_BLOCKERS && !missing && !errored;
 
   return {
-    verdict, score, band, ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    verdict, score, band, ...(checksOnly ? { checksOnly: true as const, checksMax: CHECKS_MAX } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
     tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats,
   };
 }
