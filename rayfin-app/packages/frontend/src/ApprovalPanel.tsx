@@ -1,7 +1,7 @@
 import { BadgeCheck, CircleAlert, CircleCheckBig, CircleDashed, ExternalLink, FlaskConical, Info, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { evaluationStatus, message, percentText, READINESS_TITLES, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
+import { evaluationStatus, message, percentText, readinessTitle, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
 import { SESSION_ENDED } from '@/session-recovery';
 import { button, callout, card, iconTile, primary } from '@/ui';
 
@@ -308,7 +308,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
                 <CircleCheckBig className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />
                 <span>
                   {readiness ? 'Every check has a result and no showstopper stops the approval.' : 'Every check has a result and every item that needs action is marked done.'}
-                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.score} % ({readiness.band}), {READINESS_TITLES[readiness.verdict].toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
+                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.score} % ({readiness.band}), {readinessTitle(readiness).toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
                 </span>
               </p>
             )

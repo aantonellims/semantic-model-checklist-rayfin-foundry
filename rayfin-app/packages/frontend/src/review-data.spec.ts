@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
   approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
+  type Readiness,
 } from '@/review-data';
 
 const setting = (state = 'not_requested', extra: Record<string, unknown> = {}) => ({ state, ...extra });
@@ -354,7 +355,7 @@ describe('the evaluation gate', () => {
     expect(evaluationLabel(score)).toBe(label);
   });
 
-  it.each([[0.86, undefined, '86 %'], [0.5, undefined, '50 %'], [1, 0.8, '100 %'], [0.62, 0.8, '62 %'], [0.8, 0.8, '80 %'], [0.7996, 0.8, '79.9 %'], [0.796, 0.8, '79.6 %'], [0.7949, 0.8, '79 %']] as const)(
+  it.each([[0.86, undefined, '86 %'], [0.5, undefined, '50 %'], [1, 0.8, '100 %'], [0.62, 0.8, '62 %'], [0.8, 0.8, '80 %'], [0.7996, 0.8, '79.9 %'], [0.7999999, 0.8, '79.9 %'], [0.796, 0.8, '79.6 %'], [0.795, 0.8, '79.5 %'], [0.7949, 0.8, '79 %']] as const)(
     'writes a score of %s against a threshold of %s as "%s"', (score, threshold, text) => {
       expect(percentText(score, threshold)).toBe(text);
     },
@@ -437,9 +438,23 @@ describe('the readiness', () => {
     expect(readiness).toMatchObject({ verdict: 'conditional', score: 74, band: 'medium', blocking: [], confirmed: ['i57'], caveats: ['One thing.'] });
     expect(readiness?.cap).toBeUndefined();
     expect(approvalFrom(approval({ readiness: rawReadiness({ cap: { at: 79, reason: 'confirmed' } }) })).readiness?.cap).toEqual({ at: 79, reason: 'confirmed' });
+    expect(approvalFrom(approval({ readiness: rawReadiness({ cap: { at: 79, reason: 'evaluation' } }) })).readiness?.cap).toEqual({ at: 79, reason: 'evaluation' });
     expect(readiness?.tiers.important).toEqual({ tier: 'important', total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15 });
     expect(readiness?.evaluation).toEqual({ state: 'ok', score: 0.9, counted: true, points: 31.5, max: 35 });
-    expect(readiness?.showstoppers).toEqual([{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.' }]);
+    expect(readiness?.showstoppers).toEqual([{ itemId: 'i01', status: 'warn', state: 'warning', why: 'Because.', gain: 0 }]);
+  });
+
+  it('says what the fixes are worth and whether the model is close, and reads a server that says neither', () => {
+    const blocked = approvalFrom(approval({ readiness: rawReadiness({
+      verdict: 'blocked', potential: 92, close: true, showstoppers: [{ itemId: 'i57', status: 'fail', state: 'failing', why: 'Because.', gain: 7.5 }],
+    }) })).readiness;
+    expect([blocked?.potential, blocked?.close, blocked?.showstoppers[0].gain]).toEqual([92, true, 7.5]);
+    expect(readinessTitle(blocked as Readiness)).toBe('Almost ready');
+    const plain = approvalFrom(approval({ readiness: rawReadiness({ verdict: 'blocked' }) })).readiness as Readiness;
+    expect([plain.potential, plain.close, plain.showstoppers[0].gain]).toEqual([undefined, undefined, 0]);
+    expect(readinessTitle(plain)).toBe('Not ready yet');
+    expect(readinessTitle({ verdict: 'conditional' })).toBe('Can be enabled, with caveats');
+    expect(approvalFrom(approval({ readiness: rawReadiness({ close: 'yes', potential: null }) })).readiness).not.toHaveProperty('close');
   });
 
   it('is absent when the server does not report one, as with an older deployment', () => {

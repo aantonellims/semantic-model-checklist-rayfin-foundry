@@ -92,7 +92,7 @@ export const readiness = (over: Partial<Readiness> = {}): Readiness => ({
     nice: tierSummary('nice', { total: 8, applicable: 6, passed: 3, warned: 1, failed: 2, points: 2.5, max: 5 }),
   },
   evaluation: { state: 'none', counted: false, points: 0, max: 35 },
-  showstoppers: [{ itemId: 'i01', status: 'pass', state: 'passed', why: 'Copilot joins facts to dimensions through the relationships.' }],
+  showstoppers: [{ itemId: 'i01', status: 'pass', state: 'passed', why: 'Copilot joins facts to dimensions through the relationships.', gain: 0 }],
   blocking: [], confirmed: [], missing: 0, errored: 0, caveats: ['The model has not been tested with questions yet. Evaluate it to earn up to 35 more points.'],
   ...over,
 });

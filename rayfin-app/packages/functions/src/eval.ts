@@ -15,7 +15,7 @@ import { PowerBiQueries, readOnlyDax } from './powerbi.js';
 import { buildAiContext, renderAiContext } from './aiContext.js';
 import { fingerprintFiles } from './core/fingerprint.js';
 import {
-  BATCH_PLAN, MAX_CONTEXT, MAX_DAX, MAX_QUESTIONS, TARGET_COUNT, describeBatch, formatQuestionId, namesPeriod, normalizeQuestionSet, questionKey, questionSignature,
+  BATCH_PLAN, MAX_CONTEXT, MAX_DAX, MAX_QUESTIONS, TARGET_COUNT, asksPercentage, describeBatch, formatQuestionId, namesPeriod, normalizeQuestionSet, questionKey, questionSignature,
   toDataAgentEvaluationCsv, toQuestionCsv, validateQuestionInput, type CleanQuestion,
 } from './core/questions.js';
 import {
@@ -1457,7 +1457,9 @@ async function evaluateQuestion(
     }
     // Runs of questions written before the order was checked: an order that the reference query does not define cannot be held against the assistant.
     const ordered = question.ordered && (!!question.expectedAnswer || orderIsDefined(question.referenceDax, grounds[0]?.rows.length ?? 0));
-    const scored = scoreQuestion({ question: { ...question, ordered }, grounds, answer: { status, result: actual, error } });
+    // A question whose expected answer needs what the AI data schema hides is one that the assistant could only decline: that is no failure of the model.
+    const needsHidden = question.kind === 'answerable' && hiddenUsed(referencedObjects(question.referenceDax), aiContext.hidden).length > 0;
+    const scored = scoreQuestion({ question: { ...question, ordered, needsHidden, asksPercentage: asksPercentage(question.text) }, grounds, answer: { status, result: actual, error } });
     const why = diagnose({
       question, verdict: scored.verdict, status, comparison: scored.comparison, error, referenceDax: question.referenceDax, evaluatorDax: submission?.dax ?? '', hidden: aiContext.hidden,
       periodUnnamed: !namesPeriod(question.text), assumptions: submission?.assumptions ?? '',

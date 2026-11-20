@@ -29,9 +29,9 @@ const MAX_FIX = 3;
  * @typedef {{ expected: string, actual: string, by: 'header' | 'values' | 'scaled' | 'guess' }} Mapped
  * @typedef {{ row: string, column: string, expected: unknown, actual: unknown }} ValueMismatch
  * @typedef {{
- *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], matchedNumeric: number, extraColumns: string[],
+ *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], matchedNumeric: number, extraColumns: string[], ambiguousExtras: boolean,
  *   expectedRows: number, actualRows: number, matchedRows: number, recall: number, precision: number, orderOk: boolean | null,
- *   missingRows: number[], extraRows: number[], valueMismatches: ValueMismatch[], unitMismatch: { factor: number } | null,
+ *   missingRows: number[], extraRows: number[], valueMismatches: ValueMismatch[], unitMismatch: { factor: number } | null, scaledThroughout: boolean, reshaped: boolean,
  * }} Comparison
  * @typedef {'answered' | 'needs_clarification' | 'cannot_answer' | 'none'} AnswerStatus
  * @typedef {'pass' | 'partial' | 'fail' | 'error' | 'abstained'} Verdict
@@ -47,6 +47,20 @@ const LEADING_ZERO_CODE = /^[+-]?0\d/;
 /** A number holds 15 digits exactly: a longer whole number is an identifier, and two of them that differ in the last digit must stay different. */
 const LONG_INTEGER = /^[+-]?\d{16,}$/;
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i;
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const MONTH_WORD = `(${[...MONTH_NAMES, ...MONTH_NAMES.map((name) => name.slice(0, 3)), 'sept'].join('|')})\\.?`;
+const MONTH_YEAR = new RegExp(`^${MONTH_WORD}[\\s,-]+(\\d{4})$`, 'i');
+const YEAR_MONTH = new RegExp(`^(\\d{4})[\\s,-]+${MONTH_WORD}$`, 'i');
+
+/** A month written out ("March 2026", "Mar-2026", "2026 March") is the month "2026-03", the way a calendar column often writes it: the same month in another notation is the same answer. @param {string} text */
+function canonicalMonth(text) {
+  const forward = MONTH_YEAR.exec(text);
+  const backward = forward ? null : YEAR_MONTH.exec(text);
+  const [name, year] = forward ? [forward[1], forward[2]] : backward ? [backward[2], backward[1]] : [];
+  if (!name || !year) return null;
+  const index = MONTH_NAMES.findIndex((full) => full.slice(0, 3) === name.toLowerCase().slice(0, 3));
+  return index < 0 ? null : `${year}-${String(index + 1).padStart(2, '0')}`;
+}
 
 /** A date at midnight (UTC) is the date; any other time keeps its time and zone, written one way. @param {RegExpExecArray} match */
 function canonicalDate(match) {
@@ -59,8 +73,8 @@ function canonicalDate(match) {
 }
 
 /**
- * A cell as it is compared: blank and empty text are null, a numeric string is the number, a midnight date-time is the date, a boolean is
- * "true" or "false", and any other text is trimmed and case-folded.
+ * A cell as it is compared: blank and empty text are null, a numeric string is the number, a midnight date-time is the date, a month written out is
+ * its year and month, a boolean is "true" or "false", and any other text is trimmed and case-folded.
  * @param {unknown} value
  * @returns {Cell}
  */
@@ -78,7 +92,7 @@ export function normalizeCell(value) {
     if (Number.isFinite(number)) return number === 0 ? 0 : number;
   }
   const date = ISO_DATE.exec(text);
-  return date ? canonicalDate(date) : folded;
+  return date ? canonicalDate(date) : canonicalMonth(text) ?? folded;
 }
 
 /**
@@ -288,15 +302,18 @@ function findMismatches(expected, actual, pairs, missing, extra, tolerance) {
       });
     }
   }
-  return { mismatches: mismatches.slice(0, MAX_LISTED * 5), paired };
+  // `complete` says that every difference is listed: a unit mismatch is only claimed for a list that is whole.
+  return { mismatches: mismatches.slice(0, MAX_LISTED * 5), paired, complete: mismatches.length <= MAX_LISTED * 5 };
 }
 
-/** Whether every wrong number is the right one times 100 (or divided by 100), and nothing else is wrong. @param {ValueMismatch[]} mismatches */
+/** Whether every wrong number is the right one times 100 (or divided by 100), and nothing else is wrong. A number written as text counts as a number. @param {ValueMismatch[]} mismatches */
 function detectUnitMismatch(mismatches) {
   if (!mismatches.length) return null;
   /** @type {number | undefined} */
   let factor;
-  for (const { expected, actual } of mismatches) {
+  for (const mismatch of mismatches) {
+    const expected = normalizeCell(mismatch.expected);
+    const actual = normalizeCell(mismatch.actual);
     if (typeof expected !== 'number' || typeof actual !== 'number' || expected === 0 || actual === 0) return null;
     const ratio = actual / expected;
     const found = [100, 0.01].find((candidate) => Math.abs(ratio / candidate - 1) <= RATIO_TOLERANCE);
@@ -306,9 +323,45 @@ function detectUnitMismatch(mismatches) {
   return factor === undefined ? null : { factor };
 }
 
+/** Numbers that a chance match is unlikely for: a figure with decimals, a whole number of a thousand or more, or three different values that are not all small. @param {Normalized} result @param {number} index */
+function isDistinctive(result, index) {
+  const values = result.rows.map((row) => row[index]).filter((cell) => typeof cell === 'number').map(Number);
+  if (values.some((value) => !Number.isInteger(value) || Math.abs(value) >= 1000)) return true;
+  return values.length >= 3 && new Set(values).size >= 3 && Math.max(...values.map(Math.abs)) >= 100;
+}
+
+/**
+ * Whether `long` holds the figures of `wide` in another layout: `wide` is one row with a column for each period or category ("Margin 2024", "Margin 2025"),
+ * and `long` is a row for each of them, with the figure next to what it is about (2024, 0.31). Every figure of the one row must be found in its own row of the
+ * other result, with a label that the header of its column says; so a coincidence of numbers is not enough, and nothing is claimed for a result with
+ * another number of rows.
+ * @param {Normalized} wide @param {Normalized} long @param {Tolerance} tolerance
+ */
+function isLaidOutAs(wide, long, tolerance) {
+  const width = wide.columns.length;
+  if (wide.rows.length !== 1 || width < 2 || long.rows.length !== width || !wide.rows[0].every((cell) => typeof cell === 'number')) return false;
+  const taken = new Set();
+  return wide.columns.every((header, column) => {
+    const words = headerWords(header);
+    const figure = wide.rows[0][column];
+    const row = long.rows.findIndex((cells, index) => !taken.has(index) && cells.some((cell, value) => {
+      if (typeof cell !== 'number' || !cellsEqual(cell, figure, tolerance)) return false;
+      return cells.some((label, at) => {
+        if (at === value || label === null || (typeof label === 'number' && !Number.isInteger(label))) return false;
+        const tokens = String(label).match(/[\p{L}\p{N}]+/gu) ?? [];
+        return tokens.length > 0 && tokens.every((token) => words.has(token));
+      });
+    }));
+    if (row < 0) return false;
+    taken.add(row);
+    return true;
+  });
+}
+
 /**
  * Compares what was expected with what the assistant's query returned. Columns are paired first; then the rows are matched on the paired columns
- * (one to one, numbers within the tolerance). Extra columns and extra rows are reported but not held against recall.
+ * (one to one, numbers within the tolerance). Extra columns and extra rows are reported but not held against recall. The same figures laid out in rows
+ * where the expected result has columns, or the other way round, are the same answer (`reshaped`).
  * @param {unknown} expectedInput a result as `normalizeResult` accepts it
  * @param {unknown} actualInput
  * @param {{ ordered?: boolean, relTol?: number, absTol?: number }} [options]
@@ -318,6 +371,7 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
   const expected = normalizeResult(expectedInput);
   const actual = normalizeResult(actualInput);
   const tolerance = { relTol, absTol };
+  if (isLaidOutAs(expected, actual, tolerance) || isLaidOutAs(actual, expected, tolerance)) return { ...compareResults(expected, expected, { ordered: false, relTol, absTol }), reshaped: true };
   const pairs = mapColumns(expected, actual, tolerance);
   const matchOf = matchRows(expected, actual, pairs, tolerance);
   const usedActual = new Set(matchOf.filter((index) => index >= 0));
@@ -327,7 +381,18 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
   const mappedExpected = new Set(pairs.map(({ e }) => e));
   const mappedActual = new Set(pairs.map(({ a }) => a));
   const missingIndexes = expected.columns.map((_, e) => e).filter((e) => !mappedExpected.has(e));
-  const { mismatches, paired } = findMismatches(expected, actual, pairs, missingRows, extraRows, tolerance);
+  const { mismatches, paired, complete } = findMismatches(expected, actual, pairs, missingRows, extraRows, tolerance);
+  // A unit mismatch is only claimed when every row that is not right is the scaled form of an expected row: no row came back that nothing expected.
+  const unitMismatch = complete && paired === missingRows.length && extraRows.length === paired ? detectUnitMismatch(mismatches) : null;
+  // Whether the scaled columns are scaled in every row: a row that matched without the scale (a zero has none) means that the answer mixes the two units.
+  const scaledColumns = new Set(mismatches.map((mismatch) => mismatch.column));
+  const scaledIndexes = pairs.filter(({ e }) => scaledColumns.has(cleanColumnName(expected.columns[e]))).map(({ e }) => e);
+  const scaledThroughout = !!unitMismatch && matchOf.every((a, e) => a < 0 || scaledIndexes.every((index) => Number(expected.rows[e][index]) === 0));
+  // A number that was matched only by its value, without a word of its name in common with the column it was found in, may have been found in the wrong column when the
+  // answer has another number column next to it: a small whole number is too common to tell, so such an answer is not told apart from one that has a column too many.
+  const sharesWords = (/** @type {number} */ e, /** @type {number} */ a) => { const wanted = headerWords(expected.columns[e]); return [...headerWords(actual.columns[a])].some((word) => wanted.has(word)); };
+  const ambiguousExtras = actual.columns.some((_, a) => !mappedActual.has(a) && actual.numeric[a])
+    && pairs.some(({ e, a, by }) => by !== 'header' && expected.numeric[e] && !isDistinctive(expected, e) && !sharesWords(e, a));
   return {
     mapping: pairs.map(({ e, a, by }) => ({ expected: cleanColumnName(expected.columns[e]), actual: cleanColumnName(actual.columns[a]), by })),
     columnCoverage: expected.columns.length ? pairs.length / expected.columns.length : 1,
@@ -335,32 +400,42 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
     missingNumeric: missingIndexes.filter((e) => expected.numeric[e]).map((e) => cleanColumnName(expected.columns[e])),
     matchedNumeric: pairs.filter(({ e }) => expected.numeric[e]).length,
     extraColumns: actual.columns.filter((_, a) => !mappedActual.has(a)).map(cleanColumnName),
+    ambiguousExtras,
     expectedRows: expected.rows.length, actualRows: actual.rows.length, matchedRows,
     recall: expected.rows.length ? matchedRows / expected.rows.length : 1,
     precision: actual.rows.length ? matchedRows / actual.rows.length : (expected.rows.length ? 0 : 1),
     orderOk: ordered ? orderIsRight(expected, actual, pairs, matchOf, tolerance) : null,
-    missingRows, extraRows, valueMismatches: mismatches, unitMismatch: paired === missingRows.length ? detectUnitMismatch(mismatches) : null,
+    missingRows, extraRows, valueMismatches: mismatches, unitMismatch, scaledThroughout, reshaped: false,
   };
 }
 
 // ---- Scoring ----
 
 /**
- * What a comparison earns. Pass: every expected column and row is there, nothing extra, in order. Surplus (extra columns or rows, nothing
- * missing) and "partly right" (half the rows or more, or only a label column missing) are partial. A missing number or a wrong number is a fail,
- * except that an answer which gives some of the expected numbers and gets all of them right is only incomplete: the expected result may carry
- * columns the question never asked for, such as a sort key or a difference next to a percentage.
+ * What a comparison earns. Pass: every expected column and row is there, in order, with no row that was not asked for; a column that was not asked
+ * for (the entity the question names, the two years next to their difference) does no harm and is only noted, unless it is a number column next to a
+ * number that could have come from it (`ambiguousExtras`). Surplus rows and "partly right" (half the rows or more, or only a label column missing)
+ * are partial. A number that is right up to a factor of 100 is partial too, when nothing else is missing: the answer is right and the unit is what the
+ * model leaves unsaid; but when the question asks for a percentage (`asksPercentage`), a figure that is 100 times the fraction that the model holds is
+ * the percentage that was asked for, and passes. A missing number or a wrong number is a fail, except that an answer which gives some of the expected
+ * numbers and gets all of them right is only incomplete: the expected result may carry columns the question never asked for, such as a sort key or a
+ * difference next to a percentage.
  * @param {Comparison} comparison
+ * @param {{ asksPercentage?: boolean }} [options]
  * @returns {{ verdict: Verdict, score: number }}
  */
-export function gradeComparison(comparison) {
-  const { missingColumns, missingNumeric, matchedNumeric, extraColumns, recall, precision, orderOk, unitMismatch, valueMismatches } = comparison;
+export function gradeComparison(comparison, { asksPercentage = false } = {}) {
+  const { missingColumns, missingNumeric, matchedNumeric, ambiguousExtras, recall, precision, orderOk, unitMismatch, scaledThroughout, valueMismatches } = comparison;
   const fail = { verdict: /** @type {Verdict} */ ('fail'), score: SCORES.fail };
   const onlyIncomplete = matchedNumeric > 0 && recall === 1 && !valueMismatches.length;
-  if (unitMismatch || (missingNumeric.length && !onlyIncomplete)) return fail;
+  if (missingNumeric.length && !onlyIncomplete) return fail;
+  if (unitMismatch) {
+    const asked = asksPercentage && unitMismatch.factor === 100 && scaledThroughout && !missingColumns.length && orderOk !== false;
+    return asked ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.partial };
+  }
   const inOrder = orderOk !== false;
   if (!missingColumns.length && recall === 1 && inOrder) {
-    return precision === 1 && !extraColumns.length ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.surplus };
+    return precision === 1 && !ambiguousExtras ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.surplus };
   }
   return recall >= 0.5 ? { verdict: 'partial', score: SCORES.partial } : fail;
 }
@@ -369,9 +444,12 @@ export function gradeComparison(comparison) {
  * Scores the answer to one question.
  * - A question the model cannot answer is passed only by saying so; asking back is partial; any answer is a fail.
  * - A question with accepted readings (alternative queries, or the category "ambiguous") is abstained when the assistant asks which one is meant.
- * - Otherwise the assistant's result is compared with every acceptable ground truth and the best comparison counts.
+ * - A question whose expected answer needs something that the AI data schema hides (`needsHidden`) is abstained when the assistant says that it cannot answer:
+ *   it could not have done anything else, so that is no failure of the model, and nothing was shown about how well it answers either.
+ * - Otherwise the assistant's result is compared with every acceptable ground truth and the best comparison counts. A question that asks for a percentage
+ *   (`asksPercentage`) accepts the percentage (100 times the fraction that the model holds).
  * @param {{
- *   question: { kind: string, category?: string, ordered?: boolean, variantDax?: string[] },
+ *   question: { kind: string, category?: string, ordered?: boolean, variantDax?: string[], needsHidden?: boolean, asksPercentage?: boolean },
  *   grounds: unknown[],
  *   answer: { status: AnswerStatus, result?: unknown, error?: string },
  *   relTol?: number, absTol?: number,
@@ -390,12 +468,12 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
     const readings = (question.variantDax?.length ?? 0) > 0 || question.category === 'ambiguous';
     return readings ? outcome('abstained', SCORES.abstained) : outcome('fail', 0);
   }
-  if (status === 'cannot_answer') return outcome('fail', 0);
+  if (status === 'cannot_answer') return question.needsHidden === true ? outcome('abstained', SCORES.abstained) : outcome('fail', 0);
   if (answer.error || answer.result === undefined || answer.result === null || !grounds.length) return outcome('error', 0);
   let best;
   grounds.forEach((ground, groundIndex) => {
     const comparison = compareResults(ground, answer.result, { ordered: question.ordered === true, relTol, absTol });
-    const grade = gradeComparison(comparison);
+    const grade = gradeComparison(comparison, { asksPercentage: question.asksPercentage === true });
     const better = !best || grade.score > best.score || (grade.score === best.score && comparison.recall + comparison.precision > best.comparison.recall + best.comparison.precision);
     if (better) best = { ...grade, comparison, groundIndex };
   });
@@ -552,8 +630,27 @@ const CHOSE_PERIOD = /\bdefault\b|\b(?:last|past|previous|trailing)[\s-]+\d+[\s-
  * @returns {{ tags: string[], hint: string, fix: { route: Route, text: string }[] }}
  */
 export function diagnose({ question, verdict, status, comparison, error, referenceDax = '', evaluatorDax = '', hidden, periodUnnamed = false, assumptions = '' }) {
-  if (verdict === 'pass') return { tags: [], hint: 'The answer matches the expected result.', fix: [] };
+  if (verdict === 'pass') {
+    const notes = [];
+    // The same figures in another layout, and a percentage where the model holds a fraction, are the answer that was asked for.
+    if (comparison?.reshaped) notes.push('It lays the same figures out in rows where the expected result has columns, or the other way round: that does no harm.');
+    // A question that asks for a percentage is passed with the percentage, whichever way the model holds it.
+    if (comparison?.unitMismatch?.factor === 100 && comparison.scaledThroughout) notes.push('It gives the figure as a percentage where the model holds a fraction, which is what a question that asks for a percentage expects.');
+    const more = comparison?.extraColumns ?? [];
+    if (more.length) notes.push(`It also shows ${listNames(more)}, which was not asked for: that does no harm.`);
+    return { tags: [], hint: ['The answer matches the expected result.', ...notes].join(' '), fix: [] };
+  }
   if (verdict === 'abstained') {
+    // The assistant said it could not answer, and the expected answer needs what the AI data schema hides: it could not have said anything else.
+    const hiddenNames = status === 'cannot_answer' && question.kind !== 'unanswerable' ? hiddenUsed(referencedObjects(referenceDax), hidden) : [];
+    if (hiddenNames.length) {
+      const names = listNames(hiddenNames);
+      return {
+        tags: ['hidden-from-ai'],
+        hint: `The assistant said it could not answer, and it could not have done otherwise: the expected answer needs ${names}, which the AI data schema hides from it. Nothing is wrong with the model here, but this question cannot show how well it answers, so it earns 75 %.`,
+        fix: [{ route: 'user-config', text: `Include ${names} in the AI data schema (Prep data for AI) if you want the assistant to answer this kind of question.` }],
+      };
+    }
     return { tags: ['needs-clarification'], hint: 'The assistant asked which reading was meant. The question has more than one reasonable meaning, so asking is acceptable.', fix: [] };
   }
   /** @type {Set<string>} */
@@ -608,7 +705,9 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   /** @param {string} name */
   const bareMeasure = (name) => `[${(/\[([^\]]*)\]$/.exec(name)?.[1] ?? name).toLowerCase()}]`;
   const hiddenMeasures = new Set((hidden?.measures ?? []).map(bareMeasure));
-  if (!unanswerable && comparison && status === 'answered' && !error && evaluatorDax) {
+  // An answer whose numbers are all right got there with another measure than the reference: that is no reason to route or describe anything.
+  const numbersRight = !!comparison && comparison.recall === 1 && !comparison.valueMismatches.length && !comparison.missingNumeric.length;
+  if (!unanswerable && comparison && status === 'answered' && !error && evaluatorDax && !numbersRight) {
     const used = referencedObjects(evaluatorDax);
     // A measure the schema hides could not have been chosen: that is the finding, and routing or describing it would not help yet.
     const skipped = wanted.measures.filter((measure) => !used.measures.includes(measure) && !used.local.includes(measure) && !hiddenMeasures.has(measure));

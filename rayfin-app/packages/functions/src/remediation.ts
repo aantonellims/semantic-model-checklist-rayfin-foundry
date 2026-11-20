@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
-import { TIER_LABELS, VERDICT_TITLES, type Readiness, type ShowstopperState } from './readiness.js';
+import { percentText, TIER_LABELS, verdictTitle, type Readiness, type ShowstopperState } from './readiness.js';
 import { findings, loadRun, scoped } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
@@ -93,7 +93,7 @@ function evaluationText(gate: Awaited<ReturnType<typeof evaluationGate>> | undef
   const percent = (value: number) => `${Math.round(value * 100)} %`;
   const accepted = gate.ackRequired && gate.acknowledged ? ', accepted by the reviewer' : '';
   if (gate.state === 'ok') return `${percent(gate.score ?? 0)} on the current model`;
-  if (gate.state === 'low') return `${percent(gate.score ?? 0)}, below the ${percent(gate.threshold)} threshold${accepted}`;
+  if (gate.state === 'low') return `${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold${accepted}`;
   if (gate.state === 'stale') return `${gate.score === undefined ? 'evaluated' : `${percent(gate.score)}`} before the model changed, so out of date${accepted}`;
   return `not evaluated${accepted}`;
 }
@@ -111,15 +111,21 @@ function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string 
   return parts.join(', ');
 }
 
+const HELD_TEXT: Record<NonNullable<Readiness['cap']>['reason'], string> = {
+  blocked: 'while a showstopper stops the approval',
+  confirmed: 'until the showstoppers that were marked done are checked again',
+  evaluation: 'while the last evaluation is below its threshold',
+};
+
 /** The readiness for Copilot as the report states it: the verdict, where the score comes from, what to look at, and every showstopper. */
 export function readinessReport(
   sections: { items: { id: string; text: string }[] }[], readiness: Readiness, evaluation: Awaited<ReturnType<typeof evaluationGate>> | undefined, summarised = false,
 ): { markdown: string; html: string } {
   const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
-  const held = !readiness.cap ? '' : readiness.cap.reason === 'blocked'
-    ? ` The score is held at ${readiness.cap.at} while a showstopper stops the approval.`
-    : ` The score is held at ${readiness.cap.at} until the showstoppers that were marked done are checked again.`;
-  const headline = `${VERDICT_TITLES[readiness.verdict]}: ${readiness.score} % (${readiness.band}).${held}`;
+  const held = readiness.cap ? ` The score is held at ${readiness.cap.at} ${HELD_TEXT[readiness.cap.reason]}.` : '';
+  const worth = readiness.potential === undefined || readiness.potential <= readiness.score ? ''
+    : ` Putting ${readiness.blocking.length === 1 ? 'that showstopper' : `those ${readiness.blocking.length} showstoppers`} right would lift it to about ${readiness.potential} %.`;
+  const headline = `${verdictTitle(readiness)}: ${readiness.score} % (${readiness.band}).${held}${worth}`;
   const parts = [
     { name: `${TIER_LABELS.showstopper}s`, result: tierResult(readiness.tiers.showstopper), points: `${readiness.tiers.showstopper.points} of ${readiness.tiers.showstopper.max}` },
     { name: 'Evaluation', result: evaluationText(evaluation), points: `${readiness.evaluation.points} of ${readiness.evaluation.max}` },

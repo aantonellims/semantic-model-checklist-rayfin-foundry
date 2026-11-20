@@ -934,6 +934,6 @@ test('the Git connection and the findings recorded so far are collected for the 
 
   output = [verdict('i47', 'pass')];
   await runReviewItems(ctx, run.id, ['i47'], token);
-  assert.match(lastPrompt(), /i40 fail: Finding i40/);
-  assert.match(lastPrompt(), /2 checks recorded: 1 pass, 0 warn, 1 fail/);
+  assert.match(lastPrompt(), /i40 warn: Finding i40/, 'a check that is nice to have is recorded as a warning at most');
+  assert.match(lastPrompt(), /2 checks recorded: 1 pass, 1 warn, 0 fail/);
 });

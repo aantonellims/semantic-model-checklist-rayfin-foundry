@@ -1,7 +1,7 @@
 import { CircleCheck, CircleDashed, CircleX, FlaskConical, Hourglass, ShieldAlert, ShieldCheck, ShieldX, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useId, type ReactNode } from 'react';
 import { LabelChip } from '@/evaluate/chips';
-import { checkTitle, percentText, READINESS_TITLES, type Readiness, type ReadinessVerdict, type Section, type ShowstopperState, type TierSummary } from '@/review-data';
+import { checkTitle, percentText, readinessTitle, type Readiness, type ReadinessVerdict, type Section, type ShowstopperEntry, type ShowstopperState, type TierSummary } from '@/review-data';
 import { button, callout, card, compact, iconTile } from '@/ui';
 
 type Props = {
@@ -29,22 +29,36 @@ const VERDICTS: Record<ReadinessVerdict, VerdictLook> = {
   blocked: { icon: ShieldX, tile: 'bg-rose-100 text-rose-700', header: 'from-rose-50' },
   incomplete: { icon: Hourglass, tile: 'bg-slate-100 text-slate-600', header: 'from-slate-50' },
 };
+/** A blocked model that answers well is not shown in the colour of one that does not: it has a little left to do, and the card says so. */
+const CLOSE_LOOK: VerdictLook = { icon: ShieldAlert, tile: 'bg-amber-100 text-amber-800', header: 'from-amber-50' };
 
 const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 function lead(readiness: Readiness): string {
-  const { verdict, blocking, missing, errored } = readiness;
+  const { verdict, blocking, missing, errored, potential, evaluation } = readiness;
   const one = readiness.caveats.length === 1;
+  const it = blocking.length === 1 ? 'it' : 'them';
+  const lift = potential !== undefined && potential > readiness.score && evaluation.counted ? ` Putting ${it} right would lift the score to about ${potential} %.` : '';
+  // Before the model is tested with questions, a third of the points are still to be earned: the number is where it stands, not a judgement of the model.
+  const untested = evaluation.state === 'none' ? ` The score is provisional: no test questions stand behind it yet, and Evaluate is worth up to ${evaluation.max} more points.` : '';
   switch (verdict) {
     case 'ready': return 'No showstopper is open and the model did well when it was tested. What is left would only make it better, and none of it stops you.';
     // Nothing stops the model, but a low score says that there is little evidence yet: the card says both, so that the verdict and the number never seem to disagree.
     case 'conditional': return readiness.band === 'low'
       ? `Nothing stops you from enabling this model, but the score is low: there is little evidence yet that Copilot will answer well. Read ${one ? 'the caveat' : 'the caveats'} below, then decide.`
       : `Nothing stops you from enabling this model. ${one ? 'There is one caveat' : 'There are some caveats'} below: read ${one ? 'it' : 'them'}, then decide.`;
-    case 'blocked': return `${plural(blocking.length, 'showstopper')} must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval.`;
+    case 'blocked': return readiness.close && evaluation.score !== undefined
+      ? `On its test questions the model scored ${percentText(evaluation.score)}. ${blocking.length === 1 ? 'One showstopper still stops' : `${plural(blocking.length, 'showstopper')} still stop`} the final approval: fix ${it}, or check ${it} and mark ${it} done.${lift}`
+      : `${plural(blocking.length, 'showstopper')} must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval.${lift}${untested}`;
     case 'incomplete': return `${plural(missing + errored, 'check')} ${missing + errored === 1 ? 'has' : 'have'} no result yet, so the score is provisional.`;
   }
 }
+
+const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
+  blocked: 'while a showstopper stops the final approval.',
+  confirmed: 'until the showstoppers you marked done are checked again.',
+  evaluation: 'while the last evaluation is below its threshold.',
+};
 
 /** "14 of 36 pass, 8 warn, 2 fail": how a tier stands. */
 function tierResult(tier: TierSummary): string {
@@ -76,18 +90,21 @@ const SHOWSTOPPER_LOOK: Record<ShowstopperState, { icon: LucideIcon; tone: strin
   confirmed: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Fails, but you marked it done: not re-verified' },
   not_assessed: { icon: CircleDashed, tone: 'text-slate-500', text: 'No result yet' },
 };
+/** What to look at first: the showstoppers that stop the approval, then the ones that only wait for a check, then the ones that pass. */
+const ATTENTION: Record<ShowstopperState, number> = { failing: 0, confirmed: 1, not_assessed: 2, warning: 3, passed: 4, not_applicable: 5 };
+const byAttention = (a: ShowstopperEntry, b: ShowstopperEntry) => ATTENTION[a.state] - ATTENTION[b.state];
 
 /** The answer to "can I enable this model for Copilot?": the verdict, the score and where it comes from, and the showstoppers that decide it. */
 export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate }: Props) {
   const headingId = useId();
-  const look = VERDICTS[readiness.verdict];
+  const look = readiness.close ? CLOSE_LOOK : VERDICTS[readiness.verdict];
   const Icon = look.icon;
   const titles = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, checkTitle(item.text)]));
   const { tiers, evaluation } = readiness;
-  const applicable = readiness.showstoppers.filter((entry) => entry.state !== 'not_applicable');
+  const applicable = readiness.showstoppers.filter((entry) => entry.state !== 'not_applicable').sort(byAttention);
   const notApplicable = readiness.showstoppers.filter((entry) => entry.state === 'not_applicable').map((entry) => entry.itemId);
   const evaluationResult = evaluation.counted && evaluation.score !== undefined
-    ? `${percentText(evaluation.score)} on the current model`
+    ? `${percentText(evaluation.score, evaluation.state === 'low' ? HIGH_AT / 100 : undefined)} on the current model`
     : evaluation.state === 'stale' ? 'Out of date: the model changed since' : 'Not evaluated yet';
   return (
     <section aria-labelledby={headingId} data-verdict={readiness.verdict} className={`${card} rise overflow-hidden`}>
@@ -95,7 +112,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
         <span className={`${iconTile} ${look.tile}`}><Icon className="size-[18px]" aria-hidden /></span>
         <div className="min-w-0">
           <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Copilot readiness</p>
-          <h2 id={headingId} className="mt-0.5 text-lg font-semibold text-slate-900">{READINESS_TITLES[readiness.verdict]}</h2>
+          <h2 id={headingId} className="mt-0.5 text-lg font-semibold text-slate-900">{readinessTitle(readiness)}</h2>
           <p className="mt-1 text-sm leading-relaxed text-slate-600">{lead(readiness)}</p>
         </div>
       </div>
@@ -116,11 +133,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               <li key={zone.label} className="flex items-center gap-1.5"><span className={`size-2.5 rounded-full ${zone.tone}`} aria-hidden /><span><strong className="font-semibold">{zone.label}:</strong> {zone.text}</span></li>
             ))}
           </ul>
-          {readiness.cap && (
-            <p className="text-sm text-slate-600">
-              Held at {readiness.cap.at} {readiness.cap.reason === 'blocked' ? 'while a showstopper stops the final approval.' : 'until the showstoppers you marked done are checked again.'}
-            </p>
-          )}
+          {readiness.cap && <p className="text-sm text-slate-600">Held at {readiness.cap.at} {CAP_NOTES[readiness.cap.reason]}</p>}
         </div>
         <div className="min-w-0 space-y-5">
           <div className="space-y-3">
@@ -152,7 +165,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
                       <StateIcon className={`mt-0.5 size-4 shrink-0 ${state.tone}`} aria-hidden />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm text-slate-900"><span className="font-medium">{titles.get(entry.itemId) ?? entry.itemId}</span> <span className="text-xs text-slate-500">{entry.itemId}</span></p>
-                        <p className="text-xs text-slate-600">{state.text}</p>
+                        <p className="text-xs text-slate-600">{state.text}{open && entry.gain > 0 && <> · worth about {points(entry.gain)} points</>}</p>
                         {open && <p className="mt-1 text-xs leading-relaxed text-slate-600">{entry.why}</p>}
                       </div>
                       {open && (
@@ -171,7 +184,8 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
             <p className="mt-2 leading-relaxed">
               The score has 100 points: 45 for the showstoppers, 35 for the evaluation of the model on questions, 15 for the important checks and 5 for the nice-to-have ones.
               A check that passes earns its whole share, a warning half of it and a failure nothing (a showstopper that still fails but that you marked done also earns half, until a run confirms it); a check that does not apply is left out, and a check without a result earns nothing.
-              An evaluation made before the model changed earns nothing. While a showstopper stops the approval, the score is held at {MEDIUM_AT - 1}, and at {HIGH_AT - 1} while one is cleared only by your word. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
+              An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper stops the approval, while one is cleared only by your word,
+              or while the last evaluation is below its threshold: it is held at {HIGH_AT - 1} then, and never lower than the points that were earned. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
             </p>
           </details>
         </div>

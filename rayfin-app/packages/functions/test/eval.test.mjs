@@ -40,6 +40,8 @@ const Q = {
   top2sorted: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] DESC',
   top2ascending: 'EVALUATE TOPN(2, SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales]), [Sales], DESC) ORDER BY [Sales] ASC',
   other: 'EVALUATE ROW("Other", 1)',
+  share: 'EVALUATE ROW("Share", [Large Share])',
+  sharePercent: 'EVALUATE ROW("Share", [Large Share] * 100)',
 };
 const REGIONS = [{ 'Geo[Region]': 'East', '[Sales]': 10 }, { 'Geo[Region]': 'West', '[Sales]': 20 }, { 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }];
 const ANSWERS = () => new Map([
@@ -47,6 +49,7 @@ const ANSWERS = () => new Map([
   [Q.top2, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
   [Q.top2sorted, [{ 'Geo[Region]': 'South', '[Sales]': 40 }, { 'Geo[Region]': 'North', '[Sales]': 30 }]],
   [Q.top2ascending, [{ 'Geo[Region]': 'North', '[Sales]': 30 }, { 'Geo[Region]': 'South', '[Sales]': 40 }]],
+  [Q.share, [{ '[Share]': 0.25 }]], [Q.sharePercent, [{ '[Share]': 25 }]],
 ]);
 
 const question = (overrides = {}) => ({ text: 'What were total sales?', difficulty: 'simple', category: 'total', kind: 'answerable', ordered: false, referenceDax: Q.total, ...overrides });
@@ -1363,23 +1366,31 @@ test('a wrong answer fails with a reason, tags and the changes that would help, 
   assert.deepEqual(result.actual.rows, [[1485]]);
 });
 
-test('an answer with extra rows or columns is partly right, with the reason', async () => {
+test('an answer with extra columns is right, an answer with extra rows is partly right, each with the reason', async () => {
   const { env, evalRunId } = await prepared();
   env.answers.set('EVALUATE ROW("Total", [Total Sales], "Orders", 42)', [{ '[Total]': 1500, '[Orders]': 42 }]);
   env.agent = submits('EVALUATE ROW("Total", [Total Sales], "Orders", 42)');
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.score], ['partial', 0.75]);
-  assert.match(result.hint, /also includes Orders/);
+  assert.deepEqual([result.verdict, result.score], ['pass', 1]);
+  assert.match(result.hint, /also shows Orders, which was not asked for: that does no harm/);
+  const other = await prepared();
+  other.env.answers.set('EVALUATE UNION(ROW("Total", [Total Sales]), ROW("Total", 7))', [{ '[Total]': 1500 }, { '[Total]': 7 }]);
+  other.env.agent = submits('EVALUATE UNION(ROW("Total", [Total Sales]), ROW("Total", 7))');
+  const surplus = await other.env.run(other.evalRunId, 'q01');
+  assert.deepEqual([surplus.result.verdict, surplus.result.score], ['partial', 0.75]);
+  assert.match(surplus.result.hint, /1 row came back that was not asked for/);
 });
 
-test('an answer that needs an object the AI data schema hides is traced to it', async () => {
+test('a refusal that the AI data schema explains is no failure of the model: it earns what an abstention earns, and says where to change the schema', async () => {
   const { env, evalRunId } = await prepared({ list: [question({ text: 'What did the sales cost us?', referenceDax: Q.cost })] });
   env.agent = answersWith({ status: 'cannot_answer', answer: 'There is no cost column I can use.' });
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.evaluatorStatus], ['fail', 'cannot_answer']);
-  assert.deepEqual(result.tags.sort(), ['hidden-from-ai', 'no-answer']);
+  assert.deepEqual([result.verdict, result.score, result.evaluatorStatus], ['abstained', 0.75, 'cannot_answer']);
+  assert.deepEqual(result.tags, ['hidden-from-ai']);
   assert.match(result.hint, /needs Sales\[Cost\], which the AI data schema hides/);
+  assert.match(result.hint, /could not have done otherwise/);
   assert.equal(result.fix.find((entry) => /AI data schema/.test(entry.text)).route, 'user-config');
+  assert.match(result.fix[0].text, /^Include Sales\[Cost\] in the AI data schema \(Prep data for AI\) if you want the assistant to answer this kind of question\.$/);
   assert.equal(result.expected.rows[0][0], 900);
   assert.equal(result.actual, undefined);
 });
@@ -1394,8 +1405,29 @@ test('the evaluator cannot use an object that the AI data schema hides, even tho
     await tools.submit_answer({ status: 'cannot_answer', answer: 'There is no cost column I can use.' });
   };
   const { result } = await env.run(evalRunId, 'q01');
-  assert.deepEqual([result.verdict, result.evaluatorStatus], ['fail', 'cannot_answer']);
+  assert.deepEqual([result.verdict, result.evaluatorStatus], ['abstained', 'cannot_answer']);
   assert.ok(result.tags.includes('hidden-from-ai'));
+});
+
+test('a question that needs nothing hidden is still failed when the assistant says that it cannot answer', async () => {
+  const { env, evalRunId } = await prepared({ list: [question({ text: 'How many orders?', referenceDax: Q.count })] });
+  env.agent = answersWith({ status: 'cannot_answer', answer: 'I cannot find orders.' });
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.score], ['fail', 0]);
+  assert.deepEqual(result.tags, ['no-answer']);
+});
+
+test('a question that asks for a percentage is passed with the percentage; the same figure for a question that does not ask for one is partly right', async () => {
+  const { env, evalRunId } = await prepared({ list: [
+    question({ text: 'What percentage of the orders were large?', category: 'ratio', referenceDax: Q.share }),
+    question({ text: 'How large was the share of large orders?', category: 'ratio', referenceDax: Q.share }),
+  ] });
+  env.agent = submits(Q.sharePercent);
+  const asked = (await env.run(evalRunId, 'q01')).result;
+  assert.deepEqual([asked.verdict, asked.score, asked.tags], ['pass', 1, []]);
+  assert.match(asked.hint, /It gives the figure as a percentage where the model holds a fraction/);
+  const unsaid = (await env.run(evalRunId, 'q02')).result;
+  assert.deepEqual([unsaid.verdict, unsaid.score, unsaid.tags], ['partial', 0.5, ['unit-mismatch']]);
 });
 
 test('a question the model cannot answer is passed by saying so, and answering anyway is a hallucination', async () => {

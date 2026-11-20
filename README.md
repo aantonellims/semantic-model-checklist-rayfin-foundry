@@ -51,8 +51,9 @@ see only the workspaces and models their own account can see, and need no local 
   list of findings does not worry anyone. A few checks are **showstoppers**, and they are the basics: clear names and descriptions (what Copilot reads first), the AI data
   schema, measures that return the right numbers, queries that run. While one fails, the final approval stays locked, and you fix it or check it yourself and mark it done.
   A **star schema is strongly recommended, never required**: many models answer well without one, and the evaluation shows whether yours does. Every other check is
-  **important** or **nice to have**: it moves the score but never stops you. The evaluation counts for 35 of the 100 points. *Ready to enable*, *Can be enabled, with caveats*
-  and *Not ready yet* say where you stand, and why. See [Copilot readiness](docs/readiness.md).
+  **important** or **nice to have**: it moves the score but never stops you, and a nice-to-have check is never shown as a failure. The evaluation counts for 35 of the 100 points.
+  *Ready to enable*, *Can be enabled, with caveats*, *Almost ready* (a few showstoppers left, and the model answers its test questions well) and *Not ready yet* say where you
+  stand, and why; while a showstopper fails the score is held below High, never lower than it earned, and the card says what fixing each showstopper is worth. See [Copilot readiness](docs/readiness.md).
 - **Final approval for Copilot.** The last step of the Review page. It unlocks when every check has a result and no showstopper fails, and it shows the
   latest evaluation first (a missing, out-of-date or low one has to be accepted by you). Then two
   settings of the model, each confirmed separately and recorded with who confirmed it and when: **Approved for Copilot** and **Copilot and

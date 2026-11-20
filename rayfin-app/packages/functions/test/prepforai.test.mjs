@@ -304,7 +304,7 @@ test('the Prep for AI items are restated for Foundry: nothing in them calls the 
     assert.doesNotMatch(how, /not in TMDL|invisible|not visible|if absent say/i, `${id}: ${how.slice(0, 80)}`);
     assert.notEqual(manual, true, `${id} manual flag`);
   }
-  assert.match(foundryGuidance('i24').how, /None configured = fail/);
+  assert.match(foundryGuidance('i24').how, /None configured = warn \(they are an optional shortcut, never a failure\)/);
   assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers = not_applicable\./);
   assert.match(foundryGuidance('i22').how, /no Data Agent was supplied for this review: record not_applicable/);
   // Checks that only add a step keep the restated shared text.

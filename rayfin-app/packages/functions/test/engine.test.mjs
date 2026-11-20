@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, summarizeFindings } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, summarizeFindings } from '../dist/engine.js';
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -120,6 +120,61 @@ test('a query that fails for another reason does not stop the step, and the verd
 });
 
 const REFUSED = "Power BI MCP: Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later.";
+
+/** Runs the check once with the verdicts the agent records, one per round, and returns what the application kept and what it answered each time. */
+async function recordVerdicts(checkSection, verdicts) {
+  const outputs = [];
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    const next = verdicts[Math.min(calls, verdicts.length - 1)];
+    calls += 1;
+    return respond([tool('record_item_result', next, `record${calls}`)]);
+  };
+  const result = await reviewSection(client, { section: checkSection, itemIds: checkSection.items.map((item) => item.id), model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 190_000 });
+  return { result, outputs };
+}
+
+test('a warning or a failure that says nothing about what to do is sent back, and is recorded once it does', async () => {
+  const { result, outputs } = await recordVerdicts(section, [{ ...finding, recommendation: '  ' }, finding]);
+  assert.equal(outputs[0], NEEDS_RECOMMENDATION);
+  assert.equal(result.findings.get('i01').recommendation, finding.recommendation);
+  const failing = await recordVerdicts(section, [{ ...finding, status: 'fail', recommendation: '' }, { ...finding, status: 'fail' }]);
+  assert.equal(failing.outputs[0], NEEDS_RECOMMENDATION);
+  assert.equal(failing.result.findings.get('i01').status, 'fail');
+  const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false }]);
+  assert.deepEqual([passing.outputs.length, passing.result.findings.get('i01').status], [0, 'pass'], 'a pass has nothing to recommend');
+});
+
+test('a nice-to-have check is never recorded as a failure, the prompt marks it, and a check that matters keeps its verdict', async () => {
+  const nice = { id: 'i24', text: 'Create verified answers for the most common questions', critical: false };
+  const polish = { ...section, items: [nice] };
+  assert.match(reviewPrompt(polish, model, info, 'Workspace'), /- i24 \[NICE TO HAVE\]: Create verified answers/);
+  assert.doesNotMatch(reviewPrompt(section, model, info, 'Workspace'), /\[NICE TO HAVE\]/, 'only the checks that are nice to have are marked');
+  assert.match(reviewPrompt(section, model, info, 'Workspace'), /An item marked NICE TO HAVE is polish that a model works without: record pass or warn for it, never fail\./);
+  const asked = await recordVerdicts(polish, [{ ...finding, item_id: 'i24', status: 'fail', fixable: false }]);
+  assert.equal(asked.result.findings.get('i24').status, 'warn');
+  assert.equal(asked.outputs[0], undefined, 'the step ends once the verdict is recorded');
+  const kept = await recordVerdicts(section, [{ ...finding, status: 'fail' }]);
+  assert.equal(kept.result.findings.get('i01').status, 'fail', 'a showstopper that fails is a failure');
+  const important = await recordVerdicts({ ...section, items: [{ id: 'i12', text: 'Check measures', critical: false }] }, [{ ...finding, item_id: 'i12', status: 'fail' }]);
+  assert.equal(important.result.findings.get('i12').status, 'fail', 'and so is an important check');
+});
+
+test('the rules that decide a status say that a result which looks wrong only because the data is incomplete is a warning at most, and a figure that is wrong for the dates the data covers is a failure', () => {
+  const prompt = reviewPrompt(section, model, info, 'Workspace');
+  assert.match(prompt, /A result that only looks unfavourable because the data is incomplete .* is a limit of the data, not a wrong measure: a warn at most\./);
+  assert.match(prompt, /A figure that is wrong for dates the data does cover \(a year-to-date that does not add up the days up to the last date of the data, for instance\) is a wrong result, whether or not the period is over\./);
+  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure for a month or a year that is not over yet/);
+  assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
+  assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
+  assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
+  assert.match(foundryGuidance('i24').how, /None configured = warn/);
+  assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
+  assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
+  assert.match(foundryGuidance('i71').how, /fail = half of them or more do\. A wrong value of a key measure belongs to the check of the key measures \(i57\)/, 'one odd question must not stop the approval: the showstopper fails when half of the queries do');
+});
 
 test('a query that Fabric refuses because its capacity is over its limits ends the step at once: what was recorded before is kept, and the checks without a verdict say why', async (t) => {
   t.mock.method(console, 'error', () => {});

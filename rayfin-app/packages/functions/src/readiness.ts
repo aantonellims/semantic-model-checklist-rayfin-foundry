@@ -14,10 +14,17 @@ export const TIER_LABELS: Record<Tier, string> = { showstopper: 'Showstopper', i
 export const POINTS = { foundation: 45, tested: 35, quality: 15, polish: 5 } as const;
 export const HIGH_AT = 80;
 export const MEDIUM_AT = 60;
-/** While a showstopper stops the approval the score stays below the medium band, so a number and a verdict never disagree. */
-export const BLOCKED_CAP = MEDIUM_AT - 1;
+/**
+ * While a showstopper stops the approval the score stays out of the high band, so a number and a verdict never disagree. It is not pushed lower than
+ * that: a model that answers 90 % of the test questions correctly is not "Low" because one fix is still open, and saying so would hide what is good.
+ */
+export const BLOCKED_CAP = HIGH_AT - 1;
 /** A showstopper that still fails and was only marked done is the person's word, not evidence: it keeps the score out of the high band until a run confirms it. */
 export const CONFIRMED_CAP = HIGH_AT - 1;
+/** A last evaluation below the threshold keeps the score out of the high band as well, so that "High" and "the evaluation is below the threshold" are never said together. */
+export const EVALUATION_CAP = HIGH_AT - 1;
+/** A blocked model is "almost ready" when the evaluation shows that it answers well and no more showstoppers than this stand in the way. */
+export const CLOSE_BLOCKERS = 2;
 
 /**
  * The checks that are less mandatory: they raise the quality of the answers, but a model works without them. Each is matched by the words of its
@@ -108,7 +115,8 @@ export function tierOf(item: TierItem): Tier {
 }
 
 export type ShowstopperState = 'passed' | 'not_applicable' | 'warning' | 'failing' | 'confirmed' | 'not_assessed';
-export interface ShowstopperEntry { itemId: string; status: string; state: ShowstopperState; why: string }
+/** `gain` is what the check would add to the score, in points, if it passed: what putting it right is worth. */
+export interface ShowstopperEntry { itemId: string; status: string; state: ShowstopperState; why: string; gain: number }
 export interface TierSummary {
   tier: Tier;
   /** Checks of this tier in the review. */
@@ -127,14 +135,21 @@ export interface TierSummary {
 }
 export type ReadinessVerdict = 'incomplete' | 'blocked' | 'conditional' | 'ready';
 export type ReadinessBand = 'high' | 'medium' | 'low';
-/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval (`blocked`), or only the person's word clears one (`confirmed`). */
-export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' }
+/**
+ * The score was held at `at` instead of the points that were earned: a showstopper stops the approval (`blocked`), only the person's word clears one
+ * (`confirmed`), or the last evaluation is below its threshold (`evaluation`). Every one of them keeps the score out of the high band and nothing more.
+ */
+export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' | 'evaluation' }
 export interface Readiness {
   verdict: ReadinessVerdict;
   /** 0 to 100, whole points. */
   score: number;
   band: ReadinessBand;
   cap?: ScoreCap;
+  /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes (the caps that would still hold are kept), so that the number says what the fixes are worth. */
+  potential?: number;
+  /** Only when true: the model is blocked, yet its evaluation shows that it answers well and few showstoppers stand in the way. Said "almost ready", never "ready". */
+  close?: true;
   tiers: Record<Tier, TierSummary>;
   evaluation: { state: EvaluationGate['state']; score?: number; counted: boolean; points: number; max: number };
   showstoppers: ShowstopperEntry[];
@@ -159,6 +174,12 @@ export interface ReadinessInput {
 const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
 const tenth = (value: number) => Math.round(value * 10) / 10;
 const percent = (fraction: number) => `${Math.round(fraction * 100)} %`;
+/** "86 %". A score under a bar never rounds up to it ("80 %, below the 80 % threshold" would read as a mistake), so it gets a decimal then: "79.6 %". The page does the same (percentText). */
+export function percentText(fraction: number, bar?: number): string {
+  const whole = Math.round(fraction * 100);
+  if (bar === undefined || fraction >= bar || whole < Math.round(bar * 100)) return `${whole} %`;
+  return `${(Math.min(Math.floor(fraction * 1000 + 1e-9), Math.round(bar * 1000) - 1) / 10).toFixed(1)} %`;
+}
 const ids = (list: string[]) => list.join(', ');
 const some = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
@@ -169,7 +190,9 @@ const emptyTier = (tier: Tier, max: number): TierSummary => ({ tier, total: 0, a
  * A verdict is blocked while a showstopper fails (unless the person marked it done), incomplete while a check has no result, conditional when
  * something is still worth a look, and ready when nothing is. The score earns 45 points for the showstoppers, 35 for the evaluation of the model on
  * questions, 15 for the important checks and 5 for the nice-to-have ones; a warning earns half of a check's share, and so does a showstopper that
- * still fails but was marked done (the person's word, until a run confirms it).
+ * still fails but was marked done (the person's word, until a run confirms it). The number is held below the high band while a showstopper stops
+ * the approval, is only cleared by a tick, or the last evaluation is below its threshold, and is never lowered further: what the evidence earned is shown.
+ * A blocked model whose evaluation is good and that has few showstoppers left is `close`, and `potential` says what putting them right would be worth.
  */
 export function assessReadiness(input: ReadinessInput): Readiness {
   const items = input.sections.flatMap((section) => section.items);
@@ -204,12 +227,16 @@ export function assessReadiness(input: ReadinessInput): Readiness {
         state = 'not_assessed';
       }
     }
-    if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY });
+    if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY, gain: 0 });
   }
   for (const tier of TIERS) {
     const summary = tiers[tier];
     summary.points = tenth(summary.max * (summary.applicable ? credit[tier] / summary.applicable : 1));
   }
+  // Every showstopper that applies is worth the same share of the 45 points: a pass earns all of it, so a failure that is put right gains all of it and a warning half.
+  const share = tiers.showstopper.applicable ? POINTS.foundation / tiers.showstopper.applicable : 0;
+  const stillToEarn = { failing: 1, not_assessed: 1, warning: 0.5, confirmed: 0.5, passed: 0, not_applicable: 0 } as const;
+  for (const entry of showstoppers) entry.gain = tenth(share * stillToEarn[entry.state]);
 
   const gate = input.evaluation ?? { state: 'none' as const, threshold: HIGH_AT / 100 };
   const counted = (gate.state === 'ok' || gate.state === 'low') && typeof gate.score === 'number';
@@ -221,27 +248,36 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
   const warnings = showstoppers.filter((entry) => entry.state === 'warning').map((entry) => entry.itemId);
   const raw = tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points;
-  const rounded = Math.min(Math.round(raw), raw < 100 ? 99 : 100);
-  let cap: ScoreCap | undefined;
-  if (blocking.length && rounded > BLOCKED_CAP) cap = { at: BLOCKED_CAP, reason: 'blocked' };
-  else if (!blocking.length && confirmed.length && rounded > CONFIRMED_CAP) cap = { at: CONFIRMED_CAP, reason: 'confirmed' };
+  const whole = (value: number) => Math.min(Math.round(value), value < 100 ? 99 : 100);
+  const rounded = whole(raw);
+  const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > at ? { at, reason } : undefined);
+  const cap = (blocking.length ? held('blocked', BLOCKED_CAP) : undefined)
+    ?? (confirmed.length ? held('confirmed', CONFIRMED_CAP) : undefined)
+    ?? (gate.state === 'low' ? held('evaluation', EVALUATION_CAP) : undefined);
   const score = cap ? cap.at : rounded;
   const band = bandOf(score);
+  // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
+  const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
+  const potential = blocking.length ? Math.min(whole(raw + blocking.length * share), stillHeld ?? 100) : undefined;
 
   const caveats: string[] = [];
   if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);
   if (confirmed.length) caveats.push(`${confirmed.length} ${some(confirmed.length, 'showstopper still reports a problem and is', 'showstoppers still report a problem and are')} cleared only because you marked ${some(confirmed.length, 'it', 'them')} done (${ids(confirmed)}). Run ${some(confirmed.length, 'it', 'them')} again to check.`);
   if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
-  else if (gate.state === 'stale') caveats.push('The model changed since its last evaluation, so that result does not count. Evaluate it again.');
-  else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percent(gate.score ?? 0)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
+  else if (gate.state === 'stale') caveats.push(`The model changed since its last evaluation${typeof gate.score === 'number' ? ` (${percent(gate.score)})` : ''}, so that result does not count until you evaluate it again.`);
+  else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
   if (!caveats.length && score < HIGH_AT) caveats.push(`The score is ${score} % (${band}): the open important checks keep it from High.`);
 
   let verdict: ReadinessVerdict = 'conditional';
   if (blocking.length) verdict = 'blocked';
   else if (!items.length || missing || errored) verdict = 'incomplete';
   else if (!caveats.length) verdict = 'ready';
+  const close = verdict === 'blocked' && gate.state === 'ok' && blocking.length <= CLOSE_BLOCKERS && !missing && !errored;
 
-  return { verdict, score, band, ...(cap ? { cap } : {}), tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats };
+  return {
+    verdict, score, band, ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats,
+  };
 }
 
 /** The verdict in a few words, as the page and the report say it. */
@@ -251,3 +287,6 @@ export const VERDICT_TITLES: Record<ReadinessVerdict, string> = {
   blocked: 'Not ready yet',
   incomplete: 'Finish the review',
 };
+/** What a blocked model that is `close` is called: its showstoppers still have to be put right, and it is not far from there. */
+export const CLOSE_TITLE = 'Almost ready';
+export const verdictTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : VERDICT_TITLES[readiness.verdict]);
