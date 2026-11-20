@@ -253,6 +253,9 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
   assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
   assert.match(foundryGuidance('i71').how, /fail = half of them or more do\. A wrong value of a key measure belongs to the check of the key measures \(i57\)/, 'one odd question must not stop the approval: the showstopper fails when half of the queries do');
+  assert.match(foundryGuidance('i71').how, /A slip of your own writing is not the model's: .*Correct it, run the query again, say what you corrected, and judge the corrected query: a model that answers it is a pass\./, 'the checker\'s own typo is not held against the model (the clean demo model had a showstopper warning for four invalid year filters)');
+  assert.match(foundryGuidance('i71').how, /once your own slips are corrected: name each one, say whether the cause is the model \(a measure that errors, a name or a relationship that makes the question ambiguous\) or the query/, 'a failure that the model causes still counts');
+  assert.match(foundryGuidance('i74').how, /A query that ended in an error through a slip of your own writing .* is timed after you correct it/, 'a query that never ran says nothing about the speed of the model');
 });
 
 test('a query that Fabric refuses because its capacity is over its limits ends the step at once: what was recorded before is kept, and the checks without a verdict say why', async (t) => {
