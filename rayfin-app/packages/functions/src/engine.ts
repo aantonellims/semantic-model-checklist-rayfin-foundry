@@ -3,6 +3,7 @@ import { join, resolve, sep } from 'node:path';
 import { Script, createContext } from 'node:vm';
 import { DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from './foundryGuidance.js';
 import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition } from './prepForAi.js';
+import type { ServiceCopilot } from './serviceCopilot.js';
 import { AI_FACT_ITEMS, AI_SCOPE_ITEMS, describeAiFacts, describeAiScope } from './aiScope.js';
 import { describeReportScan, describeVisualScan, type ReportScan } from './reports.js';
 import { describeDataAgent } from './dataAgent.js';
@@ -49,6 +50,8 @@ export interface ModelAccess {
   loadDefinition(): Promise<Map<string, string>>;
   executeDax(query: string, maxRows?: number, signal?: AbortSignal): Promise<{ rowCount: number; rows: unknown[] }>;
   getWorkspaceName?(): Promise<string>;
+  /** What Power BI's own export said about the verified answers when the model was loaded (the definition does not return the ones created in Power BI); undefined when it was not asked. */
+  service?: ServiceCopilot;
 }
 
 const MAX_TOOL_CHARS = 24_000;
@@ -271,7 +274,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
   let questions: QuestionCase[] | undefined;
   // Summarising the Copilot/ parts reads the whole definition, so it happens once however many steps need it.
   let prepForAi: string | undefined;
-  const prepForAiDigest = () => prepForAi ??= describePrepForAi(files);
+  const prepForAiDigest = () => prepForAi ??= describePrepForAi(files, model.service);
   // The AI scope reads the definition like the evaluation does, so it too is built once however many steps need it.
   let aiScope: string | undefined;
   const aiScopeBlock = () => aiScope ??= describeAiScope(files, info);

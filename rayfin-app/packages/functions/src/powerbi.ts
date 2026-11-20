@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { publicError } from './errors.js';
+import { parseVerifiedAnswersExport, unavailable, type ServiceCopilot } from './serviceCopilot.js';
 
 const ENDPOINT = 'https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring';
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -82,5 +83,40 @@ export class PowerBiQueries {
 
   async close() {
     await this.client.close();
+  }
+
+  /**
+   * Power BI's own export of the model's verified answers, as the text of its reply. Read-only, on the same pinned connection as the queries, and
+   * never offered to an agent. The definition API does not return the verified answers that were created in Power BI.
+   */
+  async exportVerifiedAnswers(signal: AbortSignal = AbortSignal.timeout(90_000)): Promise<string> {
+    this.connecting ??= this.connect(signal);
+    const connectionName = await this.connecting;
+    signal.throwIfAborted();
+    const result = await this.client.callTool({
+      name: 'model_operations',
+      arguments: { request: { operation: 'ExportVerifiedAnswers', connectionName, exportVerifiedAnswersOptions: { workspaceId: this.scope.workspaceId, modelObjectId: this.scope.modelId } } },
+    }, undefined, { signal, timeout: 60_000 });
+    if (!record(result) || !Array.isArray(result.content)) throw new Error('Power BI MCP returned an invalid response.');
+    const reply = result.content.filter((part) => record(part) && part.type === 'text' && typeof part.text === 'string').map((part) => String(record(part) ? part.text : '')).join('\n');
+    if (result.isError === true) {
+      let message = '';
+      try { const body: unknown = JSON.parse(reply); message = record(body) && typeof body.message === 'string' ? body.message : ''; } catch { /* the reply is not JSON: the generic sentence follows */ }
+      throw new Error(`Power BI MCP: ${publicError(new Error(message || 'the export of the verified answers was refused.'))}`);
+    }
+    return reply;
+  }
+}
+
+/**
+ * Asks Power BI for the verified answers of a model, and never fails: when it cannot answer (the preview server is off for the tenant, the person has
+ * no access, it is slow) the result says so, and every check that needs the answers says "could not be read" instead of "none".
+ */
+export async function readServiceCopilot(queries: Pick<PowerBiQueries, 'exportVerifiedAnswers'>, now: () => string = () => new Date().toISOString(), ms = 75_000): Promise<ServiceCopilot> {
+  const signal = AbortSignal.timeout(ms);
+  try {
+    return parseVerifiedAnswersExport(await queries.exportVerifiedAnswers(signal), now());
+  } catch (error) {
+    return unavailable(signal.aborted ? 'Power BI did not answer in time.' : publicError(error), now());
   }
 }

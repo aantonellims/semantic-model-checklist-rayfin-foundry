@@ -104,18 +104,20 @@ test('the Prep for AI parts are read in the layout Fabric returns, and the bulky
   assert.equal(JSON.stringify(config).includes('CY26SU05'), false);
 });
 
-test('a definition without Copilot parts reads as not configured, never as unknown', () => {
+test('a definition without Copilot parts reads as not configured, except for the verified answers, which the definition cannot say are none', () => {
   const config = readPrepForAi(bare);
   assert.deepEqual([config.hasCopilotParts, config.qnaEnabled, config.instructions, config.schema, config.schemaFile], [false, undefined, undefined, undefined, false]);
   assert.deepEqual([config.verifiedAnswers, config.examplePrompts, config.problems], [[], [], []]);
   const digest = describePrepForAi(bare);
   for (const expected of [
     /no Copilot\/ part at all/, /settings\.qnaEnabled\): not set in the definition/, /AI instructions: NOT configured \(Copilot\/Instructions\/instructions\.md does not exist\)/,
-    /Verified answers: NONE configured/, /Example prompts \(Copilot\/examplePrompts\.json\): none configured/, /AI data schema \(Copilot\/schema\.json\): no selection was saved/,
+    /Verified answers: COULD NOT BE READ\./, /Example prompts \(Copilot\/examplePrompts\.json\): none configured/, /AI data schema \(Copilot\/schema\.json\): no selection was saved/,
   ]) assert.match(digest, expected);
+  // Only Power BI's own export can say that there are none: the definition does not return the verified answers that were created in Power BI.
+  assert.match(describePrepForAi(bare, { state: 'read', verifiedAnswers: [], at: '' }), /Verified answers: none\. Power BI's own export of the verified answers lists none/);
 });
 
-test('the case of the real ManufacturingOps model: Q&A off, no AI instructions, no verified answers, an AI schema that selects everything', () => {
+test('the case of a model prepared with the Copilot tooling experience: Q&A off, no AI instructions, an AI schema that selects everything', () => {
   const files = new Map([
     ...Object.entries(tables),
     ['definition.pbism', json({ settings: { qnaEnabled: false } })],
@@ -124,14 +126,14 @@ test('the case of the real ManufacturingOps model: Q&A off, no AI instructions, 
     ['Copilot/schema.json', json(schema)],
     ['Copilot/examplePrompts.json', json({ prompts: ['What are sales by product?'] })],
   ]);
-  const digest = describePrepForAi(files);
+  const digest = describePrepForAi(files, { state: 'read', verifiedAnswers: [], at: '' });
   // The model is prepared with the Copilot tooling experience: the service shows its Q&A switch as unavailable, so Q&A being off is not a gap and never a recommendation.
   assert.match(digest, /settings\.qnaEnabled\): OFF\. This model is prepared with the Copilot tooling experience/);
   assert.match(digest, /"Q&A is unavailable when using the Copilot tooling experience"/);
   assert.match(digest, /Q&A being off is the normal state of this model: it is not a gap, it is not a prerequisite of anything in this checklist, and it can never be recommended/);
   assert.doesNotMatch(digest, /Q&A must be on/);
   assert.match(digest, /AI instructions: NOT configured/);
-  assert.match(digest, /Verified answers: NONE configured/);
+  assert.match(digest, /Verified answers: none\. Power BI's own export of the verified answers lists none and the definition holds none, so they are NOT configured\./);
   assert.match(digest, /Example prompts \(Copilot\/examplePrompts\.json\): 1: "What are sales by product\?"/);
   assert.doesNotMatch(digest, /has no Copilot\/ part at all/);
 });
@@ -304,8 +306,9 @@ test('the Prep for AI items are restated for Foundry: nothing in them calls the 
     assert.doesNotMatch(how, /not in TMDL|invisible|not visible|if absent say/i, `${id}: ${how.slice(0, 80)}`);
     assert.notEqual(manual, true, `${id} manual flag`);
   }
-  assert.match(foundryGuidance('i24').how, /None configured = warn \(they are an optional shortcut, never a failure\)/);
-  assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers = not_applicable\./);
+  assert.match(foundryGuidance('i24').how, /When it says none exist \(Power BI's own export lists none\), that is a warn \(they are an optional shortcut, never a failure\)/);
+  assert.match(foundryGuidance('i24').how, /COULD NOT BE READ, record warn.*never say that none exist/);
+  assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers \(the digest says none exist\) = not_applicable; when the digest says they COULD NOT BE READ, record warn and say so\./);
   assert.match(foundryGuidance('i22').how, /no Data Agent was supplied for this review: record not_applicable/);
   // Checks that only add a step keep the restated shared text.
   assert.match(foundryGuidance('i18').how, /^RUN dependency tracing:.*via run_dax.*Then compare with the AI data schema/s);

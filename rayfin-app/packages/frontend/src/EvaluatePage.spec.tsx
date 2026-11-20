@@ -250,6 +250,36 @@ describe('writing the questions', () => {
     expect(last).toBeDisabled();
   });
 
+  it('keeps the chosen settings when the page is left and shown again, so that the rest of a set is written with the settings of its first batches', async () => {
+    const { props, unmount } = await open();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Number of questions' }), { target: { value: '15' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Simple' }));
+    unmount();
+    await comeBack(props);
+    expect(screen.getByRole('combobox', { name: 'Number of questions' })).toHaveValue('15');
+    expect(screen.getByRole('checkbox', { name: 'Simple' })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Generate 15 questions' })).toBeEnabled();
+  });
+
+  it('offers the settings again when a new set is about to replace the one that was written, and writes the new set with them', async () => {
+    const { fake } = await open(ready(4));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Number of questions' }), { target: { value: '10' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Very complex' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Simple' }));
+    press('Write a new set of questions');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace and write new questions' }));
+    expect(await screen.findByText(/^Done: the assistant added \d+ questions\.$/)).toBeVisible();
+    expect(fake.functions.evalGenerate.invoke).toHaveBeenCalledWith(
+      expect.objectContaining({ batch: 0, settings: '{"size":10,"levels":["medium","complex","very-complex"]}' }), { timeoutMs: 245_000 },
+    );
+  });
+
+  it('does not offer the settings in the middle of a set: the batches that are left follow the plan of the ones that are written', async () => {
+    await open(evalState({ questions: questions(10), set: { approved: true, source: 'generated', context: '', targetCount: 25, batchesDone: [0, 1] } }));
+    expect(screen.queryByRole('combobox', { name: 'Number of questions' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Complexity levels' })).toBeNull();
+  });
+
   it('moves the reader to the report when the questions are written, and offers the next step', async () => {
     const { fake } = await open();
     const held = holdBatches(fake);
@@ -2448,7 +2478,7 @@ describe('coming back to a step that was left running', () => {
   });
 
   it('stops waiting when the time for the step is over, and says that it did', async () => {
-    lookingTiming.forMs = 150;
+    lookingTiming.forMs = 600;
     const { props } = await leaveWhileWriting();
     await screen.findByText(LOOKING);
     expect(await screen.findByText(/is taking longer than expected, so the page stopped waiting/)).toBeVisible();

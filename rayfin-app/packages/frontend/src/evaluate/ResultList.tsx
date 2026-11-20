@@ -31,7 +31,7 @@ function Query({ label, text }: { label: string; text: string }) {
   return (
     <details className="text-sm">
       <summary className={`w-fit cursor-pointer rounded font-medium text-primary ${focusRing}`}>{label}</summary>
-      <pre role="region" aria-label={label} tabIndex={0} className="mt-2 max-h-56 overflow-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
+      <pre role="region" aria-label={label} tabIndex={0} className="mt-2 overflow-x-auto rounded-lg bg-slate-100 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{text}</pre>
     </details>
   );
 }

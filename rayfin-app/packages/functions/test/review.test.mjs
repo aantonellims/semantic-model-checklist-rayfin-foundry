@@ -5,7 +5,7 @@ import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
-import { hostedState, foundryStatus, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { hostedState, foundryStatus, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
 import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
@@ -27,6 +27,8 @@ let requests;
 let modelAccess;
 /** What the Power BI query service answers to every query; a service that is not told to refuse answers nothing the tests need. */
 let queryRefusal;
+/** What Power BI's export of the verified answers returns; undefined means that Power BI refuses it. */
+let verifiedExport;
 const lastPrompt = () => JSON.parse(requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').at(-1).init.body).input;
 /** The Power BI MCP of the query service, as far as the app uses it: it connects to the model and refuses every query with `queryRefusal`. */
 function queryService(init) {
@@ -36,6 +38,11 @@ function queryService(init) {
   if (String(body.method).startsWith('notifications/')) return new Response(null, { status: 202 });
   if (body.method === 'initialize') return reply({ protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }, body.id);
   const { name } = body.params;
+  if (name === 'model_operations') {
+    // The export of the verified answers is the export itself, not wrapped like the other operations; without `verifiedExport` Power BI refuses it.
+    const text = verifiedExport ?? JSON.stringify({ message: 'The export of the verified answers is not available in this test.' });
+    return reply({ content: [{ type: 'text', text }], isError: verifiedExport === undefined }, body.id);
+  }
   const failed = name === 'dax_query_operations';
   const data = name === 'connection_operations' ? { connectionName: 'pinned' } : name === 'database_operations' ? [{ id: url.split('/').at(-1), name: 'Test model' }] : {};
   return reply({ content: [{ type: 'text', text: JSON.stringify({ message: failed ? queryRefusal : 'OK', data }) }], isError: failed }, body.id);
@@ -45,6 +52,7 @@ beforeEach(() => {
   requests = [];
   modelAccess = 200;
   queryRefusal = 'DAX query execution failed: Query (1, 2) The syntax is incorrect.';
+  verifiedExport = undefined;
   globalThis.fetch = async (target, init = {}) => {
     requests.push({ target: String(target), init });
     const json = (body) => new Response(JSON.stringify(body));
@@ -821,6 +829,47 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
   assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);
   assert.match(modelText, /summarizeBy: sum/);
   assert.ok(requests.every(({ target }) => !/updateDefinition|refresh|refreshes/.test(target)));
+});
+
+test('the verified answers that Power BI exports are kept next to the definition, never in it, and reach the agent of the checks that need them', async () => {
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?', 'Show the total'], status: 'translated', error: null, filters: [] }],
+  });
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length, kept.verifiedAnswers[0].questions], ['read', 1, ['What is the total?', 'Show the total']]);
+  const snapshot = await loadSnapshot(ctx, run.id, undefined, true);
+  assert.deepEqual([...snapshot.files.keys()], ['definition/tables/A.tmdl'], 'the definition is what Fabric returned and nothing else');
+  assert.equal(snapshot.service.verifiedAnswers[0].id, 'a1');
+  assert.equal((await loadSnapshot(ctx, run.id)).service, undefined, 'a caller that does not need it does not read it');
+  assert.ok(requests.some(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))), 'Power BI was asked');
+  output = [verdict('i24', 'pass')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: 1 configured \(0 read from the definition, 1 from Power BI's own export/);
+  assert.match(lastPrompt(), /"What is the total\?"; "Show the total"/);
+  assert.match(lastPrompt(), /DAX query of the visual .*`EVALUATE ROW\("v", \[Total\]\)`/);
+});
+
+test('a Power BI that cannot export the verified answers does not stop the model from loading, and the agent is told that they could not be read', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers, kept.reason], ['unavailable', [], 'Power BI MCP: The export of the verified answers is not available in this test.']);
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*could not be read \(Power BI MCP: The export of the verified answers is not available in this test\.\)/);
+  assert.ok(!/- Verified answers: none/.test(lastPrompt()));
+});
+
+test('a review that was loaded before the app read the verified answers says that it did not, instead of saying that there are none', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  rows.AgentArtifact.splice(0, rows.AgentArtifact.length, ...rows.AgentArtifact.filter((row) => row.name !== 'copilot-service'));
+  output = [verdict('i24', 'warn')];
+  await runReviewItems(ctx, run.id, ['i24'], token);
+  assert.match(lastPrompt(), /- Verified answers: COULD NOT BE READ\. .*was not read for this review/);
 });
 
 test('the report-level measures of the connected reports are collected before the agent starts and reach the prompt of i14 only', async () => {

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { DEFAULT_SETTINGS, latestRunOf, percent, plural, validQuestions, type EvalQuestion, type EvalSettings } from '@/eval-data';
 import { ConfirmDialog } from '@/evaluate/ConfirmDialog';
 import { bringIntoView, stepAnchor } from '@/evaluate/dom';
-import { forgetSavedContext, keepContext, keptContext } from '@/evaluate/draft';
+import { forgetSavedContext, keepContext, keepSettings, keptContext, keptSettings } from '@/evaluate/draft';
 import { FlowSteps, Intro, type FlowStep } from '@/evaluate/Frame';
 import { BLOCKED_WHILE_LOOKING, LOOKING_REASON, LOOKING_TEXT, RUN_STATUS_LABEL } from '@/evaluate/labels';
 import { QuestionDialog } from '@/evaluate/QuestionDialog';
@@ -44,7 +44,11 @@ function Evaluation(props: PageProps) {
   // What was typed in step 1 survives leaving the page: the Evaluate tab is unmounted whenever another one is shown.
   const [draftContext, setDraftContext] = useState<string | undefined>(() => keptContext(run.id));
   const [dialog, setDialog] = useState<Dialog>();
-  const [settings, setSettings] = useState<EvalSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<EvalSettings>(() => keptSettings(run.id) ?? DEFAULT_SETTINGS);
+  const chooseSettings = (next: EvalSettings) => {
+    setSettings(next);
+    keepSettings(run.id, next);
+  };
   const shownFinish = useRef(0);
   const { state } = ev;
   const typeContext = (text: string) => {
@@ -166,7 +170,7 @@ function Evaluation(props: PageProps) {
         suggestion={ev.contextSuggestion} contextNotice={ev.contextNotice} onSuggest={() => void ev.suggestBusinessContext()}
         onSaveContext={() => saveContext(draftContext ?? state.sharedContext ?? state.set.context)}
         problem={ev.problem} canWrite={canWrite} canEdit={canEdit} onStop={ev.stopWriting}
-        onGenerate={() => void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches, settings)} settings={settings} onSettings={setSettings}
+        onGenerate={() => void ev.generate(draftContext ?? state.sharedContext ?? state.set.context, state.set.batchesDone.length >= state.limits.batches, settings)} settings={settings} onSettings={chooseSettings}
         onReplace={(opener) => setDialog({ kind: 'replace', opener })}
         onAdd={(opener) => edit(undefined, opener)} onImport={(file) => void ev.importFile(file)} onReview={() => bringIntoView(stepHeading('review'))} onReconnect={ev.reconnect} />
       <ReviewStep state={state} canEdit={canEdit} busy={busy} notice={ev.reviewNotice} problem={ev.problem} onEdit={edit} onDelete={(question, opener) => setDialog({ kind: 'delete', question, opener })}

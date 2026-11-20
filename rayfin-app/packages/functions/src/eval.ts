@@ -3,7 +3,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, foundryClient, runAgent, type FoundryClient, type ToolHandler } from './foundry.js';
-import { agentBudget, loadSnapshot, modelClient } from './review.js';
+import { agentBudget, COPILOT_SERVICE_ARTIFACT, loadSnapshot, modelClient } from './review.js';
+import { decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
 import { loadRun } from './runs.js';
 import { requireRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
@@ -120,6 +121,8 @@ const EXPORT_FORMATS = ['csv', 'json', 'md', 'dataagent-csv'] as const;
 const QUESTION_ID = /^q\d{2,4}$/;
 
 const definitionName = (evalRunId: string) => `eval-definition-${evalRunId}`;
+/** What Power BI said about the verified answers when the model was loaded, kept with the run like the definition is. */
+const copilotName = (evalRunId: string) => `eval-copilot-${evalRunId}`;
 const manifestName = (evalRunId: string) => `eval-run-${evalRunId}`;
 const summaryName = (evalRunId: string) => `eval-summary-${evalRunId}`;
 const resultName = (evalRunId: string, questionId: string) => `eval-result-${evalRunId}-${questionId}`;
@@ -914,7 +917,7 @@ function writerPrompt(
     'Return only what the question asks for: the attribute to group by and the measures asked for, with no helper columns (sort keys, differences, parts of a ratio), because the assistant will return only what it was asked for and the two results are compared column by column.',
     `Name the period in every question that asks for a measure, in plain words ("in 2026", "in the last 30 days", "since the first record"), and use the same period in its reference query. "Overall", "in total", "so far" and a breakdown ("by plant", "by month") do not name a period.${instructions.trim() ? ' An assistant that follows the AI instructions above answers a question that names no period for the default period they set, not for all time: at most one question of the batch may leave the period out, to test that default, and its reference query then applies the default exactly as the instructions describe it.' : ''}`,
     'If the order of the rows is part of the answer (a top N, a ranking, a time series), set ordered to true and end the query with ORDER BY on the ranking measure, descending, then on the name: TOPN alone does not sort its rows. Otherwise set ordered to false.',
-    ...(withoutDax ? ['An unanswerable question must have no close substitute in the model: search the model for its key words and their synonyms first (a question about suppliers is not unanswerable when the model has a vendors table or a manufacturer column).'] : []),
+    ...(withoutDax ? ['An unanswerable question must have no close substitute in the model: search the model for its key words and their synonyms first (a question about suppliers is not unanswerable when the model has a vendors table or a supplier column).'] : []),
     'Keep the DAX plain: ROW, SUMMARIZECOLUMNS and TOPN over the measures of the model. CURRENTGROUP, GROUPBY and nested iterators often fail here: if a query fails twice, replace the question with a simpler one of the same kind instead of debugging it. Reply DONE when the batch is recorded.',
   ].join('\n');
 }
@@ -1287,6 +1290,9 @@ async function startRun(ctx: StoreContext, runId: string, userToken: string, dep
   const areaOf = (question: StoredQuestion) => (model ? classifyDax(model, question.referenceDax).area : '');
   const evalRunId = deps.newId();
   await writeArtifact(ctx, runId, definitionName(evalRunId), Buffer.from(gzipSync(strToU8(definition))).toString('base64'));
+  // The assistant of this run is told about the verified answers that were known when the model was loaded; a review that was loaded before the app read them has none to tell.
+  const exported = await readOptional(ctx, runId, COPILOT_SERVICE_ARTIFACT).catch(() => undefined);
+  if (exported !== undefined) await writeArtifact(ctx, runId, copilotName(evalRunId), exported);
   await writeArtifact(ctx, runId, manifestName(evalRunId), pack({
     version: 1,
     questions: usable.map((question) => ({
@@ -1314,7 +1320,7 @@ async function tidyRuns(ctx: StoreContext, runId: string, keepId: string, deps: 
   }
   for (const row of rows.slice(MAX_RUNS_SHOWN)) {
     const manifest = await readManifest(ctx, runId, row.id).catch(() => undefined);
-    const names = [definitionName(row.id), manifestName(row.id), summaryName(row.id), ...(manifest?.questions ?? []).map((question) => resultName(row.id, question.id))];
+    const names = [definitionName(row.id), copilotName(row.id), manifestName(row.id), summaryName(row.id), ...(manifest?.questions ?? []).map((question) => resultName(row.id, question.id))];
     await deleteArtifacts(ctx, runId, names).catch(() => undefined);
     await data.EvalRun.delete({ id: row.id }).catch(() => undefined);
   }
@@ -1352,6 +1358,16 @@ async function readDefinition(ctx: StoreContext, runId: string, evalRunId: strin
   const pair = (entry: unknown): entry is [string, string] => Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'string';
   if (!Array.isArray(raw) || !raw.every(pair)) throw new Error(UNREADABLE);
   return new Map(raw);
+}
+
+/** What Power BI said about the verified answers for the run; nothing when the run has none (an older run, or a model loaded before the app asked). Never an error: the assistant simply has no verified answers then. */
+async function readService(ctx: StoreContext, runId: string, evalRunId: string): Promise<ServiceCopilot | undefined> {
+  try {
+    const text = await readOptional(ctx, runId, copilotName(evalRunId));
+    return text === undefined ? undefined : decodeServiceCopilot(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
 }
 
 /** The simulated assistant: it sees the AI context and may query the model; the answer it submits is run by the app itself. */
@@ -1437,7 +1453,7 @@ const capacityResult = (question: RunQuestion, evalRunId: string, deps: EvalDeps
 async function evaluateQuestion(
   ctx: StoreContext, runId: string, row: RunRow, question: RunQuestion, userToken: string, displayName: string, started: number, deps: EvalDeps, signal: AbortSignal,
 ): Promise<StoredResult> {
-  const aiContext = buildAiContext(await readDefinition(ctx, runId, row.id), { displayName });
+  const aiContext = buildAiContext(await readDefinition(ctx, runId, row.id), { displayName }, await readService(ctx, runId, row.id));
   const queries = await deps.openQueries(ctx, runId, userToken);
   try {
     const grounds: Normalized[] = [];

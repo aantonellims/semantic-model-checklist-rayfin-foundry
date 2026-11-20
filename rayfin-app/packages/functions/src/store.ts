@@ -29,6 +29,16 @@ export async function readArtifact(ctx: StoreContext, referenceId: string, name:
   return (await readArtifactStamped(ctx, referenceId, name)).content;
 }
 
+/** The artifact, or undefined when there is none; any other problem (an incomplete artifact, for one) is raised. */
+export async function readArtifactOptional(ctx: StoreContext, referenceId: string, name: string): Promise<string | undefined> {
+  try {
+    return await readArtifact(ctx, referenceId, name);
+  } catch (error) {
+    if (error instanceof Error && /artifact is not available\.$/.test(error.message)) return undefined;
+    throw error;
+  }
+}
+
 /**
  * The artifact, and the id of its first stored part: that id changes whenever the artifact is replaced, so it says which copy was read. A caller that
  * remembers what it worked out from a copy keeps it under that id, and so can never take what it read before a replacement for the new copy.

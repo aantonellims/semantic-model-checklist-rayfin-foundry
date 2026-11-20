@@ -1134,7 +1134,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               </div>
               <button type="button" className={button} disabled={!!busy} onClick={() => { setDetail(undefined); setFix(undefined); }}><X className="size-4" aria-hidden />Close details</button>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
+            <div className="min-h-0 flex-1 overflow-auto overscroll-contain px-6 py-5">
               <div className="finding-details" dangerouslySetInnerHTML={{ __html: detail.html }} />
               {previewLabel && <button type="button" className={`${primary} my-5`} disabled={!!busy || !foundryReady || staleInputs} onClick={() => void previewFix()}>{detailFinding?.fixable ? <Sparkles className="size-4" aria-hidden /> : <PenLine className="size-4" aria-hidden />}{previewLabel}</button>}
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
