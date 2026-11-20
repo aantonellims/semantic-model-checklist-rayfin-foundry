@@ -434,3 +434,11 @@ test('a column header is shown without its table and brackets', () => {
     assert.equal(cleanColumnName(header), expected, header);
   }
 });
+
+test('the question writer can record every level that the app accepts: the tool deployed with the agent lists the same levels', async () => {
+  const { readFileSync } = await import('node:fs');
+  const tools = JSON.parse(readFileSync(new URL('../../../../infra/agents/tools.json', import.meta.url), 'utf8'));
+  const record = Object.values(tools).flat().find((tool) => tool.name === 'record_eval_questions');
+  // A level that the tool does not list can never be written: the agent picks the nearest one (found when a run of "very complex" only came back as "complex").
+  assert.deepEqual(record.parameters.properties.cases.items.properties.difficulty.enum, [...DIFFICULTIES]);
+});

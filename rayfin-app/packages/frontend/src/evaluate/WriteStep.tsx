@@ -152,7 +152,7 @@ export function WriteStep({ state, context, onContext, suggestion, contextNotice
         {contextNotice && context === state.sharedContext && <p role="status" className="text-sm text-emerald-700">{contextNotice}</p>}
       </div>
       {suggestion && <ContextSuggestionCard suggestion={suggestion} context={context} limit={MAX_CONTEXT} canUse={canEdit} onUse={onContext} />}
-      {!generation && written === 0 && (
+      {!generation && (written === 0 || replacing) && (
         <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3">
           <legend className="px-1 text-sm font-medium text-slate-900">Test settings</legend>
           <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
@@ -218,7 +218,7 @@ export function WriteStep({ state, context, onContext, suggestion, contextNotice
         <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">What should the CSV file look like?</summary>
         <div className="mt-2 space-y-2 leading-relaxed">
           <p>
-            One question per row, with a header row. The columns can be in any order: <strong>question</strong> (required), <strong>difficulty</strong> (simple, medium or complex),
+            One question per row, with a header row. The columns can be in any order: <strong>question</strong> (required), <strong>difficulty</strong> (simple, medium, complex or very-complex),
             <strong> category</strong>, <strong>reference_dax</strong>, or <strong>expected_answer</strong>. A supplied answer must be a JSON scalar (for text, include JSON quotes) or a JSON table with columns and rows.
           </p>
           <p>The app runs each reference query. Imported expected answers are kept but cannot be scored until you review and approve each one. If both columns are present, reference DAX is used and the answer column is informational.</p>
