@@ -27,7 +27,8 @@ see only the workspaces and models their own account can see, and need no local 
 - **Agents.** Eight Foundry agents (Microsoft Copilot harness, nine versioned Skills, Microsoft Learn MCP for grounding): the reviewers
   read the model definition, run read-only DAX through the Power BI authoring MCP, and attempt the applicable checks; the improver
   proposes changes, and a question writer and an evaluator run the evaluation. A failed execution is not an assessment.
-- **Prep for AI included.** Verified answers, AI instructions and the AI data schema are read from the model definition; report-level
+- **Prep for AI included.** AI instructions, the AI data schema and the example prompts are read from the model definition, and the verified
+  answers from Power BI's own export of them (the definition does not return the ones created in Power BI); report-level
   measures, the Data Agent definition and the workspace's Git connection are collected for the agents. What only you can configure
   there (AI instructions, the AI data schema, verified answers, the Q&A setting) is **drafted** for you to paste, never written.
 - **Every finding has a route.** *The app can fix it*, *you configure it in Prep data for AI*, *it is a Data Agent setting*, *it is

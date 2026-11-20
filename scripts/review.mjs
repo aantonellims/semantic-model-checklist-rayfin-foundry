@@ -25,7 +25,7 @@ const state = JSON.parse(fs.readFileSync(path.join(root, 'infra', '.deployment',
 const dist = path.join(root, 'rayfin-app', 'packages', 'functions');
 const load = (name) => import(pathToFileURL(path.join(dist, 'dist', name)).href);
 const engine = await load('engine.js');
-const { PowerBiQueries, readOnlyDax } = await load('powerbi.js');
+const { PowerBiQueries, readOnlyDax, readServiceCopilot } = await load('powerbi.js');
 const { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } = await import(pathToFileURL(path.join(dist, 'src', 'core', 'fabric.js')).href);
 
 const tokens = new Map();
@@ -76,6 +76,14 @@ const queries = rest.includes('--rest-dax') ? restQueries : new PowerBiQueries({
   getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
 });
 model.executeDax = (query, maxRows, signal) => queries.execute(query, maxRows, signal);
+// Mirrors the app: the definition does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked once, when the model is read.
+const exporter = new PowerBiQueries({
+  workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+  getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => az('https://api.fabric.microsoft.com'),
+});
+model.service = await readServiceCopilot(exporter);
+await exporter.close();
+console.log(`Verified answers (Power BI's export): ${model.service.state === 'read' ? `${model.service.verifiedAnswers.length} found` : `could not be read (${model.service.reason})`}`);
 const dataAgentUrl = rest.includes('--data-agent') ? rest[rest.indexOf('--data-agent') + 1] : undefined;
 // Mirrors the app: with a Data Agent the Data Agent sections are in scope, and its definition is read with the signed-in user's access.
 const dataAgent = dataAgentUrl ? await (async () => {

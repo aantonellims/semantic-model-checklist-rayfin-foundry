@@ -58,6 +58,11 @@ const SET = [
   question(), question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
   question({ text: 'Sales by region?', difficulty: 'medium', category: 'group-by', referenceDax: Q.byRegion }),
 ];
+/** What Power BI listed as the verified answers when the model was loaded: the definition does not return the ones created in Power BI. */
+const SERVICE = {
+  state: 'read', at: '2026-03-01T09:00:00.000Z',
+  verifiedAnswers: [{ id: 'va-1', questions: ['Which regions sell the most?', 'Revenue by region'], dax: 'EVALUATE SUMMARIZECOLUMNS(Geo[Region], "Sales", [Total Sales])', status: 'translated', filters: [] }],
+};
 
 // ---- The environment: a review in the test store, and fakes for everything outside the app ----
 
@@ -1202,6 +1207,7 @@ test('what Fabric says about a failed export is not taken for a failure of the q
 test('starting a run closes one that was left open, and only the ten newest runs are kept', async () => {
   const env = await setup();
   await env.save(SET);
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify(SERVICE));
   const ids = [];
   for (let index = 0; index < 12; index += 1) ids.push(await env.start());
   const state = await env.state();
@@ -1211,13 +1217,45 @@ test('starting a run closes one that was left open, and only the ten newest runs
   assert.ok(state.runs.slice(1).every((run) => run.status === 'stopped'), 'a run that was left open is stopped when a new one starts');
   assert.equal(env.rows.EvalRun.length, 10);
   const names = env.rows.AgentArtifact.map((row) => row.name);
-  for (const gone of ids.slice(0, 2)) assert.ok(!names.some((name) => name.includes(gone)), 'the data of an older run is deleted');
-  for (const kept of ids.slice(2)) assert.ok(names.includes(`eval-definition-${kept}`) && names.includes(`eval-run-${kept}`));
+  for (const gone of ids.slice(0, 2)) assert.ok(!names.some((name) => name.includes(gone)), 'the data of an older run is deleted, what Power BI said about the verified answers included');
+  for (const kept of ids.slice(2)) assert.ok(names.includes(`eval-definition-${kept}`) && names.includes(`eval-run-${kept}`) && names.includes(`eval-copilot-${kept}`));
 });
 
 // ---- Running a question ----
 
 const AI_FILES = new Map([...FILES, ['definition/tables/Geo.tmdl', GEO]]);
+
+test('the assistant of a run is told the verified answers that Power BI listed when the model was loaded, kept with the run', async () => {
+  const env = await setup();
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify(SERVICE));
+  await env.save(SET);
+  const evalRunId = await env.start();
+  assert.deepEqual(JSON.parse(await readArtifact(env.ctx, RUN, `eval-copilot-${evalRunId}`)), SERVICE);
+  // What the review keeps later does not change what this run was started with.
+  await writeArtifact(env.ctx, RUN, 'copilot-service', JSON.stringify({ ...SERVICE, verifiedAnswers: [] }));
+  let context = '';
+  env.agent = async (options) => {
+    context = await options.tools.get_ai_context({});
+    await options.tools.submit_answer({ status: 'answered', dax: Q.total, answer: '1,500', assumptions: 'All time.' });
+  };
+  await env.run(evalRunId, 'q01');
+  assert.match(context, /Verified answers \(a question like these is answered by a ready-made visual\):\n- "Which regions sell the most\?"; "Revenue by region" \(uses Geo\[Region\], Sales\[Total Sales\]\)/);
+});
+
+test('a run of a review that was loaded before the app asked Power BI has no verified answers to tell, and nothing fails', async () => {
+  const env = await setup();
+  await env.save(SET);
+  const evalRunId = await env.start();
+  assert.ok(!env.rows.AgentArtifact.some((row) => row.name === `eval-copilot-${evalRunId}`));
+  let context = '';
+  env.agent = async (options) => {
+    context = await options.tools.get_ai_context({});
+    await options.tools.submit_answer({ status: 'answered', dax: Q.total, answer: '1,500', assumptions: 'All time.' });
+  };
+  await env.run(evalRunId, 'q01');
+  assert.ok(!context.includes('Verified answers'));
+  assert.match(context, /Use \[Total Sales\] for revenue\./);
+});
 
 async function prepared(options = {}) {
   const env = await setup(options);

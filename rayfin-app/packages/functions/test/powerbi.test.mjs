@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PowerBiQueries } from '../dist/powerbi.js';
+import { PowerBiQueries, readServiceCopilot } from '../dist/powerbi.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -9,7 +9,7 @@ const scope = {
   modelName: 'Test model', getWorkspaceName: async () => 'Test workspace', getToken: async () => 'test-owner-token',
 };
 
-function server({ mismatch = false, queryError = false, malformed = false } = {}) {
+function server({ mismatch = false, queryError = false, malformed = false, verified, verifiedRefused, hangExport = false } = {}) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     assert.equal(String(url), 'https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring');
@@ -23,6 +23,12 @@ function server({ mismatch = false, queryError = false, malformed = false } = {}
     } else if (body.method === 'tools/call') {
       calls.push(body.params);
       const { name, arguments: { request } } = body.params;
+      if (name === 'model_operations') {
+        if (hangExport) return new Promise(() => {});
+        // The export is not wrapped like the other operations: it is the export itself, or a refusal with a message.
+        const text = verifiedRefused ? JSON.stringify({ message: verifiedRefused, operation: request.operation }) : verified;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text }], isError: !!verifiedRefused } }), { headers: { 'Content-Type': 'application/json' } });
+      }
       let data;
       if (name === 'connection_operations') {
         assert.deepEqual(request, { operation: 'ConnectFabric', workspaceName: 'Test workspace', semanticModelName: 'Test model' });
@@ -86,5 +92,54 @@ test('rejects mutations before establishing a connection', async () => {
   try {
     await assert.rejects(queries.execute('<Execute>Refresh</Execute>'), /read-only/);
     assert.equal(calls.length, 0);
+  } finally { await queries.close(); }
+});
+
+const EXPORT = JSON.stringify({
+  contractVersion: 1, summary: { total: 1 },
+  verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("x", [Revenue])', questions: ['What is revenue?'], status: 'translated', error: null, filters: [] }],
+});
+
+test('the verified answers are exported on the same pinned connection, for the reviewed model only, and read-only', async () => {
+  const calls = server({ verified: EXPORT });
+  const queries = new PowerBiQueries(scope);
+  try {
+    const service = await readServiceCopilot(queries, () => '2026-11-20T10:00:00.000Z');
+    assert.deepEqual(service, { state: 'read', at: '2026-11-20T10:00:00.000Z', verifiedAnswers: [{ id: 'a1', questions: ['What is revenue?'], dax: 'EVALUATE ROW("x", [Revenue])', status: 'translated', filters: [] }] });
+    assert.deepEqual(calls.map((call) => call.arguments.request.operation), ['ConnectFabric', 'List', 'ExportVerifiedAnswers']);
+    assert.deepEqual(calls.at(-1).arguments.request, {
+      operation: 'ExportVerifiedAnswers', connectionName: 'test-pinned-connection', exportVerifiedAnswersOptions: { workspaceId: scope.workspaceId, modelObjectId: scope.modelId },
+    });
+  } finally { await queries.close(); }
+});
+
+test('when Power BI cannot give the verified answers the model is not said to have none: the reason is kept and nothing fails', async () => {
+  const cases = [
+    [{ verifiedRefused: 'The Power BI MCP server is disabled for your tenant.' }, /disabled for your tenant/],
+    [{ verified: 'not json' }, /not JSON/],
+    [{ verified: '{"verifiedAnswers":"x"}' }, /unexpected form/],
+    [{ verified: EXPORT, mismatch: true }, /does not match the model URL/],
+  ];
+  for (const [options, reason] of cases) {
+    const calls = server(options);
+    const queries = new PowerBiQueries(scope);
+    try {
+      const service = await readServiceCopilot(queries);
+      assert.equal(service.state, 'unavailable', JSON.stringify(options));
+      assert.deepEqual(service.verifiedAnswers, []);
+      assert.match(service.reason, reason);
+      assert.equal(calls.some((call) => call.name === 'model_operations'), !options.mismatch, 'a connection to another model is never asked');
+    } finally { await queries.close(); }
+  }
+});
+
+test('a Power BI that does not answer in time costs the wait that was allowed, and says so', async () => {
+  server({ hangExport: true });
+  const queries = new PowerBiQueries(scope);
+  try {
+    const started = Date.now();
+    const service = await readServiceCopilot(queries, () => '2026-11-20T10:00:00.000Z', 300);
+    assert.deepEqual([service.state, service.reason], ['unavailable', 'Power BI did not answer in time.']);
+    assert.ok(Date.now() - started < 5000);
   } finally { await queries.close(); }
 });

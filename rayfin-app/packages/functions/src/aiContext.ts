@@ -1,4 +1,5 @@
 import { aiSchemaSelection, readPrepForAi, type FieldRef } from './prepForAi.js';
+import type { ServiceCopilot } from './serviceCopilot.js';
 
 /**
  * What a model exposes to AI assistants, built from its definition files: the tables, columns and measures the AI data schema leaves available,
@@ -253,16 +254,17 @@ const fieldLabel = (field: FieldRef) => `${field.table}[${field.name}]`;
 
 /**
  * Builds what the model exposes to AI assistants. Objects the AI data schema excludes are left out (with no saved schema, the objects hidden in
- * the model are); their names are returned in `hidden`. Measure expressions are never read into the result.
+ * the model are); their names are returned in `hidden`. Measure expressions are never read into the result. `service` is Power BI's own export of
+ * the verified answers, which the definition does not return when they were created in Power BI.
  */
-export function buildAiContext(files: Map<string, string>, info: { displayName: string }): AiContext {
+export function buildAiContext(files: Map<string, string>, info: { displayName: string }, service?: ServiceCopilot): AiContext {
   let selection: ReturnType<typeof aiSchemaSelection>;
   try {
     selection = aiSchemaSelection(files);
   } catch {
     selection = { saved: false, tables: new Map() };
   }
-  const prep = readPrepForAi(files);
+  const prep = readPrepForAi(files, service);
   const scanned = scanDefinition(files);
   const synonyms = readSynonyms(files);
   const hidden: AiHidden = { tables: [], columns: [], measures: [] };

@@ -4,12 +4,13 @@ import { resourceDir } from './resources.js';
 import { gzipSync, gunzipSync, strFromU8, strToU8 } from 'fflate';
 import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinition } from './core/fabric.js';
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
-import { deterministicId, ownerId, readArtifact, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
+import { deterministicId, ownerId, readArtifact, readArtifactOptional, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
 import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
-import { PowerBiQueries } from './powerbi.js';
+import { PowerBiQueries, readServiceCopilot } from './powerbi.js';
+import { decodeServiceCopilot, type ServiceCopilot } from './serviceCopilot.js';
 import { startStepTrace, STEP_TRACE_ARTIFACT, type StepTrace } from './stepTrace.js';
 import { within } from './deadline.js';
 import { observeData, pool, withRetry, type DataObserver } from './resilience.js';
@@ -94,7 +95,20 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   const model = modelClient(modelUrl, userToken);
   const info = await model.getInfo();
   if (!isRecord(info) || typeof info.id !== 'string' || typeof info.displayName !== 'string') throw new Error('Fabric returned invalid model metadata.');
-  const files = await model.loadDefinition();
+  // The definition API does not return the verified answers that were created in Power BI, so Power BI's own export of them is asked at the same
+  // time as the definition is downloaded. It never fails the step: when Power BI cannot answer, the review records that the answers could not be read.
+  boundWorkspaceName(model);
+  const exporter = new PowerBiQueries({
+    workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
+    getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
+  });
+  let files: Map<string, string>;
+  let service: ServiceCopilot;
+  try {
+    [files, service] = await Promise.all([model.loadDefinition(), readServiceCopilot(exporter)]);
+  } finally {
+    await exporter.close().catch(() => undefined);
+  }
   const id = randomUUID();
   await ctx.getDataClient().ReviewRun.create({
     id, owner_id: ownerId(ctx), modelUrl, dataAgentUrl, agentModel: configuredModel(ctx).slice(0, 128),
@@ -104,6 +118,7 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
     const snapshot = JSON.stringify({ info, files: [...files] });
     if (snapshot.length > 8_000_000) throw new Error('The model definition exceeds the hosted review limit of eight million characters.');
     await writeArtifact(ctx, id, 'model-definition', Buffer.from(gzipSync(strToU8(snapshot))).toString('base64'));
+    await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(service));
     if (dataAgentUrl) {
       const agent = parseDataAgentUrl(dataAgentUrl);
       const agentFiles = await fetchItemDefinition({ ...agent, getToken: model.getToken, signal: model.signal });
@@ -118,25 +133,36 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
   }
 }
 
-type Snapshot = { files: Map<string, string>; info: { id: string; displayName: string } };
+type Snapshot = { files: Map<string, string>; info: { id: string; displayName: string }; service?: ServiceCopilot };
 
-/** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. */
-export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>) {
+/** What Power BI's own export said about the verified answers when the model was loaded: a small artifact of its own, next to the stored definition. */
+export const COPILOT_SERVICE_ARTIFACT = 'copilot-service';
+
+/** The stored copy of the model the review works on. A caller that has already read the run passes it, so that it is not read twice. `withService` also reads what Power BI said about the verified answers. */
+export async function loadSnapshot(ctx: StoreContext, id: string, known?: Awaited<ReturnType<typeof loadRun>>, withService = false) {
   // The run and the stored copy do not depend on each other, so they are asked for together: a database that answers slowly costs one wait, not two.
   const stored = readArtifactStamped(ctx, id, 'model-definition');
   stored.catch(() => undefined);
+  const exported = withService ? readArtifactOptional(ctx, id, COPILOT_SERVICE_ARTIFACT).catch(() => undefined) : Promise.resolve(undefined);
   const run = known ?? await loadRun(ctx, id);
   const { content, stamp } = await stored;
   const snapshot: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(content, 'base64'))));
   if (!isRecord(snapshot) || !isRecord(snapshot.info) || typeof snapshot.info.displayName !== 'string' || typeof snapshot.info.id !== 'string') {
     throw new Error('Stored model definition is invalid.');
   }
+  let service: ServiceCopilot | undefined;
+  try {
+    const text = await exported;
+    service = text === undefined ? undefined : decodeServiceCopilot(JSON.parse(text));
+  } catch {
+    service = undefined;
+  }
   // `stamp` tells which stored copy these files are (see readArtifactStamped).
-  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp };
+  return { run, files: decodeFiles(snapshot.files), info: { id: snapshot.info.id, displayName: snapshot.info.displayName }, stamp, service };
 }
 
 /** The model of a review as the checks and the agents read it: the stored copy, queried live with the signed-in user's own access. */
-function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Snapshot, userToken: string) {
+function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files, service }: Snapshot, userToken: string) {
   const model = modelClient(run.modelUrl, userToken);
   model.info = info;
   model.files = files;
@@ -148,6 +174,7 @@ function openModel(run: Awaited<ReturnType<typeof loadRun>>, { info, files }: Sn
   return {
     run, model: Object.assign(model, {
       executeDax: (query: string, maxRows?: number, signal?: AbortSignal) => queries.execute(query, maxRows, signal),
+      service,
     }),
     queries, info,
   };
@@ -267,7 +294,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // the stored model comes from the database: neither waits for the other, and nothing of the model is used before the check has passed.
   const known = await loadRun(ctx, id);
   const target = parseModelUrl(known.modelUrl);
-  const [, snapshot] = await Promise.all([verifyModelAccess(userToken, target.workspaceId, target.modelId), loadSnapshot(ctx, id, known)]);
+  const [, snapshot] = await Promise.all([verifyModelAccess(userToken, target.workspaceId, target.modelId), loadSnapshot(ctx, id, known, true)]);
   note('access confirmed');
   const { run, model, info, queries } = openModel(known, snapshot, userToken);
   note('model loaded');

@@ -170,7 +170,7 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
   assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
   assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
-  assert.match(foundryGuidance('i24').how, /None configured = warn/);
+  assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
   assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
   assert.match(foundryGuidance('i71').how, /fail = half of them or more do\. A wrong value of a key measure belongs to the check of the key measures \(i57\)/, 'one odd question must not stop the approval: the showstopper fails when half of the queries do');
