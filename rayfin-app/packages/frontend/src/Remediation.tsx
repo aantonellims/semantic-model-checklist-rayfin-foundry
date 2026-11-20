@@ -43,6 +43,7 @@ export function RemediationSummary({ approval, results = [] }: SummaryProps) {
       <span className={`${iconTile} bg-emerald-50 text-emerald-700`}><ClipboardCheck className="size-[18px]" aria-hidden /></span>
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-slate-900">Remediation: {approval.done} of {approval.actionable} actionable items marked done</p>
+        {approval.readiness && <p className="mt-0.5 text-xs text-slate-600">Only a failing showstopper has to be marked done before the final approval; marking the others is optional, and you can leave them.</p>}
         <progress aria-label="Remediation progress" className="meter meter-success mt-2" value={approval.done} max={approval.actionable || 1} />
         {!!byRoute.length && (
           <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">

@@ -533,7 +533,7 @@ export async function reviewReport(ctx: StoreContext, id: string): Promise<strin
     info: { displayName: run.displayName }, summary,
   };
   const { renderReport } = await import('./core/reportMarkdown.js');
-  const remediation = remediationReport(report.sections, report.results, await remediationState(ctx, id));
+  const remediation = remediationReport(report.sections, report.results, await remediationState(ctx, id), run.status === 'complete');
   const html = renderReportHtml(report);
   return JSON.stringify({
     html: html.includes('</body>') ? html.replace('</body>', `${remediation.html}</body>`) : `${html}${remediation.html}`,

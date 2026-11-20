@@ -2,6 +2,7 @@ import { Ban, CircleAlert, CircleCheck, FileText, RotateCw, ShieldCheck, Triangl
 import { useId, type ReactNode } from 'react';
 import { ROUTE_TEXT, RISK_TEXT, OVERLAP_HELP, isOverlapError, type ProposalRisk, type Route } from '@/improve-data';
 import { SESSION_ENDED, reloadApp, rememberInterruptedReview } from '@/session-recovery';
+import { TierBadge } from '@/TierBadge';
 import { button, callout, card, iconTile } from '@/ui';
 
 type StepCardProps = {
@@ -69,8 +70,9 @@ export function CheckGroup({ title, count, children }: { title: string; count: n
   );
 }
 
-export function CriticalBadge() {
-  return <strong className="inline-flex items-center rounded-md bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-700 ring-1 ring-inset ring-rose-200">Critical<span className="sr-only">: </span></strong>;
+/** A showstopper (a check the checklist marks critical) in the plan, marked the way the Review page marks it. */
+export function ShowstopperBadge() {
+  return <TierBadge tier="showstopper" />;
 }
 
 /** A failure next to the action that caused it; a session that ended also offers to reconnect, the way the Review page does. */

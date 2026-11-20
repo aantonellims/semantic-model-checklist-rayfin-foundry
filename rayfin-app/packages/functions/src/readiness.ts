@@ -1,0 +1,222 @@
+import type { EvaluationGate } from './eval.js';
+
+/**
+ * How much a check weighs on whether the model can be enabled for Copilot. A showstopper (a check the checklist marks critical) stops the final
+ * approval while it fails; the others only move the score, so a person never has to reach 100 % to enable a model.
+ */
+export type Tier = 'showstopper' | 'important' | 'nice';
+export const TIERS: readonly Tier[] = ['showstopper', 'important', 'nice'];
+export const TIER_LABELS: Record<Tier, string> = { showstopper: 'Showstopper', important: 'Important', nice: 'Nice to have' };
+
+/** The score is 100 points, earned in four parts. */
+export const POINTS = { foundation: 45, tested: 35, quality: 15, polish: 5 } as const;
+export const HIGH_AT = 80;
+export const MEDIUM_AT = 60;
+/** While a showstopper stops the approval the score stays below the medium band, so a number and a verdict never disagree. */
+export const BLOCKED_CAP = MEDIUM_AT - 1;
+/** A showstopper that still fails and was only marked done is the person's word, not evidence: it keeps the score out of the high band until a run confirms it. */
+export const CONFIRMED_CAP = HIGH_AT - 1;
+
+/**
+ * The checks that are less mandatory: they raise the quality of the answers, but a model works without them. Each is matched by the words of its
+ * row, so a checklist update that moves the ids can never put this tier on another row (it stays "important", the cautious default).
+ */
+export const NICE_TO_HAVE: Readonly<Record<string, { published: RegExp; why: string }>> = {
+  i03: { published: /Memory Analyzer/i, why: 'Size and memory matter for refresh time and cost, not for what an AI assistant answers.' },
+  i04: { published: /Direct Lake/i, why: 'A speed tuning that only applies to Direct Lake models.' },
+  i10: { published: /synonyms/i, why: 'Helps match alternative words, but descriptions and AI instructions already cover most of it.' },
+  i11: { published: /row label/i, why: 'A hint about what one row of a table is: helpful, rarely decisive.' },
+  i23: { published: /Identify most common questions/i, why: 'Preparation for verified answers, which are an optional shortcut.' },
+  i24: { published: /Create verified answers/i, why: 'Verified answers are an optional shortcut for the questions asked most; the model works without them.' },
+  i26: { published: /formal and conversational/i, why: 'Makes a verified answer match more often.' },
+  i27: { published: /up to 3 filters/i, why: 'Makes a verified answer more flexible; it works without.' },
+  i34: { published: /default groupings/i, why: 'A preference that saves people from rephrasing.' },
+  i35: { published: /example DAX queries/i, why: 'Useful for complex patterns only.' },
+  i59: { published: /variables \(VAR\/RETURN\)/i, why: 'Readability and speed of complex measures.' },
+  i61: { published: /IFERROR/i, why: 'Hygiene: the result is the same when the measure is right.' },
+  i63: { published: /Qualify column references/i, why: 'Style.' },
+  i64: { published: /SELECTEDVALUE/i, why: 'Style.' },
+  i66: { published: /Prefer measures, Power Query or source columns/i, why: 'Hygiene and model size.' },
+  i67: { published: /Return BLANK instead of 0/i, why: 'Style; wrong numbers are caught by the checks that run the measures.' },
+  i68: { published: /right query patterns/i, why: 'Hygiene.' },
+  i79: { published: /descriptive visual titles/i, why: 'Only affects how a Data Agent reads existing reports.' },
+  i40: { published: /Test and validate responses before adding AI instructions/i, why: 'A way of working; the Evaluate tab tests the model itself.' },
+  i45: { published: /Test responses before adding AI instructions/i, why: 'A way of working; the Evaluate tab tests the model itself.' },
+  i47: { published: /identify which configuration needs adjustment/i, why: 'A way of working.' },
+  i48: { published: /take longer than expected/i, why: 'A tuning step for when answers are slow.' },
+  i51: { published: /Python SDK/i, why: 'The Evaluate tab tests the model with its own questions.' },
+  i52: { published: /diagnostics logs/i, why: 'A debugging aid.' },
+  i53: { published: /Iterate on configuration/i, why: 'A way of working.' },
+  i54: { published: /Git and Deployment Pipelines/i, why: 'Lifecycle management of the Data Agent.' },
+  i55: { published: /Data Agent description/i, why: 'Helps people find the agent; it does not change its answers.' },
+  i56: { published: /publishing instructions/i, why: 'Only matters when the agent is used in Microsoft 365 Copilot.' },
+};
+
+/** Why a showstopper stops the approval, in the words shown next to it. */
+export const SHOWSTOPPER_WHY: Readonly<Record<string, string>> = {
+  i01: 'Copilot joins facts to dimensions through the relationships. A flat, pivoted or tangled structure gives wrong numbers without any error.',
+  i17: 'It decides which tables, columns and measures Copilot can use. Technical, duplicate or irrelevant fields in it make wrong picks likely.',
+  i22: 'The Data Agent and Prep for AI must expose the same tables, or the agent answers from objects the model owner left out.',
+  i25: 'A verified answer returns a fixed answer when a question matches. Weak trigger questions bring back the wrong answer, or none.',
+  i39: 'The Data Agent must select the tables prepared in Prep for AI; a mismatch makes it query objects nobody prepared.',
+  i44: 'Model-specific rules at Data Agent level conflict with the model\'s own AI instructions and apply to every source.',
+  i57: 'If key measures return errors, unexpected blanks or inverted logic, every answer built on them is wrong.',
+  i70: 'If realistic business questions cannot even be written from the model, Copilot will not be able to answer them either.',
+  i71: 'The queries behind realistic questions have to run and return plausible values; errors and empty results are what people would see.',
+};
+const GENERIC_SHOWSTOPPER_WHY = 'The checklist marks this check as critical: Copilot cannot be trusted while it fails.';
+
+export interface TierItem { id: string; text?: string; critical?: boolean; tier?: Tier }
+
+/** A critical check is a showstopper; a nice-to-have is matched by its words; every other check is important. */
+export function tierOf(item: TierItem): Tier {
+  if (item.tier) return item.tier;
+  if (item.critical) return 'showstopper';
+  const nice = NICE_TO_HAVE[item.id];
+  return nice && typeof item.text === 'string' && nice.published.test(item.text) ? 'nice' : 'important';
+}
+
+export type ShowstopperState = 'passed' | 'not_applicable' | 'warning' | 'failing' | 'confirmed' | 'not_assessed';
+export interface ShowstopperEntry { itemId: string; status: string; state: ShowstopperState; why: string }
+export interface TierSummary {
+  tier: Tier;
+  /** Checks of this tier in the review. */
+  total: number;
+  /** The ones that apply to the model (a check that is not applicable is left out of the score). */
+  applicable: number;
+  passed: number;
+  warned: number;
+  failed: number;
+  /** No result yet, or the check could not finish. */
+  notAssessed: number;
+  /** What this tier earned, in points, with one decimal. */
+  points: number;
+  /** What it is worth. */
+  max: number;
+}
+export type ReadinessVerdict = 'incomplete' | 'blocked' | 'conditional' | 'ready';
+export type ReadinessBand = 'high' | 'medium' | 'low';
+/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval (`blocked`), or only the person's word clears one (`confirmed`). */
+export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' }
+export interface Readiness {
+  verdict: ReadinessVerdict;
+  /** 0 to 100, whole points. */
+  score: number;
+  band: ReadinessBand;
+  cap?: ScoreCap;
+  tiers: Record<Tier, TierSummary>;
+  evaluation: { state: EvaluationGate['state']; score?: number; counted: boolean; points: number; max: number };
+  showstoppers: ShowstopperEntry[];
+  /** Showstoppers that fail and were not marked done: they stop the approval. */
+  blocking: string[];
+  /** Showstoppers that still fail and are cleared only because the person marked them done. */
+  confirmed: string[];
+  /** Checks with no result yet, and checks that could not finish. */
+  missing: number;
+  errored: number;
+  caveats: string[];
+}
+
+export interface ReadinessInput {
+  sections: { items: TierItem[] }[];
+  findings: { itemId: string; status: string }[];
+  /** The sign-offs that still stand: a tick made against an older verdict has to be left out. */
+  signoffs: { itemId: string; done: boolean }[];
+  evaluation?: Pick<EvaluationGate, 'state' | 'score' | 'threshold'>;
+}
+
+const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
+const tenth = (value: number) => Math.round(value * 10) / 10;
+const percent = (fraction: number) => `${Math.round(fraction * 100)} %`;
+const ids = (list: string[]) => list.join(', ');
+const some = (count: number, one: string, many: string) => (count === 1 ? one : many);
+
+const emptyTier = (tier: Tier, max: number): TierSummary => ({ tier, total: 0, applicable: 0, passed: 0, warned: 0, failed: 0, notAssessed: 0, points: 0, max });
+
+/**
+ * Whether the model can be enabled for Copilot, and how confident the checks and the evaluation together make us (a guide, not a certificate).
+ * A verdict is blocked while a showstopper fails (unless the person marked it done), incomplete while a check has no result, conditional when
+ * something is still worth a look, and ready when nothing is. The score earns 45 points for the showstoppers, 35 for the evaluation of the model on
+ * questions, 15 for the important checks and 5 for the nice-to-have ones; a warning earns half of a check's share, and so does a showstopper that
+ * still fails but was marked done (the person's word, until a run confirms it).
+ */
+export function assessReadiness(input: ReadinessInput): Readiness {
+  const items = input.sections.flatMap((section) => section.items);
+  const statusOf = new Map(input.findings.map((finding) => [finding.itemId, finding.status]));
+  const done = new Set(input.signoffs.filter((signoff) => signoff.done).map((signoff) => signoff.itemId));
+  const credit = { showstopper: 0, important: 0, nice: 0 };
+  const tiers: Record<Tier, TierSummary> = {
+    showstopper: emptyTier('showstopper', POINTS.foundation), important: emptyTier('important', POINTS.quality), nice: emptyTier('nice', POINTS.polish),
+  };
+  const showstoppers: ShowstopperEntry[] = [];
+  let missing = 0;
+  let errored = 0;
+  for (const item of items) {
+    const tier = tierOf(item);
+    const status = statusOf.get(item.id);
+    const summary = tiers[tier];
+    summary.total += 1;
+    let state: ShowstopperState;
+    if (status === 'not_applicable') state = 'not_applicable';
+    else {
+      summary.applicable += 1;
+      if (status === 'pass') { summary.passed += 1; credit[tier] += 1; state = 'passed'; }
+      else if (status === 'fail') {
+        summary.failed += 1;
+        state = done.has(item.id) ? 'confirmed' : 'failing';
+        if (state === 'confirmed' && tier === 'showstopper') credit[tier] += 0.5;
+      }
+      else if (status === 'warn' || status === 'manual') { summary.warned += 1; credit[tier] += 0.5; state = 'warning'; }
+      else {
+        summary.notAssessed += 1;
+        if (status === undefined) missing += 1; else errored += 1;
+        state = 'not_assessed';
+      }
+    }
+    if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY });
+  }
+  for (const tier of TIERS) {
+    const summary = tiers[tier];
+    summary.points = tenth(summary.max * (summary.applicable ? credit[tier] / summary.applicable : 1));
+  }
+
+  const gate = input.evaluation ?? { state: 'none' as const, threshold: HIGH_AT / 100 };
+  const counted = (gate.state === 'ok' || gate.state === 'low') && typeof gate.score === 'number';
+  const evaluation = {
+    state: gate.state, ...(typeof gate.score === 'number' ? { score: gate.score } : {}), counted, points: tenth(counted ? POINTS.tested * (gate.score as number) : 0), max: POINTS.tested,
+  };
+
+  const blocking = showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.itemId);
+  const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
+  const warnings = showstoppers.filter((entry) => entry.state === 'warning').map((entry) => entry.itemId);
+  const raw = tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points;
+  const rounded = Math.min(Math.round(raw), raw < 100 ? 99 : 100);
+  let cap: ScoreCap | undefined;
+  if (blocking.length && rounded > BLOCKED_CAP) cap = { at: BLOCKED_CAP, reason: 'blocked' };
+  else if (!blocking.length && confirmed.length && rounded > CONFIRMED_CAP) cap = { at: CONFIRMED_CAP, reason: 'confirmed' };
+  const score = cap ? cap.at : rounded;
+  const band = bandOf(score);
+
+  const caveats: string[] = [];
+  if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);
+  if (confirmed.length) caveats.push(`${confirmed.length} ${some(confirmed.length, 'showstopper still reports a problem and is', 'showstoppers still report a problem and are')} cleared only because you marked ${some(confirmed.length, 'it', 'them')} done (${ids(confirmed)}). Run ${some(confirmed.length, 'it', 'them')} again to check.`);
+  if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
+  else if (gate.state === 'stale') caveats.push('The model changed since its last evaluation, so that result does not count. Evaluate it again.');
+  else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percent(gate.score ?? 0)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
+  if (!caveats.length && score < HIGH_AT) caveats.push(`The score is ${score} % (${band}): the open important checks keep it from High.`);
+
+  let verdict: ReadinessVerdict = 'conditional';
+  if (blocking.length) verdict = 'blocked';
+  else if (!items.length || missing || errored) verdict = 'incomplete';
+  else if (!caveats.length) verdict = 'ready';
+
+  return { verdict, score, band, ...(cap ? { cap } : {}), tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats };
+}
+
+/** The verdict in a few words, as the page and the report say it. */
+export const VERDICT_TITLES: Record<ReadinessVerdict, string> = {
+  ready: 'Ready to enable',
+  conditional: 'Can be enabled, with caveats',
+  blocked: 'Not ready yet',
+  incomplete: 'Finish the review',
+};

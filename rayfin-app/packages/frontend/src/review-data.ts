@@ -7,7 +7,7 @@ export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-o
 export type Route = (typeof ROUTES)[number];
 export const isRoute = (value: unknown): value is Route => typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 
-export type Item = { id: string; text: string; critical: boolean; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
+export type Item = { id: string; text: string; critical: boolean; /** How much the check weighs on enabling the model for Copilot (the server says; older replies leave it to the critical mark). */ tier?: Tier; /** Runs live queries, so it needs a backend step of its own. */ heavy?: boolean };
 export type Section = { id: string; title: string; scope: string; items: Item[] };
 export type Finding = {
   itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean;
@@ -41,6 +41,44 @@ export type EvaluationGate = {
   /** The user accepted this exact situation (this evaluation and this state). */
   acknowledged: boolean;
 };
+/** How much a check weighs on enabling the model for Copilot: only a showstopper that fails stops the final approval. */
+export const TIERS = ['showstopper', 'important', 'nice'] as const;
+export type Tier = (typeof TIERS)[number];
+export const TIER_LABELS: Record<Tier, string> = { showstopper: 'Showstopper', important: 'Important', nice: 'Nice to have' };
+export const tierOf = (item: { critical: boolean; tier?: Tier }): Tier => item.tier ?? (item.critical ? 'showstopper' : 'important');
+
+export const READINESS_VERDICTS = ['incomplete', 'blocked', 'conditional', 'ready'] as const;
+export type ReadinessVerdict = (typeof READINESS_VERDICTS)[number];
+export const READINESS_BANDS = ['high', 'medium', 'low'] as const;
+export type ReadinessBand = (typeof READINESS_BANDS)[number];
+export const SHOWSTOPPER_STATES = ['passed', 'not_applicable', 'warning', 'failing', 'confirmed', 'not_assessed'] as const;
+export type ShowstopperState = (typeof SHOWSTOPPER_STATES)[number];
+/** The verdict in a few words, as the card and the final approval say it (the report says the same). */
+export const READINESS_TITLES: Record<ReadinessVerdict, string> = {
+  ready: 'Ready to enable', conditional: 'Can be enabled, with caveats', blocked: 'Not ready yet', incomplete: 'Finish the review',
+};
+export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string };
+export type TierSummary = { tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number };
+/** The score was held at `at` instead of the points that were earned: a showstopper stops the approval, or only the person's word clears one. */
+export type ScoreCap = { at: number; reason: 'blocked' | 'confirmed' };
+const CAP_REASONS = ['blocked', 'confirmed'] as const;
+/**
+ * Whether the model can be enabled for Copilot and how much confidence the checks and the evaluation give: the server works it out (functions/src/readiness.ts),
+ * so that the page and the final approval cannot disagree. The score has 100 points: 45 showstoppers, 35 evaluation, 15 important checks, 5 nice-to-have ones.
+ */
+export type Readiness = {
+  verdict: ReadinessVerdict; score: number; band: ReadinessBand;
+  cap?: ScoreCap;
+  tiers: Record<Tier, TierSummary>;
+  evaluation: { state: EvaluationState; score?: number; counted: boolean; points: number; max: number };
+  showstoppers: ShowstopperEntry[];
+  /** Showstoppers that fail and were not marked done: they stop the approval. */
+  blocking: string[];
+  /** Showstoppers that still fail and count as cleared only because the person marked them done. */
+  confirmed: string[];
+  missing: number; errored: number;
+  caveats: string[];
+};
 export type Approval = {
   ready: boolean; reasons: string[]; actionable: number; done: number; pendingItems: string[];
   unverified: { itemId: string; status: string }[];
@@ -51,6 +89,8 @@ export type Approval = {
   settings: Record<SettingKey, SettingState>;
   /** Absent when the server does not report an evaluation: nothing then asks for an acknowledgment. */
   evaluation?: EvaluationGate;
+  /** Absent when the server does not report it (an older deployment): the page then falls back to the plain gate. */
+  readiness?: Readiness;
 };
 export type Choice = { id: string; name: string };
 export type Listing = { items: Choice[]; truncated: boolean };
@@ -112,10 +152,13 @@ export function sectionsFrom(value: unknown): Section[] {
       id: string(section.id), title: string(section.title), scope: string(section.scope),
       items: array(section.items).map((entry) => {
         const item = object(entry);
-        return { id: string(item.id), text: string(item.text), critical: item.critical === true, ...(item.heavy === true ? { heavy: true } : {}) };
+        return { id: string(item.id), text: string(item.text), critical: item.critical === true, ...(isTier(item.tier) ? { tier: item.tier } : {}), ...(item.heavy === true ? { heavy: true } : {}) };
       }),
     };
   });
+}
+function isTier(value: unknown): value is Tier {
+  return typeof value === 'string' && (TIERS as readonly string[]).includes(value);
 }
 /** Cheap checks share a backend step in groups of `size`; each check that runs live queries gets a step to itself, after them. */
 export function planBatches(items: Item[], size: number): Item[][] {
@@ -328,9 +371,59 @@ export function evaluationChip(gate: EvaluationGate | undefined): EvaluationChip
   return { text, tone: label === 'high' ? 'good' : label === 'medium' ? 'fair' : 'poor', description: `Latest evaluation: ${text}, ${label} confidence${below}.` };
 }
 
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], what: string): T {
+  const found = allowed.find((known) => known === value);
+  if (!found) throw new Error(`The server returned an invalid ${what}.`);
+  return found;
+}
+function amount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error('The server returned an invalid readiness number.');
+  return value;
+}
+function tierSummaryFrom(value: unknown, tier: Tier): TierSummary {
+  const summary = object(value);
+  return {
+    tier, total: count(summary.total), applicable: count(summary.applicable), passed: count(summary.passed), warned: count(summary.warned),
+    failed: count(summary.failed), notAssessed: count(summary.notAssessed), points: amount(summary.points), max: amount(summary.max),
+  };
+}
+
+/**
+ * The readiness is a summary on top of a gate that already decides on its own (`ready` and `reasons`), so one that cannot be read is left out
+ * rather than allowed to stop the page: the page then shows the plain gate.
+ */
+export function readinessFrom(value: unknown): Readiness | undefined {
+  if (value === undefined || value === null) return undefined;
+  try {
+    const readiness = object(value);
+    const tiers = object(readiness.tiers);
+    const evaluation = object(readiness.evaluation);
+    const cap = readiness.cap === undefined || readiness.cap === null ? undefined : object(readiness.cap);
+    return {
+      verdict: oneOf(readiness.verdict, READINESS_VERDICTS, 'readiness verdict'),
+      score: amount(readiness.score), band: oneOf(readiness.band, READINESS_BANDS, 'readiness band'),
+      ...(cap ? { cap: { at: amount(cap.at), reason: oneOf(cap.reason, CAP_REASONS, 'readiness cap') } } : {}),
+      tiers: { showstopper: tierSummaryFrom(tiers.showstopper, 'showstopper'), important: tierSummaryFrom(tiers.important, 'important'), nice: tierSummaryFrom(tiers.nice, 'nice') },
+      evaluation: {
+        state: oneOf(evaluation.state, EVALUATION_STATES, 'evaluation state'), ...(evaluation.score === undefined || evaluation.score === null ? {} : { score: fraction(evaluation.score, 'score') }),
+        counted: evaluation.counted === true, points: amount(evaluation.points), max: amount(evaluation.max),
+      },
+      showstoppers: array(readiness.showstoppers).map((entry) => {
+        const showstopper = object(entry);
+        return { itemId: string(showstopper.itemId), status: string(showstopper.status), state: oneOf(showstopper.state, SHOWSTOPPER_STATES, 'showstopper state'), why: string(showstopper.why) };
+      }),
+      blocking: array(readiness.blocking).map(string), confirmed: array(readiness.confirmed).map(string),
+      missing: count(readiness.missing), errored: count(readiness.errored), caveats: array(readiness.caveats).map(string),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function approvalFrom(value: unknown): Approval {
   const approval = object(value);
   const settings = object(approval.settings);
+  const readiness = readinessFrom(approval.readiness);
   return {
     ready: approval.ready === true,
     reasons: array(approval.reasons).map(string),
@@ -345,12 +438,14 @@ export function approvalFrom(value: unknown): Approval {
     copilotSettingsUrl: httpsLink(approval.copilotSettingsUrl),
     settings: { approvedForCopilot: settingFrom(settings.approvedForCopilot), copilotMcpAccess: settingFrom(settings.copilotMcpAccess) },
     ...(approval.evaluation === undefined || approval.evaluation === null ? {} : { evaluation: evaluationFrom(approval.evaluation) }),
+    ...(readiness ? { readiness } : {}),
   };
 }
 
-/** A reply that does not mention the evaluation (a sign-off, say) must not make the gate disappear: the one the page already knows stays. */
+/** A reply that does not mention the evaluation (a sign-off, say) must not make the gate disappear: the one the page already knows stays, with the readiness that was worked out from it. */
 export function carryEvaluation(next: Approval, previous: Approval | undefined): Approval {
-  return next.evaluation || !previous?.evaluation ? next : { ...next, evaluation: previous.evaluation };
+  if (next.evaluation || !previous?.evaluation) return next;
+  return { ...next, evaluation: previous.evaluation, ...(!next.readiness && previous.readiness ? { readiness: previous.readiness } : {}) };
 }
 
 export function listingFrom(value: unknown): Listing {

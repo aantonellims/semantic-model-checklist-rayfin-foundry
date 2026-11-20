@@ -232,3 +232,62 @@ describe('the evaluation in the final approval', () => {
     for (const link of screen.getAllByRole('link', { name: /^Open model settings/ })) expect(link).toHaveAttribute('href', COPILOT_SETTINGS_URL);
   });
 });
+
+describe('the final approval with the readiness', () => {
+  const tier = (name: string, over: Record<string, unknown> = {}) => ({ tier: name, total: 2, applicable: 2, passed: 2, warned: 0, failed: 0, notAssessed: 0, points: 10, max: 10, ...over });
+  const readiness = (over: Record<string, unknown> = {}) => ({
+    verdict: 'conditional', score: 74, band: 'medium',
+    tiers: { showstopper: tier('showstopper', { points: 45, max: 45 }), important: tier('important', { max: 15 }), nice: tier('nice', { max: 5 }) },
+    evaluation: { state: 'ok', score: 0.86, counted: true, points: 30.1, max: 35 },
+    showstoppers: [], blocking: [], confirmed: [], missing: 0, errored: 0, caveats: [], ...over,
+  });
+
+  it('says that no showstopper stops the approval, and what the readiness is, in place of asking for every item to be marked done', () => {
+    setup({ evaluation: OK, actionable: 12, done: 0, pendingItems: ['i02', 'i03'], readiness: readiness() });
+    expect(screen.getByText(/Every check has a result and no showstopper stops the approval\./)).toBeVisible();
+    expect(screen.getByText('74 % (medium), can be enabled, with caveats.')).toBeVisible();
+    expect(screen.getByText(/The other open items only lower the score; none of them stops you\./)).toBeVisible();
+    expect(screen.queryByText(/The score is low/)).toBeNull();
+    expect(screen.queryByText('Every check has a result and every item that needs action is marked done.')).toBeNull();
+    expectActions(true);
+  });
+
+  it('says that the score is low, and to read the caveats first, when nothing stops the approval but the readiness is low', () => {
+    setup({ evaluation: OK, readiness: readiness({ score: 32, band: 'low' }) });
+    expect(screen.getByText('32 % (low), can be enabled, with caveats.')).toBeVisible();
+    expect(screen.getByText(/The score is low, so read the caveats on the Review page before you continue\./)).toBeVisible();
+    expect(screen.getByText(/The other open items only lower the score; none of them stops you\./)).toBeVisible();
+    expectActions(true);
+  });
+
+  it('explains a locked approval with the reasons of the server, which name the showstoppers that fail', () => {
+    setup({ ready: false, reasons: ['1 showstopper still fails (i01). Fix it, or mark it done once you have checked it yourself.'], evaluation: OK, readiness: readiness({ verdict: 'blocked', blocking: ['i01'] }) });
+    expect(screen.getByText('Final approval is not available yet:')).toBeVisible();
+    expect(screen.getByText(/1 showstopper still fails \(i01\)/)).toBeVisible();
+    expectActions(false);
+  });
+
+  it('asks for an acknowledgement only for a showstopper that still fails and was marked done, and not for the other items that were ticked', () => {
+    setup({
+      evaluation: OK, unverified: [{ itemId: 'i01', status: 'fail' }, { itemId: 'i02', status: 'warn' }], readiness: readiness({ confirmed: ['i01'] }),
+    });
+    expect(screen.getByText('These showstoppers are marked done, but their latest automated check still reports a problem:')).toBeVisible();
+    expect(screen.getByText('i01: i01 (fail)')).toBeVisible();
+    expect(screen.queryByText(/i02: i02/)).toBeNull();
+    expectActions(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I understand these items were not re-verified/ }));
+    expectActions(true);
+  });
+
+  it('asks for nothing when the only items that were ticked and still report a problem are not showstoppers', () => {
+    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }], readiness: readiness() });
+    expect(screen.queryByRole('checkbox', { name: /I understand these items were not re-verified/ })).toBeNull();
+    expectActions(true);
+  });
+
+  it('keeps asking about every ticked item when the server reports no readiness', () => {
+    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }] });
+    expect(screen.getByText('These items are marked done, but their latest automated check still reports a problem:')).toBeVisible();
+    expectActions(false);
+  });
+});

@@ -1,0 +1,181 @@
+import { CircleCheck, CircleDashed, CircleX, FlaskConical, Hourglass, ShieldAlert, ShieldCheck, ShieldX, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { useId, type ReactNode } from 'react';
+import { LabelChip } from '@/evaluate/chips';
+import { checkTitle, percentText, READINESS_TITLES, type Readiness, type ReadinessVerdict, type Section, type ShowstopperState, type TierSummary } from '@/review-data';
+import { button, callout, card, compact, iconTile } from '@/ui';
+
+type Props = {
+  readiness: Readiness;
+  /** The checklist, for the title of each showstopper. */
+  sections: Section[];
+  /** Opens the finding of a check. */
+  onOpenItem: (itemId: string) => void;
+  /** Shows the Evaluate tab. */
+  onOpenEvaluate: () => void;
+};
+
+const MEDIUM_AT = 60;
+const HIGH_AT = 80;
+const ZONES = [
+  { label: 'Low', text: `below ${MEDIUM_AT} %`, tone: 'bg-rose-200' },
+  { label: 'Medium', text: `${MEDIUM_AT} to ${HIGH_AT - 1} %`, tone: 'bg-amber-200' },
+  { label: 'High', text: `${HIGH_AT} % or more`, tone: 'bg-emerald-200' },
+] as const;
+
+type VerdictLook = { icon: LucideIcon; tile: string; header: string };
+const VERDICTS: Record<ReadinessVerdict, VerdictLook> = {
+  ready: { icon: ShieldCheck, tile: 'bg-emerald-100 text-emerald-700', header: 'from-emerald-50' },
+  conditional: { icon: ShieldAlert, tile: 'bg-amber-100 text-amber-800', header: 'from-amber-50' },
+  blocked: { icon: ShieldX, tile: 'bg-rose-100 text-rose-700', header: 'from-rose-50' },
+  incomplete: { icon: Hourglass, tile: 'bg-slate-100 text-slate-600', header: 'from-slate-50' },
+};
+
+const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+function lead(readiness: Readiness): string {
+  const { verdict, blocking, missing, errored } = readiness;
+  const one = readiness.caveats.length === 1;
+  switch (verdict) {
+    case 'ready': return 'No showstopper is open and the model did well when it was tested. What is left would only make it better, and none of it stops you.';
+    // Nothing stops the model, but a low score says that there is little evidence yet: the card says both, so that the verdict and the number never seem to disagree.
+    case 'conditional': return readiness.band === 'low'
+      ? `Nothing stops you from enabling this model, but the score is low: there is little evidence yet that Copilot will answer well. Read ${one ? 'the caveat' : 'the caveats'} below, then decide.`
+      : `Nothing stops you from enabling this model. ${one ? 'There is one caveat' : 'There are some caveats'} below: read ${one ? 'it' : 'them'}, then decide.`;
+    case 'blocked': return `${plural(blocking.length, 'showstopper')} must be fixed first, or checked and marked done by you. Everything else can wait: only showstoppers stop the final approval.`;
+    case 'incomplete': return `${plural(missing + errored, 'check')} ${missing + errored === 1 ? 'has' : 'have'} no result yet, so the score is provisional.`;
+  }
+}
+
+/** "14 of 36 pass, 8 warn, 2 fail": how a tier stands. */
+function tierResult(tier: TierSummary): string {
+  if (!tier.applicable) return tier.total ? 'None applies' : 'None in this review';
+  return [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])].join(', ');
+}
+
+const points = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
+
+type PartProps = { name: string; result: string; earned: number; max: number; action?: ReactNode };
+function Part({ name, result, earned, max, action }: PartProps) {
+  const full = earned / max >= 0.8;
+  return (
+    <li className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <p className="text-sm"><span className="font-semibold text-slate-900">{name}</span> <span className="text-slate-600">{result}</span></p>
+        <p className="flex items-center gap-2.5 text-xs font-medium tabular-nums text-slate-600">{action}<span><span className="sr-only">Points: </span>{points(earned)} of {max}</span></p>
+      </div>
+      <progress aria-label={`${name}: ${points(earned)} of ${max} points`} className={`meter ${full ? 'meter-success' : ''}`} value={earned} max={max} />
+    </li>
+  );
+}
+
+const SHOWSTOPPER_LOOK: Record<ShowstopperState, { icon: LucideIcon; tone: string; text: string }> = {
+  passed: { icon: CircleCheck, tone: 'text-emerald-600', text: 'Passed' },
+  not_applicable: { icon: CircleDashed, tone: 'text-slate-400', text: 'Does not apply' },
+  warning: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Warning: does not stop you' },
+  failing: { icon: CircleX, tone: 'text-rose-600', text: 'Fails: stops the final approval' },
+  confirmed: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Fails, but you marked it done: not re-verified' },
+  not_assessed: { icon: CircleDashed, tone: 'text-slate-500', text: 'No result yet' },
+};
+
+/** The answer to "can I enable this model for Copilot?": the verdict, the score and where it comes from, and the showstoppers that decide it. */
+export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate }: Props) {
+  const headingId = useId();
+  const look = VERDICTS[readiness.verdict];
+  const Icon = look.icon;
+  const titles = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, checkTitle(item.text)]));
+  const { tiers, evaluation } = readiness;
+  const applicable = readiness.showstoppers.filter((entry) => entry.state !== 'not_applicable');
+  const notApplicable = readiness.showstoppers.filter((entry) => entry.state === 'not_applicable').map((entry) => entry.itemId);
+  const evaluationResult = evaluation.counted && evaluation.score !== undefined
+    ? `${percentText(evaluation.score)} on the current model`
+    : evaluation.state === 'stale' ? 'Out of date: the model changed since' : 'Not evaluated yet';
+  return (
+    <section aria-labelledby={headingId} data-verdict={readiness.verdict} className={`${card} rise overflow-hidden`}>
+      <div className={`flex items-start gap-3 border-b border-slate-100 bg-gradient-to-r ${look.header} via-transparent to-transparent px-6 py-5`}>
+        <span className={`${iconTile} ${look.tile}`}><Icon className="size-[18px]" aria-hidden /></span>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Copilot readiness</p>
+          <h2 id={headingId} className="mt-0.5 text-lg font-semibold text-slate-900">{READINESS_TITLES[readiness.verdict]}</h2>
+          <p className="mt-1 text-sm leading-relaxed text-slate-600">{lead(readiness)}</p>
+        </div>
+      </div>
+      <div className="grid gap-6 px-6 py-5 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+        <div className="space-y-2.5">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Score</p>
+          <p className="text-5xl font-semibold tabular-nums text-slate-900"><span className="sr-only">Readiness score:</span>{' '}{readiness.score} %</p>
+          <LabelChip label={readiness.band} />
+          {readiness.verdict === 'incomplete' && <p className="text-sm text-slate-600">Provisional until every check has a result.</p>}
+          <div className="relative pt-1">
+            <div className="flex h-3 overflow-hidden rounded-full" aria-hidden>
+              <div className="w-[60%] bg-rose-200" /><div className="w-[20%] bg-amber-200" /><div className="flex-1 bg-emerald-200" />
+            </div>
+            <div aria-hidden className="absolute top-0 h-5 w-1 -translate-x-1/2 rounded bg-slate-900 ring-2 ring-white" style={{ left: `${Math.min(readiness.score, 100)}%` }} />
+          </div>
+          <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+            {ZONES.map((zone) => (
+              <li key={zone.label} className="flex items-center gap-1.5"><span className={`size-2.5 rounded-full ${zone.tone}`} aria-hidden /><span><strong className="font-semibold">{zone.label}:</strong> {zone.text}</span></li>
+            ))}
+          </ul>
+          {readiness.cap && (
+            <p className="text-sm text-slate-600">
+              Held at {readiness.cap.at} {readiness.cap.reason === 'blocked' ? 'while a showstopper stops the final approval.' : 'until the showstoppers you marked done are checked again.'}
+            </p>
+          )}
+        </div>
+        <div className="min-w-0 space-y-5">
+          <div className="space-y-3">
+            <h3 className="text-sm font-semibold text-slate-900">Where the score comes from</h3>
+            <ul aria-label="Where the score comes from" className="space-y-3">
+              <Part name="Showstoppers" result={tierResult(tiers.showstopper)} earned={tiers.showstopper.points} max={tiers.showstopper.max} />
+              <Part name="Evaluation" result={evaluationResult} earned={evaluation.points} max={evaluation.max}
+                action={!evaluation.counted && <button type="button" className={`${button} ${compact}`} onClick={onOpenEvaluate}><FlaskConical className="size-3.5" aria-hidden />Open Evaluate</button>} />
+              <Part name="Important checks" result={tierResult(tiers.important)} earned={tiers.important.points} max={tiers.important.max} />
+              <Part name="Nice to have" result={tierResult(tiers.nice)} earned={tiers.nice.points} max={tiers.nice.max} />
+            </ul>
+          </div>
+          {!!readiness.caveats.length && (
+            <div role="group" aria-label="Worth a look" className={`${callout.warn} flex-col`}>
+              <p className="flex items-center gap-2 font-medium"><TriangleAlert className="size-4 shrink-0" aria-hidden />Worth a look</p>
+              <ul className="list-disc space-y-1 pl-5">{readiness.caveats.map((caveat) => <li key={caveat}>{caveat}</li>)}</ul>
+            </div>
+          )}
+          {!!applicable.length && (
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-slate-900">Showstoppers: what must be right</h3>
+              <ul aria-label="Showstoppers" className="divide-y divide-slate-100">
+                {applicable.map((entry) => {
+                  const state = SHOWSTOPPER_LOOK[entry.state];
+                  const StateIcon = state.icon;
+                  const open = entry.state === 'failing' || entry.state === 'warning' || entry.state === 'confirmed';
+                  return (
+                    <li key={entry.itemId} data-state={entry.state} data-item={entry.itemId} className="flex flex-wrap items-start gap-x-3 gap-y-1 py-2.5">
+                      <StateIcon className={`mt-0.5 size-4 shrink-0 ${state.tone}`} aria-hidden />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm text-slate-900"><span className="font-medium">{titles.get(entry.itemId) ?? entry.itemId}</span> <span className="text-xs text-slate-500">{entry.itemId}</span></p>
+                        <p className="text-xs text-slate-600">{state.text}</p>
+                        {open && <p className="mt-1 text-xs leading-relaxed text-slate-600">{entry.why}</p>}
+                      </div>
+                      {open && (
+                        <button type="button" className={`${button} ${compact}`} aria-label={`Open the finding of ${entry.itemId}`} onClick={() => onOpenItem(entry.itemId)}>Open</button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {!!notApplicable.length && <p className="pt-1 text-xs text-slate-500">Does not apply to this review: {notApplicable.join(', ')}.</p>}
+            </div>
+          )}
+          <p className="text-sm leading-relaxed text-slate-600">You do not need 100 %. Only a failing showstopper stops the final approval; every other open item only lowers the score. It is a guide, not a certificate.</p>
+          <details className="text-sm text-slate-700">
+            <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the score worked out?</summary>
+            <p className="mt-2 leading-relaxed">
+              The score has 100 points: 45 for the showstoppers, 35 for the evaluation of the model on questions, 15 for the important checks and 5 for the nice-to-have ones.
+              A check that passes earns its whole share, a warning half of it and a failure nothing (a showstopper that still fails but that you marked done also earns half, until a run confirms it); a check that does not apply is left out, and a check without a result earns nothing.
+              An evaluation made before the model changed earns nothing. While a showstopper stops the approval, the score is held at {MEDIUM_AT - 1}, and at {HIGH_AT - 1} while one is cleared only by your word. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
+            </p>
+          </details>
+        </div>
+      </div>
+    </section>
+  );
+}

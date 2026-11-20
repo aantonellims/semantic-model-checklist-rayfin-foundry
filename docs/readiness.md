@@ -1,0 +1,163 @@
+# Copilot readiness: what must be right, and what only makes it better
+
+A review ends with dozens of findings, and most real models start with many of them open. **You do not need 100 % to enable a model for Copilot.**
+The app separates the few checks that must be right from the many that only make the answers better, and turns everything it knows into one
+number, the **readiness score**, with a verdict next to it. This page explains the three kinds of checks, the four verdicts and how the score is
+worked out, and lists every check that is a showstopper or a nice-to-have, with the reason.
+
+## In short
+
+- A **showstopper** is a check that, when it fails, makes Copilot give wrong or misleading answers without any warning. There are nine in the
+  checklist (seven when no Data Agent is chosen). While one fails, the final approval stays locked. You fix it, or you check it yourself and mark it done.
+- Every other check is **important** (it improves accuracy, speed or trust) or **nice to have** (polish, or only useful in some setups). They never
+  stop the approval: they move the score, and you improve them in the order that suits you.
+- The **evaluation** (the Evaluate tab) is the other half of the confidence: it shows how a simulated assistant answers real questions on your model.
+  Not having run it never blocks you either, but it caps the score, because nothing has been tested yet.
+- The score is **a guide, not a certificate**. It says how much evidence there is that the model will do well; the judgement stays with the person who owns it.
+
+## The three kinds of checks
+
+| Kind | What it means | Stops the final approval? | Where it counts |
+|---|---|---|---|
+| **Showstopper** | If it fails, answers are wrong or misleading and nobody notices. These are the checks the checklist marks critical. | Yes, while it fails (until fixed, or marked done by you) | 45 points |
+| **Important** | Improves how accurate, fast and trustworthy the answers are. | No | 15 points |
+| **Nice to have** | Polish, a way of working, or only useful in some setups. | No | 5 points |
+
+Every row of the Review page shows its kind: *Showstopper* in red, *Nice to have* in grey, nothing for *important*. The tier of each of the 79 checks is
+in the *Tier* column of [the task coverage](task-coverage.md#items).
+
+## The four verdicts
+
+| Verdict | When | Final approval |
+|---|---|---|
+| **Finish the review** | A check has no result yet, or could not finish. The score is provisional. | Locked |
+| **Not ready yet** | A showstopper fails and you have not marked it done. | Locked |
+| **Can be enabled, with caveats** | No showstopper stops you, but something is worth a look: a showstopper has a warning, one is cleared only because you marked it done, the evaluation is missing, out of date or below 80 %, or the score is below 80. The caveats are listed. | Available |
+| **Ready to enable** | Every showstopper passes (or does not apply), the evaluation of the current model scored 80 % or more, and the score is 80 or more. | Available |
+
+A failing showstopper is mentioned even while the review is still running, so you can start on it. Marking a failing showstopper done is your own
+statement that you fixed or checked it: the app counts it as cleared for the approval, keeps it as a caveat and says it was not re-verified. Run the check
+again to turn it into a pass.
+
+On the real review of the public `ManufacturingOps` sample model (61 checks without a Data Agent: 10 pass, 28 warn, 13 fail, 10 not applicable; an evaluation of 93 %),
+four of the five showstoppers that apply fail, so the card says **Not ready yet** and the score is 47 %:
+
+![The Copilot readiness card of that review: Not ready yet, 47 % (Low), how the points are earned, the warning of i70 and the four showstoppers that fail, each with why it matters and a button to open its finding](img/rayfin-16-readiness-not-ready.png)
+
+After those four were checked and marked done, the same card says **Can be enabled, with caveats**. The score is 65 % (Medium) and not more, because a showstopper that is
+cleared only by a tick earns half of its points, and the card says so:
+
+![The same card after the four showstoppers were marked done: Can be enabled, with caveats, 65 % (Medium); each of them says that it fails, that it was marked done and that it was not re-verified](img/rayfin-17-readiness-with-caveats.png)
+
+<sub>Both pictures are of the real review, taken on 2026-11-18 in the deployed app. The marks that were made for the second one were taken back after the capture.</sub>
+
+A model can be enabled and still score **Low**, when little has been tested yet (no evaluation, most of the important checks open): the card then says that the score is low
+and there is little evidence that Copilot will answer well, and the final approval says it too. The verdict is about what stops you, the score about how much evidence there is,
+and the decision stays yours. This is the card of a self-contained copy of the same model, where no evaluation was run and the four showstoppers that fail were marked done:
+
+![The card of that copy: Can be enabled, with caveats, 32 % (Low); the lead says that the score is low and why, and the caveats list what is missing, first of all the evaluation](img/rayfin-20-readiness-low-score.png)
+
+## The score
+
+The score has 100 points, earned in four parts:
+
+| Part | Points | What earns them |
+|---|---:|---|
+| **Showstoppers** | 45 | The share of the showstoppers that apply and pass. A warning earns half, a failure nothing; a failure that you marked done earns half too, until a run confirms it. |
+| **Evaluation** | 35 | The confidence of the latest evaluation of the current model (a score of 90 % earns 31.5 points). An evaluation made before the model changed earns nothing. |
+| **Important checks** | 15 | The same share, over the important checks. |
+| **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
+
+A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
+either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
+
+- While a showstopper stops the approval, the score is **held at 59** at most, so a high number never sits next to *Not ready yet*.
+- While a showstopper is cleared only because you marked it done, the score is **held at 79** at most: your word lets you go ahead, but it is not evidence, so it never takes the score into High.
+- A score below 100 is never rounded up to 100.
+
+Two examples, for a review of 61 checks without a Data Agent (five of the seven showstoppers apply):
+
+- All five showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 45 + 31.5 + 7.5 + 2.5 = 86.5, shown
+  as **87 % (High), Ready to enable**, although many items are still open. The open important and nice-to-have checks are worth 10 more points at most.
+- The same model with one failing showstopper: 36 + 31.5 + 7.5 + 2.5 = 77.5 points, shown as **59 % (Low), Not ready yet**. Marked done, the showstopper earns half
+  (40.5 + 31.5 + 7.5 + 2.5 = 82 points) and the model **can be enabled, with caveats**, shown as **79 % (Medium)**; once a run makes it pass, it is **87 % (High), Ready to enable**.
+
+Without an evaluation the most a model can earn is 65 points: the app says so, and **Evaluate** is the quickest way up. After a change to the model (an
+apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
+
+## The showstoppers
+
+Each of these is marked critical in the checklist (Microsoft's own markers, plus three this edition added), and each is shown with its reason on the
+Review page and in the report. The checks about a Data Agent (`i22`, `i39`, `i44`) only apply when a Data Agent was chosen, and `i22` and `i25` are
+not applicable when there is nothing to compare or no verified answer.
+
+| Check | Why it stops the approval |
+|---|---|
+| i01 Use a star schema with clear fact and dimension tables | Copilot joins facts to dimensions through the relationships. A flat, pivoted or tangled structure gives wrong numbers without any error. |
+| i17 Select only relevant tables, columns and measures (AI data schema) | It decides which tables, columns and measures Copilot can use. Technical, duplicate or irrelevant fields in it make wrong picks likely. |
+| i22 The tables selected in the Data Agent match the AI data schema | The Data Agent and Prep for AI must expose the same tables, or the agent answers from objects the model owner left out. |
+| i25 Verified answers have 5 to 7 complete trigger questions | A verified answer returns a fixed answer when a question matches. Weak trigger questions bring back the wrong answer, or none. |
+| i39 Select the same tables in the Data Agent as in Prep for AI | The Data Agent must select the tables prepared in Prep for AI; a mismatch makes it query objects nobody prepared. |
+| i44 No model-specific instructions at Data Agent level | Model-specific rules at Data Agent level conflict with the model's own AI instructions and apply to every source. |
+| i57 Measures return correct results | If key measures return errors, unexpected blanks or inverted logic, every answer built on them is wrong. |
+| i70 Realistic business questions can be written from the model | If realistic business questions cannot even be written from the model, Copilot will not be able to answer them either. |
+| i71 The queries behind those questions run and return plausible values | The queries behind realistic questions have to run and return plausible values; errors and empty results are what people would see. |
+
+Two checks that earlier editions marked critical are **important** now: the speed pattern *Avoid FILTER over entire tables* (`i58`), which is a performance
+rule, and *The Q&A setting is on* (`i78`), a service setting that Microsoft is retiring in December 2026 and that the app often cannot read.
+
+## The nice-to-have checks
+
+These improve a model at the margin, or only matter in some setups. A model works without them, and the evaluation shows whether they matter for yours.
+
+| Check | Why it can wait |
+|---|---|
+| i03 Analyze model size and memory | Size and memory matter for refresh time and cost, not for what an AI assistant answers. |
+| i04 Direct Lake optimizations | A speed tuning that only applies to Direct Lake models. |
+| i10 Add synonyms | Helps match alternative words, but descriptions and AI instructions already cover most of it. |
+| i11 Define a row label | A hint about what one row of a table is: helpful, rarely decisive. |
+| i23 Identify the most common questions | Preparation for verified answers, which are an optional shortcut. |
+| i24 Create verified answers | Verified answers are an optional shortcut for the questions asked most; the model works without them. |
+| i26 Formal and conversational phrasings in verified answers | Makes a verified answer match more often. |
+| i27 Up to 3 filters per verified answer | Makes a verified answer more flexible; it works without. |
+| i34 Default groupings and analysis preferences | A preference that saves people from rephrasing. |
+| i35 Example DAX queries in the AI instructions | Useful for complex patterns only. |
+| i40 Test and validate responses before adding AI instructions | A way of working; the Evaluate tab tests the model itself. |
+| i45 Test responses before adding AI instructions | A way of working; the Evaluate tab tests the model itself. |
+| i47 Identify which configuration needs adjustment | A way of working. |
+| i48 Analyze slow responses | A tuning step for when answers are slow. |
+| i51 Automated evaluation with the Python SDK | The Evaluate tab tests the model with its own questions. |
+| i52 Download and review the diagnostics logs | A debugging aid. |
+| i53 Iterate on configuration | A way of working. |
+| i54 Git and Deployment Pipelines for the Data Agent | Lifecycle management of the Data Agent. |
+| i55 Data Agent description | Helps people find the agent; it does not change its answers. |
+| i56 Publishing instructions for Microsoft 365 Copilot | Only matters when the agent is used in Microsoft 365 Copilot. |
+| i59 Use variables (VAR/RETURN) | Readability and speed of complex measures. |
+| i61 Avoid IFERROR and ISERROR | Hygiene: the result is the same when the measure is right. |
+| i63 Qualify column references | Style. |
+| i64 Use SELECTEDVALUE | Style. |
+| i66 Prefer measures and source columns over calculated columns | Hygiene and model size. |
+| i67 Return BLANK instead of 0 | Style; wrong numbers are caught by the checks that run the measures. |
+| i68 Use the right query patterns | Hygiene. |
+| i79 Descriptive visual titles in connected reports | Only affects how a Data Agent reads existing reports. |
+
+## Everything else is important
+
+The other 42 checks (36 of them apply without a Data Agent) are the ones that make answers accurate, fast and easy to trust: data types, names,
+descriptions, explicit measures, the default summarization, duplicate measures, what the AI data schema leaves out, the AI instructions that define
+terms, periods and preferred measures, the DAX that decides correct totals and time intelligence, and the checks that run realistic questions. They are 15
+points of the score. Fix them in the order that helps most; the Improve tab prepares the changes the app can propose.
+
+## What this does not tell you
+
+The readiness comes from the checklist and from the evaluation, so it says nothing about what neither looks at: **who may see which rows** (row-level and
+object-level security decide what Copilot can show each person, so check the roles of the model before you enable it), the quality of the data itself, how
+fresh it is, or whether Copilot in your tenant is switched on for the people you have in mind. The evaluation is a simulation of an AI assistant, not
+Copilot, and an agent can judge a check wrongly: that is why the sign-off is yours, and why a showstopper you checked yourself can be marked done.
+
+## Where it is in the code
+
+The tiers, the points and the verdicts are in [`rayfin-app/packages/functions/src/readiness.ts`](../rayfin-app/packages/functions/src/readiness.ts), computed on the
+server with the findings, your sign-offs and the evaluation, so the page and the final approval always agree. The final approval is refused by the
+server as well while a showstopper stops it. Tests pin the list of showstoppers and nice-to-have checks and this page. See
+[Final approval](architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval) for how the approval is recorded.

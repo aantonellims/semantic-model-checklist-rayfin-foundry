@@ -1,7 +1,7 @@
 ## DAX Best Practices
 **Added by this tool. Sources: Microsoft Learn DAX best practices, Power BI optimization guidance, and the awesome-copilot powerbi-modeling skill. Query timing is measured in "Use Performance Analyzer" above; model structure rules (relationships, data types, naming) are in the other sections.**
 - [ ] ⚠️Measures return correct results: run the key measures and check for errors, unexpected BLANKs, inverted or wrong logic (e.g. growth %, YTD, cumulative)
-- [ ] ⚠️Avoid FILTER over entire tables (including FILTER(ALL(table)) inside CALCULATE); use simple column predicates, REMOVEFILTERS or KEEPFILTERS instead
+- [ ] Avoid FILTER over entire tables (including FILTER(ALL(table)) inside CALCULATE); use simple column predicates, REMOVEFILTERS or KEEPFILTERS instead
 - [ ] Use variables (VAR/RETURN) in complex measures to avoid repeated calculation and improve readability
 - [ ] Use DIVIDE instead of the "/" operator when the denominator can be zero or BLANK
 - [ ] Avoid IFERROR and ISERROR; handle problems with DIVIDE, COALESCE or explicit IF checks
@@ -27,6 +27,6 @@
 
 ## AI Readiness
 **Added by this tool. Sources: Microsoft Learn "Semantic model best practices for data agent" (instance value indexing and the Q&A setting, report visual metadata). No Data Agent is needed.**
-- [ ] ⚠️Instance value indexing can work: the Q&A setting is on for the model (Microsoft will replace it when Q&A retires in December 2026)
+- [ ] Instance value indexing can work: the Q&A setting is on for the model (Microsoft will replace it when Q&A retires in December 2026)
 - [ ] Reports connected to the model have descriptive visual titles, including hidden pages and hidden visuals (the data agent reads visual metadata to generate DAX)
 
