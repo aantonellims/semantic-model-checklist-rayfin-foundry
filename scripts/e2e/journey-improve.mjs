@@ -28,10 +28,12 @@ export async function improvePhase(world) {
     const groups = await page.getByRole('heading', { level: 3 }).evaluateAll((heads) => heads.map((head) => head.textContent?.replace(/\s*·\s*\d+\s*$/, '').trim() ?? ''));
     const planGroups = groups.filter((title) => reviewSections.some((section) => section && title.startsWith(section.replace(/\s*\(.*$/, ''))));
     const proposable = await page.getByRole('button', { name: /^(Propose|Propose again): / }).evaluateAll((list) => list.filter((button) => !button.disabled).length);
+    // A review whose findings already have proposals (an earlier journey made them and nothing was applied since) offers to view them instead of asking for them.
+    const proposed = await page.getByRole('button', { name: /^View the proposal for / }).count();
     state.improve = { proposable, planGroups: [...new Set(planGroups)] };
-    entry.detail = `${proposable} findings the agent can work on, in ${state.improve.planGroups.length} Review sections`;
+    entry.detail = `${proposable} findings the agent can work on${proposed ? `, ${proposed} with a proposal already` : ''}, in ${state.improve.planGroups.length} Review sections`;
     expect(/Plan/.test(text), 'the Plan step is shown');
-    expect(proposable > 0, 'the plan has at least one finding the agent can propose a change for');
+    expect(proposable + proposed > 0, 'the plan has at least one finding the agent can propose a change for');
     expect(state.improve.planGroups.length > 0, 'the plan names the Review sections its findings belong to');
     entry.screenshot = await view.fullShot('05-improve-plan');
   }, { fatal: true });

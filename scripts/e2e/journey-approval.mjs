@@ -1,6 +1,6 @@
-// The Approve phase of the journey (scripts/e2e/journey.mjs): "Final approval – Copilot readiness", the last section of the Review page. It starts from the findings of the Review, reads the readiness card, clears the showstoppers
-// that fail (the only items the approval waits for), meets the gates the page puts in front of the two Copilot settings, and then does what the page asks of a person. The real Fabric portal (scripts/e2e/portal.mjs) is where the settings are turned on and
-// the witness of whether Power BI did what the app asked, since the app cannot read them back. The settings are read before and put back at the end: nothing is left approved.
+// The Approve phase of the journey (scripts/e2e/journey.mjs): "Final approval – Copilot readiness", the last section of the Review page. It starts from the findings of the Review, reads the readiness card, checks that nothing locks the approval
+// (a showstopper that fails, a check without a result and an evaluation that is missing, old or low are advice next to it, never a lock), and then does what the page asks of a person. The real Fabric portal (scripts/e2e/portal.mjs) is where the settings
+// are turned on and the witness of whether Power BI did what the app asked, since the app cannot read them back. The settings are read before and put back at the end: nothing is left approved.
 import path from 'node:path';
 import { expect, readScore, sleep, waitFor } from './ui.mjs';
 import { openSettings, settingsPageUrl, waitForSettingsPage, SETTING_KEYS } from './portal.mjs';
@@ -12,8 +12,10 @@ const LABELS = { approvedForCopilot: APPROVED, copilotMcpAccess: MCP };
 const describe = (settings) => SETTING_KEYS.map((key) => `${LABELS[key]} ${settings[key] ? 'on' : 'off'}`).join(', ');
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const VERDICTS = ['Ready to enable', 'Can be enabled, with caveats', 'Almost ready', 'Not ready yet', 'Finish the review'];
-/** What the panel says when nothing stops the approval: every check has a result and no showstopper fails (or the person cleared it). */
-const READY_TEXT = 'Every check has a result and no showstopper stops the approval.';
+/** What the panel says when there is nothing to warn about: every check has a result and no showstopper fails (or the person marked it done). */
+const READY_TEXT = 'Every check has a result and no showstopper fails.';
+/** What the panel says instead when something is worth knowing: it lists it and says at once that it stops nothing. */
+const ADVICE_TEXT = 'Worth knowing before you approve (none of this stops you; enabling the model is your decision):';
 
 /** The Final approval panel of the Review page and its parts, in the roles and names a person sees. */
 function approvalParts(page) {
@@ -59,7 +61,6 @@ export async function approvalPhase(world) {
   const { page, view, report, step, target, options, state, out, appUrl } = world;
   report.startPhase('6. Approve: the final approval for Copilot');
   const { panel, card, buttons } = approvalParts(page);
-  const allOff = async () => (await Promise.all(Object.values(buttons).map((button) => button.isDisabled()))).every(Boolean);
   const allOn = async () => (await Promise.all(Object.values(buttons).map((button) => button.isEnabled()))).every(Boolean);
   const portal = !!options.cdp;
   const shotsDir = path.join(out, 'screenshots');
@@ -113,19 +114,25 @@ export async function approvalPhase(world) {
       entry.screenshot = await view.shot('59-readiness');
     }, { fatal: true });
 
-    await step('Final approval is locked while a showstopper fails or a check has no result, and only then, and says why', async (entry) => {
+    // Enabling a model for Copilot is the owner's decision: what is open is advice, never a lock, so the three buttons are on as soon as the person is signed in.
+    await step('Final approval is never locked: a showstopper that fails or a check without a result is advice next to it, and the three buttons are on', async (entry) => {
       await panel.scrollIntoViewIfNeeded();
       const counts = await remediation(page);
       const found = await readiness(page);
       expect(counts && counts.actionable > 0, 'the Review has items that need action (the Remediation summary says how many)');
+      await waitFor(allOn, { timeout: 30_000, every: 500, label: 'the three buttons to be on' });
       const text = (await panel.innerText()).replace(/\s+/g, ' ');
-      if (text.includes(READY_TEXT)) { entry.detail = `already open: no showstopper fails (${found.title}, ${found.scoreText}), whatever the ${counts.actionable - counts.done} items that are not marked done`; return; }
-      expect(text.includes('Final approval is not available yet:'), `the panel says that final approval is not available yet (it says: ${text.slice(0, 200)})`);
-      expect(await allOff(), 'the three buttons that record an approval are off while the panel is locked');
+      if (text.includes(READY_TEXT)) {
+        expect(!found.failing.length, `the panel says that no showstopper fails, and the card agrees (it lists ${found.failing.join(', ') || 'none'})`);
+        entry.detail = `nothing to warn about (${found.title}, ${found.scoreText}), whatever the ${counts.actionable - counts.done} items that are not marked done; the three buttons are on`;
+        entry.screenshot = await view.shot('60-approval-open');
+        return;
+      }
+      expect(text.includes(ADVICE_TEXT), `the panel lists what is worth knowing and says that none of it stops the approval (it says: ${text.slice(0, 260)})`);
       for (const id of found.failing) expect(text.includes(id), `the panel names the showstopper that fails, ${id} (it says: ${text.slice(0, 260)})`);
       if (found.failing.length) expect(new RegExp(`${found.failing.length} showstoppers? still fails?`).test(text), `the panel counts the ${found.failing.length} showstoppers that fail (it says: ${text.slice(0, 260)})`);
-      entry.detail = `${found.failing.length} showstoppers fail (${found.failing.join(', ') || 'none'}); ${(text.match(/Final approval is not available yet: (.*?) (Evaluation:|Approved for Copilot)/) ?? [, text.slice(0, 160)])[1]}`;
-      entry.screenshot = await view.shot('60-approval-locked');
+      entry.detail = `${found.failing.length} showstoppers fail (${found.failing.join(', ') || 'none'}); the panel says what is worth knowing and the three buttons are on`;
+      entry.screenshot = await view.shot('60-approval-open');
     }, { fatal: true });
 
     // A restore puts the model back and, with it, leaves the checks that the change was about to be run again: the panel says "must be re-run" and a person chooses Retry failed checks.
@@ -147,8 +154,8 @@ export async function approvalPhase(world) {
       report.metric('Approval: checks re-run before the approval', before.error);
     });
 
-    // The approval does not wait for 100 %: only a showstopper that fails has to be fixed or marked done, and every other item that needs action can stay open.
-    await step('Marking the showstoppers that fail as done is all the approval waits for: the other items that need action stay open', async (entry) => {
+    // The approval does not wait for 100 %, nor for anything else: marking the showstoppers that fail as done is the reviewer's own record that clears the advice about them, and every other item that needs action can stay open.
+    await step('Marking the showstoppers that fail as done records the sign-off and clears the advice about them: the other items that need action stay open', async (entry) => {
       const before = await readiness(page);
       const countsBefore = await remediation(page);
       const began = Date.now();
@@ -157,13 +164,13 @@ export async function approvalPhase(world) {
         await sleep(120);
       }
       await waitFor(async () => (await saving(page)) === 0, { timeout: 4 * 60_000, every: 1_000, label: 'the sign-offs to be saved' });
-      await waitFor(async () => (await panel.innerText()).includes(READY_TEXT), { timeout: 60_000, every: 500, label: 'the panel to say that no showstopper stops the approval' });
+      await waitFor(async () => !/showstoppers? still fails?/.test(await panel.innerText()), { timeout: 60_000, every: 500, label: 'the panel to stop listing a showstopper that fails' });
       const after = await remediation(page);
       const found = await readiness(page);
       expect(after.done === countsBefore.done + before.failing.length, `only the ${before.failing.length} showstoppers were marked done (the summary says ${countsBefore.done} then ${after.done} of ${after.actionable})`);
       if (after.actionable > after.done) expect(await panel.getByRole('heading', { name: 'Final approval – Copilot readiness' }).count() === 1, 'the panel is open although other items still need action');
       expect(['Can be enabled, with caveats', 'Ready to enable'].includes(found.title), `the card says that the model can be enabled (it says "${found.title}")`);
-      expect(!found.failing.length, 'no showstopper stops the approval any more');
+      expect(!found.failing.length, 'the card lists no showstopper that fails any more');
       state.signoffs = after;
       report.metric('Approval: items marked done, of those that need action', `${after.done} of ${after.actionable} (only showstoppers: ${before.failing.join(', ') || 'none had to be'})`);
       report.metric('Readiness after the showstoppers were cleared', `${found.title}, ${found.scoreText}`);
@@ -172,16 +179,16 @@ export async function approvalPhase(world) {
       entry.screenshot = await view.shot('61-approval-open');
     }, { fatal: true });
 
-    await step('A showstopper that still fails and was marked done asks for an acknowledgement before anything can be approved', async (entry) => {
-      const acknowledgement = panel.getByLabel(/I understand these items were not re-verified/);
-      if (!(await acknowledgement.count())) { entry.detail = 'no showstopper that is marked done still shows a problem'; return; }
+    await step('A showstopper that still fails and was marked done is listed as a caution, and the approval stays open', async (entry) => {
+      const caution = panel.getByText(/marked done, but their latest automated check still reports a problem/);
+      if (!(await caution.count())) { entry.detail = 'no showstopper that is marked done still shows a problem'; return; }
       const listed = await panel.locator('li').filter({ hasText: /\((warn|fail|manual)\)/ }).count();
-      expect(await allOff(), 'the buttons stay off until the acknowledgement is ticked');
-      await acknowledgement.check();
-      entry.detail = `${listed} showstoppers listed; ticked`;
+      expect(/this does not stop you/.test(await caution.first().innerText()), 'the caution says that it does not stop the approval');
+      expect(await allOn(), 'the buttons stay on: the caution is advice');
+      entry.detail = `${listed} showstoppers listed with the caution that their latest check still reports a problem`;
     });
 
-    await step('The evaluation of the model is a gate of its own: accepted when it is missing, old or low', async (entry) => {
+    await step('The evaluation of the model is shown next to the approval as advice, never as a gate: it can be accepted when it is missing, old or low', async (entry) => {
       const gate = panel.locator('[data-evaluation]');
       expect(await gate.count() === 1, 'the panel shows the evaluation of the model');
       const kind = await gate.getAttribute('data-evaluation');
@@ -194,7 +201,7 @@ export async function approvalPhase(world) {
         // A review that an earlier run of the journey already took to the approval keeps that acceptance (the records are append-only): there is nothing left to accept.
         entry.detail = `${kind}: already accepted by an earlier run on this review (${said.slice(0, 120)})`;
       } else {
-        expect(await allOff(), `the buttons stay off until the evaluation result (${kind}) is accepted`);
+        expect(await allOn(), `the buttons are on although the evaluation is ${kind}: accepting it is a record, not a key`);
         await gate.getByRole('button', { name: 'I accept this evaluation result' }).click();
         await waitFor(async () => /You accepted this evaluation result\./.test(await gate.innerText()), { timeout: 60_000, every: 500, label: 'the acceptance to be recorded' });
         entry.detail = `${kind}: accepted (${said.slice(0, 120)})`;
