@@ -588,6 +588,46 @@ The agent worked from the answer itself (question "Which machines have the highe
 
 **Not verified.** Whether the picture came from a page that was left open (above). The counts of the agents vary between runs (the section above says how much). The approval, Improve and Evaluate pages were not run on this build in this session.
 
+### How steady the score is between two runs, and a band that said *High* next to *Not ready yet* (2026-11-20, night, branch `feat/review-stability`)
+
+*(Five complete reviews of `ManufacturingOpsAIReady` (the model was only read, and it was byte-identical after the two runs through the page), from the command line and from the deployed page of the feature environment `smcfeatai`. The live `smchecklist` was not touched, and no capacity was resumed, paused or scaled.)*
+
+**The question.** The previous section said that the agents' counts vary between runs. Is the score still trustworthy, and does the variation need a different rule?
+
+**The experiment.** Five reviews of the same model, the same published agents and Skill, nothing changed in between: three from the command line (`scripts/review.mjs`, one alone and two in parallel) and two through the page. All 61 checks assessed, none in error. The score is the checks' (out of 50), worked out with the application's own readiness code from the stored findings.
+
+| Run | Way | Checks, of 50 | pass / warn / fail / n/a |
+|---|---|---:|---|
+| earlier command-line run | command line | 39.0 | 24 / 25 / 8 / 4 |
+| `5E82A168` | page | 37.4 | 23 / 27 / 7 / 4 |
+| `stab-a` | command line | 40.3 | 26 / 23 / 8 / 4 |
+| `stab-b` | command line | 40.2 | 24 / 23 / 10 / 4 |
+| `E9FDC2A0` | page | 39.5 | 25 / 25 / 7 / 4 |
+
+**Mean 39.3, standard deviation 1.2, range 37.4 to 40.3 (2.9 points of 50).** The verdict (*Not ready yet*) and the showstopper that fails (`i57`) were the same in all five, and no showstopper changed status. **7 of the 61 checks changed status** at least once, all of them borderline: `i62` (pass three times, warn twice), `i75` and `i18` (fail four times, warn once), `i19` and `i34` (warn three times, pass twice), `i31` and `i37` (warn four times, fail once). The credit of 12 checks moved by 20 points or more: the counts that the agents give about what is in place move ("key measures 7 of 12", "10 of 15", "1 of 20"), where the counts that the application makes itself (`i09`) came to 88 to 95 % in place in the five runs and the same statuses. The lowest run is mostly one count: `i57` counted 1 of 20 key measures (5 % in place) where the four others counted 7 to 10 of 12 to 15 (the 45 % a failure can earn at most), which is 2 of the 50 points.
+
+**Would another rule be steadier?** The stored findings of the five runs were scored under four variants (a simulation; nothing was changed for it):
+
+| Rule | Mean | Standard deviation | Range |
+|---|---:|---:|---:|
+| the rule of the app (a failure earns up to 45 %, a warning 50 to 95 %) | 39.3 | 1.15 | 2.9 |
+| a failure earns only from counts of tables, columns and measures, which the application can check | 36.8 | 0.48 | 1.1 |
+| a failure earns at most 25 % | 38.2 | 0.79 | 2.0 |
+| the agent's own counts move the credit half as far | 36.9 | 0.83 | 2.1 |
+| the first and the last together | 35.7 | 0.59 | 1.3 |
+
+Every variant lowers the score of every model by 1 to 3.6 points of 50 to take at most 0.7 off the spread. That is harsher, not more accurate, so **the rule stays**, and [Copilot readiness](readiness.md#how-steady-the-score-is-between-two-runs) now says how much a score can move and what to do about a borderline check (**Re-run**, and **Evaluate** for the half of the score that tests the answers).
+
+**What was wrong instead.** The spread is harmless for the verdict and was not for the band. Before an evaluation the card judges the checks against 50 (40 of 50 is 80 %, *High*), and unlike the score out of 100 it did not hold them under the cap of a failing showstopper: two of the five runs earned 40 and would have shown **Not ready yet** with a green *High*, the other three *Medium*, for the same model. The report said "Not ready yet: 40 % (high)" (the wrong unit as well: the card says "40 of 50"), and a test of the report even pinned "Not ready yet: 46 % (high)". The cap now keeps its share of the scale (79 of 100 is 39 of 50) and the band is read from the score the card shows (`readiness.ts`); the report and the approval panel say "39 of 50 from the checks alone (medium)". The five runs now read 37 to 39 of 50 and *Medium*, and `readiness.test.mjs` pins the cap, the confirmed case, a score under the bar, and that with an evaluation the cap is the old 79.
+
+**A second fault of the journey kit.** The one step that failed in the run through the page was "The readiness card agrees with the table": the kit turned "40 of 50" into 80 % of what the checks can earn and compared that with the cap of 79, which is about the 100 points. The app said "Not ready yet, 40 of 50", correctly. The kit now compares the points, `test/e2e-journey.test.js` pins it, and the step also fails if the card calls the score *High* while a showstopper fails (which is what the analysis above found, by hand). The other steps of that run passed: the app opened signed in with its eight agents, the model was chosen from the lists and loaded, the 61 checks were assessed in 25 min (25 pass, 25 warn, 7 fail, 4 not applicable), every verdict said what it found, the model in Fabric was byte-identical, and the browser reported nothing uncaught.
+
+**Resuming a review.** The same journey showed that "Resume last review" only offers the newest run of the account, and loading a model again creates a new, empty run that hides a complete review. The page now also lists the newest review of up to five other models ("Reviews of other models", a **Resume** button for each: "every check has a result" or "partly checked"), and the kit uses it. The state the page gets is built by `earlierReviews` (`review.ts`), which gives nothing if the database cannot tell.
+
+**Checked.** Functions 1,429 tests, frontend and repository suites, typecheck, lint.
+
+**Not verified.** The band, the report and the resume list were tested with the unit tests and not yet seen on the deployed page when this was written; the next sections say what was seen there.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

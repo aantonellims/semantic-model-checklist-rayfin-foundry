@@ -57,6 +57,22 @@ test('the final approval changes the two Copilot settings, so it is asked for wi
   assert.deepEqual(parseE2eArgs(base).phases, ['review', 'improve', 'evaluate']);
 });
 
+test('the changes of an apply can be kept instead of restored, but only for an apply of the improve phase', () => {
+  assert.equal(parseE2eArgs([...base, '--apply', 'ManufacturingOps']).keepApplied, undefined, 'the apply is restored unless it is asked to be kept');
+  assert.equal(parseE2eArgs([...base, '--apply', 'ManufacturingOps', '--keep-applied']).keepApplied, true);
+  assert.throws(() => parseE2eArgs([...base, '--keep-applied']), /needs --apply/);
+  assert.throws(() => parseE2eArgs([...base, '--apply', 'ManufacturingOps', '--phases', 'review,evaluate', '--keep-applied']), /belongs to the improve and approve phases|needs --apply/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'review,approve', '--apply', 'ManufacturingOps', '--keep-applied']), /improve in --phases/);
+});
+
+test('the Improve phase can use the quick wins of the page, with a wait of its own', () => {
+  const options = parseE2eArgs([...base, '--quick-wins', '--quick-wins-minutes', '120']);
+  assert.deepEqual([options.quickWins, options.quickWinsMinutes], [true, 120]);
+  const defaults = parseE2eArgs(base);
+  assert.deepEqual([defaults.quickWins, defaults.quickWinsMinutes], [undefined, 90]);
+  assert.throws(() => parseE2eArgs([...base, '--quick-wins-minutes', '0']), /whole number of at least 1/);
+});
+
 test('the portal address of a model’s settings is the page the portal itself opens from "Open settings page", not the model page that "details" leads to', () => {
   assert.equal(settingsPageUrl({ workspaceId: 'w-1', modelId: 'm-2' }), 'https://app.fabric.microsoft.com/groups/w-1/settings/datasets/m-2?experience=power-bi');
 });
@@ -121,8 +137,11 @@ test('a list is grouped by what is said of each entry, in the order they come', 
 
 test('the score of the readiness card is read in both forms the card uses: out of 100 once an evaluation counts, and out of 50 before', () => {
   // The first real journey after the checks and the evaluation were split 50/50 read "37 of 50" as NaN % and failed a step that had nothing wrong.
+  // The second one compared "40 of 50" (80 % of what the checks can earn, but 40 of the 100 points) with the cap of 79 and failed again: the cap is about the points.
   assert.deepEqual(readScore('Readiness score: 74 %'), { points: 74, outOf: 100, percent: 74, text: '74 %' });
   assert.deepEqual(readScore('Readiness score:\n37 of 50'), { points: 37, outOf: 50, percent: 74, text: '37 of 50' });
+  assert.equal(readScore('Readiness score: 40 of 50').points, 40, 'out of 50 are points of the 100, which is what the cap of 79 holds');
+  assert.equal(readScore('Readiness score: 40 of 50').percent, 80);
   assert.equal(readScore('Readiness score: 5 of 50').percent, 10);
   assert.equal(readScore('Readiness score: 50 of 50').percent, 100);
   assert.equal(readScore('Readiness score:'), undefined);

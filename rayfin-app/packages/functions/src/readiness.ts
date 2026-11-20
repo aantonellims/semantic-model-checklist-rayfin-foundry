@@ -144,14 +144,15 @@ export type ReadinessBand = 'high' | 'medium' | 'low';
 /**
  * The score was held at `at` instead of the points that were earned: a showstopper stops the approval (`blocked`), only the person's word clears one
  * (`confirmed`), or the last evaluation is below its threshold (`evaluation`). Every one of them keeps the score out of the high band and nothing more.
+ * `at` is on the scale of the score: out of 100, or out of `checksMax` while no evaluation counts (79 becomes 39).
  */
 export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' | 'evaluation' }
 export interface Readiness {
   verdict: ReadinessVerdict;
-  /** 0 to 100, whole points. */
+  /** 0 to 100, whole points (0 to `checksMax` while `checksOnly`). */
   score: number;
   band: ReadinessBand;
-  /** Only when true: no evaluation counts yet, so the score is what the checks earned, out of `checksMax`, and the band judges it against that. The evaluation adds the rest. */
+  /** Only when true: no evaluation counts yet, so the score is what the checks earned, out of `checksMax`, and the band and the caps judge it against that. The evaluation adds the rest. */
   checksOnly?: true;
   checksMax?: number;
   /** The score was held at a cap instead of the points earned; it keeps the score out of the high band and nothing more. */
@@ -274,17 +275,19 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const raw = tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points;
   const whole = (value: number) => Math.min(Math.round(value), value < 100 ? 99 : 100);
   const rounded = whole(raw);
-  const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > at ? { at, reason } : undefined);
+  // Without an evaluation that counts, only the checks earn points (at most CHECKS_MAX of 100) and the score is read out of that. The band judges it against what the checks can earn, so that a model is not
+  // called "Low" for not having been tested yet, and the caps keep their share of it (79 of 100 is 39 of 50), so that a model whose showstopper fails is not called "High" either.
+  const checksOnly = !counted;
+  const scaled = (points: number) => (checksOnly ? Math.floor((points * CHECKS_MAX) / 100) : points);
+  const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > scaled(at) ? { at: scaled(at), reason } : undefined);
   const cap = (blocking.length ? held('blocked', BLOCKED_CAP) : undefined)
     ?? (confirmed.length ? held('confirmed', CONFIRMED_CAP) : undefined)
     ?? (gate.state === 'low' ? held('evaluation', EVALUATION_CAP) : undefined);
   const score = cap ? cap.at : rounded;
-  // Without an evaluation that counts, only the checks earn points (at most CHECKS_MAX of 100): the band judges them against what they can earn, so that a model is not called "Low" for not having been tested yet.
-  const checksOnly = !counted;
-  const band = checksOnly ? bandOf(Math.min(100, Math.round((raw / CHECKS_MAX) * 100))) : bandOf(score);
+  const band = bandOf(checksOnly ? Math.min(100, Math.round((score / CHECKS_MAX) * 100)) : score);
   // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
   const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
-  const potential = blocking.length ? Math.min(whole(raw + blocking.reduce((sum, itemId) => sum + stillToEarn(itemId), 0)), stillHeld ?? 100) : undefined;
+  const potential = blocking.length ? Math.min(whole(raw + blocking.reduce((sum, itemId) => sum + stillToEarn(itemId), 0)), stillHeld === undefined ? 100 : scaled(stillHeld)) : undefined;
 
   const caveats: string[] = [];
   if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);

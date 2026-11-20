@@ -271,6 +271,12 @@ describe('the final approval with the readiness', () => {
     expectActions(true);
   });
 
+  it('says the score in the points the card shows while no evaluation counts: out of 50, from the checks alone', () => {
+    setup({ evaluation: OK, readiness: readiness({ score: 37, band: 'medium', checksOnly: true, checksMax: 50, evaluation: { state: 'none', counted: false, points: 0, max: 50 } }) });
+    expect(screen.getByText('37 of 50 from the checks alone (medium), can be enabled, with caveats.')).toBeVisible();
+    expect(screen.queryByText(/37 %/)).toBeNull();
+  });
+
   it('shows the reasons of the server, which name the showstoppers that fail, as advice that never holds the approval', () => {
     setup({ ready: false, reasons: ['1 showstopper still fails (i01). Fix it, or mark it done once you have checked it yourself.'], evaluation: OK, readiness: readiness({ verdict: 'blocked', blocking: ['i01'] }) });
     expect(screen.getByText(/Worth knowing before you approve \(none of this stops you/)).toBeVisible();

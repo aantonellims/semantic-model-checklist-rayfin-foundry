@@ -90,12 +90,13 @@ The score has 100 points, earned in four parts:
 | **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
 
 The checks together can earn **50 points**. While no evaluation counts, the card shows the score **out of 50** and judges the band against that (30 of 50 is *Medium*, 40 of 50 is *High*), so a model that
-has not been tested is not called low for that. The evaluation is the other 50 points.
+has not been tested is not called low for that. The caps below keep their share of it: a failing showstopper holds the checks at **39 of 50** (79 % of 50), so *High* never sits next to *Not ready yet*
+before an evaluation either. The evaluation is the other 50 points.
 
 A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
 either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
 
-- While a showstopper still fails, the score is **held at 79** at most, so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
+- While a showstopper still fails, the score is **held at 79** at most (**39 of 50** while no evaluation counts), so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
   earned: a model whose test questions are answered correctly nine times in ten is not shown as *Low* because one fix is open. (Before 2026-11-20 it was held at 59, and a model that answered 90 % of its questions
   correctly showed 59 % *Low*.)
 - While a showstopper is cleared only because you marked it done, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
@@ -111,10 +112,19 @@ Two examples, for a review of 61 checks without a Data Agent (six of the eight s
   as **85 % (High), Ready to enable**, although many items are still open.
 - The same model with one failing showstopper: 25 + 45 + 7.5 + 2.5 = 80 points, held at **79 % (Medium), Almost ready**: the model answers nine questions in ten, one showstopper stands in the way,
   and putting it right would lift the score to about 85 %. Marked done, the showstopper earns half and the model **can be enabled, with caveats**; once a run makes it pass, it is **85 % (High), Ready to enable**.
-- Before any evaluation, the same checks earn 30 + 7.5 + 2.5 = 40 points: shown as **40 of 50**, which is *High* for the checks alone.
+- Before any evaluation, the same checks earn 30 + 7.5 + 2.5 = 40 points when all six showstoppers pass: shown as **40 of 50**, which is *High* for the checks alone. With one failing showstopper they earn
+  25 + 7.5 + 2.5 = 35 points. A model whose other checks are all in place would earn 25 + 15 + 5 = 45 points, and is shown as **39 of 50 (Medium)**: the showstopper keeps it out of *High* until it passes.
 
 Without an evaluation the most a model can earn is 50 points: the app says so, and **Evaluate** is the way to the rest. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
+
+### How steady the score is between two runs
+
+An AI agent assesses each check, so two reviews of the same model can differ a little. It was measured on five complete reviews of the same model (61 checks, no change to the model between them):
+the checks score moved by **1.2 points of 50** (standard deviation; 37.4 to 40.3 before the cap above), the verdict and the failing showstopper were the same in all five, and **7 of the 61 checks** changed status at least
+once, always the borderline ones (a warning that was a pass in another run, or the reverse). The counts that agents give about what is in place ("7 of 12 key measures") move more than the counts that the application measures itself,
+which is why the descriptions (`i09`) are counted by the application and are identical from run to run. Use a row's **Re-run** to settle a borderline check, and use **Evaluate** for the half of the score
+that tests the answers instead of reading the model. The experiment is in [the validation notes](validation.md#how-steady-the-score-is-between-two-runs-and-a-band-that-said-high-next-to-not-ready-yet-2026-11-20-night-branch-featreview-stability).
 
 ### A warning earns what is already in place
 

@@ -268,6 +268,20 @@ export function runFrom(value: unknown): Run {
     ...(typeof run.createdAt === 'string' && run.createdAt ? { createdAt: run.createdAt } : {}),
   };
 }
+
+/** The reviews of other models that the server offers for resuming. An entry that cannot be read is left out (never the whole list), and a server that does not send the list offers none. */
+export const MAX_EARLIER_REVIEWS = 6;
+export function earlierRunsFrom(value: unknown): Run[] {
+  if (!Array.isArray(value)) return [];
+  const runs: Run[] = [];
+  for (const entry of value) {
+    try {
+      const run = runFrom(entry);
+      if (run.id && run.displayName && !runs.some((other) => other.id === run.id)) runs.push(run);
+    } catch { /* an entry that is not a review is not offered */ }
+  }
+  return runs.slice(0, MAX_EARLIER_REVIEWS);
+}
 export function healthFrom(value: unknown): FoundryHealth {
   const health = object(value);
   return {

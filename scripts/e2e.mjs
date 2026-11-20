@@ -25,7 +25,9 @@ What it does
   --phases <list>         review,improve,evaluate,approve (default: the first three). Improve works on the findings of a Review: without review it needs --url of a rig or an app that already holds one.
                           approve is the final approval for Copilot: it reads the readiness card, marks the showstoppers that fail as done (the only items the approval waits for), turns the two Copilot settings on in the portal and puts them back, so it needs --apply
   --proposals <n>         findings the agent proposes a change for on the Improve page (default 3)
+  --quick-wins            instead of --proposals: use the page's "Propose all quick wins" (the agent works through every quick win, one after another); --quick-wins-minutes <n> limits the wait (default 90)
   --apply "<model name>"  also back up, apply, check, re-run and restore (Improve), and approve then put back the Copilot settings (Approve): writes to the model, so give its exact name (use a copy you own)
+  --keep-applied          with --apply: leave the changes of the apply in the model instead of restoring the first backup (the backup stays in the app; use it on a copy you want to show improved)
   --account <user>        the account to choose when the Microsoft sign-in of the portal asks which one (Approve, with --cdp)
   --out <folder>          where the report goes (default reports/e2e/<time>-<model>)
   --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
@@ -35,17 +37,17 @@ What it does
 Exit code: 0 when every step passed, 1 when a step failed, 2 when the environment blocked the run (a capacity that refuses requests or is paused).
 `;
 
-const NUMBERS = { proposals: 3, 'review-minutes': 60, 'evaluate-minutes': 45, 'min-questions': 20, wait: 0 };
+const NUMBERS = { proposals: 3, 'review-minutes': 60, 'evaluate-minutes': 45, 'min-questions': 20, wait: 0, 'quick-wins-minutes': 90 };
 const PHASES = ['review', 'improve', 'evaluate', 'approve'];
 const DEFAULT_PHASES = ['review', 'improve', 'evaluate'];
 
 export function parseE2eArgs(argv) {
-  const options = { environment: 'smcfeatai', phases: [...DEFAULT_PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait };
+  const options = { environment: 'smcfeatai', phases: [...DEFAULT_PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait, quickWinsMinutes: NUMBERS['quick-wins-minutes'] };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (!flag.startsWith('--')) throw new Error(`Unexpected argument "${flag}".\n${USAGE}`);
     const key = flag.slice(2);
-    if (['headed', 'no-build', 'help'].includes(key)) { options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = true; continue; }
+    if (['headed', 'no-build', 'help', 'keep-applied', 'quick-wins'].includes(key)) { options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = true; continue; }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`--${key} needs a value.\n${USAGE}`);
     index += 1;
@@ -71,6 +73,7 @@ export function parseE2eArgs(argv) {
   if (options.url && !options.cdp && !local) throw new Error(`--url needs --cdp: the deployed app asks for a Microsoft sign-in that only a signed-in browser can pass.\n${USAGE}`);
   if (options.apply !== undefined && options.apply !== options.model) throw new Error(`--apply writes to the model, so it must repeat the model's exact name: --apply "${options.model}" (got "${options.apply}").`);
   if (options.apply !== undefined && !options.phases.includes('improve') && !options.phases.includes('approve')) throw new Error('--apply belongs to the improve and approve phases, which --phases leaves out.');
+  if (options.keepApplied && (options.apply === undefined || !options.phases.includes('improve'))) throw new Error('--keep-applied belongs to the apply of the improve phase: it needs --apply "<the model\'s exact name>" and improve in --phases.');
   // The approval turns the two Copilot settings of the model on and then puts them back: that is a write to the model, to be asked for as the apply of Improve is.
   if (options.phases.includes('approve') && options.apply === undefined) throw new Error(`--phases with approve needs --apply "${options.model}": the approval changes the model's two Copilot settings (and puts them back), so name the model again, and use a copy you own.`);
   // The plan of the Improve page and the sign-offs of the approval are made of the findings of a Review; a rig that starts with the journey has none to resume.

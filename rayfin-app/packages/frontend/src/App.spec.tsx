@@ -289,6 +289,61 @@ describe('Foundry-backed Fabric checklist', () => {
     await screen.findByRole('listbox', { name: 'Workspace' });
     expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+  });
+
+  it('also offers the newest review of each other model, and resumes the one that is chosen instead of the last', async () => {
+    const other = { ...run, id: 'run-other', displayName: 'Other model', status: 'complete', createdAt: '2026-11-01T09:12:00.000Z' };
+    store.saved.results = [finding('i01')];
+    store.earlier = [other, { ...other, id: 'run-partial', displayName: 'Half-checked model', status: 'partial' }];
+    render(<App />);
+    expect(await screen.findByRole('group', { name: 'Last review' })).toHaveTextContent('Last review: Sample model');
+    const list = screen.getByRole('group', { name: 'Reviews of other models' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+    expect(list).toHaveTextContent(/Other model · started .*2026.* · every check has a result/);
+    expect(list).toHaveTextContent('Half-checked model');
+    expect(list).toHaveTextContent('partly checked');
+    expect(api.reviewState.invoke).not.toHaveBeenCalled();
+
+    fireEvent.click(within(list).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByText('Finding for i01')).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenCalledWith({ runId: 'run-other' }, { timeoutMs: 90_000 });
+    expect(api.reviewState.invoke).not.toHaveBeenCalledWith({ runId: run.id }, expect.anything());
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Last review' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Change model' })).toBeVisible();
+  });
+
+  it('offers the earlier reviews even when the last one cannot be resumed, and keeps them when a chosen one cannot be restored', async () => {
+    const other = { ...run, id: 'run-other', displayName: 'Other model', status: 'complete' };
+    api.getHostedState.invoke.mockResolvedValue({ sections, run: { ...run, status: 'error' }, earlier: [other], auth: authSettings });
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('Data service unavailable'));
+    render(<App />);
+    const list = await screen.findByRole('group', { name: 'Reviews of other models' });
+    expect(within(list).getByText('Earlier reviews')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Resume last review' })).toBeNull();
+    fireEvent.click(within(list).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Data service unavailable');
+    expect(screen.getByRole('group', { name: 'Reviews of other models' })).toBeVisible();
+    fireEvent.click(within(screen.getByRole('group', { name: 'Reviews of other models' })).getByRole('button', { name: /^Resume the review of Other model/ }));
+    expect(await screen.findByRole('button', { name: 'Change model' })).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenLastCalledWith({ runId: 'run-other' }, { timeoutMs: 90_000 });
+  });
+
+  it('ignores a list of earlier reviews that is not a list of reviews, and drops it once a model is loaded', async () => {
+    for (const earlier of ['nope', [null, 5, { id: '', displayName: '' }], undefined]) {
+      api.getHostedState.invoke.mockResolvedValue({ sections, run: null, earlier, auth: authSettings });
+      const view = render(<App />);
+      await screen.findByRole('listbox', { name: 'Workspace' });
+      expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
+      view.unmount();
+    }
+    store.earlier = [{ ...run, id: 'run-other', displayName: 'Other model', status: 'complete' }];
+    api.getHostedState.invoke.mockImplementation(async () => ({ sections: store.saved.sections, run: store.saved.run, earlier: store.earlier, owner: 'owner', auth: authSettings }));
+    render(<App />);
+    await screen.findByRole('group', { name: 'Reviews of other models' });
+    await loadChosenModel(guid(1), guid(11));
+    expect(screen.queryByRole('group', { name: 'Reviews of other models' })).toBeNull();
   });
 
   it('does not offer a review that is still being prepared or ended in an error', async () => {

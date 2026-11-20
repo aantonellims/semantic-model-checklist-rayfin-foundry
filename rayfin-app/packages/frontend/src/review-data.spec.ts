@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
+  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
   type Readiness,
 } from '@/review-data';
 
@@ -23,6 +23,18 @@ describe('server data decoding', () => {
   it('decodes decoded and JSON-encoded function outputs alike', () => {
     expect(functionOutput({ a: 1 })).toEqual({ a: 1 });
     expect(functionOutput('{"a":1}')).toEqual({ a: 1 });
+  });
+
+  it('reads the reviews of other models that the server offers, leaving out what is not a review and keeping the list short', () => {
+    const entry = (id: string, extra: Record<string, unknown> = {}) => ({ id, displayName: `Model ${id}`, modelUrl: `https://app.powerbi.com/groups/w/modeling/${id}`, dataAgentUrl: '', agentModel: 'm', status: 'complete', ...extra });
+    expect(earlierRunsFrom(undefined)).toEqual([]);
+    expect(earlierRunsFrom('nope')).toEqual([]);
+    expect(earlierRunsFrom({ id: 'x' })).toEqual([]);
+    expect(earlierRunsFrom([entry('a', { createdAt: '2026-11-01T09:12:00.000Z' }), null, 5, 'x', { id: 'b' }, { displayName: 'No id' }, entry('a'), entry('c', { status: 'partial' })])).toEqual([
+      { id: 'a', displayName: 'Model a', modelUrl: 'https://app.powerbi.com/groups/w/modeling/a', dataAgentUrl: '', agentModel: 'm', status: 'complete', createdAt: '2026-11-01T09:12:00.000Z' },
+      { id: 'c', displayName: 'Model c', modelUrl: 'https://app.powerbi.com/groups/w/modeling/c', dataAgentUrl: '', agentModel: 'm', status: 'partial' },
+    ]);
+    expect(earlierRunsFrom(Array.from({ length: 20 }, (_, index) => entry(`r${index}`)))).toHaveLength(MAX_EARLIER_REVIEWS);
   });
 
   it('decodes the approval contract, keeping optional setting fields only when present', () => {

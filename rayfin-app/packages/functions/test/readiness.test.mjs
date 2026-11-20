@@ -300,6 +300,25 @@ test('without an evaluation that counts the checks are scored out of 50 and the 
   assert.equal(assess({ i02: 'fail', i05: 'fail', i06: 'fail', i08: 'fail' }, { evaluation: evaluated(0) }).band, 'low', 'a counted evaluation of 0 % is judged out of 100: 35 points is Low');
 });
 
+test('a failing showstopper keeps the checks out of the high band before an evaluation as well: 79 of 100 is 39 of 50', () => {
+  // One showstopper of five fails: the checks earn 44 of 50 (88 %), which would be "High" next to a verdict that says "Not ready yet".
+  const failing = assessWide({ i57: 'fail' });
+  assert.deepEqual([failing.checksOnly, failing.verdict, failing.score, failing.band, failing.cap], [true, 'blocked', 39, 'medium', { at: 39, reason: 'blocked' }]);
+  assert.equal(failing.potential, 50, 'what the fix is worth is said in the same points');
+  // The word of the person is not evidence either: a showstopper marked done still keeps the score out of the high band until a run confirms it.
+  const confirmed = assessWide({ i57: 'fail' }, { signoffs: [{ itemId: 'i57', done: true }] });
+  assert.deepEqual([confirmed.verdict, confirmed.score, confirmed.band, confirmed.cap?.reason], ['conditional', 39, 'medium', 'confirmed']);
+  // Nothing is held when nothing fails, or when the score is under the bar anyway.
+  assert.deepEqual([assessWide({}).score, assessWide({}).band, assessWide({}).cap], [50, 'high', undefined]);
+  const lower = assessWide({ i57: 'fail', i02: 'fail', i05: 'fail', i06: 'fail' });
+  assert.deepEqual([lower.score, lower.band, lower.cap], [33, 'medium', undefined]);
+  // A band does not depend on how the checks round: 39.4 of 50 and 39 of 50 are both under the bar of 40.
+  assert.equal(assessWide({ i57: 'fail' }).band, assessWide({ i57: 'fail', i04: 'warn' }).band);
+  // Once an evaluation counts the score is out of 100 and the cap is the old one.
+  const tested = assessWide({ i57: 'fail' }, { evaluation: evaluated(0.9) });
+  assert.deepEqual([tested.checksOnly, tested.score, tested.cap], [undefined, BLOCKED_CAP, { at: BLOCKED_CAP, reason: 'blocked' }]);
+});
+
 test('a review that is not complete is incomplete, a failing showstopper still wins, and an empty checklist is incomplete too', () => {
   const partial = assessReadiness({ sections: small, findings: results({ i02: 'not run', i05: 'not run', i06: 'error' }), signoffs: [], evaluation: evaluated(1) });
   assert.deepEqual([partial.verdict, partial.missing, partial.errored, partial.tiers.important.notAssessed], ['incomplete', 2, 1, 3]);

@@ -35,7 +35,7 @@ async function readiness(page) {
   if (!(await card.count())) return undefined;
   const title = (await card.getByRole('heading', { level: 2 }).innerText()).trim();
   const shown = readScore(await card.getByText('Readiness score:').locator('xpath=..').innerText());
-  const score = shown?.percent ?? NaN;
+  const score = shown?.points ?? NaN;
   const scoreText = shown?.text ?? 'no score';
   const showstoppers = await card.getByRole('list', { name: 'Showstoppers' }).locator('li').evaluateAll((items) => items.map((item) => ({
     state: item.getAttribute('data-state'), id: item.getAttribute('data-item') ?? '', text: item.innerText.replace(/\s+/g, ' ').trim(),
@@ -323,7 +323,7 @@ export async function approvalPhase(world) {
       expect(/## Remediation sign-off/.test(markdown), 'the report has the "Remediation sign-off" section');
       expect(new RegExp(`${state.signoffs.done} of ${state.signoffs.actionable} actionable items marked done by the reviewer`).test(markdown), `the report says that ${state.signoffs.done} of ${state.signoffs.actionable} items are marked done`);
       expect(/## Copilot readiness/.test(markdown), 'the report has the "Copilot readiness" section');
-      expect(new RegExp(`\\*\\*(${VERDICTS.join('|')}): \\d+ % \\((high|medium|low)\\)\\.`).test(markdown), 'the report states the verdict and the score');
+      expect(new RegExp(`\\*\\*(${VERDICTS.join('|')}): (\\d+ %|\\d+ of \\d+ from the checks alone) \\((high|medium|low)\\)\\.`).test(markdown), 'the report states the verdict and the score, in the points the card shows');
       expect(/\| Showstopper \| Status \| State \|/.test(markdown), 'the report lists every showstopper with its state');
       expect(/## Final Copilot approval/.test(markdown), 'the report has the "Final Copilot approval" section');
       expect(new RegExp(`- ${APPROVED}: attested \\(manual\\)`).test(markdown), `the report says "${APPROVED}" was attested manually`);

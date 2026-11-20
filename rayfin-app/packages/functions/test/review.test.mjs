@@ -107,6 +107,7 @@ test('a missing Foundry secret is a health failure without hiding the saved app 
 test('the app is only offered a last review that this account can continue', async () => {
   const { ctx, rows } = testStore();
   assert.equal(JSON.parse(await hostedState(ctx)).run, null);
+  assert.deepEqual(JSON.parse(await hostedState(ctx)).earlier, [], 'no review, none to offer');
 
   // A review from before per-user sign-in records no account, so it can never be continued and must not look loaded.
   rows.ReviewRun.push({
@@ -131,6 +132,84 @@ test('the app is only offered a last review that this account can continue', asy
     stored.status = status;
     assert.equal(JSON.parse(await hostedState(ctx)).run.status, status);
   }
+});
+
+test('the app also offers the newest review of every other model that has results, and only the ones this account can continue', async () => {
+  const { ctx, rows } = testStore();
+  const urlOf = (digit) => `https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-00000000000${digit}`;
+  const start = async (digit, status, minute) => {
+    const { run } = JSON.parse(await prepareReview(ctx, urlOf(digit), '', token));
+    Object.assign(rows.ReviewRun.find((row) => row.id === run.id), { status, createdAt: new Date(`2026-11-20T10:${minute}:00Z`) });
+    return run.id;
+  };
+  const olderOfB = await start(3, 'complete', '00');
+  const a = await start(2, 'complete', '01');
+  const b = await start(3, 'partial', '02');
+  const c = await start(4, 'ready', '03');
+  const earlier = async () => JSON.parse(await hostedState(ctx)).earlier.map((entry) => entry.id);
+
+  // The last review is offered as before; the others are the newest of each other model that has results (a review nothing was checked in is not one).
+  assert.equal(JSON.parse(await hostedState(ctx)).run.id, c);
+  assert.deepEqual(await earlier(), [b, a], 'one review for each other model, newest first, and not the older review of the model that has a newer one');
+  const [first] = JSON.parse(await hostedState(ctx)).earlier;
+  assert.deepEqual(Object.keys(first).sort(), ['agentModel', 'createdAt', 'dataAgentUrl', 'displayName', 'id', 'modelUrl', 'status']);
+  assert.equal(first.modelUrl, urlOf(3));
+  assert.notEqual(olderOfB, b);
+
+  // The model of the last review is not offered twice, and an address written another way is still the same model.
+  const again = await start(2, 'complete', '04');
+  const state = JSON.parse(await hostedState(ctx));
+  assert.equal(state.run.id, again);
+  assert.deepEqual(state.earlier.map((entry) => entry.id), [b], 'the review of the model that is offered as the last one is not offered again');
+  rows.ReviewRun.find((row) => row.id === a).modelUrl = urlOf(2).replace('app.powerbi.com', 'app.fabric.microsoft.com').replace('/modeling/', '/semanticmodels/');
+  assert.deepEqual(await earlier(), [b]);
+
+  // A review from before per-user sign-in cannot be continued, so it is never offered, and it hides nothing behind it.
+  rows.ReviewRun.push({ id: 'legacy', owner_id: 'test-owner', modelUrl: urlOf(5), dataAgentUrl: '', agentModel: 'x', displayName: 'Old model', status: 'complete', createdAt: new Date('2026-11-20T10:30:00Z') });
+  const withLegacy = JSON.parse(await hostedState(ctx));
+  assert.equal(withLegacy.run, null);
+  assert.deepEqual(withLegacy.earlier.map((entry) => entry.id), [again, b]);
+
+  // At most five, however many models there are.
+  for (const digit of [6, 7, 8, 9]) await start(digit, 'complete', `1${digit}`);
+  rows.ReviewRun.find((row) => row.id === 'legacy').status = 'error';
+  assert.equal((await earlier()).length, 5);
+});
+
+test('a database that cannot tell about the earlier reviews does not stop the app from opening, and offers none', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const { ctx, rows } = testStore();
+  const urlOf = (digit) => `https://app.powerbi.com/groups/00000000-0000-0000-0000-000000000001/modeling/00000000-0000-0000-0000-00000000000${digit}`;
+  const ids = [];
+  for (const [digit, minute] of [[2, '00'], [3, '01']]) {
+    const { run } = JSON.parse(await prepareReview(ctx, urlOf(digit), '', token));
+    Object.assign(rows.ReviewRun.find((row) => row.id === run.id), { status: 'complete', createdAt: new Date(`2026-11-20T10:${minute}:00Z`) });
+    ids.push(run.id);
+  }
+  const data = ctx.getDataClient();
+  const real = data.AgentArtifact;
+  // The last review's account can be read; the one of the other model cannot.
+  const flaky = {
+    ...ctx,
+    getDataClient: () => ({
+      ...data,
+      AgentArtifact: {
+        ...real,
+        select: (fields) => {
+          const query = real.select(fields);
+          const where = query.where.bind(query);
+          query.where = (filter) => {
+            if (filter?.referenceId?.eq === ids[0]) throw new Error('HTTP Error 503');
+            return where(filter);
+          };
+          return query;
+        },
+      },
+    }),
+  };
+  const state = JSON.parse(await hostedState(flaky));
+  assert.equal(state.run.id, ids[1], 'the last review is still offered');
+  assert.deepEqual(state.earlier, [], 'and the others are left out instead of failing the page');
 });
 
 test('model preparation validates and normalizes inputs and the user token before reading or storing anything', async () => {

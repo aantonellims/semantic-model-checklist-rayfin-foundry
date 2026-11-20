@@ -38,7 +38,8 @@ export function expect(condition, message) {
 
 /**
  * The score of the readiness card as the card says it: "74 %" once an evaluation counts, and "37 of 50" before (the checks alone earn up to 50 of the 100 points).
- * `percent` is the same score on the scale of 100, so that "held at 79 or less" can be read from either form.
+ * `points` are the points on the scale of 100, which is what the cap ("held at 79 or less") and the bands are about: "37 of 50" is 37 points, not 74.
+ * `percent` is the share of what the card can earn, to read how much of it is done.
  */
 export function readScore(text) {
   const outOf = /(\d+)\s+of\s+(\d+)/.exec(String(text ?? ''));

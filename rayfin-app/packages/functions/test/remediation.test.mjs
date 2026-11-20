@@ -286,8 +286,8 @@ test('a report that opens with the executive summary says that the summary is ol
   await writeArtifact(ctx, runId, 'summary', '### Verdict\n**The model should not be enabled for Copilot yet.** i57 has to be fixed first.');
   const before = JSON.parse(await reviewReport(ctx, runId));
   assert.match(before.markdown, /should not be enabled for Copilot yet/);
-  assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 46 % \(high\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
-  assert.match(before.markdown, /\*\*Not ready yet: 46 % \(high\)\. Putting that showstopper right would lift it to about \d+ %\.\*\*/, 'the report says what the fix is worth');
+  assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 39 of 50 from the checks alone \(medium\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
+  assert.match(before.markdown, /\*\*Not ready yet: 39 of 50 from the checks alone \(medium\)\. The score is held at 39 while a showstopper still fails\. Putting that showstopper right would lift it to about \d+ of 50\.\*\*/, 'the report says what the fix is worth, in the points the card shows, and that a failing showstopper keeps the score out of the high band');
   assert.match(before.html, /<p><em>The summary at the top of this report was written when the checks finished\. This section says where the model stands now/);
 
   await setItemSignoff(ctx, runId, 'i57', true);
@@ -316,7 +316,7 @@ test('the exported report lists what was remediated, what is pending, the approv
   await setItemSignoff(ctx, runId, 'i57', true);
   const report = JSON.parse(await reviewReport(ctx, runId));
   assert.match(report.markdown, /## Remediation sign-off/);
-  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 48 % \(high\)\.\*\*/);
+  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 48 of 50 from the checks alone \(high\)\.\*\*/);
   assert.match(report.markdown, /\| Showstoppers \| 7 of 8 pass, 1 warn \| 28.1 of 30 \|/);
   assert.match(report.markdown, /\| Evaluation \| not evaluated \| 0 of 50 \|/);
   assert.match(report.markdown, /\| i57 .* \| warn \| Warning: worth a look \|/);

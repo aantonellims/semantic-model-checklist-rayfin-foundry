@@ -56,11 +56,50 @@ const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODE
 
 export async function hostedState(ctx: StoreContext): Promise<string> {
   const runs = await withRetry('find the last review', () => ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
-    .orderBy({ createdAt: 'desc' }).first(1).execute());
+    .orderBy({ createdAt: 'desc' }).first(SCANNED_REVIEWS).execute());
   const latest = runs[0];
   // The app offers the last review for resuming only when it can be continued: it finished loading and records who started it.
   const resumable = !!latest && latest.status !== 'preparing' && latest.status !== 'error' && await hasRunIdentity(ctx, latest.id);
-  return JSON.stringify({ sections: checklist(), run: resumable ? latest : null, owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
+  const offered = resumable ? latest : undefined;
+  return JSON.stringify({ sections: checklist(), run: offered ?? null, earlier: await earlierReviews(ctx, runs, offered), owner: ownerId(ctx), auth: authSettings(userAuthConfig(ctx)) });
+}
+
+/** How many reviews of other models the app offers next to the last one, and how many of the newest reviews it looks through to find them. */
+const EARLIER_REVIEWS = 5;
+const SCANNED_REVIEWS = 40;
+
+/** The model a review is of, the same whichever address of it was pasted. */
+function modelKey(run: { modelUrl: string; dataAgentUrl: string }): string {
+  let model = run.modelUrl.trim().toLowerCase();
+  try {
+    const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
+    model = `${workspaceId}/${modelId}`.toLowerCase();
+  } catch { /* an address that cannot be read stays what it is */ }
+  return `${model}|${String(run.dataAgentUrl ?? '').trim().toLowerCase()}`;
+}
+
+/**
+ * The reviews of other models that this account can continue, one for each model (its newest review that has results), so that comparing two models or showing
+ * one after the other does not lose the review of the model that was not the last. A lookup that fails offers nothing: it must never stop the app from opening.
+ */
+async function earlierReviews<T extends { id: string; status: string; modelUrl: string; dataAgentUrl: string }>(ctx: StoreContext, runs: readonly T[], offered?: T): Promise<T[]> {
+  try {
+    const seen = new Set(offered ? [modelKey(offered)] : []);
+    const candidates: T[] = [];
+    for (const run of runs) {
+      if (run.id === offered?.id || (run.status !== 'partial' && run.status !== 'complete')) continue;
+      const key = modelKey(run);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(run);
+      if (candidates.length >= EARLIER_REVIEWS + 3) break;
+    }
+    const found = await pool(candidates, 4, async (run) => ((await hasRunIdentity(ctx, run.id)) ? run : undefined));
+    return found.filter((run): run is T => !!run).slice(0, EARLIER_REVIEWS);
+  } catch {
+    console.error('Could not list the reviews of other models.');
+    return [];
+  }
 }
 
 /** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential. */
