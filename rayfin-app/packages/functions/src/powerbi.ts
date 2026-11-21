@@ -1,10 +1,53 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { CAPACITY_LIMIT_TEXT, isCapacityLimit, isQueryBlock } from './core/capacity.js';
 import { publicError } from './errors.js';
 import { blockedUntil, parseVerifiedAnswersExport, unavailable, type ServiceCopilot } from './serviceCopilot.js';
 
 const ENDPOINT = 'https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring';
+const POWER_BI_API = 'https://api.powerbi.com/v1.0/myorg';
+/** A query that the REST API has not answered in this time is given up: the MCP server gives a query 45 seconds. */
+const REST_QUERY_MS = 50_000;
+/** The failure of a result that the REST API began to send and did not finish: the service is to blame, and the query may be sent again like any lost connection (`TRANSPORT_FAILURE` of eval.ts). */
+const REST_CUT_SHORT = 'Power BI service error (the connection ended before the result was read).';
+/** How long this process leaves the MCP endpoint alone after Power BI blocked it, while the queries go to the REST API. */
+const MCP_BLOCK_MEMORY_MS = 10 * 60_000;
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : '');
+
+/** The one person of a token that cannot be read (the tests', or none that Power BI would accept). */
+const ANYONE = '';
+
+/** Whose token it is: its `oid`, read and not verified (the token is only forwarded to Power BI, which verifies it), because it only keys a memory. */
+function whoOf(token: string): string {
+  try {
+    const claims: unknown = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
+    return record(claims) && typeof claims.oid === 'string' ? claims.oid.toLowerCase() : ANYONE;
+  } catch {
+    return ANYONE;
+  }
+}
+
+const blockedUntilByPerson = new Map<string, number>();
+const forgetEnded = (now: number): void => { for (const [person, until] of blockedUntilByPerson) if (until <= now) blockedUntilByPerson.delete(person); };
+
+/**
+ * What this process knows about Power BI blocking its MCP endpoint (HTTP 429, `RequestBlocked`). Power BI limits how often one person may ask, and a block has lasted for
+ * hours, whatever time its message gives. A request made during a block may only prolong it, so for a while the queries of that person are not sent to the endpoint but to
+ * the REST API (`executeQueries`), which has limits of its own and kept answering all along. Someone else is not affected: the block is theirs who was given it. The
+ * verified answers can only be read through the MCP endpoint, which is asked whenever they are read (a review loads them, and the checks that need them read them again),
+ * so they say that they could not be read while it blocks.
+ */
+export const mcpBlock = {
+  /** Whether anybody is known to be blocked: when nobody is, a query goes the way it always went, and does not even read whose token it holds. */
+  any: (now: number = Date.now()): boolean => { forgetEnded(now); return blockedUntilByPerson.size > 0; },
+  active: (who: string = ANYONE, now: number = Date.now()): boolean => (blockedUntilByPerson.get(who) ?? 0) > now,
+  remember: (who: string = ANYONE, now: number = Date.now()): void => { forgetEnded(now); blockedUntilByPerson.set(who, now + MCP_BLOCK_MEMORY_MS); },
+  forget: (): void => blockedUntilByPerson.clear(),
+};
+
+/** A block of the MCP endpoint. What the engine says about a query starts with "Power BI MCP:" and is final, whatever names it echoes: a column called RequestBlocked is a column. */
+const isMcpBlock = (error: unknown): boolean => !messageOf(error).startsWith('Power BI MCP:') && isQueryBlock(error);
 
 function toolData(result: unknown): unknown {
   if (!record(result) || !Array.isArray(result.content)) throw new Error('Power BI MCP returned an invalid response.');
@@ -27,6 +70,56 @@ export function readOnlyDax(query: unknown): string {
   return query;
 }
 
+/** A signal that aborts when either of the two does (`AbortSignal.any` needs a newer Node than the app promises). */
+function either(a: AbortSignal, b: AbortSignal): AbortSignal {
+  const both = new AbortController();
+  for (const signal of [a, b]) {
+    if (signal.aborted) both.abort(signal.reason);
+    else signal.addEventListener('abort', () => both.abort(signal.reason), { once: true });
+  }
+  return both.signal;
+}
+
+/** The words of Power BI's own block, so that everything that reads them (the pause before a second try, the stop of a run) reads the answer of the REST API too. */
+function blockSentence(until: number): string {
+  const date = new Date(until);
+  const hour = date.getUTCHours();
+  const clock = `${hour % 12 || 12}:${String(date.getUTCMinutes()).padStart(2, '0')}:${String(date.getUTCSeconds()).padStart(2, '0')} ${hour < 12 ? 'AM' : 'PM'}`;
+  return `Request is blocked by the upstream service until: ${date.getUTCMonth() + 1}/${date.getUTCDate()}/${date.getUTCFullYear()} ${clock} (UTC)`;
+}
+
+/** What the REST API says about a query that it refused: the messages of its details (the engine's own words), else its message. */
+function restReason(text: string): string {
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { return text.replace(/\s+/g, ' ').slice(0, 300); }
+  const error = record(body) && record(body.error) ? body.error : undefined;
+  const pbi = error && record(error['pbi.error']) ? error['pbi.error'] : undefined;
+  const details = pbi && Array.isArray(pbi.details) ? pbi.details : [];
+  const messages = details.flatMap((entry): string[] => (
+    record(entry) && record(entry.detail) && typeof entry.detail.value === 'string' && (entry.code === undefined || entry.code === 'DetailsMessage') ? [entry.detail.value] : []));
+  const said = messages.length ? messages.join(' ') : error && typeof error.message === 'string' ? error.message : error && typeof error.code === 'string' ? error.code : '';
+  return said.replace(/\s+/g, ' ').slice(0, 500);
+}
+
+/**
+ * The failure of a query sent to the REST API, in the words the rest of the app already reads. What the engine says about a query starts with "Power BI MCP:", whichever way
+ * the query was sent, and is final; a block is worded as Power BI words it; a capacity that is over its limits is worded as the app words it everywhere (`CAPACITY_LIMIT_TEXT`).
+ */
+function restFailure(status: number, text: string, retryAfter: string | null, now: number): Error {
+  if (isCapacityLimit(text)) return new Error(CAPACITY_LIMIT_TEXT);
+  const reason = restReason(text);
+  if (status === 429) {
+    const seconds = Number(retryAfter);
+    return new Error(blockSentence(now + (Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 120_000)));
+  }
+  if (status === 400) return new Error(`Power BI MCP: DAX query execution failed: ${reason || 'the query was refused.'}`);
+  if (status === 401) return new Error('Power BI did not accept the sign-in for this query (HTTP 401). Sign in again.');
+  if (status === 403) return new Error('Power BI refused the query (HTTP 403): the signed-in person needs the Build permission on this model.');
+  if (status === 404) return new Error('Power BI could not find this model (HTTP 404).');
+  if (status >= 500) return new Error(`Power BI service error (HTTP ${status}).`);
+  return new Error(`Power BI answered HTTP ${status}${reason ? `: ${reason}` : ''}.`);
+}
+
 const newClient = () => new Client({ name: 'semantic-model-checklist', version: '1.0.0' });
 
 /** The agent only gets Execute on a server-pinned connection, never the authoring tool set. */
@@ -37,6 +130,8 @@ export class PowerBiQueries {
   constructor(private readonly scope: {
     workspaceId: string; modelId: string; modelName: string;
     getWorkspaceName(): Promise<string>; getToken(): Promise<string>;
+    /** How long a query sent to the REST API may take (default `REST_QUERY_MS`). */
+    restTimeoutMs?: number;
   }) {}
 
   /**
@@ -80,6 +175,19 @@ export class PowerBiQueries {
 
   async execute(query: string, maxRows = 100, signal: AbortSignal = AbortSignal.timeout(180_000)) {
     const dax = readOnlyDax(query);
+    // While Power BI blocks the MCP endpoint for this person, and for a while after it did, the queries go to the REST API: the checks and the evaluation go on, and the block is not asked again.
+    // When nobody is known to be blocked the query goes the way it always went, without reading the token first.
+    if (mcpBlock.any() && mcpBlock.active(whoOf(await this.scope.getToken()))) return this.executeRest(dax, maxRows, signal);
+    try {
+      return await this.executeMcp(dax, maxRows, signal);
+    } catch (error) {
+      if (!isMcpBlock(error)) throw error;
+      mcpBlock.remember(whoOf(await this.scope.getToken()));
+      return this.executeRest(dax, maxRows, signal);
+    }
+  }
+
+  private async executeMcp(dax: string, maxRows: number, signal: AbortSignal) {
     const connectionName = await this.pinned(signal);
     signal.throwIfAborted();
     const started = Date.now();
@@ -94,6 +202,46 @@ export class PowerBiQueries {
       executionTimeMs: typeof data.executionTimeMs === 'number' ? data.executionTimeMs : undefined,
       requestTimeMs: Date.now() - started,
     };
+  }
+
+  /** The same query through Power BI's REST API (`executeQueries`), as the signed-in person, by the ids of the model: the result has the shape that the MCP server gives it. */
+  private async executeRest(dax: string, maxRows: number, signal: AbortSignal) {
+    const token = await this.scope.getToken();
+    signal.throwIfAborted();
+    const started = Date.now();
+    const timeoutMs = this.scope.restTimeoutMs ?? REST_QUERY_MS;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const timedOut = () => new Error(`Request timed out after ${timeoutMs}ms`);
+    let response: Response;
+    try {
+      response = await fetch(`${POWER_BI_API}/groups/${this.scope.workspaceId}/datasets/${this.scope.modelId}/executeQueries`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ queries: [{ query: dax }], serializerSettings: { includeNulls: true } }),
+        signal: either(signal, timeout),
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw timeout.aborted ? timedOut() : error;
+    }
+    let text = '';
+    try {
+      text = await response.text();
+    } catch {
+      signal.throwIfAborted();
+      if (timeout.aborted) throw timedOut();
+      // A refusal is read by its status, with or without its words; a result that was cut short is no result, and is not an empty one.
+      if (response.ok) throw new Error(REST_CUT_SHORT);
+    }
+    if (!response.ok) throw restFailure(response.status, text, response.headers.get('retry-after'), Date.now());
+    let body: unknown;
+    try { body = JSON.parse(text); } catch { throw new Error('Power BI returned an invalid query result.'); }
+    const result = record(body) && Array.isArray(body.results) && record(body.results[0]) ? body.results[0] : undefined;
+    if (result && record(result.error)) throw new Error(`Power BI MCP: DAX query execution failed: ${restReason(JSON.stringify({ error: result.error }))}`);
+    const table = result && Array.isArray(result.tables) && record(result.tables[0]) ? result.tables[0] : undefined;
+    if (!table || !Array.isArray(table.rows)) throw new Error('Power BI returned an invalid query result.');
+    const rows = table.rows as unknown[];
+    return { rowCount: rows.length, rows: rows.slice(0, maxRows), isTruncated: rows.length > maxRows, executionTimeMs: undefined as number | undefined, requestTimeMs: Date.now() - started };
   }
 
   async close() {

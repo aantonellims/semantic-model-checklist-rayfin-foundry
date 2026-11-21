@@ -353,7 +353,7 @@ function publicQuestion(question: StoredQuestion, fingerprint?: string, area = '
 const SERVICE_DOWN = 'The Power BI query service did not answer. Try again in a moment.';
 const SERVICE_SLOW = 'The Power BI query service took too long to answer.';
 /** Failures of the connection to the query service. What the engine says about a query itself always starts with "Power BI MCP:". */
-const TRANSPORT_FAILURE = /Streamable HTTP error|Error POSTing to endpoint|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|Connection closed|other side closed/i;
+const TRANSPORT_FAILURE = /Streamable HTTP error|Error POSTing to endpoint|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|Connection closed|other side closed|Power BI service error \(/i;
 const SERVICE_TIMEOUT = /Request timed out|MCP error -32001/i;
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : '');
 const isTransportFailure = (error: unknown) => !messageOf(error).startsWith('Power BI MCP:') && TRANSPORT_FAILURE.test(messageOf(error));
