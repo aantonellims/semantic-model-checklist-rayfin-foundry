@@ -181,7 +181,7 @@ export function buildAiReady(data) {
         { name: 'Latest Sales Date', expression: 'CALCULATE(MAX(Sales[Order Date]), REMOVEFILTERS())', format: 'yyyy-MM-dd', folder: 'Sales\\Time Intelligence', synonyms: ['last sale date', 'data as of', 'most recent order date'],
           description: 'Most recent order date in the data (2025-09-30 at the last refresh), whatever the filters. The anchor for relative periods: use it instead of today.' },
         { name: 'Net Sales YTD', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['revenue YTD', 'sales year to date', 'YTD sales'],
-          description: 'Net Sales from 1 January of the year up to the last selected date, cut at the latest data date. Counts only the selected weekdays when a weekday or weekend filter is set. Year to date, not the full year: see Net Sales.',
+          description: 'Net Sales from 1 January up to the last selected date, cut at the latest data date (blank for a period that begins after it). Counts only the selected weekdays when a weekday or weekend filter is set. Not the full year: see Net Sales.',
           expression: `
 VAR _LatestDate = [Latest Sales Date]
 VAR _SelectedWeekdays = FILTERS('Date'[Day of Week])
@@ -193,7 +193,7 @@ RETURN
         REMOVEFILTERS(Sales[Order Date])
     )` },
         { name: 'Net Sales QTD', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['sales quarter to date', 'QTD sales'],
-          description: 'Net Sales from the start of the calendar quarter up to the last selected date, cut at the latest data date. Counts only the selected weekdays when a weekday or weekend filter is set. Quarter to date, not the full quarter.',
+          description: 'Net Sales from the start of the quarter up to the last selected date, cut at the latest data date (blank for a period that begins after it). Counts only the selected weekdays when a weekday or weekend filter is set. Not the full quarter.',
           expression: `
 VAR _LatestDate = [Latest Sales Date]
 VAR _SelectedWeekdays = FILTERS('Date'[Day of Week])
@@ -205,7 +205,7 @@ RETURN
         REMOVEFILTERS(Sales[Order Date])
     )` },
         { name: 'Net Sales MTD', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['sales month to date', 'MTD sales'],
-          description: 'Net Sales from the start of the month up to the last selected date, cut at the latest data date. Counts only the selected weekdays when a weekday or weekend filter is set. Month to date, not the full month.',
+          description: 'Net Sales from the start of the month up to the last selected date, cut at the latest data date (blank for a period that begins after it). Counts only the selected weekdays when a weekday or weekend filter is set. Not the full month.',
           expression: `
 VAR _LatestDate = [Latest Sales Date]
 VAR _SelectedWeekdays = FILTERS('Date'[Day of Week])
@@ -230,7 +230,7 @@ RETURN
         CALCULATE(
             CALCULATE(
                 [Net Sales],
-                CALCULATETABLE(SAMEPERIODLASTYEAR('Date'[Date]), REMOVEFILTERS('Date'[Day of Week]), REMOVEFILTERS('Date'[Is Weekend])),
+                CALCULATETABLE(SAMEPERIODLASTYEAR('Date'[Date]), REMOVEFILTERS('Date'[Day of Week]), REMOVEFILTERS('Date'[Day of Week Number]), REMOVEFILTERS('Date'[Is Weekend])),
                 _SelectedWeekdays,
                 _SelectedWeekend
             ),
@@ -399,7 +399,7 @@ RETURN
       instructions: INSTRUCTIONS, examplePrompts: EXAMPLE_PROMPTS, indexingEnabled: true,
       // The date columns of the fact tables are hidden (people and Copilot filter through the Date table), and the measures below still read them: see "Decisions and limits" of docs/demo-models.md.
       // Purchase Orders[PO Date] is hidden and read by no measure: it is kept only for the relationship that lets the Date table filter the purchase orders.
-      hiddenDependencies: ['Sales[Order Date]', 'Sales[Ship Date]', 'Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Received Date]', 'Purchase Orders[Expected Date]'],
+      hiddenDependencies: ['Sales[Order Date]', 'Sales[Ship Date]', 'Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Received Date]', 'Purchase Orders[Expected Date]', 'Date[Day of Week Number]'],
     },
   };
 
@@ -474,6 +474,8 @@ RETURN
     { name: '2025 weekends', dax: "'Date'[Year] = 2025, 'Date'[Is Weekend] = TRUE()", from: '2025-01-01', to: '2025-12-31', day: weekends },
     { name: 'June 2025 weekends', dax: "'Date'[Year Month] = \"2025-06\", 'Date'[Is Weekend] = TRUE()", from: '2025-06-01', to: '2025-06-30', day: weekends },
     { name: 'September 2025 Electronics Mondays', dax: "'Date'[Year Month] = \"2025-09\", 'Date'[Day of Week] = \"Monday\", Product[Category] = \"Electronics\"", from: '2025-09-01', to: '2025-09-30', day: mondays, category: 'Electronics' },
+    // A row of a weekday visual: Power BI groups a column that is sorted by another one with that sort column too, so the weekday name comes with its number.
+    { name: '2024 Mondays with the sort key of the weekday', dax: "'Date'[Year] = 2024, 'Date'[Day of Week] = \"Monday\", 'Date'[Day of Week Number] = 1", from: '2024-01-01', to: '2024-12-31', day: mondays },
   ];
   const weekdayFilters = [];
   for (const selection of selections) {
