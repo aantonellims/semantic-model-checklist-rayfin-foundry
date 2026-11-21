@@ -1537,6 +1537,22 @@ describe('running the evaluation', () => {
     expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(5);
   });
 
+  it('does not tell a person to continue a run that cannot be continued: it says to start a new one when the block has lifted', async () => {
+    const { fake } = await open(ready(5, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    const finish = fake.functions.evalFinishRun.invoke.getMockImplementation()!;
+    fake.functions.evalFinishRun.invoke.mockImplementation(async (input) => {
+      const reply = await finish(input);
+      // The model changed after the review was loaded, so the run belongs to a model that is not the reviewed one.
+      reply.state.runs.find((entry) => entry.id === input.evalRunId)!.current = false;
+      return reply;
+    });
+    fake.blocked.add('q02');
+    press('Run evaluation');
+    expect(await screen.findByText(`${QUERY_BLOCK_TEXT} The run stopped here and what was answered is kept. Start a new run when it has recovered.`)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    expect(within(step('Step 3: Run the evaluation')).getByText(/The model has changed since then, so it cannot be continued\./)).toBeVisible();
+  });
+
   it('says, when Power BI blocks a retry or does not answer one, to ask the questions again from the results, because there is nothing to continue', async () => {
     const limits = { maxQuestions: 60, concurrency: 1, batches: 5 };
     const stopped = () => {
