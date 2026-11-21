@@ -154,6 +154,8 @@ Each phrase is a complete question or request, no phrase belongs to two answers,
 
 Check the result in Power BI: ask Copilot, in the report or on its own page, one of the phrases. The reply says "Your question matched a verified answer" and shows the visual: for "How many units are in stock by warehouse?" it shows the four warehouses, 2,580 units in all (the total of the table [Totals that are identical in both models](#totals-that-are-identical-in-both-models)). The app reads the same answers when it reviews the model: it lists each one with its trigger questions, the DAX query of its visual and its filters.
 
+To check the preparation as a whole, open the same dialog (the *More options* of any visual, then *Set up a verified answer (preview)*) and go through the list on its left. On 2026-11-21, in the portal, for the AI ready model: *Simplify the data schema* lists the nine tables, each one partly selected (the columns that the model hides are left out of the AI data schema); *Verified answers* lists the five answers with 6 phrases each; *Add AI instructions* shows the instructions, `2499/10000 characters`; and *Settings* shows *Copilot indexing* On.
+
 What is kept and what is not:
 
 - An in-place update of the model (`node scripts/demo-models.mjs --models ai-ready`, the normal run) keeps its verified answers and its storage format, and the report stays bound to it: the live run did this with five answers in place and they were all there after the update and the refresh.
