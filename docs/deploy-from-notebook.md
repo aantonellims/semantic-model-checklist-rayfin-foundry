@@ -45,7 +45,7 @@ updates it by running again, follow the deployment notebook of FUAM (Fabric Unif
    The code is valid for about 15 minutes, and the cell waits.
 5. **Read the check.** It prints the same list as `node scripts/preflight.mjs`, then a preview of the Azure part. Each line that fails says how to fix it. Nothing is created in this mode. When the
    check is clean, set `mode = "deploy"` and select **Run all** again.
-6. **Wait for the deployment.** It runs the checks of both steps, then step 1 (about 12 to 16 minutes), then step 2 (about 7 to 8 minutes), and shows the output of the scripts as it comes. Keep the
+6. **Wait for the deployment.** It runs the checks of both steps, then step 1 (about 12 to 20 minutes), then step 2 (about 7 to 8 minutes), and shows the output of the scripts as it comes. Keep the
    tab open. If a step fails, the notebook stops there with that script's own message; fix the cause and run again, which continues where it stopped.
 7. **Read the summary and approve the sign-in.** The last cell gives the address of the app and the workspace, then what the deployment script printed at its end, including the address that a tenant
    administrator opens once to approve the app's sign-in (or `grant_admin_consent = True` for an administrator who runs the notebook). The reasons are in [Approve the sign-in](deployment.md#approve-the-sign-in-once-a-tenant-administrator).

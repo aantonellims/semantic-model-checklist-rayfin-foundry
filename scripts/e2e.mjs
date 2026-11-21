@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // End-to-end journey through the pages of the app, from the Review to Improve to Evaluate to the final approval for Copilot, on a semantic model you name, in a real browser:
-//   node scripts/e2e.mjs --workspace "LabDataAgent" --model "ManufacturingOps"
+//   node scripts/e2e.mjs --workspace "<workspace name>" --model "<semantic model name>"
 // By default the app runs on this machine (scripts/e2e/rig.mjs): the real pages and functions, the real Foundry agents of a deployed environment, the real Fabric and
 // Power BI services with your Azure CLI sign-in, and an in-memory database. It writes REPORT.md, report.json and screenshots to reports/e2e/<time>-<model>/, and exits 1
 // when a step fails and 2 when the environment blocked the run (a capacity that refuses requests or is paused), which is not a failure of the app. Nothing is written to the model
@@ -15,7 +15,7 @@ export const USAGE = `Usage: node scripts/e2e.mjs --workspace "<workspace name>"
 
 Where it runs
   (default)               the app on this machine: the real pages and functions, in-memory database, your Azure CLI sign-in
-  --environment <name>    the deployment whose Foundry agents it uses (default smcfeatai)
+  --environment <name>    the deployment whose Foundry agents it uses (default: the only one recorded on this machine; with several, name one)
   --url <address>         an app that is already running instead: the deployed Rayfin app (needs --cdp), or a rig you started with node scripts/e2e/rig.mjs
   --cdp <address>         a running Edge or Chrome that is signed in to it, e.g. http://127.0.0.1:9333 (started with --remote-debugging-port=9333)
   --headed                show the browser while it runs (default: hidden)
@@ -43,7 +43,7 @@ const PHASES = ['review', 'improve', 'evaluate', 'approve'];
 const DEFAULT_PHASES = ['review', 'improve', 'evaluate'];
 
 export function parseE2eArgs(argv) {
-  const options = { environment: 'smcfeatai', phases: [...DEFAULT_PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait, quickWinsMinutes: NUMBERS['quick-wins-minutes'] };
+  const options = { environment: undefined, phases: [...DEFAULT_PHASES], proposals: NUMBERS.proposals, reviewMinutes: NUMBERS['review-minutes'], evaluateMinutes: NUMBERS['evaluate-minutes'], minQuestions: NUMBERS['min-questions'], wait: NUMBERS.wait, quickWinsMinutes: NUMBERS['quick-wins-minutes'] };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (!flag.startsWith('--')) throw new Error(`Unexpected argument "${flag}".\n${USAGE}`);
@@ -137,7 +137,7 @@ async function main() {
       else log(`  ${entry.status === 'pass' ? 'PASS' : entry.status === 'fail' ? 'FAIL' : entry.status === 'blocked' ? 'BLOCKED' : 'skip'}  ${entry.name} (${clock(entry.seconds)})${entry.status === 'fail' || entry.status === 'blocked' ? `\n        ${entry.error}` : entry.detail ? `\n        ${String(entry.detail).slice(0, 220)}` : ''}`);
     },
     target: `${options.workspace} / ${options.model} (${options.phases.join(', ')}${target.writable ? ', with apply and restore' : ', read-only'})`,
-    mode: hosted ? `the deployed app at ${new URL(options.url).origin}` : options.url ? `a local rig that was already running at ${new URL(options.url).origin}` : `the local rig (${options.environment} agents, in-memory database)`,
+    mode: hosted ? `the deployed app at ${new URL(options.url).origin}` : options.url ? `a local rig that was already running at ${new URL(options.url).origin}` : `the local rig (${rig.environment} agents, in-memory database)`,
   });
   log(`Running the journey: ${report.target}\nReport: ${out}`);
   let crashed;

@@ -309,9 +309,9 @@ Use another `--model`, `--model-version`, `--model-capacity` (same region) and r
 A different `--location` creates new Azure resources in that region for the same environment name's resource group,
 so prefer a new `--environment`.
 
-**Which model.** The default is `gpt-5.4`, which every validation ran on. When steps run out of their 190 seconds (a review that ends with "Some checks could not finish" although the model deployment shows no throttling), `gpt-6.1-terra` is the measured alternative:
+**Which model.** The default is `gpt-5.4`: it is what a fresh deployment from the README is checked with ([the last run](validation.md#the-readme-followed-as-written-on-the-final-build-2026-11-21): the deployment, the smoke check and two real checks through its agents). The journeys of the validation notes since 12 November, the final build included, ran on `gpt-6.1-terra`, which is also the measured answer when steps run out of their 190 seconds (a review that ends with "Some checks could not finish" although the model deployment shows no throttling):
 `--model gpt-6.1-terra --model-version 2026-10-26 --model-capacity 300` (GlobalStandard; about 300 thousand tokens a minute is ample, one check uses roughly 100 thousand tokens). On the same 13 checks it needed about half the time and had no stalled response; `gpt-6.1-sol`, `gpt-6-luna` and `gpt-5.5` are slower per call and were not taken further
-(the table, the other agents and what was not verified are in [Which model for the agents](validation.md#which-model-for-the-agents)). More quota does not make a call faster: the quota was never reached.
+(the table, the other agents and what was not verified are in [Which model for the agents](validation.md#which-model-for-the-agents)). More quota does not make a call faster: the quota was never reached. Which model a subscription can use depends on its quota in the region, and the preflight checks the one you choose.
 
 ### The app is unreachable or loading fails with a capacity message
 

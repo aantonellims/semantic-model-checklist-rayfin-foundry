@@ -3,7 +3,7 @@
 //   - the real functions (rayfin-app/packages/functions/dist/function_app.js), called over the wire protocol of the Fabric User Data Functions host;
 //   - the real Microsoft Foundry agents of a deployed environment, and the real Fabric and Power BI services, with the access tokens of the Azure CLI;
 //   - an in-memory database (the one of the function tests): nothing is kept when the rig stops.
-// Standalone:  node scripts/e2e/rig.mjs [--environment smcfeatai] [--port 3000] [--model-writes enabled]
+// Standalone:  node scripts/e2e/rig.mjs [--environment <name>] [--port 3000] [--model-writes enabled]
 import fs from 'node:fs';
 import http from 'node:http';
 import { register } from 'node:module';
@@ -23,6 +23,24 @@ const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.map': 'application/json',
 };
+
+/** The deployments that this machine holds the state of (infra/.deployment/<name>/state.json), by name. */
+export function recordedEnvironments(dir = path.join(root, 'infra', '.deployment')) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(dir, entry.name, 'state.json')))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/** The deployment whose agents the rig uses when none is named: the only one recorded here, never a guess between several. */
+export function defaultEnvironment(dir) {
+  const names = recordedEnvironments(dir);
+  if (names.length === 1) return names[0];
+  throw new Error(names.length
+    ? `Several deployments are recorded on this machine (${names.join(', ')}): say whose agents to use with --environment <name>.`
+    : 'No deployment is recorded on this machine (infra/.deployment/<environment>/state.json): deploy first (see the README), or point --url at an app that is already running.');
+}
 
 /** The names of the parameters of a function the app registered, in order: the last one is the context the host hands to every function. */
 export function parameterNames(handler) {
@@ -49,7 +67,7 @@ export function envelope(functionName, invocationId, status, output, errors) {
 }
 
 export async function startRig({
-  environment = 'smcfeatai', modelWrites = 'disabled', port = 0, frontendDir = path.join(root, '.e2e', 'frontend'), verbose = false,
+  environment = defaultEnvironment(), modelWrites = 'disabled', port = 0, frontendDir = path.join(root, '.e2e', 'frontend'), verbose = false,
 } = {}) {
   const state = loadState(environment);
   if (!state.azure?.projectEndpoint || !state.servicePrincipal?.clientSecret) {
@@ -184,7 +202,7 @@ export async function startRig({
 
 if (isMain(import.meta.url)) {
   const arg = (name, fallback) => { const index = process.argv.indexOf(`--${name}`); return index >= 0 ? process.argv[index + 1] : fallback; };
-  const rig = await startRig({ environment: arg('environment', 'smcfeatai'), modelWrites: arg('model-writes', 'disabled'), port: Number(arg('port', 0)), verbose: true });
+  const rig = await startRig({ environment: arg('environment', undefined), modelWrites: arg('model-writes', 'disabled'), port: Number(arg('port', 0)), verbose: true });
   log(`The end-to-end rig is running at ${rig.url} (${rig.functions.length} functions, model writes ${rig.store.ctx.Secrets.MODEL_WRITES}). Press Ctrl+C to stop it.`);
   process.on('SIGINT', async () => { await rig.close(); process.exit(0); });
 }
