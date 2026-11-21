@@ -95,7 +95,27 @@ const healthy = (extra = {}) => ({
 const capacities = (list) => async () => ({ status: 200, json: { value: list } });
 const baseOptions = { subscription: 'sub-1', capacityId: '00000000-0000-4000-8000-000000000a01', location: 'swedencentral', model: 'gpt-5.4', modelCapacity: '500', environment: 'envx' };
 const statusOf = (result) => Object.fromEntries(result.checks.map((entry) => [entry.id, entry.status]));
-const deps = (answers, extra = {}) => ({ ...scripted(answers), fabric: capacities([capacity()]), token: () => 'token', exists: () => true, nodeVersion: '24.22.1', ...extra });
+const deps = (answers, extra = {}) => ({ ...scripted(answers), fabric: capacities([capacity()]), token: () => 'token', exists: () => true, nodeVersion: '24.22.1', pause: async () => {}, ...extra });
+
+test('a Microsoft Graph read that fails once is asked again, and a sign-in that keeps failing is still reported with its fix', async () => {
+  let reads = 0;
+  const flaky = deps(healthy({ 'az ad signed-in-user': () => (reads++ === 0 ? failed('Connection reset') : ok('object-id')) }));
+  const result = await runPreflight(baseOptions, flaky);
+  assert.equal(statusOf(result).entra, 'ok', 'a one-off failure does not stop a deployment');
+  assert.equal(flaky.calls.filter((line) => line.startsWith('az ad signed-in-user')).length, 2);
+
+  const waits = [];
+  const down = deps(healthy({ 'az ad signed-in-user': failed('Connection reset') }), { pause: async (ms) => { waits.push(ms); } });
+  const stopped = await runPreflight(baseOptions, down);
+  assert.equal(statusOf(stopped).entra, 'fail');
+  assert.match(stopped.checks.find((entry) => entry.id === 'entra').fix, /az login/);
+  assert.equal(down.calls.filter((line) => line.startsWith('az ad signed-in-user')).length, 3, 'asked three times and no more');
+  assert.deepEqual(waits, [3000, 3000], 'with a pause between the tries');
+
+  let lists = 0;
+  const appsFlaky = deps(healthy({ 'az ad app list': () => (lists++ === 0 ? failed('Timeout') : ok('')) }));
+  assert.equal(statusOf(await runPreflight(baseOptions, appsFlaky)).entra, 'ok', 'the read of the app registrations is asked again too');
+});
 
 test('a healthy machine passes every check and nothing is created', async () => {
   const scenario = deps(healthy());

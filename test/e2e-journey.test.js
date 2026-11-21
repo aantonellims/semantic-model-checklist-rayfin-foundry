@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ import { parseE2eArgs } from '../scripts/e2e.mjs';
 import { refusalIn } from '../scripts/e2e/journey.mjs';
 import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
-import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
+import { defaultEnvironment, envelope, parameterNames, preview, recordedEnvironments } from '../scripts/e2e/rig.mjs';
 import { groupBy, judgeRerun, readScore, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,11 +18,31 @@ test('the journey needs a workspace and a model, and takes its options as docume
   assert.throws(() => parseE2eArgs([]), /--workspace and --model are required/);
   assert.throws(() => parseE2eArgs(['--workspace', 'W']), /--workspace and --model are required/);
   const options = parseE2eArgs(base);
-  assert.deepEqual([options.phases, options.proposals, options.reviewMinutes, options.evaluateMinutes, options.environment], [['review', 'improve', 'evaluate'], 3, 60, 45, 'smcfeatai']);
+  assert.deepEqual([options.phases, options.proposals, options.reviewMinutes, options.evaluateMinutes, options.environment], [['review', 'improve', 'evaluate'], 3, 60, 45, undefined], 'no deployment is named: the rig takes the only one recorded on the machine');
+  assert.equal(parseE2eArgs([...base, '--environment', 'prod']).environment, 'prod');
   const custom = parseE2eArgs([...base, '--phases', 'evaluate,review', '--proposals', '5', '--review-minutes', '90', '--wait', '30', '--headed', '--no-build']);
   assert.deepEqual([custom.phases, custom.proposals, custom.reviewMinutes, custom.wait, custom.headed, custom.noBuild], [['review', 'evaluate'], 5, 90, 30, true, true]);
   assert.equal(options.wait, 0);
   assert.equal(parseE2eArgs(['--help']).help, true);
+});
+
+test('the rig takes the agents of the only deployment recorded on the machine, and asks which when there are several or none', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smc-recorded-'));
+  const record = (name, withState = true) => { mkdirSync(join(dir, name), { recursive: true }); if (withState) writeFileSync(join(dir, name, 'state.json'), '{}'); };
+  try {
+    assert.throws(() => defaultEnvironment(dir), /No deployment is recorded on this machine/);
+    record('acceptance', false);
+    record('azd', false);
+    assert.throws(() => defaultEnvironment(dir), /No deployment is recorded/, 'a folder without a state is not a deployment (the logs of an acceptance run, the azd profile)');
+    record('mine');
+    assert.equal(defaultEnvironment(dir), 'mine');
+    assert.deepEqual(recordedEnvironments(dir), ['mine']);
+    record('another');
+    assert.throws(() => defaultEnvironment(dir), /Several deployments are recorded on this machine \(another, mine\): say whose agents to use with --environment <name>/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(recordedEnvironments(join(dir, 'missing')), [], 'a machine that never deployed has no state folder at all');
 });
 
 test('a mistyped option or value is refused, with the usage', () => {

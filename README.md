@@ -5,7 +5,7 @@ Paste a Power BI / Fabric semantic model and let **Microsoft Foundry agents** ru
 against a snapshot of the model, with live read-only queries where needed. Agents attempt the applicable checks and report execution
 errors and evidence limits; a person must review the findings. Two more pages help prepare the model for Copilot:
 **Improve** turns the findings into exact, reviewable changes (with a backup, and a way back), and **Evaluate** asks a simulated AI assistant
-up to 25 generated business questions and scores the answers against reference queries or user-approved expected answers.
+10 to 40 generated business questions (25 by default, at the complexity levels you choose) and scores the answers against reference queries or user-approved expected answers.
 
 The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with the Microsoft account they already use in Fabric,
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
@@ -70,7 +70,7 @@ see only the workspaces and models their own account can see, and need no local 
   on a copy, shown as a diff, and exported. Only a deployment made with `--model-writes enabled` lets the Improve page apply a change
   itself, with the user's own token, after a verified backup and a typed confirmation.
 
-**Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with 25 business questions before the final approval. When the checks are done, the **Next steps** card offers **Open Improve** and **Open Evaluate**, and the results of an evaluation lead back to Improve with **What to fix first**.
+**Three pages, one review.** *Review* runs the checklist and keeps the sign-off; *Improve* turns findings into exact changes with their risk, then exports them for your pipeline or, when enabled, applies them after a backup; *Evaluate* tests the model with generated business questions (25 by default) before the final approval. When the checks are done, the **Next steps** card offers **Open Improve** and **Open Evaluate**, and the results of an evaluation lead back to Improve with **What to fix first**.
 
 ![The Copilot readiness card after the three showstoppers that failed were checked and marked done: Can be enabled, with caveats, 67 % (Medium), what is worth a look, and each showstopper with the note that it was marked done and not re-verified](docs/img/rayfin-17-readiness-with-caveats.png)
 
@@ -80,7 +80,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![The final approval once the three showstoppers were marked done (the version before 2026-11-20): the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asked for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow. Today the approval is always available, and the acknowledgement is a note, "Worth knowing before you approve"](docs/img/rayfin-03-final-approval.png)
 
-<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. **The wording of the cards in these pictures is also that of that day**: a failing showstopper "stops the final approval" there, whereas today **nothing stops the approval** (the card says "Nothing stops you from enabling this model", and the approval is always available). More in [docs/usage.md](docs/usage.md).</sub>
 
 How it fits together:
 
@@ -125,7 +125,7 @@ One phase at a time, from a clean machine to a working app. Every phase is safe 
 
 **What it costs.** The Fabric capacity (keep it running while people use the app), and the Foundry model usage: a review of a model makes several hundred model calls, an evaluation of 25 questions some dozens ([Costs](docs/deployment.md#costs)). Set Azure budgets: model capacity is a rate limit, not a spending limit.
 
-**Run one review and one evaluation at a time with an account.** Power BI blocks a caller that asks too often; two reviews or two evaluations of one account at once, and even a review followed soon by an evaluation, can trigger it, and the block can last well beyond the two minutes that its message gives. An evaluation that meets the block stops there and can be continued later ([Troubleshooting](docs/troubleshooting.md)).
+**Run one review and one evaluation at a time with an account.** Power BI blocks a caller that asks too often; two reviews or two evaluations of one account at once, and even a review followed soon by an evaluation, can trigger it, and the block can last well beyond the two minutes that its message gives (half an hour to several hours were measured). While only the MCP endpoint is blocked the app sends its queries through the REST API and goes on ([Known limits](#known-limits)); an evaluation that meets a block that stops everything stops there and can be continued later ([Troubleshooting](docs/troubleshooting.md)).
 
 ### 1. What you need
 
@@ -134,7 +134,7 @@ One phase at a time, from a clean machine to a working app. Every phase is safe 
 | **Tools** | [Node.js](https://nodejs.org) 20, 22 or 24 LTS (a newer one works, with a warning) · [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+ · [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) **1.37 or newer** · Git |
 | **GitHub** | Read access to this repository (it is private for now) and a GitHub sign-in on this machine, such as `gh auth login` or Git Credential Manager, so that `git clone` works. |
 | **Azure** | A subscription where you are **Owner** (or Contributor plus User Access Administrator): the deployment creates a resource group, a Foundry account, a model deployment and role assignments. |
-| **Model quota** | About 500 (thousand tokens per minute) of `gpt-5.4` **GlobalStandard** in the region (default Sweden Central). Check with `az cognitiveservices usage list --location swedencentral -o table`. |
+| **Model quota** | About 500 (thousand tokens per minute) of `gpt-5.4` **GlobalStandard** in the region (default Sweden Central). Check with `az cognitiveservices usage list --location swedencentral -o table`. If less is free, `--model-capacity <n>` asks for less (a review of one model peaked near 84 thousand), and `gpt-6.1-terra` is the faster alternative ([which model](docs/deployment.md#change-the-model-region-or-capacity)). |
 | **Microsoft Entra** | Permission to create app registrations (for example the *Application Developer* role). Two are created. You do not need to be an administrator to deploy; step 4 covers the one approval that does need one. |
 | **Fabric** | An **active** Fabric capacity (F2 or larger, trial, or P1+) on which you can create workspaces and Rayfin apps, with Fabric Apps (Rayfin) available in your tenant. |
 | **Tenant setting** | A Fabric administrator turns on **Users can use the Power BI Model Context Protocol server endpoint** for the people who will use the app. The deployment cannot check this. |
@@ -221,7 +221,7 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 ### 5. Open the app
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
-model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about half an hour to an hour on a small model (30 and 39 minutes were measured for the 61 checks of the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
+model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about 20 to 40 minutes on a small model (22 minutes for the 61 checks of a demo model on the `gpt-6.1-terra` option, 30 and 39 minutes for the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
 needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Copilot readiness** card says whether the model can be enabled, with a score and the showstoppers that decide it, and the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
 **Final approval** at the end of **Review**, before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 

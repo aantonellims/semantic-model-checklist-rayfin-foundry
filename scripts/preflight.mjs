@@ -111,6 +111,7 @@ const defaultRun = (command, args) => exec(command, args, { allowFailure: true }
 export async function runPreflight(options, deps = {}) {
   const run = deps.run ?? defaultRun;
   const request = deps.fabric ?? fabric;
+  const pause = deps.pause ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
   const checks = [];
   const phases = {
@@ -129,6 +130,15 @@ export async function runPreflight(options, deps = {}) {
     const result = run(command, [...args, '-o', 'json']);
     if (result.status !== 0) throw new Error((result.stderr || result.error?.message || `${command} failed`).replace(/\r/g, '').split('\n').filter((line) => line && !/^WARNING/.test(line)).pop() ?? `${command} failed`);
     return JSON.parse(result.stdout || 'null');
+  };
+  // The first call to Microsoft Graph on a new sign-in sometimes fails once (twice seen, on a machine that then answered every later call): ask again, twice, before blaming the sign-in.
+  const graph = async (args) => {
+    let answer = run('az', args);
+    for (let again = 0; again < 2 && answer.status !== 0; again += 1) {
+      await pause(3000);
+      answer = run('az', args);
+    }
+    return answer;
   };
 
   await attempt('node', 'Node.js', async () => {
@@ -189,10 +199,10 @@ export async function runPreflight(options, deps = {}) {
   if (phases.azure && !options.whatIf) {
     await attempt('entra', 'Microsoft Entra', async () => {
       const principal = account.user?.type === 'servicePrincipal'
-        ? run('az', ['ad', 'sp', 'show', '--id', account.user.name, '--query', 'id', '-o', 'tsv'])
-        : run('az', ['ad', 'signed-in-user', 'show', '--query', 'id', '-o', 'tsv']);
+        ? await graph(['ad', 'sp', 'show', '--id', account.user.name, '--query', 'id', '-o', 'tsv'])
+        : await graph(['ad', 'signed-in-user', 'show', '--query', 'id', '-o', 'tsv']);
       if (principal.status !== 0) return check('entra', 'Microsoft Entra', 'fail', 'cannot read your directory identity', 'Sign in again: az login');
-      const apps = run('az', ['ad', 'app', 'list', '--filter', `displayName eq 'smc-preflight-probe'`, '--query', '[0].appId', '-o', 'tsv']);
+      const apps = await graph(['ad', 'app', 'list', '--filter', `displayName eq 'smc-preflight-probe'`, '--query', '[0].appId', '-o', 'tsv']);
       return apps.status === 0
         ? check('entra', 'Microsoft Entra', 'ok', 'can read app registrations (the deployment also needs to create two)')
         : check('entra', 'Microsoft Entra', 'fail', 'cannot read app registrations from Microsoft Graph', 'Sign in again (az login), and ask a tenant administrator for the Application Developer role if your tenant blocks app registration.');

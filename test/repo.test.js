@@ -237,3 +237,20 @@ test('the repository carries a license and normalises line endings, which keeps 
   assert.match(read('.gitattributes'), /^\* text=auto eol=lf$/m);
   assert.equal(JSON.parse(read('package.json')).license, 'MIT');
 });
+
+test('what a customer follows or runs names none of the maintainers\' own environments: the guides, scripts, infrastructure and app code are neutral', () => {
+  const git = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (git.status !== 0 || !existsSync(join(root, '.git'))) return;
+  // The engineering log (docs/validation.md) and the plans keep the names of the lab where things were tried; what a person runs or follows does not.
+  const shipped = git.stdout.split('\0').filter((file) => file
+    && /^(README\.md|docs\/|scripts\/|infra\/|deploy\/|\.github\/|rayfin-app\/packages\/[^/]+\/src\/)/.test(file)
+    && !/^docs\/(validation|plan-[^/]*)\.md$/.test(file)
+    && !/(^|\/)(test|tests)\//.test(file) && !/\.(spec|test)\.[a-z]+$/.test(file)
+    && !/^infra\/foundry-native\/[^/]+\/skills\//.test(file)
+    && /\.(md|mjs|js|ts|tsx|json|ya?ml|bicep|py|ps1|sh|ipynb|txt)$/.test(file));
+  assert.ok(shipped.length > 100, `the guard looks at the shipped files (${shipped.length} found)`);
+  // The address of this repository itself (github.com/<owner>/<repo>) is not an environment.
+  const own = /smcfeatai|msfabric00\d|MngEnv|aantonelli(?!ms\/)|caldova|known-holly|LabDataAgent/;
+  const named = shipped.filter((file) => own.test(read(file)));
+  assert.deepEqual(named, [], `these files name an environment of the maintainers, which nobody else has: ${named.join(', ')}`);
+});
