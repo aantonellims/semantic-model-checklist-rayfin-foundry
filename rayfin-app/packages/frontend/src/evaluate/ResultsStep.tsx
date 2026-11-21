@@ -46,7 +46,7 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
         </div>
       ) : (
         <>
-          <ConfidenceCard run={latest} previous={previousRunOf(state, latest)} onJumpToRun={onJumpToRun} />
+          <ConfidenceCard run={latest} previous={previousRunOf(state, latest)} onJumpToRun={onJumpToRun} canRetry={canRetry} />
           <div className={`${callout.info} flex-col`}>
             <p>This score measures a simulated assistant, not actual Copilot or Data Agent certification. Fixed answers may become outdated after data refreshes.</p>
             {state.latestOracle

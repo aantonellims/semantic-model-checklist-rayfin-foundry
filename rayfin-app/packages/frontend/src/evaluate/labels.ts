@@ -1,4 +1,4 @@
-import { CAPACITY_TAG } from '@/capacity';
+import { CAPACITY_TAG, QUERY_BLOCK_TAG } from '@/capacity';
 import { latestRunOf, plural, whyNotContinue, type EvalState, type RunStatus, type Route, type SetSource, type Verdict } from '@/eval-data';
 import { progressed, type StepKind } from '@/evaluate/flights';
 
@@ -26,6 +26,7 @@ export const TAG_INFO: Record<string, { label: string; help: string }> = {
   'value-mismatch': { label: 'Different values', help: 'The numbers or text do not match the expected values.' },
   'unit-mismatch': { label: 'Different units', help: 'Every number is off by a factor of 100, for example a percentage against a ratio.' },
   [CAPACITY_TAG]: { label: 'Capacity limit', help: 'Fabric refused the queries because its capacity is over its limits. The question was not asked.' },
+  [QUERY_BLOCK_TAG]: { label: 'Blocked by Power BI', help: 'Power BI blocked the requests of this app because one account asked too often. The question was not asked.' },
 };
 export const tagLabel = (tag: string) => TAG_INFO[tag]?.label ?? tag;
 
@@ -82,6 +83,6 @@ export function leftStepNotice(kind: StepKind, before: EvalState | undefined, af
   if (!latest) return 'The step you left has finished.';
   if (latest.status === 'complete') return 'The evaluation finished while you were away. The results are in step 4.';
   const have = `${latest.answered} of ${latest.questionCount} questions have an answer`;
-  const carryOn = (latest.status === 'running' || latest.status === 'stopped') && !whyNotContinue(after, latest);
+  const carryOn = (latest.status === 'running' || latest.status === 'stopped') && latest.answered < latest.questionCount && !whyNotContinue(after, latest);
   return carryOn ? `The step you left has finished: ${have}. Choose “${CONTINUE_LABEL}” to answer the rest.` : `The step you left has finished: ${have}.`;
 }

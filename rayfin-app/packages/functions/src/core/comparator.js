@@ -12,6 +12,12 @@ export const DEFAULT_ABS_TOL = 1e-9;
 export const WEIGHTS = { simple: 1, medium: 2, complex: 3, 'very-complex': 4 };
 export const HIGH_CONFIDENCE = 0.8;
 export const MEDIUM_CONFIDENCE = 0.6;
+/**
+ * The share of the weight of the questions of a run that has to be scored for its confidence to stand. What is missing is mostly the hardest questions (Power BI
+ * stops answering during a run), so a count of questions would not say how much of the run is missing: with this share, even a model that failed every question
+ * that was not scored would still have earned 80 %, the line of a high confidence, from a run that was perfect where it could be scored.
+ */
+export const MIN_SCORED_WEIGHT = 0.8;
 export const VERDICTS = ['pass', 'partial', 'fail', 'error', 'abstained'];
 export const TAGS = ['different-measure', 'hidden-from-ai', 'dax-error', 'hallucinated', 'no-answer', 'needs-clarification', 'missing-rows', 'extra-rows', 'missing-columns', 'value-mismatch', 'unit-mismatch'];
 export const SCORES = { pass: 1, abstained: 0.75, surplus: 0.75, partial: 0.5, fail: 0 };
@@ -739,6 +745,22 @@ export function diagnose({ question, verdict, status, comparison, error, referen
 
 /** @param {number} value */
 const round3 = (value) => Math.round(value * 1000) / 1000;
+
+/**
+ * How much of a run could be scored: the weight of the questions that were scored (they were asked and did not end in an error) over the weight of all the questions
+ * of the run, so that a hard question that is missing counts for more than an easy one. A question that was not asked is not scored.
+ * @param {{ difficulty: string, scored: boolean }[]} questions every question of the run
+ */
+export function scoredShare(questions) {
+  let total = 0;
+  let scored = 0;
+  for (const question of questions) {
+    const weight = /** @type {Record<string, number>} */ (WEIGHTS)[question.difficulty] ?? 1;
+    total += weight;
+    if (question.scored) scored += weight;
+  }
+  return total ? scored / total : 0;
+}
 
 /** @typedef {Map<string, { total: number, passed: number }>} Tallies */
 

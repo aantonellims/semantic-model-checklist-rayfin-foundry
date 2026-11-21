@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EvaluatePage from '@/EvaluatePage';
-import { CAPACITY_LIMIT_TEXT } from '@/capacity';
+import { CAPACITY_LIMIT_TEXT, QUERY_BLOCK_TEXT } from '@/capacity';
 import type { EvalState } from '@/eval-data';
 import { forgetContext } from '@/evaluate/draft';
 import { forgetAllFlights, endedCount, flightOf, lookingTiming } from '@/evaluate/flights';
@@ -1520,6 +1520,23 @@ describe('running the evaluation', () => {
     expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(5);
   });
 
+  it('stops the run when Power BI blocks the account, says so in its own words and not those of the capacity, and leaves that question for a Continue', async () => {
+    const { fake } = await open(ready(5, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
+    fake.blocked.add('q03');
+    press('Run evaluation');
+    expect(await screen.findByText(`${QUERY_BLOCK_TEXT} The run stopped here and what was answered is kept. Choose “Continue the evaluation” when it has recovered.`)).toBeVisible();
+    expect(screen.queryByText(/capacity is over its limits/)).toBeNull();
+    // The block is no verdict, and the questions after it are not asked: asking would keep the block alive.
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q03']);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(within(step('Step 3: Run the evaluation')).getByText(/did not finish: 2 of 5 questions have an answer\./)).toBeVisible();
+    fake.blocked.clear();
+    press('Continue the evaluation');
+    await finished();
+    expect(fake.asked()).toEqual(['q01', 'q02', 'q03', 'q03', 'q04', 'q05']);
+    expect(screen.getAllByRole('button', { name: /Score \d+ %/ })).toHaveLength(5);
+  });
+
   it('says that the capacity refused the queries even when the server cannot close the run, which it keeps for a Continue', async () => {
     const { fake } = await open(ready(3, { limits: { maxQuestions: 60, concurrency: 1, batches: 5 } }));
     fake.refused.add('q02');
@@ -2098,15 +2115,30 @@ describe('reading the results', () => {
     expect(screen.getByRole('heading', { name: 'Step 3: Run the evaluation' })).toHaveFocus();
   });
 
-  it('says that a run in which most questions ended in an error has no score, instead of saying that it did not finish', async () => {
+  it('says that a run in which too much of the weight ended in an error has no score, instead of saying that it did not finish, and points to the way to ask again', async () => {
     const state = finishedState(['pass', 'error', 'error']);
     Object.assign(state.runs[0], { status: 'stopped', answered: 3, questionCount: 3 });
     for (const key of ['confidence', 'label', 'passRate'] as const) delete state.runs[0][key];
     await open(state);
     const card = resultsStep();
     expect(within(card).getByText('Not scored yet')).toBeVisible();
-    expect(within(card).getByText(/Only 1 of 3 questions could be scored: the others ended in an error, which usually means that the query service did not answer\. There is no score, and the approval does not use this run\./)).toBeVisible();
+    expect(within(card).getByText(/Only 1 of 3 questions could be scored: the others ended in an error, which usually means that the query service did not answer, and they hold too much of the run \(harder questions count more\) for a score to stand\. There is no score, and the approval does not use this run\. Choose “Run them again” below to ask again\./)).toBeVisible();
     expect(within(card).queryByText(/did not finish/)).toBeNull();
+    // Step 3 has nothing to carry on (every question was asked): it says so, and sends the person to the questions that ended in an error.
+    const run = step('Step 3: Run the evaluation');
+    expect(within(run).getByText(/has no score: 2 questions ended in an error\./)).toBeVisible();
+    expect(within(run).getByText(/Choose “Run them again” in the results \(step 4\)/)).toBeVisible();
+    expect(within(run).queryByText(/did not finish/)).toBeNull();
+    expect(within(run).queryByRole('button', { name: 'Continue the evaluation' })).toBeNull();
+    expect(within(run).getByRole('button', { name: 'Run the evaluation again' })).toBeEnabled();
+  });
+
+  it('says that one question of a few that ended in an error is the one that holds the run back, with the words for one', async () => {
+    const state = finishedState(['pass', 'pass', 'error']);
+    Object.assign(state.runs[0], { status: 'stopped', answered: 3, questionCount: 3 });
+    for (const key of ['confidence', 'label', 'passRate'] as const) delete state.runs[0][key];
+    await open(state);
+    expect(within(resultsStep()).getByText(/Only 2 of 3 questions could be scored: the other one ended in an error, which usually means that the query service did not answer, and it holds too much of the run/)).toBeVisible();
   });
 
   it('says that every question ended in an error when that is what happened, instead of saying the run did not finish', async () => {

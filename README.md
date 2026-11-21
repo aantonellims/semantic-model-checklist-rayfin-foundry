@@ -125,7 +125,7 @@ One phase at a time, from a clean machine to a working app. Every phase is safe 
 
 **What it costs.** The Fabric capacity (keep it running while people use the app), and the Foundry model usage: a review of a model makes several hundred model calls, an evaluation of 25 questions some dozens ([Costs](docs/deployment.md#costs)). Set Azure budgets: model capacity is a rate limit, not a spending limit.
 
-**Run one review and one evaluation at a time with an account.** Power BI blocks a caller that asks too often, for about two minutes; two reviews or two evaluations of one account at once can trigger it ([Troubleshooting](docs/troubleshooting.md)).
+**Run one review and one evaluation at a time with an account.** Power BI blocks a caller that asks too often; two reviews or two evaluations of one account at once, and even a review followed soon by an evaluation, can trigger it, and the block can last well beyond the two minutes that its message gives. An evaluation that meets the block stops there and can be continued later ([Troubleshooting](docs/troubleshooting.md)).
 
 ### 1. What you need
 

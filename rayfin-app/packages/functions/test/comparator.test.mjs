@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   HIGH_CONFIDENCE, MEDIUM_CONFIDENCE, TAGS, VERDICTS, compareResults, diagnose, displayColumns, hasOrderBy, normalizeCell, normalizeResult,
-  referencedObjects, scoreQuestion, summarizeRun,
+  referencedObjects, scoredShare, scoreQuestion, summarizeRun,
 } from '../src/core/comparator.js';
 
 const table = (columns, ...rows) => ({ columns, rows });
@@ -650,6 +650,16 @@ test('an error does not lower the confidence: Power BI that did not answer says 
 });
 
 function round(value) { return Math.round(value * 1000) / 1000; }
+
+test('how much of a run could be scored is told by the weight of its questions, so that the hard ones that are missing count for more than easy ones', () => {
+  const run = (...entries) => scoredShare(entries.map(([difficulty, scored]) => ({ difficulty, scored })));
+  assert.equal(run(['simple', true], ['medium', true], ['complex', true]), 1);
+  assert.equal(run(['simple', false], ['medium', true], ['complex', true]), 5 / 6, 'an easy question that is missing costs one point of six');
+  assert.equal(run(['simple', true], ['medium', true], ['complex', false]), 0.5, 'a complex one costs three');
+  assert.equal(run(['strange', true], ['simple', false]), 0.5, 'an unknown difficulty weighs like a simple question');
+  assert.equal(run(['very-complex', false], ['simple', true]), 0.2, 'a very complex one costs four');
+  assert.equal(run(), 0, 'a run without questions has nothing scored');
+});
 
 test('a run with every question passed is fully confident and a run with nothing run has no confidence to show', () => {
   const all = summarizeRun([item('simple', 'total', 'pass', 1), item('complex', 'ratio', 'pass', 1)]);

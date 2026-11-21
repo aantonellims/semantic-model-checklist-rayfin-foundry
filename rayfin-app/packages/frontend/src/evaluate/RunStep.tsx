@@ -72,7 +72,9 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
   const concurrency = Math.min(NUMBER_WORDS.length - 1, Math.max(1, state.limits.concurrency));
   const minutes = minutesFor(valid.length, concurrency);
   const latest = latestRunOf(state);
-  const unfinished = latest && (latest.status === 'running' || latest.status === 'stopped') && !runView;
+  // Every question was asked, but so many ended in an error that the run has no score: there is nothing to carry on, only the questions that ended in an error to ask again.
+  const unscored = !!latest && latest.status === 'stopped' && latest.answered >= latest.questionCount && !runView;
+  const unfinished = latest && (latest.status === 'running' || latest.status === 'stopped') && !runView && !unscored;
   const cannotContinue = unfinished ? whyNotContinue(state, latest) : undefined;
   const canContinue = !!unfinished && !cannotContinue;
   const hasRuns = state.runs.length > 0;
@@ -89,6 +91,18 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
       </p>
       {unreviewed > 0 && <p className={callout.warn}>{plural(unreviewed, 'reference query is', 'reference queries are')} not marked reviewed. The score depends on those queries being correct; AI-generated DAX is not an independent oracle.</p>}
       {valid.some((question) => !!question.expectedAnswer) && <p className="text-xs text-slate-600">Fixed expected answers can become outdated after a data refresh even when the model definition has not changed.</p>}
+      {unscored && (
+        <div className={`${callout.info} flex-col`}>
+          <p className="font-medium">
+            {`The evaluation from ${formatWhen(latest.createdAt) || 'earlier'} has no score: ${plural(latest.counts?.error ?? 0, 'question ended', 'questions ended')} in an error.`}
+          </p>
+          <p>
+            {whyNotContinue(state, latest)
+              ? 'The model or the questions have changed since then. Start a new run to test them as they are now.'
+              : 'Choose “Run them again” in the results (step 4) to ask those questions again: the answers that were saved are kept. Or start a new run.'}
+          </p>
+        </div>
+      )}
       {unfinished && (
         <div className={`${callout.info} flex-col`}>
           <p className="font-medium">
