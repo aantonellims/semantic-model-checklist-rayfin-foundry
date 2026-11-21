@@ -736,3 +736,12 @@ export function whyNotContinue(state: EvalState, run: EvalRunSummary): ContinueB
   if (!run.current) return 'model-changed';
   return Date.parse(state.set.updatedAt ?? '') > Date.parse(run.createdAt) ? 'questions-changed' : undefined;
 }
+
+/**
+ * Whether a run was stopped although every question has an answer, because too much of it ended in an error for a score to stand: there is nothing to carry on, only
+ * the questions that are still listed as an error to ask again. A run that says so with no error left in its results was not closed after they were asked again, and
+ * Continue closes it.
+ */
+export function hasNoScore(state: EvalState, run: EvalRunSummary): boolean {
+  return run.status === 'stopped' && run.answered >= run.questionCount && state.results.some((entry) => entry.evalRunId === run.id && entry.verdict === 'error');
+}

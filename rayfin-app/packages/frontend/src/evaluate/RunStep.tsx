@@ -1,6 +1,6 @@
 import { Clock, LoaderCircle, Play, Square } from 'lucide-react';
 import { useEffect, useRef } from 'react';
-import { latestRunOf, plural, validQuestions, whyNotContinue, type EvalState } from '@/eval-data';
+import { hasNoScore, latestRunOf, plural, validQuestions, whyNotContinue, type EvalState } from '@/eval-data';
 import { Chip, VerdictBadge } from '@/evaluate/chips';
 import { formatWhen, minutesFor } from '@/evaluate/format';
 import { Alert, StepCard } from '@/evaluate/Frame';
@@ -73,7 +73,7 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
   const minutes = minutesFor(valid.length, concurrency);
   const latest = latestRunOf(state);
   // Every question was asked, but so many ended in an error that the run has no score: there is nothing to carry on, only the questions that ended in an error to ask again.
-  const unscored = !!latest && latest.status === 'stopped' && latest.answered >= latest.questionCount && !runView;
+  const unscored = !!latest && !runView && hasNoScore(state, latest);
   const unfinished = latest && (latest.status === 'running' || latest.status === 'stopped') && !runView && !unscored;
   const cannotContinue = unfinished ? whyNotContinue(state, latest) : undefined;
   const canContinue = !!unfinished && !cannotContinue;
@@ -99,7 +99,7 @@ export function RunStep({ state, runView, notice, problem, blocked, onRun, onCon
           <p>
             {whyNotContinue(state, latest)
               ? 'The model or the questions have changed since then. Start a new run to test them as they are now.'
-              : 'Choose “Run them again” in the results (step 4) to ask those questions again: the answers that were saved are kept. Or start a new run.'}
+              : 'Ask those questions again from the results (step 4): the answers that were saved are kept. Or start a new run.'}
           </p>
         </div>
       )}

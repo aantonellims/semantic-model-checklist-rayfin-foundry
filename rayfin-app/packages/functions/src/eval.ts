@@ -357,12 +357,14 @@ const TRANSPORT_FAILURE = /Streamable HTTP error|Error POSTing to endpoint|fetch
 const SERVICE_TIMEOUT = /Request timed out|MCP error -32001/i;
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : '');
 const isTransportFailure = (error: unknown) => !messageOf(error).startsWith('Power BI MCP:') && TRANSPORT_FAILURE.test(messageOf(error));
+/** A block of the account by Power BI. What the engine says about a query itself starts with "Power BI MCP:" and is final, whatever names it echoes: a column called RequestBlocked is a column. */
+const isBlock = (error: unknown) => !messageOf(error).startsWith('Power BI MCP:') && isQueryBlock(error);
 
 /** Why a query failed, in a sentence the user can read: the engine's own words without its technical details, or what went wrong on the way to it. */
 function reasonOf(error: unknown): string {
   // Whole: it is longer than the reason of a query may be, and it is the one sentence that says what to do.
   if (isCapacityLimit(error)) return CAPACITY_LIMIT_TEXT;
-  if (isQueryBlock(error)) return QUERY_BLOCK_TEXT;
+  if (isBlock(error)) return QUERY_BLOCK_TEXT;
   // What Fabric says about the export of a definition is no failure of the query service, whatever words it uses.
   if (!(error instanceof DefinitionError)) {
     if (isTransportFailure(error)) return SERVICE_DOWN;
@@ -393,15 +395,15 @@ async function executeWithRetry(queries: EvalQueries, dax: string, maxRows: numb
   } catch (error) {
     signal.throwIfAborted();
     if (isCapacityLimit(error)) throw new CapacityLimitError();
-    if (isQueryBlock(error) && blockWait(error, deps.now()) === undefined) throw new QueryBlockedError();
-    if (!isTransportFailure(error) && !isQueryBlock(error)) throw error;
+    if (isBlock(error) && blockWait(error, deps.now()) === undefined) throw new QueryBlockedError();
+    if (!isTransportFailure(error) && !isBlock(error)) throw error;
     await deps.sleep(pauseAfter(error, deps.now()), signal);
     try {
       return await queries.execute(dax, maxRows, signal);
     } catch (again) {
       signal.throwIfAborted();
       if (isCapacityLimit(again)) throw new CapacityLimitError();
-      if (isQueryBlock(again)) throw new QueryBlockedError();
+      if (isBlock(again)) throw new QueryBlockedError();
       throw isTransportFailure(again) ? new Error(SERVICE_DOWN) : again;
     }
   }

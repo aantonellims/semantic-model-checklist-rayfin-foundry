@@ -1813,6 +1813,17 @@ test('questions that a person saves while Power BI blocks the account are kept a
   assert.deepEqual(checked.state.questions.map((entry) => entry.status), ['ok', 'ok', 'ok', 'ok']);
 });
 
+test('what the engine says about a query that merely names a column called RequestBlocked is a bad query, not a block of the account', async () => {
+  const env = await setup();
+  const odd = 'EVALUATE ROW("Odd", SUM(Sales[RequestBlocked]))';
+  env.answers.set(odd, new Error("Power BI MCP: DAX query execution failed: Function 'SUM' cannot work with values of type String on column 'RequestBlocked' in table 'Sales'."));
+  const saved = await env.save([question({ text: 'How many requests were blocked?', referenceDax: odd })]);
+  assert.equal(saved.state.questions[0].status, 'invalid');
+  assert.match(saved.state.questions[0].invalidReason, /^The reference query did not run: DAX query execution failed: Function 'SUM' cannot work with values of type String on column 'RequestBlocked'/);
+  assert.doesNotMatch(saved.state.questions[0].invalidReason, /blocking this app/);
+  assert.deepEqual([env.log.queries.length, env.log.sleeps], [1, []], 'the engine\'s word on a query is final: no second try, and no wait');
+});
+
 test('a business-context suggestion stops at the first query that Power BI blocks and says so, instead of ending with "try again"', async () => {
   const env = await setup();
   env.answers.set(Q.total, BLOCKED);

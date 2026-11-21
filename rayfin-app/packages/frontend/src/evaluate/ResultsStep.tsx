@@ -1,5 +1,5 @@
 import { Download, Gauge, Info, RotateCw, Trash2 } from 'lucide-react';
-import { groupFixes, latestRunOf, plural, previousRunOf, type EvalState } from '@/eval-data';
+import { groupFixes, hasNoScore, latestRunOf, plural, previousRunOf, type EvalState } from '@/eval-data';
 import { Alert, StepCard } from '@/evaluate/Frame';
 import { Menu } from '@/evaluate/Menu';
 import { ApprovalLink, Breakdown, ConfidenceCard, FixFirst, RunHistory } from '@/evaluate/ResultsParts';
@@ -46,7 +46,7 @@ export function ResultsStep({ state, problem, runView, busy, canRetry, onExport,
         </div>
       ) : (
         <>
-          <ConfidenceCard run={latest} previous={previousRunOf(state, latest)} onJumpToRun={onJumpToRun} canRetry={canRetry} />
+          <ConfidenceCard run={latest} previous={previousRunOf(state, latest)} onJumpToRun={onJumpToRun} noScore={hasNoScore(state, latest)} canRetry={canRetry && errors > 0} />
           <div className={`${callout.info} flex-col`}>
             <p>This score measures a simulated assistant, not actual Copilot or Data Agent certification. Fixed answers may become outdated after data refreshes.</p>
             {state.latestOracle

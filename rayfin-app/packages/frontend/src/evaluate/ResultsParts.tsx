@@ -15,10 +15,16 @@ const ZONES = [
   { label: 'High', text: `${percentOf(HIGH_AT)} % or more`, tone: 'bg-emerald-200' },
 ] as const;
 
-type CardProps = { run: EvalRunSummary; previous?: EvalRunSummary; onJumpToRun: () => void; /** The questions that ended in an error can be asked again from the results. */ canRetry?: boolean };
+type CardProps = {
+  run: EvalRunSummary; previous?: EvalRunSummary; onJumpToRun: () => void;
+  /** Every question has an answer, but too much of the run ended in an error for a score (`hasNoScore`). */
+  noScore?: boolean;
+  /** The questions that ended in an error can be asked again from the results: there is one listed, and the model has not changed. */
+  canRetry?: boolean;
+};
 
 /** The score, in words and on a scale, with what it is compared with and whether it still describes the model. */
-export function ConfidenceCard({ run, previous, onJumpToRun, canRetry = false }: CardProps) {
+export function ConfidenceCard({ run, previous, onJumpToRun, noScore = false, canRetry = false }: CardProps) {
   const score = run.confidence;
   const label = run.label ?? (score === undefined ? undefined : labelFor(score));
   const delta = score !== undefined && previous?.confidence !== undefined ? percentOf(score) - percentOf(previous.confidence) : undefined;
@@ -35,8 +41,8 @@ export function ConfidenceCard({ run, previous, onJumpToRun, canRetry = false }:
           <p className="min-w-0 flex-1">
             {run.status === 'error'
               ? 'Every question ended in an error, so there is no score. That usually means the assistant could not run, not that the model is wrong. Run the evaluation again.'
-              : run.answered >= run.questionCount
-                ? `Only ${scoredQuestions} of ${run.questionCount} questions could be scored: ${run.questionCount - scoredQuestions === 1 ? 'the other one ended' : 'the others ended'} in an error, which usually means that the query service did not answer, and ${run.questionCount - scoredQuestions === 1 ? 'it holds' : 'they hold'} too much of the run (harder questions count more) for a score to stand. There is no score, and the approval does not use this run. ${canRetry ? 'Choose “Run them again” below to ask again.' : 'Run the evaluation again.'}`
+              : noScore
+                ? `Only ${scoredQuestions} of ${run.questionCount} questions could be scored: ${run.questionCount - scoredQuestions === 1 ? 'the other one ended' : 'the others ended'} in an error, which usually means that the query service did not answer, and ${run.questionCount - scoredQuestions === 1 ? 'it holds' : 'they hold'} too much of the run (harder questions count more) for a score to stand. There is no score, and the approval does not use this run. ${canRetry ? 'Use the button below to ask again.' : 'Run the evaluation again.'}`
                 : `This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
           </p>
           <button type="button" className={button} onClick={onJumpToRun}>Go to step 3<ArrowRight className="size-4" aria-hidden /></button>
