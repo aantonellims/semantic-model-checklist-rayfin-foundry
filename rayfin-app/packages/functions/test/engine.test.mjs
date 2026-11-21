@@ -253,6 +253,11 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
   assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
   assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
+  // A review that tested the end of February found that SAMEPERIODLASTYEAR compares a selection that ends on 28 February with a prior period that holds 29 February, called it a wrong value,
+  // and held a model that was built for AI at "Not ready yet, 39 of 50": the deeper the agent tested, the worse the model scored, for what the documentation of the function says.
+  assert.match(foundryGuidance('i57').how, /a built-in time-intelligence function that does only what its documentation says at an edge of the calendar \(a period that ends on the last day of a month is carried to the last day of that month a year earlier/);
+  assert.match(foundryGuidance('i57').how, /that is how the function works and not a wrong value, as long as the ordinary cases line up \(whole months, quarters and years, and single days away from that edge\)/, 'the edge is a warning, and only when the ordinary cases are right');
+  assert.match(foundryGuidance('i57').how, /does not line up the same dates in the ordinary cases, even for complete periods/, 'a year-over-year that is wrong in the ordinary case is still a failure');
   assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
   assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
