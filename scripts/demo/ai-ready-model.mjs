@@ -8,20 +8,20 @@ const MODEL_DESCRIPTION = 'Sales and supply chain of Aurora Retail, a fictional 
   + 'inventory and supplier purchase orders by date, product, store, channel, customer and warehouse. Filter dates through the Date table, never through the date columns of the fact tables. '
   + 'Synthetic data: no row-level security and no personal data beyond made-up customer names. Out of scope: forecasts, payroll, marketing spend, web traffic and refund amounts (only returned units are modelled).';
 
-const INSTRUCTIONS = `Scope: Aurora Retail, a fictional omnichannel retailer (USD). Users are sales, merchandising, supply chain and finance analysts. Answer questions on sales, margin, customers, returns, inventory and supplier purchasing. Out of scope: forecasts, payroll, marketing spend, web traffic, refund amounts (only returned units are modelled). No row-level security; no personal data beyond made-up customer names.
+const INSTRUCTIONS = `Scope: Aurora Retail, a fictional omnichannel retailer (USD). Users: sales, merchandising, supply chain and finance analysts. Answers cover sales, margin, customers, returns, inventory and supplier purchasing. Out of scope: forecasts, payroll, marketing spend, web traffic, refund amounts (only returned units are modelled). No row-level security; no personal data beyond made-up customer names.
 
 Terms: AOV = [Average Order Value]. OTD = [On-Time Delivery %]. DOH or days on hand = [Days of Supply]. SKU = Product[Product SKU]. Countries are full names (US = United States, UK = United Kingdom).
 
 Dates: filter and group only through the Date table, never through the date columns of the fact tables. For sales and purchasing, "order date" means Date[Date], the day the order was placed. Stock has no order date: it is "as of" a month-end snapshot, picked with Date[Date] or Year Month; the latest snapshot is the default. [Net Sales by Ship Date] is for shipments only, [Units Received by Receipt Date] for receipts by day, [Next Expected Delivery Date] for when open purchase orders are due (Delivery Status = Not Yet Due for the next one ahead).
 
-Time: fiscal year = calendar year. Peak season = November and December. The data ends 2025-09-30, so 2025 is incomplete. Anchor relative periods on [Latest Sales Date], never on today. Period measures exist for net sales only: [Net Sales YTD], [Net Sales QTD], [Net Sales MTD], [Net Sales PY], [Net Sales YoY %], [Net Sales Last 30 Days]; filter any other measure by Year, Quarter, Month Name, Year Month or Date. With no period: sales use [Net Sales Last 30 Days], purchasing uses all dates.
+Time: fiscal year = calendar year. Peak season = November and December. The data ends 2025-09-30, so 2025 is incomplete. Anchor relative periods on [Latest Sales Date], never on today. Period measures exist for net sales only: [Net Sales YTD], [Net Sales QTD], [Net Sales MTD] (YTD, QTD, MTD: year, quarter, month to date, to the latest sales date), [Net Sales PY], [Net Sales YoY %], [Net Sales Last 30 Days]; filter any other measure by Year, Quarter, Month Name, Year Month or Date. With no period given, use all dates; "recent" = the last 30 days.
 
-Measures: revenue, sales, turnover = [Net Sales]; sales before discounts = [Gross Sales]; profit = [Gross Margin]; margin % = [Gross Margin %]; return rate = [Return Rate]; stock = [Units on Hand], never summed over months; purchase or supplier spend = [Purchase Spend]; open purchase orders (orders) = [Open Purchase Orders]; units still to receive = [Open Units]; on-time delivery rate (lines) = [On-Time Delivery %]; late deliveries (lines) = [Late PO Lines]; lead time = [Average Lead Time Days].
+Measures: revenue, sales, turnover = [Net Sales]; sales before discounts = [Gross Sales]; profit or margin amount = [Gross Margin]; margin or margin % = [Gross Margin %]; return rate = [Return Rate]; stock = [Units on Hand]; purchase or supplier spend = [Purchase Spend]; open purchase orders (orders) = [Open Purchase Orders]; units still to receive = [Open Units]; on-time delivery rate (lines) = [On-Time Delivery %]; late deliveries (lines) = [Late PO Lines]; lead time = [Average Lead Time Days].
 
 Defaults: group sales by Year Month or Category, stock by Warehouse Name, purchasing by Supplier Name. Rankings are top 10, descending.
 
-Last N days pattern:
-EVALUATE ROW("Net Sales Last N Days", CALCULATE([Net Sales], DATESINPERIOD('Date'[Date], [Latest Sales Date], -N, DAY)))`;
+Other measures, last 30 days:
+EVALUATE ROW("Units Sold Last 30 Days", CALCULATE([Units Sold], DATESINPERIOD('Date'[Date], [Latest Sales Date], -30, DAY)))`;
 
 const EXAMPLE_PROMPTS = [
   'What were net sales and gross margin % by product category in 2024?',
@@ -73,7 +73,7 @@ export function buildAiReady(data) {
         c('Segment', 'text', (r) => r.segment, 'Customer type: Consumer, Small Business or Corporate.', { synonyms: ['customer segment', 'customer type'] }),
         c('Country', 'text', (r) => r.country, 'Country of the customer: United States, Canada, United Kingdom, Germany, France or Australia. It can differ from the country of the store where they bought (see Store).', { synonyms: ['customer country'] }),
         c('Region', 'text', (r) => r.region, 'Sales region of the customer: North America, Europe or Asia Pacific, derived from Country.', { synonyms: ['customer region', 'market'] }),
-        c('City', 'text', (r) => r.city, 'City of the customer.', { synonyms: ['customer city'] }),
+        c('City', 'text', (r) => r.city, 'City where the customer lives (synthetic). The location of the customer, not of a store or a warehouse; use Country or Region for wider groups.', { synonyms: ['customer city'] }),
         c('Loyalty Tier', 'text', (r) => r.loyaltyTier, 'Loyalty program tier, from lowest to highest: None, Silver, Gold, Platinum.', { sortBy: 'Loyalty Tier Sort', synonyms: ['tier', 'loyalty level', 'membership level'] }),
         c('Loyalty Tier Sort', 'int', (r) => r.loyaltySort, 'Sort order of Loyalty Tier, 1 None to 4 Platinum. Technical: do not use.', { hidden: true, summarize: 'none' }),
         c('First Purchase Date', 'date', (r) => r.firstPurchaseDate, 'Date of the first purchase of the customer; before 2023 for long-standing customers. Use to separate new from existing customers.', { synonyms: ['customer since'] }),
@@ -127,7 +127,7 @@ export function buildAiReady(data) {
       columns: [
         keyOf('Warehouse Key', 'key', 'Surrogate key that joins Sales, Inventory Snapshot and Purchase Orders to Warehouse. Technical: do not use.'),
         c('Warehouse Name', 'text', (r) => r.name, 'Name of the warehouse, for example Columbus Distribution Center.', { label: true }),
-        c('Country', 'text', (r) => r.country, 'Country of the warehouse.', { synonyms: ['warehouse country'] }),
+        c('Country', 'text', (r) => r.country, 'Country where the warehouse (distribution center) is located: United States, Germany or Australia. Not the country of a customer, a supplier or a store.', { synonyms: ['warehouse country'] }),
         c('Region', 'text', (r) => r.region, 'Sales region of the warehouse: North America, Europe or Asia Pacific.', { synonyms: ['warehouse region'] }),
       ],
     },
@@ -216,8 +216,8 @@ RETURN
         KEEPFILTERS('Date'[Date] <= _LatestDate),
         REMOVEFILTERS(Sales[Order Date])
     )` },
-        { name: 'Net Sales PY', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['last year sales', 'prior year sales', 'sales same period last year'],
-          description: 'Net Sales of the same period one year earlier, cut at the latest data date so an incomplete period is compared like for like; a weekday or weekend selection applies to both years. Blank without an earlier year of data.',
+        { name: 'Net Sales PY', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['sales same period last year', 'same-period prior year sales', 'year-ago sales'],
+          description: 'Net Sales of the selected period one year earlier; not last calendar year\'s total (use Net Sales). Cut at the latest data date; a weekday or weekend selection applies to both years. Blank without a selected period or an earlier year.',
           expression: `
 VAR _LatestDate = [Latest Sales Date]
 VAR _FirstDate = CALCULATE(MIN('Date'[Date]), REMOVEFILTERS('Date'))
@@ -245,7 +245,7 @@ VAR _Previous = [Net Sales PY]
 RETURN
     DIVIDE(_Current - _Previous, _Previous)` },
         { name: 'Net Sales Last 30 Days', format: MONEY, folder: 'Sales\\Time Intelligence', synonyms: ['last 30 days sales', 'revenue last 30 days', 'recent sales'],
-          description: 'Net Sales of the 30 days that end on Latest Sales Date, anchored on the data, not on today. Ignores year, quarter and month selections; a weekday or weekend selection still applies. The default period when none is given.',
+          description: 'Net Sales of the 30 days ending on Latest Sales Date, anchored on the data, not on today. Ignores year, quarter and month selections; a weekday or weekend selection still applies. For recent and last 30 days questions; not a default period.',
           expression: `
 VAR _WindowDays = 30
 VAR _SelectedWeekdays = FILTERS('Date'[Day of Week])
@@ -335,7 +335,7 @@ RETURN
         keyOf('Product Key', 'productKey', 'Key that joins to Product. Technical: do not use.'),
         keyOf('Warehouse Key', 'warehouseKey', 'Key that joins to Warehouse: the warehouse that receives the goods. Technical: do not use.'),
         c('Quantity Ordered', 'int', (r) => r.quantityOrdered, 'Units ordered on the line, cancelled lines included. Use Units Ordered for totals.', { summarize: 'sum', format: COUNT }),
-        c('Quantity Received', 'int', (r) => r.quantityReceived, 'Units received so far; less than Quantity Ordered for a short delivery. Use Units Received for totals.', { summarize: 'sum', format: COUNT }),
+        c('Quantity Received', 'int', (r) => r.quantityReceived, 'Units received so far; less than Quantity Ordered for a short delivery, which is closed with the line, not on back order. Use Units Received for totals.', { summarize: 'sum', format: COUNT }),
         c('Unit Cost', 'decimal', (r) => r.unitCost, 'Price of one unit in USD agreed on the purchase order line. A price: never add it up. Use Purchase Spend for totals.', { summarize: 'none', format: MONEY_CENTS }),
         c('Line Amount', 'decimal', (r) => r.lineAmount, 'Quantity Ordered times Unit Cost in USD. Cancelled lines are left out by the Purchase Spend measure.', { summarize: 'sum', format: MONEY_CENTS }),
         c('Status', 'text', (r) => r.status, 'State of the line: Received, Open (not received yet) or Cancelled.', { synonyms: ['PO status', 'order status'] }),
@@ -352,7 +352,7 @@ RETURN
         { name: 'Units Received by Receipt Date', expression: `CALCULATE([Units Received], USERELATIONSHIP('Purchase Orders'[Received Date], 'Date'[Date]))`, format: COUNT, folder: 'Purchasing', synonyms: ['receipts by date', 'goods received by day', 'deliveries received'],
           description: 'Units received on the day the goods arrived, through the inactive relationship to the Date table: a month holds the units that arrived in it. Units Received counts the same units by the day the purchase order was placed.' },
         { name: 'Open Units', expression: `CALCULATE(SUM('Purchase Orders'[Quantity Ordered]), KEEPFILTERS('Purchase Orders'[Status] = "Open"))`, format: COUNT, folder: 'Purchasing', synonyms: ['open PO units', 'outstanding units', 'backorder units', 'units still to receive'],
-          description: 'Units (not orders or lines) on purchase order lines that are not received yet (status Open), late lines included. For the number of open orders use Open Purchase Orders; Units on Order is the month-end stock snapshot.' },
+          description: 'Units (not orders or lines) on purchase order lines that are not received yet (status Open), late lines included. A short delivery on a received line is closed, not open. Open orders: Open Purchase Orders. Stock on order: Units on Order.' },
         { name: 'Open Purchase Orders', expression: `CALCULATE(DISTINCTCOUNT('Purchase Orders'[PO Number]), KEEPFILTERS('Purchase Orders'[Status] = "Open"))`, format: COUNT, folder: 'Purchasing', synonyms: ['open purchase orders', 'open POs', 'outstanding purchase orders'],
           description: 'Number of distinct purchase orders (orders, not lines or units) with at least one open line in the selection. An order can have several lines, so this is at most the number of open lines. Units still to receive: Open Units.' },
         { name: 'Next Expected Delivery Date', expression: `CALCULATE(MIN('Purchase Orders'[Expected Date]), KEEPFILTERS('Purchase Orders'[Status] = "Open"))`, format: 'yyyy-MM-dd', folder: 'Purchasing', synonyms: ['expected delivery date', 'next delivery date'],
@@ -364,7 +364,7 @@ RETURN
         { name: 'Late PO Lines', expression: `CALCULATE(COUNTROWS('Purchase Orders'), KEEPFILTERS('Purchase Orders'[Delivery Status] = "Late"))`, format: COUNT, folder: 'Purchasing', synonyms: ['late deliveries', 'overdue deliveries', 'late POs'],
           description: 'Number of purchase order lines (lines, not orders or units) received after the date promised by the supplier, plus open lines already past it. Not yet due lines are not counted.' },
         { name: 'On-Time Delivery %', format: PERCENT, folder: 'Purchasing', synonyms: ['OTD', 'on-time delivery', 'on-time rate', 'supplier on-time %', 'delivery performance'],
-          description: 'Share of purchase order lines delivered on time: On-Time PO Lines over on-time plus late lines (0 to 1, shown as %). A line-level rate, not an order or unit rate. Lines not yet due and cancelled lines are left out.',
+          description: 'Share of due purchase order lines delivered on time: On-Time PO Lines over on-time plus late lines. Open lines already past their promised date count as late. A line-level rate, not an order or unit rate. Not yet due lines are left out.',
           expression: `
 VAR _OnTime = COALESCE([On-Time PO Lines], 0)
 VAR _Late = COALESCE([Late PO Lines], 0)
