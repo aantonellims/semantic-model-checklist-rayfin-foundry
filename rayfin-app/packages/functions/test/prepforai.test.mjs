@@ -308,6 +308,8 @@ test('the Prep for AI items are restated for Foundry: nothing in them calls the 
   }
   assert.match(foundryGuidance('i24').how, /When it says none exist \(Power BI's own export lists none\), that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.match(foundryGuidance('i24').how, /COULD NOT BE READ, record warn.*never say that none exist/);
+  assert.match(foundryGuidance('i24').how, /only for a model that uses the large semantic model storage format; when Prep data for AI > Verified answers is greyed out under a banner that asks for it, the banner's button turns that format on first/, 'the prerequisite that stopped the first verified answers of the demo model');
+  assert.match(foundryGuidance('i24').how, /no ranking phrase on a visual that lists every member when the instructions cap rankings\) and that cannot be read as a count when the visual shows a rate/, 'what the review of the first five answers of the demo model found');
   assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers \(the digest says none exist\) = not_applicable; when the digest says they COULD NOT BE READ, record warn and say so\./);
   assert.match(foundryGuidance('i22').how, /no Data Agent was supplied for this review: record not_applicable/);
   // Checks that only add a step keep the restated shared text.
