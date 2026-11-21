@@ -238,7 +238,7 @@ node scripts/demo-models.mjs --dry-run                              # reads only
 node scripts/demo-models.mjs --capacity "<your capacity name>"      # creates a workspace "SMC Demo - Aurora Retail" and both models
 ```
 
-Open the app, choose that workspace and **Aurora Retail - Generic**, **Load model** and **Run full checklist** (about 25 minutes), then the same for **Aurora Retail - AI Ready**. On the generic one, open **Improve**, propose the quick wins and apply what fits, then **Evaluate** it again: the score moves with the model, and each step says why. What to expect, and how it was measured on the deployed app, is in [Demo models](docs/demo-models.md) and in [the validation notes](docs/validation.md). The script never resumes, pauses or changes a capacity, and creates nothing outside the workspace it makes.
+Open the app, choose that workspace and **Aurora Retail - Generic**, **Load model** and **Run full checklist** (about 25 minutes), then the same for **Aurora Retail - AI Ready**. On the generic one, open **Improve**, propose the quick wins and apply what fits, then **Evaluate** it again: the score moves with the model, and each step says why. The AI ready model comes with a small report, **Aurora Retail - AI Ready Overview**, to make its verified answers from: Power BI makes them only from a visual, in its own screens, so about ten minutes by hand in the report (the steps and the phrases are in [Demo models](docs/demo-models.md#the-report-and-the-verified-answers)) give the review something real to assess in that part of the checklist. What to expect, and how it was measured on the deployed app, is in [Demo models](docs/demo-models.md) and in [the validation notes](docs/validation.md). The script never resumes, pauses or changes a capacity, and creates nothing outside the workspace it makes.
 
 ## Update, move, remove
 
@@ -278,7 +278,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
-| [docs/demo-models.md](docs/demo-models.md) | The two demo semantic models of Aurora Retail (one generic, one prepared for AI), their data, what each is meant to show, and how to rebuild them |
+| [docs/demo-models.md](docs/demo-models.md) | The two demo semantic models of Aurora Retail (one generic, one prepared for AI), their data, what each is meant to show, the report and verified answers of the second, and how to rebuild them |
 
 ## Repository layout
 
@@ -288,7 +288,7 @@ scripts/                 provision.mjs (step 1: Azure, Entra, Foundry), deploy-r
                          deploy-agents.mjs, review.mjs, coverage.mjs (generates docs/task-coverage.md), check-upstream.mjs (compares the checklist with Microsoft's),
                          model-ci.mjs (the pipeline tool that an Improve export carries: backup, verify, apply, restore),
                          e2e.mjs (the end-to-end journey through Review, Improve, Evaluate and the final approval for Copilot in a real browser; its parts are in e2e/), e2e-sample.mjs (a self-contained copy of a model for it),
-                         demo-models.mjs (two demo semantic models from the same synthetic data, one generic and one prepared for AI; its parts are in demo/),
+                         demo-models.mjs (two demo semantic models from the same synthetic data, one generic and one prepared for AI, and the report that the verified answers of the second are made from; its parts are in demo/),
                          build-deploy-notebook.mjs (generates the notebook of deploy/ from deploy/notebook/deploy.cells.py)
 deploy/                  Deploy_Semantic_Model_Checklist.ipynb (the deployment from a Fabric notebook; generated, see docs/deploy-from-notebook.md), notebook/deploy.cells.py (its source)
 infra/                   main.bicep + modules (Foundry), foundry-native/ (Skills, agent manifest), agents/ (instructions, tool schemas),

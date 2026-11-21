@@ -5,11 +5,12 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { DEFAULT_WORKSPACE_NAME, QUERY_GAP_MS, assertAllowedDemoWrite, chooseCapacity, describePlan, parseDemoArgs, throttleDelay } from '../scripts/demo-models.mjs';
+import { DEFAULT_WORKSPACE_NAME, QUERY_GAP_MS, assertAllowedDemoWrite, chooseCapacity, describePlan, ensureLargeStorage, parseDemoArgs, throttleDelay } from '../scripts/demo-models.mjs';
 import { DEFAULT_SEED, generateData, toCsv, toDay } from '../scripts/demo/data.mjs';
 import { buildDefinition, dataColumns } from '../scripts/demo/tmdl.mjs';
 import { buildGeneric } from '../scripts/demo/generic-model.mjs';
 import { buildAiReady } from '../scripts/demo/ai-ready-model.mjs';
+import { MAX_FILTERS, MAX_TRIGGERS, MIN_TRIGGERS, REPORT_NAME, SUPPORTED_VISUALS, VERIFIED_ANSWERS, VISUALS, buildReport, checkReport, compareReportRoundTrip, reportFields } from '../scripts/demo/report.mjs';
 import { acceptedDependencies, checkSpec, compareRoundTrip, dependenciesOf, describeCoverage, scanTmdl } from '../scripts/demo/validate.mjs';
 
 const data = generateData();
@@ -289,13 +290,30 @@ test('the instructions send the questions that were mixed up to a named measure,
     assert.ok(instructions.includes(`${term} = [${measure}]`), `${term} is routed to [${measure}]`);
   }
   assert.match(instructions, /For sales and purchasing, "order date" means Date\[Date\], the day the order was placed\. Stock has no order date: it is "as of" a month-end snapshot, picked with Date\[Date\] or Year Month; the latest snapshot is the default/);
-  assert.match(instructions, /Period measures exist for net sales only: \[Net Sales YTD\], \[Net Sales QTD\], \[Net Sales MTD\], \[Net Sales PY\], \[Net Sales YoY %\], \[Net Sales Last 30 Days\]; filter any other measure by Year, Quarter, Month Name, Year Month or Date/);
-  assert.match(instructions, /With no period: sales use \[Net Sales Last 30 Days\], purchasing uses all dates/);
+  assert.match(instructions, /Period measures exist for net sales only: \[Net Sales YTD\], \[Net Sales QTD\], \[Net Sales MTD\] \(YTD, QTD, MTD: year, quarter, month to date, to the latest sales date\), \[Net Sales PY\], \[Net Sales YoY %\], \[Net Sales Last 30 Days\]; filter any other measure by Year, Quarter, Month Name, Year Month or Date/);
+  // The default period is the same for every question, and it is the one the verified answers show: all dates, not a window that only some measures have.
+  assert.match(instructions, /With no period given, use all dates; "recent" = the last 30 days/);
+  assert.equal(/With no period: sales use/.test(instructions), false, 'no measure is singled out for a default window: the verified answers show all dates');
+  assert.ok(instructions.includes('profit or margin amount = [Gross Margin]; margin or margin % = [Gross Margin %]'), 'an unqualified margin is routed too');
   assert.match(instructions, /\[Next Expected Delivery Date\] for when open purchase orders are due/);
   assert.match(instructions, /Out of scope: [^.]*refund amounts \(only returned units are modelled\)/);
   assert.equal(/last 30 days up to/i.test(instructions), false, 'the default period is not a rule for every question');
+  assert.match(instructions, /Other measures, last 30 days:\nEVALUATE ROW\("Units Sold Last 30 Days", CALCULATE\(\[Units Sold\], DATESINPERIOD\('Date'\[Date\], \[Latest Sales Date\], -30, DAY\)\)\)\n?$/, 'the example defines the number of days it uses, and is for another measure than the one that has its own 30 day measure');
+  assert.equal(/\bN\b/.test(instructions), false, 'no variable is used without being defined');
+  assert.equal(/Net Sales Last 30 Days", CALCULATE/.test(instructions), false, 'the example does not restate a measure of the model: under a weekday selection the two differ');
+  assert.equal(/never summed over months/.test(instructions), false, 'the instructions do not repeat what the description of Units on Hand says');
   assert.equal(/order date[^.]*(inventory|stock|snapshot)/i.test(instructions.replace(/Stock has no order date[^.]*\./, '')), false, 'an inventory snapshot date is never called an order date');
   assert.equal(/list price/i.test(instructions), false, 'gross sales are not described as sales at list price');
+});
+
+test('Net Sales Last 30 Days is not the default period and Net Sales PY is not last calendar year: the review found the descriptions and the synonyms against the instructions', () => {
+  const window = aiMeasure('Net Sales Last 30 Days');
+  assert.match(window.description, /For recent and last 30 days questions; not a default period\./);
+  assert.equal(/The default period when none/i.test(window.description), false, 'with no period given the instructions say all dates');
+  const previous = aiMeasure('Net Sales PY');
+  assert.match(previous.description, /^Net Sales of the selected period one year earlier; not last calendar year's total \(use Net Sales\)\./);
+  assert.equal(previous.synonyms.some((synonym) => /^(?:last|prior) year sales$/i.test(synonym)), false, '"last year sales" is the year before the latest date, which is Net Sales for that year');
+  assert.ok(previous.synonyms.every((synonym) => /same[- ]period|year-ago/i.test(synonym)), 'every synonym of the prior-period measure says that it is the same period');
 });
 
 test('Return Rate says in the part of its description that is read that it is the share of units returned and that refund amounts are not in the model', () => {
@@ -457,6 +475,10 @@ test('orders, lines and units are told apart in the descriptions of the purchasi
   assert.match(head('On-Time PO Lines'), /\(lines, not orders or units\)/);
   assert.match(head('Late PO Lines'), /\(lines, not orders or units\)/);
   assert.match(aiMeasure('On-Time Delivery %').description, /A line-level rate, not an order or unit rate/);
+  // The review of the first five answers found the two rates and the open units ambiguous: an open line that is past its date counts as late, and a short delivery is closed with its line.
+  assert.match(head('On-Time Delivery %'), /^Share of due purchase order lines delivered on time: On-Time PO Lines over on-time plus late lines\. Open lines already past their promised date count as late\./);
+  assert.match(head('Open Units'), /A short delivery on a received line is closed, not open\./);
+  assert.match(aiReady.spec.tables.find((table) => table.name === 'Purchase Orders').columns.find((column) => column.name === 'Quantity Received').description, /short delivery, which is closed with the line, not on back order/);
   assert.ok(aiMeasure('Open Purchase Orders').synonyms.includes('open purchase orders'));
   assert.equal(aiMeasure('Open Units').synonyms.some((synonym) => /open purchase orders|open pos/i.test(synonym)), false, 'open purchase orders are orders, not units');
 });
@@ -508,6 +530,8 @@ test('the options have safe defaults and are checked', () => {
   assert.deepEqual(options.admins, [], 'nobody is added by default');
   assert.deepEqual(options.models, ['generic', 'ai-ready']);
   assert.equal(options.recreate, false);
+  assert.equal(options.report, true, 'the report of the AI ready model is built unless it is declined');
+  assert.equal(parseDemoArgs(['--no-report']).report, false);
   assert.match(options.outDir, /\.demo$/);
   assert.equal(parseDemoArgs(['--models', 'ai-ready', '--recreate', '--dry-run']).dryRun, true);
   assert.deepEqual(parseDemoArgs(['--models', 'ai-ready,generic']).models, ['generic', 'ai-ready']);
@@ -623,6 +647,26 @@ test('only the writes the script makes are allowed: the new workspace on the cho
   assertAllowedDemoWrite('DELETE', fabric(`/workspaces/${WORKSPACE}/semanticModels/${MODEL}`), undefined, inside);
   assertAllowedDemoWrite('POST', `https://api.powerbi.com/v1.0/myorg/groups/${WORKSPACE}/datasets/${MODEL}/refreshes`, { type: 'full' }, inside);
   assertAllowedDemoWrite('POST', `https://api.powerbi.com/v1.0/myorg/groups/${WORKSPACE}/datasets/${MODEL}/executeQueries`, {}, inside);
+  // The one setting of a model that the script changes besides its definition: the large storage format, for the model that verified answers are made on.
+  const dataset = (workspace = WORKSPACE) => `https://api.powerbi.com/v1.0/myorg/groups/${workspace}/datasets/${MODEL}`;
+  assertAllowedDemoWrite('PATCH', dataset(), { targetStorageMode: 'PremiumFiles' }, inside);
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(), { targetStorageMode: 'Abf' }, inside), /Refused/, 'only to the large format');
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(), { targetStorageMode: 'PremiumFiles', name: 'x' }, inside), /Refused/, 'no other property goes with it');
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(), { name: 'x' }, inside), /Refused/, 'no other property');
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(), undefined, inside), /Refused/, 'no body');
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(OTHER_WORKSPACE), { targetStorageMode: 'PremiumFiles' }, inside), /Refused/, 'only the demo workspace');
+  assert.throws(() => assertAllowedDemoWrite('PATCH', dataset(), { targetStorageMode: 'PremiumFiles' }, { ...inside, workspaceId: undefined }), /Refused/, 'the workspace is not known yet');
+  assert.throws(() => assertAllowedDemoWrite('DELETE', dataset(), undefined, inside), /Refused/, 'a dataset is deleted through Fabric only, with the semantic model');
+  assert.throws(() => assertAllowedDemoWrite('PUT', dataset(), { targetStorageMode: 'PremiumFiles' }, inside), /Refused/);
+  // The report of the AI ready model: created, updated and read inside the demo workspace, and never deleted; no other kind of item is written.
+  assertAllowedDemoWrite('POST', fabric(`/workspaces/${WORKSPACE}/reports`), { displayName: 'x' }, inside);
+  assertAllowedDemoWrite('POST', fabric(`/workspaces/${WORKSPACE}/reports/${MODEL}/updateDefinition`), {}, inside);
+  assertAllowedDemoWrite('POST', fabric(`/workspaces/${WORKSPACE}/reports/${MODEL}/getDefinition`), undefined, inside);
+  assert.throws(() => assertAllowedDemoWrite('DELETE', fabric(`/workspaces/${WORKSPACE}/reports/${MODEL}`), undefined, inside), /Refused/, 'a report is never deleted');
+  assert.throws(() => assertAllowedDemoWrite('POST', fabric(`/workspaces/${OTHER_WORKSPACE}/reports`), { displayName: 'x' }, inside), /Refused/, 'only the demo workspace');
+  assert.throws(() => assertAllowedDemoWrite('POST', fabric(`/workspaces/${OTHER_WORKSPACE}/reports/${MODEL}/updateDefinition`), {}, inside), /Refused/);
+  assert.throws(() => assertAllowedDemoWrite('POST', fabric(`/workspaces/${WORKSPACE}/notebooks`), { displayName: 'x' }, inside), /Refused/, 'no other kind of item');
+  assert.throws(() => assertAllowedDemoWrite('POST', fabric(`/workspaces/${WORKSPACE}/reports`), { displayName: 'x' }, { ...inside, workspaceId: undefined }), /Refused/, 'the workspace is not known yet');
   assert.throws(() => assertAllowedDemoWrite('POST', fabric(`/workspaces/${OTHER_WORKSPACE}/semanticModels`), { displayName: 'x' }, inside), /Refused/);
   assert.throws(() => assertAllowedDemoWrite('DELETE', fabric(`/workspaces/${OTHER_WORKSPACE}/semanticModels/${MODEL}`), undefined, inside), /Refused/);
   assert.throws(() => assertAllowedDemoWrite('POST', `https://api.powerbi.com/v1.0/myorg/groups/${OTHER_WORKSPACE}/datasets/${MODEL}/refreshes`, { type: 'full' }, inside), /Refused/);
@@ -662,6 +706,203 @@ test('a blocked request waits for the time that the service states: the Retry-Af
   assert.equal(throttleDelay({ text: 'slow down', attempt: 3, now }), 15);
   assert.equal(throttleDelay({ text: 'blocked until: 11/20/2026 8:00:00 PM (UTC)', now }), 1, 'a time that has passed waits one second');
   assert.ok(QUERY_GAP_MS >= 1000, 'queries are spaced by at least a second');
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+// The report and the verified answers
+
+const reportParts = (modelId = MODEL) => buildReport({ modelId });
+const reportJson = (parts, pattern) => parts.filter((part) => pattern.test(part.path)).map((part) => ({ path: part.path, json: JSON.parse(part.text) }));
+const visualFiles = (parts) => reportJson(parts, /\/visuals\/[^/]+\/visual\.json$/);
+
+test('the report uses only the columns and measures of the AI ready model that the AI can see, and keeps the rules of verified answers', () => {
+  assert.deepEqual(checkReport(aiReady.spec), []);
+  const fields = reportFields();
+  assert.ok(fields.length >= 12, 'the visuals and their filters use a good part of the model');
+  assert.ok(fields.every((field) => field.kind === 'Column' || field.kind === 'Measure'));
+  assert.equal(VISUALS.length, 5);
+  for (const visual of VISUALS) assert.ok(SUPPORTED_VISUALS.includes(visual.type), `${visual.key}: ${visual.type}`);
+  // A measure of the report would not work in a verified answer: every measure is one of the model, in the table that owns it.
+  for (const field of fields.filter((candidate) => candidate.kind === 'Measure')) {
+    const owner = aiReady.spec.tables.find((table) => table.name === field.entity);
+    assert.ok(owner?.measures?.some((candidate) => candidate.name === field.property && !candidate.hidden), `${field.entity}[${field.property}]`);
+  }
+});
+
+test('a report that breaks a rule of Prep data for AI is found: a field that is hidden or missing, too few trigger phrases, too many filters, a visual that cannot be an answer', () => {
+  const visual = (over, answer = {}) => ({ ...VISUALS[0], ...over, answer: { ...VISUALS[0].answer, ...answer } });
+  const problems = (visuals) => checkReport(aiReady.spec, visuals);
+  assert.match(problems([visual({ category: { kind: 'Column', entity: 'Sales', property: 'Order Date' } })]).join('\n'), /Sales\[Order Date\]: the column is hidden, and a verified answer does not work with hidden fields/);
+  assert.match(problems([visual({ category: { kind: 'Column', entity: 'Product', property: 'Colour' } })]).join('\n'), /Product\[Colour\]: the column does not exist/);
+  assert.match(problems([visual({ value: { kind: 'Measure', entity: 'Product', property: 'Net Sales' } })]).join('\n'), /Product\[Net Sales\]: the measure does not exist in Product/);
+  assert.match(problems([visual({ category: { kind: 'Column', entity: 'Nowhere', property: 'Category' } })]).join('\n'), /the model has no table Nowhere/);
+  assert.match(problems([visual({ type: 'tableEx' })]).join('\n'), /tableEx is not a visual type that a verified answer can be made from/);
+  assert.match(problems([visual({}, { triggers: VISUALS[0].answer.triggers.slice(0, MIN_TRIGGERS - 1) })]).join('\n'), new RegExp(`${MIN_TRIGGERS - 1} trigger phrases`));
+  assert.match(problems([visual({}, { triggers: [...VISUALS[0].answer.triggers, 'Which category is up?', 'Which category is down?'].slice(0, MAX_TRIGGERS + 1) })]).join('\n'), new RegExp(`${MAX_TRIGGERS + 1} trigger phrases`));
+  assert.match(problems([visual({}, { triggers: [...VISUALS[0].answer.triggers.slice(0, 5), 'sales by category'] })]).join('\n'), /"sales by category" is not a complete question or request/);
+  assert.match(problems([visual({}, { triggers: [VISUALS[0].answer.triggers[0], VISUALS[0].answer.triggers[0].toUpperCase(), ...VISUALS[0].answer.triggers.slice(1, 5)] })]).join('\n'), /a trigger phrase is used twice/);
+  const filters = [...VISUALS[0].answer.filters, { kind: 'Column', entity: 'Store', property: 'Country' }];
+  assert.equal(filters.length, MAX_FILTERS + 1);
+  assert.match(problems([visual({}, { filters })]).join('\n'), new RegExp(`${MAX_FILTERS + 1} filters`));
+  assert.match(problems([visual({}, { filters: [] })]).join('\n'), /0 filters/);
+  assert.match(problems([visual({}, { filters: [{ kind: 'Measure', entity: 'Sales', property: 'Net Sales' }] })]).join('\n'), /is not a column/);
+  assert.match(problems([VISUALS[0], VISUALS[0]]).join('\n'), /is defined twice/);
+  assert.match(problems([...VISUALS, ...VISUALS].slice(0, 6)).join('\n'), /the page has room for 5 visuals/);
+});
+
+test('the report is a PBIR report bound to the model: every file is JSON with its schema, the visuals have titles and filters with no value, and nothing lies outside the page', () => {
+  const parts = reportParts();
+  assert.deepEqual(parts.map((part) => part.path).filter((path) => !path.startsWith('definition/pages/')).sort(), ['definition.pbir', 'definition/report.json', 'definition/version.json']);
+  assert.equal(parts.length, 3 + 1 + 1 + VISUALS.length, 'the files of the report, the list of pages, the page and the visuals');
+  for (const part of parts) {
+    assert.ok(part.text.endsWith('\n'), part.path);
+    const json = JSON.parse(part.text);
+    assert.match(json.$schema, /^https:\/\/developer\.microsoft\.com\/json-schemas\/fabric\/item\/report\/(?:definitionProperties|definition\/[A-Za-z]+)\/\d+\.\d+\.\d+\/schema\.json$/, part.path);
+  }
+  const pbir = JSON.parse(parts.find((part) => part.path === 'definition.pbir').text);
+  assert.equal(pbir.version, '4.0');
+  assert.equal(pbir.datasetReference.byConnection.connectionString, `semanticmodelid=${MODEL}`);
+  assert.equal(JSON.parse(parts.find((part) => part.path === 'definition/report.json').text).themeCollection.baseTheme.type, 'SharedResources');
+  const [page] = reportJson(parts, /\/page\.json$/);
+  assert.equal(page.json.displayName, 'Overview');
+  assert.deepEqual(JSON.parse(parts.find((part) => part.path === 'definition/pages/pages.json').text).pageOrder, [page.json.name]);
+  const visuals = visualFiles(parts);
+  assert.equal(visuals.length, VISUALS.length);
+  // A selection in one visual filters none of the others, so that an answer made from a visual is the visual as it is shown.
+  const names = visuals.map((visual) => visual.json.name);
+  const interactions = page.json.visualInteractions;
+  assert.equal(interactions.length, VISUALS.length * (VISUALS.length - 1));
+  assert.ok(interactions.every((interaction) => interaction.type === 'NoFilter' && interaction.source !== interaction.target && names.includes(interaction.source) && names.includes(interaction.target)));
+  assert.equal(new Set(interactions.map((interaction) => `${interaction.source}>${interaction.target}`)).size, interactions.length, 'each pair once');
+  assert.equal(new Set(visuals.map((visual) => visual.json.name)).size, visuals.length, 'the names of the visuals are unique');
+  assert.equal(new Set(visuals.map((visual) => visual.json.position.tabOrder)).size, visuals.length);
+  for (const { path, json } of visuals) {
+    assert.ok(path.startsWith(`definition/pages/${page.json.name}/visuals/${json.name}/`), path);
+    const { x, y, width, height } = json.position;
+    assert.ok(x >= 0 && y >= 0 && x + width <= page.json.width && y + height <= page.json.height, `${json.name} is inside the page`);
+    assert.match(json.visual.visualContainerObjects.title[0].properties.text.expr.Literal.Value, /^'[A-Z][^']+'$/, 'a descriptive title: the checklist reads the titles of the visuals');
+    assert.ok(json.filterConfig.filters.length >= 1 && json.filterConfig.filters.length <= MAX_FILTERS);
+    for (const filter of json.filterConfig.filters) {
+      assert.equal(filter.type, 'Categorical');
+      assert.equal('filter' in filter, false, 'a filter with no value chosen: those are the ones a user may ask for');
+    }
+    assert.ok(json.visual.query.queryState.Category.projections.length === 1 && json.visual.query.queryState.Y.projections.length === 1);
+  }
+  assert.equal(parts.some((part) => /slicer/i.test(part.text)), false, 'slicers are not carried into a verified answer');
+});
+
+test('the report is the same every time and only definition.pbir depends on the model it is bound to', () => {
+  const first = reportParts(MODEL);
+  assert.deepEqual(reportParts(MODEL), first);
+  const other = reportParts(fake(9));
+  assert.deepEqual(other.filter((part, index) => part.text !== first[index].text).map((part) => part.path), ['definition.pbir']);
+  assert.throws(() => buildReport({ modelId: 'not a guid' }), /needs the id of the semantic model/);
+  assert.throws(() => buildReport({}), /needs the id of the semantic model/);
+});
+
+test('every verified answer has five to seven complete trigger phrases, in formal and in conversational wording, and its measure is the one that the AI instructions route its words to', () => {
+  const instructions = instructionsOf(aiReadyDefinition);
+  assert.equal(VERIFIED_ANSWERS.length, VISUALS.length);
+  const everyPhrase = VERIFIED_ANSWERS.flatMap((answer) => answer.triggers.map((phrase) => phrase.toLowerCase()));
+  assert.equal(new Set(everyPhrase).size, everyPhrase.length, 'no trigger phrase belongs to two answers: Copilot would not know which one to return');
+  for (const answer of VERIFIED_ANSWERS) {
+    assert.ok(answer.triggers.length >= MIN_TRIGGERS && answer.triggers.length <= MAX_TRIGGERS, answer.key);
+    assert.ok(answer.triggers.every((phrase) => phrase.length <= 500 && phrase.split(/\s+/).length >= 4), answer.key);
+    assert.ok(answer.triggers.some((phrase) => /^(What|How many|How much|Show|Break down)\b/.test(phrase)), `${answer.key} has a formal wording`);
+    assert.ok(answer.triggers.some((phrase) => /^(Which|Who|How (?:do|does|have|is|are))\b/.test(phrase)), `${answer.key} has a conversational wording`);
+    // The measure of the visual is written in the instructions in square brackets, and the instructions do not default the period of this kind of question to another one.
+    assert.ok(instructions.includes(answer.measure.replace(/^[^[]+/, '')), `${answer.measure} is routed to by the instructions`);
+  }
+  assert.deepEqual(VERIFIED_ANSWERS.map((answer) => answer.filters.length), VISUALS.map((visual) => visual.answer.filters.length));
+  // Verified answers show every date unless a filter says otherwise, as the instructions do (no period given: all dates).
+  assert.match(instructions, /With no period given, use all dates/);
+  assert.equal(VERIFIED_ANSWERS.some((answer) => /Last 30 Days/.test(answer.measure)), false);
+});
+
+test('an answer that shows more than ten groups is not asked for as a ranking, and a rate is not asked for as a count: the review found both against the instructions', () => {
+  // The instructions say that rankings are top 10, so a ranking phrase on a breakdown of more than ten members contradicts them; "which brand do customers return the most" asks for
+  // the count of returned units where the answer shows the return rate (the app's checks i38 and i29 found both on the first five answers).
+  assert.match(instructionsOf(aiReadyDefinition), /Rankings are top 10, descending/);
+  const members = {
+    'net-sales-by-category': new Set(data.tables.products.map((row) => row.category)).size,
+    'net-sales-by-month': new Set(data.tables.sales.map((row) => row.orderDate.slice(0, 7))).size,
+    'return-rate-by-brand': new Set(data.tables.products.map((row) => row.brand)).size,
+    'units-on-hand-by-warehouse': data.tables.warehouses.length,
+    'on-time-delivery-by-supplier': data.tables.suppliers.length,
+  };
+  assert.deepEqual(Object.keys(members), VERIFIED_ANSWERS.map((answer) => answer.key));
+  assert.deepEqual([members['net-sales-by-month'] > 10, members['on-time-delivery-by-supplier'] > 10, members['return-rate-by-brand'] > 10], [true, true, false]);
+  const ranking = /\b(most|highest|lowest|best|worst|top|bottom|largest|biggest|fewest|least)\b/i;
+  for (const answer of VERIFIED_ANSWERS) {
+    if (members[answer.key] > 10) for (const phrase of answer.triggers) assert.equal(ranking.test(phrase), false, `${answer.key}: "${phrase}" asks for a ranking of more than ten groups`);
+    if (/Rate|%/.test(answer.measure)) for (const phrase of answer.triggers) assert.equal(/\bmost\b/i.test(phrase), false, `${answer.key}: "${phrase}" can be read as a count where the answer is a rate`);
+  }
+});
+
+test('a report that came back from Fabric is compared with the one that was sent: a visual that is gone or changed, and a report that is not bound to the model, are found', () => {
+  const sent = reportParts();
+  assert.deepEqual(compareReportRoundTrip(sent, sent, MODEL).problems, []);
+  assert.match(compareReportRoundTrip(sent, sent, MODEL).summary, new RegExp(`${sent.length} parts, ${VISUALS.length} of ${VISUALS.length} visuals came back`));
+  const changeVisual = (change) => {
+    let done = false;
+    return sent.map((part) => {
+      if (done || !/\/visual\.json$/.test(part.path)) return part;
+      done = true;
+      const json = JSON.parse(part.text);
+      change(json);
+      return { path: part.path, text: JSON.stringify(json) };
+    });
+  };
+  assert.match(compareReportRoundTrip(sent, sent.filter((part) => !/visuals\/[^/]+\/visual\.json$/.test(part.path) || part !== sent.find((candidate) => /visual\.json$/.test(candidate.path))), MODEL).problems.join('\n'), /did not come back/);
+  assert.match(compareReportRoundTrip(sent, changeVisual((json) => { json.visual.visualType = 'pieChart'; }), MODEL).problems.join('\n'), /came back as pieChart/);
+  assert.match(compareReportRoundTrip(sent, changeVisual((json) => { json.visual.query.queryState.Y.projections[0].field.Measure.Property = 'Gross Sales'; }), MODEL).problems.join('\n'), /the fields of the visual .* changed/);
+  assert.match(compareReportRoundTrip(sent, changeVisual((json) => { json.filterConfig.filters.pop(); }), MODEL).problems.join('\n'), /the filters of the visual .* changed/);
+  assert.match(compareReportRoundTrip(sent, sent, fake(9)).problems.join('\n'), /definition\.pbir does not name the semantic model/);
+  const withoutInteractions = sent.map((part) => {
+    if (!/\/page\.json$/.test(part.path)) return part;
+    const json = JSON.parse(part.text);
+    json.visualInteractions = json.visualInteractions.slice(0, 15);
+    return { path: part.path, text: JSON.stringify(json) };
+  });
+  assert.match(compareReportRoundTrip(sent, withoutInteractions, MODEL).problems.join('\n'), /5 of the 20 interactions between the visuals did not come back/, 'Fabric drops what it does not keep, as it drops verified answers: that is found');
+  assert.match(compareReportRoundTrip(sent, sent, MODEL).summary, /and 20 of 20 interactions between them/);
+  assert.equal(REPORT_NAME, 'Aurora Retail - AI Ready Overview');
+});
+
+test('the large storage format that verified answers need is turned on once, checked by reading it back, and a refusal of the service is reported without stopping the demo', async () => {
+  const fakeApi = ({ mode, patchFails = false, staysSmall = false }) => {
+    const calls = [];
+    let current = mode;
+    return {
+      calls,
+      async storageMode(id) { calls.push(`read ${id}`); return current; },
+      async useLargeStorage(id) {
+        calls.push(`turn on ${id}`);
+        if (patchFails) throw new Error('Turning on the large storage format failed (HTTP 403: Forbidden)');
+        if (!staysSmall) current = 'PremiumFiles';
+      },
+    };
+  };
+  const said = [];
+  const say = (line) => said.push(line);
+
+  const small = fakeApi({ mode: 'Abf' });
+  assert.deepEqual(await ensureLargeStorage(small, MODEL, say), { state: 'turned on' });
+  assert.deepEqual(small.calls, [`read ${MODEL}`, `turn on ${MODEL}`, `read ${MODEL}`], 'it asks, switches, and reads the format back');
+
+  const large = fakeApi({ mode: 'PremiumFiles' });
+  assert.deepEqual(await ensureLargeStorage(large, MODEL, say), { state: 'already on' });
+  assert.deepEqual(large.calls, [`read ${MODEL}`], 'a model that already uses it is not written to');
+
+  said.length = 0;
+  const refused = await ensureLargeStorage(fakeApi({ mode: 'Abf', patchFails: true }), MODEL, say);
+  assert.equal(refused.state, 'not turned on');
+  assert.match(refused.error, /HTTP 403/);
+  assert.match(said.join('\n'), /NOT turned on .*HTTP 403.*Prep data for AI/);
+
+  const ignored = await ensureLargeStorage(fakeApi({ mode: 'Abf', staysSmall: true }), MODEL, say);
+  assert.equal(ignored.state, 'not turned on');
+  assert.match(ignored.error, /still reports the storage format "Abf"/, 'a switch that the service accepted but did not apply is not reported as done');
 });
 
 test('the files of the demo models name no environment of their own: no GUID but fake ones, no capacity, workspace, tenant or account', () => {

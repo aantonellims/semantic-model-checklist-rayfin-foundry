@@ -4,15 +4,17 @@
 // so they need no data source, credentials or connection. Each model is created (or updated in place, keeping its item id), refreshed and verified: row counts, every measure, totals that must be
 // identical in both, how the measures behave under a slicer or a direct filter (AI ready model), and the definition read back.
 //   node scripts/demo-models.mjs [--workspace-name "SMC Demo - Aurora Retail"] [--capacity-id <guid> | --capacity "<display name>"] [--admin-id <guid>] [--admin-group-id <guid>]
-//                                [--models generic,ai-ready] [--recreate] [--out-dir .demo] [--manifest <file>] [--dry-run]
+//                                [--models generic,ai-ready] [--recreate] [--no-report] [--out-dir .demo] [--manifest <file>] [--dry-run]
 // The only writes are: creating the workspace (once, on an Active capacity that was named, or that is the only Active one the account can see), adding as Admin the Entra users and groups that were
-// asked for with --admin-id and --admin-group-id (nobody by default), and creating, updating, refreshing, querying and deleting semantic models inside it. Nothing else of Fabric is changed: no
-// capacity is paused, resumed, scaled or assigned, and no other workspace or item is written.
+// asked for with --admin-id and --admin-group-id (nobody by default), creating, updating, refreshing, querying and deleting semantic models inside it, creating or updating, inside it, the one
+// report that is bound to the AI ready model (the page that verified answers are made from, see demo/report.mjs), and switching that model to the large semantic model storage format, which
+// Power BI needs before verified answers can be made. Nothing else of Fabric is changed: no capacity is paused, resumed, scaled or assigned, and no other workspace or item is written.
 import fs from 'node:fs';
 import path from 'node:path';
 import { GUID, azureToken, hideSecrets, isMain, root, sleep } from './lib/cli.mjs';
 import { DEFAULT_SEED, generateData } from './demo/data.mjs';
 import { buildDefinition, toApiParts } from './demo/tmdl.mjs';
+import { REPORT_KEY, REPORT_NAME, buildReport, checkReport, compareReportRoundTrip } from './demo/report.mjs';
 import { acceptedDependencies, checkSpec, compareRoundTrip, validateWithApp } from './demo/validate.mjs';
 
 export const DEFAULT_WORKSPACE_NAME = 'SMC Demo - Aurora Retail';
@@ -59,7 +61,10 @@ workspace, refreshes them and verifies them. The data is embedded in the models:
                              workspace is its Admin already.
   --admin-group-id <guid>    The same for an Entra group (its object id). By default nobody is added.
   --models <list>            Which models to build: generic, ai-ready or both separated by a comma (default generic,ai-ready).
-  --recreate                 Delete the model of that name in the demo workspace and create it again. Without it an existing model gets the new definition.
+  --recreate                 Delete the model of that name in the demo workspace and create it again. Without it an existing model gets the new definition and keeps its verified answers.
+                             A model that is created again has none, which Power BI keeps with the model (the report is bound to the new model by this run).
+  --no-report                Do not create or update the report of the AI ready model ("${REPORT_NAME}"), the page that its verified answers are made from. The AI ready model is
+                             switched to the large semantic model storage format either way: Power BI makes verified answers only for a model that uses it.
   --out-dir <folder>         Also write the generated definitions (and a summary) to this folder (default .demo in this repository, which git ignores).
   --manifest <file>          The JSON file that receives the workspace, the models, the row counts and the check results (default <out-dir>/manifest.json).
   --seed <n>                 The seed of the synthetic data (default ${DEFAULT_SEED}); the same seed always gives the same data.
@@ -71,7 +76,7 @@ workspace, refreshes them and verifies them. The data is embedded in the models:
 `;
 
 export function parseDemoArgs(argv) {
-  const options = { workspaceName: DEFAULT_WORKSPACE_NAME, models: [...MODEL_KEYS], recreate: false, outDir: path.join(root, '.demo'), seed: DEFAULT_SEED, dryRun: false, adminIds: [], adminGroupIds: [] };
+  const options = { workspaceName: DEFAULT_WORKSPACE_NAME, models: [...MODEL_KEYS], recreate: false, report: true, outDir: path.join(root, '.demo'), seed: DEFAULT_SEED, dryRun: false, adminIds: [], adminGroupIds: [] };
   const withValue = {
     '--workspace-name': 'workspaceName', '--capacity-id': 'capacityId', '--capacity': 'capacityName', '--models': 'models', '--out-dir': 'outDir', '--manifest': 'manifest', '--seed': 'seed', '--app-dist': 'appDist',
   };
@@ -80,6 +85,7 @@ export function parseDemoArgs(argv) {
     const arg = argv[i];
     if (arg === '--help') options.help = true;
     else if (arg === '--recreate') options.recreate = true;
+    else if (arg === '--no-report') options.report = false;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg in withValue || arg in repeatable) {
       const value = argv[++i];
@@ -164,11 +170,14 @@ const adminList = (admins) => admins.map((admin) => `${admin.id} (${admin.type}$
 
 // ---------- what the script may write ----------
 const GUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** The value of `targetStorageMode` for the large semantic model storage format (the other value is `Abf`, the small format). */
+const LARGE_STORAGE = 'PremiumFiles';
 
 /**
  * Throws for any request that changes something or asks the service to work (getDefinition, refreshes and executeQueries are POSTs), unless it is one the script makes: creating the demo
  * workspace once, on the capacity that was chosen; adding to the demo workspace, as Admin, a user or group that was asked for with --admin-id or --admin-group-id (context.admins); and, inside
- * the demo workspace only, creating, updating, reading and deleting a semantic model, refreshing it and running a DAX query on it. Reads (GET) are not restricted.
+ * the demo workspace only, creating, updating, reading and deleting a semantic model, refreshing it and running a DAX query on it, switching it to the large storage format (one setting, nothing
+ * else of the model), and creating, updating and reading a report (never deleting one). Reads (GET) are not restricted.
  */
 export function assertAllowedDemoWrite(method, url, body, context) {
   const verb = String(method).toUpperCase();
@@ -185,7 +194,10 @@ export function assertAllowedDemoWrite(method, url, body, context) {
     inWorkspace && on('api.fabric.microsoft.com', 'POST', `/v1/workspaces/${workspace}/semanticmodels`),
     inWorkspace && on('api.fabric.microsoft.com', 'POST', `/v1/workspaces/${workspace}/semanticmodels/${GUID_RE}/(?:getdefinition|updatedefinition)`),
     inWorkspace && on('api.fabric.microsoft.com', 'DELETE', `/v1/workspaces/${workspace}/semanticmodels/${GUID_RE}`),
+    inWorkspace && on('api.fabric.microsoft.com', 'POST', `/v1/workspaces/${workspace}/reports`),
+    inWorkspace && on('api.fabric.microsoft.com', 'POST', `/v1/workspaces/${workspace}/reports/${GUID_RE}/(?:getdefinition|updatedefinition)`),
     inWorkspace && on('api.powerbi.com', 'POST', `/v1.0/myorg/groups/${workspace}/datasets/${GUID_RE}/(?:refreshes|executequeries)`),
+    inWorkspace && Object.keys(body ?? {}).join() === 'targetStorageMode' && body.targetStorageMode === LARGE_STORAGE && on('api.powerbi.com', 'PATCH', `/v1.0/myorg/groups/${workspace}/datasets/${GUID_RE}`),
   ];
   if (allowed.some(Boolean)) return;
   throw new Error(`Refused: ${verb} ${target.hostname}${target.pathname} is not a change this script makes.`);
@@ -300,6 +312,7 @@ export function createDemoApi(context) {
   }
 
   const models = () => `${FABRIC_API}/workspaces/${context.workspaceId}/semanticModels`;
+  const reports = () => `${FABRIC_API}/workspaces/${context.workspaceId}/reports`;
   return {
     async findWorkspace(name) {
       const found = (await list('/workspaces')).filter((workspace) => workspace.displayName === name);
@@ -339,6 +352,21 @@ export function createDemoApi(context) {
       if (!Array.isArray(answer?.definition?.parts)) throw new Error('Reading the definition returned no parts.');
       return answer.definition.parts.map((part) => ({ path: part.path, text: Buffer.from(part.payload, 'base64').toString('utf8') }));
     },
+    async findReport(name) {
+      return (await list(`/workspaces/${context.workspaceId}/reports`)).find((item) => item.displayName.toLowerCase() === name.toLowerCase());
+    },
+    async createReport(displayName, parts) {
+      const created = await finish('Creating the report', await call('POST', reports(), { body: { displayName, definition: { parts } } }), { result: true });
+      return created?.id ?? (await this.findReport(displayName))?.id;
+    },
+    async updateReport(id, parts) {
+      await finish('Updating the report', await call('POST', `${reports()}/${id}/updateDefinition`, { body: { definition: { parts } } }));
+    },
+    async getReportDefinition(id) {
+      const answer = await finish('Reading the report definition', await call('POST', `${reports()}/${id}/getDefinition`, { repeat: true }), { result: true });
+      if (!Array.isArray(answer?.definition?.parts)) throw new Error('Reading the report definition returned no parts.');
+      return answer.definition.parts.map((part) => ({ path: part.path, text: Buffer.from(part.payload, 'base64').toString('utf8') }));
+    },
     // A full refresh; resolves when it completed, rejects with the message of the service when it did not.
     async refresh(id) {
       const base = `${POWER_BI_API}/groups/${context.workspaceId}/datasets/${id}/refreshes`;
@@ -359,6 +387,16 @@ export function createDemoApi(context) {
         if (['Failed', 'Cancelled', 'TimedOut', 'Disabled'].includes(state)) throw new Error(`The refresh ${state.toLowerCase()}: ${refreshFailure(refresh)}`);
         if (Date.now() - started > 30 * 60_000) throw new Error(`The refresh did not finish within 30 minutes (last state: ${state ?? 'unknown'}).`);
       }
+    },
+    // The storage format of a model, as the Power BI service names it: `Abf` (small) or `PremiumFiles` (large).
+    async storageMode(id) {
+      const answer = await call('GET', `${POWER_BI_API}/groups/${context.workspaceId}/datasets/${id}`, { audience: POWER_BI_AUDIENCE });
+      if (answer.status !== 200) throw new Error(`Reading the storage format failed (${errorText(answer)})`);
+      return answer.json?.targetStorageMode;
+    },
+    async useLargeStorage(id) {
+      const answer = await call('PATCH', `${POWER_BI_API}/groups/${context.workspaceId}/datasets/${id}`, { audience: POWER_BI_AUDIENCE, repeat: true, body: { targetStorageMode: LARGE_STORAGE } });
+      if (![200, 202, 204].includes(answer.status)) throw new Error(`Turning on the large storage format failed (${errorText(answer)})`);
     },
     async dax(id, query) {
       return paced(async () => {
@@ -458,6 +496,56 @@ function writeDefinition(outDir, key, parts) {
 }
 
 const number = (value) => (typeof value === 'number' ? value.toLocaleString('en-US', { maximumFractionDigits: 2 }) : String(value));
+/** The model id that the report files written by --dry-run are bound to: no model exists then. */
+const PLACEHOLDER_MODEL_ID = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * Power BI makes verified answers only for a model that uses the large semantic model storage format: in Prep data for AI the page is greyed out, under a banner that offers a button, until
+ * it does. The AI ready model is switched to it, once, before its refresh (an in-place update and a refresh keep it afterwards). It is not fatal when this does not work, because nothing else
+ * of the demo depends on it: the result says so and the person turns it on in Prep data for AI. Resolves to { state, error? }.
+ */
+export async function ensureLargeStorage(api, modelId, say = () => {}) {
+  try {
+    if (await api.storageMode(modelId) === LARGE_STORAGE) {
+      say('  large semantic model storage format: already on.');
+      return { state: 'already on' };
+    }
+    await api.useLargeStorage(modelId);
+    const after = await api.storageMode(modelId);
+    if (after !== LARGE_STORAGE) throw new Error(`the model still reports the storage format "${after ?? 'unknown'}"`);
+    say('  large semantic model storage format: turned on (verified answers need it).');
+    return { state: 'turned on' };
+  } catch (error) {
+    const message = hideSecrets(error instanceof Error ? error.message : String(error));
+    say(`  large semantic model storage format: NOT turned on (${message}). Turn it on in Prep data for AI before you make verified answers: the page offers a button.`);
+    return { state: 'not turned on', error: message };
+  }
+}
+
+/**
+ * Creates the report of the AI ready model, or updates it (which also binds it to the model that was just built), then reads it back and compares what came back with what was sent.
+ * Verified answers are not made here: Power BI makes them from a visual of this report, in its own screens (docs/demo-models.md).
+ */
+export async function publishReport(api, workspace, modelId, say = () => {}) {
+  const sent = buildReport({ modelId });
+  const parts = toApiParts(sent);
+  const existing = await api.findReport(REPORT_NAME);
+  let id = existing?.id;
+  if (existing) {
+    say(`  updating the report ${existing.id}...`);
+    await api.updateReport(existing.id, parts);
+  } else {
+    say('  creating the report...');
+    id = await api.createReport(REPORT_NAME, parts);
+    if (!id) throw new Error('The report was created but its id is not known.');
+  }
+  const roundTrip = compareReportRoundTrip(sent, await api.getReportDefinition(id), modelId);
+  say(`  report read back: ${roundTrip.summary}`);
+  return {
+    name: REPORT_NAME, id, modelId, url: `https://app.powerbi.com/groups/${workspace.id}/reports/${id}`,
+    state: roundTrip.problems.length ? 'created (problems)' : 'created+verified', problems: roundTrip.problems,
+  };
+}
 
 /**
  * What a real run would do with the workspace, the capacity and the admins, said by --dry-run. It only reads from Fabric (the workspaces and the capacities that the account can see). When Fabric
@@ -502,7 +590,7 @@ export async function runDemo(options, say = console.log) {
     const build = await BUILDERS[key]();
     const { spec, checks } = build(data);
     const definition = buildDefinition(spec);
-    const problems = [...checkSpec(spec, definition), ...(await validateWithApp(key, spec, definition, options.appDist, say))];
+    const problems = [...checkSpec(spec, definition), ...(await validateWithApp(key, spec, definition, options.appDist, say)), ...(key === 'ai-ready' && options.report ? checkReport(spec) : [])];
     say(`==> ${spec.name}: ${spec.tables.length} tables, ${spec.tables.reduce((sum, table) => sum + (table.measures?.length ?? 0), 0)} measures, ${spec.relationships.length} relationships, ${definition.parts.length} parts.`);
     for (const stat of definition.stats) say(`  ${stat.table.padEnd(18)} ${String(stat.rows).padStart(6)} rows  csv ${String(stat.csvBytes).padStart(8)}  embedded ${String(stat.packedBytes).padStart(8)} bytes in ${stat.chunks} piece(s)`);
     if (problems.length) throw new Error(`The generated ${spec.name} is not valid:\n${problems.map((problem) => `  - ${problem}`).join('\n')}`);
@@ -512,6 +600,7 @@ export async function runDemo(options, say = console.log) {
   }
   fs.mkdirSync(options.outDir, { recursive: true });
   for (const model of built) say(`  definition written to ${writeDefinition(options.outDir, model.key, model.definition.parts)}`);
+  if (built.some((model) => model.key === 'ai-ready') && options.report) say(`  report written to ${writeDefinition(options.outDir, REPORT_KEY, buildReport({ modelId: PLACEHOLDER_MODEL_ID }))} (bound to a placeholder: a real run binds it to the model)`);
   fs.writeFileSync(path.join(options.outDir, 'totals.json'), `${JSON.stringify({ seed: data.seed, rows: Object.fromEntries(Object.entries(data.tables).map(([name, rows]) => [name, rows.length])), totals: data.totals }, null, 2)}\n`);
   say(`Totals (identical in both models): net sales ${number(data.totals.netAmount)}, units ${number(data.totals.units)}, orders ${number(data.totals.orders)}, customers with orders ${number(data.totals.customersWithOrders)}, `
     + `units on hand at ${data.latestDate} ${number(data.totals.inventoryUnitsOnHandLatest)}, purchase spend ${number(data.totals.purchaseSpend)}.`);
@@ -550,7 +639,7 @@ export async function runDemo(options, say = console.log) {
   const kept = previous?.workspace?.id === workspace.id ? (previous.models ?? []).filter((entry) => !options.models.includes(entry.key)) : [];
   const manifest = {
     createdAt: new Date().toISOString(), seed: data.seed, workspace: { id: workspace.id, name: workspace.displayName, capacityId: workspace.capacityId ?? context.capacityId, url: `https://app.powerbi.com/groups/${workspace.id}` },
-    admins, totals: data.totals, models: kept,
+    admins, totals: data.totals, models: kept, ...(previous?.workspace?.id === workspace.id && previous.report ? { report: previous.report } : {}),
   };
   const save = () => {
     manifest.models.sort((a, b) => MODEL_KEYS.indexOf(a.key) - MODEL_KEYS.indexOf(b.key));
@@ -587,6 +676,10 @@ export async function runDemo(options, say = console.log) {
       entry.writeSeconds = Number(((Date.now() - phase) / 1000).toFixed(1));
       save();
       say(`  ${entry.id} accepted in ${entry.writeSeconds} s; refreshing...`);
+      if (model.key === 'ai-ready') {
+        entry.largeStorage = await ensureLargeStorage(api, entry.id, say);
+        save();
+      }
       entry.refreshSeconds = Number((await api.refresh(entry.id)).seconds.toFixed(1));
       entry.state = 'refreshed';
       save();
@@ -600,6 +693,21 @@ export async function runDemo(options, say = console.log) {
       entry.state = entry.problems.length ? 'refreshed (problems)' : 'refreshed+verified';
       save();
       if (entry.problems.length) failures.push(`${spec.name}: ${entry.problems.join(' ')}`);
+      // The report that verified answers are made from follows the AI ready model, and is bound to the id that this run left it with.
+      if (model.key === 'ai-ready' && options.report && !entry.problems.length) {
+        try {
+          say('  the report of this model...');
+          manifest.report = await publishReport(api, workspace, entry.id, say);
+          save();
+          if (manifest.report.problems.length) failures.push(`${manifest.report.name}: ${manifest.report.problems.join(' ')}`);
+        } catch (error) {
+          const message = hideSecrets(error instanceof Error ? error.message : String(error));
+          manifest.report = { name: REPORT_NAME, modelId: entry.id, state: 'not created', error: message };
+          save();
+          failures.push(`${REPORT_NAME}: ${message}`);
+          say(`  FAILED: ${message}`);
+        }
+      }
     } catch (error) {
       entry.error = hideSecrets(error instanceof Error ? error.message : String(error));
       save();
@@ -607,9 +715,10 @@ export async function runDemo(options, say = console.log) {
       say(`  FAILED: ${entry.error}`);
     }
   }
-  say(`\nWorkspace ${workspace.displayName} (${workspace.id})\n${manifest.models.map((model) => `  ${model.name}: ${model.id ?? '-'} ${model.state}`).join('\n')}\n  manifest ${options.manifest}\n  total ${((Date.now() - started) / 1000).toFixed(0)} s`);
+  say(`\nWorkspace ${workspace.displayName} (${workspace.id})\n${manifest.models.map((model) => `  ${model.name}: ${model.id ?? '-'} ${model.state}`).join('\n')}${manifest.report ? `\n  ${manifest.report.name}: ${manifest.report.id ?? '-'} ${manifest.report.state}` : ''}\n  manifest ${options.manifest}\n  total ${((Date.now() - started) / 1000).toFixed(0)} s`);
   if (failures.length) throw new Error(`The run found problems:\n${failures.map((failure) => `  - ${failure}`).join('\n')}`);
   say('Everything was created, refreshed and verified.');
+  if (manifest.report?.id) say('Verified answers are made by a person, from the visuals of that report, in Power BI (docs/demo-models.md, "The report and the verified answers"). A model that this run updated in place keeps the ones it has; a model that it created again has none.');
   return { built, data, manifest };
 }
 
