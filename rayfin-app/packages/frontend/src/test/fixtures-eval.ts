@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '@/capacity';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG, QUERY_BLOCK_TAG, QUERY_BLOCK_TEXT } from '@/capacity';
 import type {
   ContextSuggestion, CoverageArea, EditableQuestion, EvalCoverage, EvalQuestion, EvalResult, EvalRunSummary, EvalState, EvaluationGate, GroundTruth, ResultTable, Verdict,
 } from '@/eval-data';
@@ -116,6 +116,8 @@ export class FakeEval {
   verdicts = new Map<string, Verdict>();
   /** Questions whose queries Fabric refuses because its capacity is over its limits: the server shows the refusal and saves nothing. */
   refused = new Set<string>();
+  /** Questions whose queries Power BI refuses because it blocks the account: the server shows the block and saves nothing. */
+  blocked = new Set<string>();
   /** Called with the question id before the fake assistant answers; the call stays in flight until it settles. */
   beforeAnswer?: (questionId: string) => Promise<void> | void;
   /** Questions the next `evalGenerate` adds, by batch; default five per batch. */
@@ -223,6 +225,10 @@ export class FakeEval {
         if (this.refused.has(input.questionId)) {
           const refusal = result(input.questionId, input.evalRunId, 'error', { tags: [CAPACITY_TAG], hint: CAPACITY_LIMIT_TEXT });
           return { result: clone(refusal), progress: { done: this.state.results.length, total } };
+        }
+        if (this.blocked.has(input.questionId)) {
+          const block = result(input.questionId, input.evalRunId, 'error', { tags: [QUERY_BLOCK_TAG], hint: QUERY_BLOCK_TEXT });
+          return { result: clone(block), progress: { done: this.state.results.length, total } };
         }
         const answer = result(input.questionId, input.evalRunId, this.verdicts.get(input.questionId) ?? 'pass');
         this.state.results = [...this.state.results.filter((item) => item.questionId !== input.questionId), answer];

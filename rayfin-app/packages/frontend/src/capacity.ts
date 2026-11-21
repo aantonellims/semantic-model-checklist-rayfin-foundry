@@ -13,6 +13,23 @@ export const CAPACITY_TAG = 'capacity-limit';
 /** @param value an error, or the text of one */
 export const isCapacityLimit = (value: unknown): boolean => CAPACITY_LIMIT.test(value instanceof Error ? value.message : typeof value === 'string' ? value : '');
 
+/**
+ * What Power BI says, and what the pages say, when it blocks the requests of the account because they come too often. It is a limit of the account, not of the
+ * capacity, so nobody can scale anything up: the block has to lift. The pattern and the text mirror core/capacity.js of the functions package, as above.
+ */
+export const QUERY_BLOCK = /blocked by the upstream service|\bRequestBlocked\b|The Power BI query service is blocking the requests/i;
+
+export const QUERY_BLOCK_TEXT = 'The Power BI query service is blocking the requests of this app for now: it limits how often one account may ask. The block lifts by itself, after a few minutes and sometimes a few hours. Do not start another review or evaluation meanwhile; try again later.';
+
+/** The tag of an evaluation question that was not asked because Power BI blocked the account; it is no verdict on the model. */
+export const QUERY_BLOCK_TAG = 'query-blocked';
+
+/** @param value an error, or the text of one */
+export const isQueryBlock = (value: unknown): boolean => QUERY_BLOCK.test(value instanceof Error ? value.message : typeof value === 'string' ? value : '');
+
+/** The words that tell a person why a question was not asked, by the tag of the refusal; undefined for any other tag. */
+export const refusalText = (tags: readonly string[]): string | undefined => (tags.includes(QUERY_BLOCK_TAG) ? QUERY_BLOCK_TEXT : tags.includes(CAPACITY_TAG) ? CAPACITY_LIMIT_TEXT : undefined);
+
 /** A run that stopped because the capacity refuses requests; its message already says what to do next. */
 export class CapacityLimitError extends Error {}
 

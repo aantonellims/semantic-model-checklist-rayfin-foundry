@@ -15,10 +15,16 @@ const ZONES = [
   { label: 'High', text: `${percentOf(HIGH_AT)} % or more`, tone: 'bg-emerald-200' },
 ] as const;
 
-type CardProps = { run: EvalRunSummary; previous?: EvalRunSummary; onJumpToRun: () => void };
+type CardProps = {
+  run: EvalRunSummary; previous?: EvalRunSummary; onJumpToRun: () => void;
+  /** Every question has an answer, but too much of the run ended in an error for a score (`hasNoScore`). */
+  noScore?: boolean;
+  /** The questions that ended in an error can be asked again from the results: there is one listed, and the model has not changed. */
+  canRetry?: boolean;
+};
 
 /** The score, in words and on a scale, with what it is compared with and whether it still describes the model. */
-export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
+export function ConfidenceCard({ run, previous, onJumpToRun, noScore = false, canRetry = false }: CardProps) {
   const score = run.confidence;
   const label = run.label ?? (score === undefined ? undefined : labelFor(score));
   const delta = score !== undefined && previous?.confidence !== undefined ? percentOf(score) - percentOf(previous.confidence) : undefined;
@@ -35,8 +41,8 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
           <p className="min-w-0 flex-1">
             {run.status === 'error'
               ? 'Every question ended in an error, so there is no score. That usually means the assistant could not run, not that the model is wrong. Run the evaluation again.'
-              : run.answered >= run.questionCount
-                ? `Only ${scoredQuestions} of ${run.questionCount} questions could be scored: the others ended in an error, which usually means that the query service did not answer. There is no score, and the approval does not use this run. Run the evaluation again.`
+              : noScore
+                ? `Only ${scoredQuestions} of ${run.questionCount} questions could be scored: ${run.questionCount - scoredQuestions === 1 ? 'the other one ended' : 'the others ended'} in an error, which usually means that the query service did not answer, and ${run.questionCount - scoredQuestions === 1 ? 'it holds' : 'they hold'} too much of the run (harder questions count more) for a score to stand. There is no score, and the approval does not use this run. ${canRetry ? 'Use the button below to ask again.' : 'Run the evaluation again.'}`
                 : `This run did not finish: ${run.answered} of ${run.questionCount} questions have an answer. The score covers only those, and the approval does not use it until a run has finished.`}
           </p>
           <button type="button" className={button} onClick={onJumpToRun}>Go to step 3<ArrowRight className="size-4" aria-hidden /></button>
@@ -83,7 +89,7 @@ export function ConfidenceCard({ run, previous, onJumpToRun }: CardProps) {
             <p className="mt-2 leading-relaxed">
               Every question earns points: all of them for a correct answer, about half for a partly right one, 75 % for rightly asking what was meant by an ambiguous question, and none for a wrong answer
               or an answer to a question the model cannot answer. Harder questions count more (simple 1, medium 2, complex 3). The confidence is the share of all the points that were earned.
-              A question that could not be checked, because its reference query does not run or Power BI did not answer, says nothing about the model, so it is left out of the confidence and of the groups below, and a run in which fewer than half of the questions could be scored has no score.
+              A question that could not be checked, because its reference query does not run or Power BI did not answer, says nothing about the model, so it is left out of the confidence and of the groups below. When the questions that could be scored hold less than 80 % of the weight of all the questions of the run, what is missing could change the result too much, so the run has no score until they are asked again.
               It finds gaps in the model; it is not a certificate.
             </p>
           </details>

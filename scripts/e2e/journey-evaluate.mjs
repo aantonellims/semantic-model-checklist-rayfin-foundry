@@ -196,11 +196,20 @@ export async function evaluatePhase(world) {
       return !running.test(text);
     }, { timeout: options.evaluateMinutes * 60_000, every: 10_000, label: 'the end of the evaluation' });
     const text = await evaluatePanel(view);
-    if (/Fabric capacity is over its limits/.test(text)) {
+    const refusal = /Fabric capacity is over its limits/.test(text) ? 'its capacity is over its limits'
+      : /Power BI query service is blocking the requests of this app/.test(text) ? 'Power BI blocks the requests of the account' : '';
+    if (refusal) {
       // The app stopped the run itself and said why: a state of the environment, which the app handled as it should.
-      entry.screenshot = await view.shot('14-evaluate-capacity');
-      report.note('The evaluation run stopped because Fabric refused its queries: the capacity of the model is over its limits. The app said so and offered to continue the run when the capacity has recovered.');
-      throw Object.assign(new Error(`Fabric refused the queries of the run because its capacity is over its limits; the app stopped the run and said so: "${(text.match(/The Fabric capacity is over its limits[^\n]*/) ?? [''])[0].slice(0, 200)}"`), { blocked: true });
+      entry.screenshot = await view.shot('14-evaluate-refused');
+      report.note(`The evaluation run stopped because Fabric refused its queries: ${refusal}. The app said so, kept what was answered and offered to continue the run when that has recovered.`);
+      throw Object.assign(new Error(`Fabric refused the queries of the run because ${refusal}; the app stopped the run and said so: "${(text.match(/The (?:Fabric capacity is over its limits|Power BI query service is blocking the requests)[^\n]*/) ?? [''])[0].slice(0, 200)}"`), { blocked: true });
+    }
+    const noScore = (text.match(/Only \d+ of \d+ questions could be scored[^\n]*/) ?? [])[0];
+    if (noScore) {
+      // Power BI did not answer enough of the questions for a score to stand: the app said so and withheld the score, which is what it should do; it is no failure of the model or of the app.
+      entry.screenshot = await view.shot('14-evaluate-no-score');
+      report.note('The evaluation run has no score because the query service did not answer enough of its questions. The app said so, withheld the score and offered to ask those questions again.');
+      throw Object.assign(new Error(`the query service did not answer enough questions for a score; the app withheld it and said so: "${noScore.slice(0, 240)}"`), { blocked: true });
     }
     expect(!/Every question ended in an error/.test(text), 'not every question ended in an error');
     expect(/questions? passed completely/.test(text), 'results were produced');

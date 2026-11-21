@@ -129,6 +129,19 @@ test('the page words a capacity that is over its limits as the server does, and 
   assert.equal(tag(page), tag(server), 'the page recognises the result of a question that the capacity refused by the tag the server gives it');
 });
 
+test('the page words a block of the account by Power BI as the server does, and recognises it by the same pattern and tag', () => {
+  const server = `${functions}/src/core/capacity.js`;
+  const page = 'rayfin-app/packages/frontend/src/capacity.ts';
+  const text = (file) => /export const QUERY_BLOCK_TEXT = '([^']+)';/.exec(read(file))?.[1];
+  const pattern = (file) => /export const QUERY_BLOCK = (\/.+\/i);/.exec(read(file))?.[1];
+  const tag = (file) => /export const QUERY_BLOCK_TAG = '([^']+)';/.exec(read(file))?.[1];
+  assert.ok(text(server) && pattern(server) && tag(server), 'the server defines the text, the pattern and the tag');
+  assert.equal(text(page), text(server), 'the page says what the server says');
+  assert.equal(pattern(page), pattern(server), 'the page knows the words of the block by the pattern that the server uses');
+  assert.equal(tag(page), tag(server), 'the page recognises the result of a question that the block refused by the tag the server gives it');
+  assert.notEqual(tag(server), /export const CAPACITY_TAG = '([^']+)';/.exec(read(server))?.[1], 'the two refusals are told apart');
+});
+
 // The counts that the guides state in words, so that a guide cannot keep saying "five agents" when the manifest lists more, or "six secrets" when the app declares seven.
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
 function statedCounts(markdown, noun) {

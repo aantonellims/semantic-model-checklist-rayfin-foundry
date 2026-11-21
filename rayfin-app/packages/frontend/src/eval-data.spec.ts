@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  beyondRoutine, cleanQuestion, coverageFrom, evalStateFrom, exportOutputFrom, gateFrom, gateSignature, generateOutputFrom, groupFixes, isModelFix, isReadOnlyDax, labelFor, latestRunOf, parseCsvRecords,
-  parseQuestionCsv, percent, plural, previousRunOf, questionFrom, questionIssues, resultFrom, runQuestionOutputFrom, runSummaryFrom, safeFileName,
-  saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, whyNotContinue, type EditableQuestion,
+  beyondRoutine, cleanQuestion, coverageFrom, evalStateFrom, exportOutputFrom, gateFrom, gateSignature, generateOutputFrom, groupFixes, hasNoScore, isModelFix, isReadOnlyDax, labelFor, latestRunOf,
+  parseCsvRecords, parseQuestionCsv, percent, plural, previousRunOf, questionFrom, questionIssues, resultFrom, runQuestionOutputFrom, runSummaryFrom, safeFileName,
+  saveOutputFrom, serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, VERDICT_ORDER, whyNotContinue, type EditableQuestion, type EvalRunSummary,
 } from '@/eval-data';
 import { tabbables } from '@/evaluate/dom';
 import { domId, formatCell, formatDay, formatWhen, minutesFor } from '@/evaluate/format';
@@ -163,6 +163,42 @@ describe('runs', () => {
     it('does not guess when a date is missing or unreadable', () => {
       expect(whyNotContinue(stateWith('not a date'), stopped)).toBeUndefined();
       expect(whyNotContinue(stateWith('2026-11-10T10:00:00.000Z'), { ...stopped, createdAt: '' })).toBeUndefined();
+    });
+  });
+
+  describe('whether a run has no score although every question has an answer', () => {
+    const noScore = (verdicts: Parameters<typeof finishedState>[0], over: Partial<EvalRunSummary> = {}) => {
+      const state = finishedState(verdicts);
+      Object.assign(state.runs[0], { status: 'stopped', ...over });
+      return { state, run: state.runs[0] };
+    };
+
+    it('is the case when it was stopped with every question answered and a question still in an error', () => {
+      const { state, run } = noScore(['pass', 'error', 'error']);
+      expect(hasNoScore(state, run)).toBe(true);
+    });
+
+    it('is not the case when the run was stopped before every question was answered: there is something to carry on', () => {
+      const { state, run } = noScore(['pass', 'error', 'error'], { answered: 2 });
+      expect(hasNoScore(state, run)).toBe(false);
+    });
+
+    it('is not the case when no question of it is still in an error: it was asked again and the run was not closed, which Continue does', () => {
+      const { state, run } = noScore(['pass', 'pass', 'pass']);
+      expect(hasNoScore(state, run)).toBe(false);
+    });
+
+    it('is not the case for a run that is finished, running, or ended in an error of every question', () => {
+      for (const status of ['complete', 'running', 'error'] as const) {
+        const { state, run } = noScore(['pass', 'error', 'error'], { status });
+        expect(hasNoScore(state, run), status).toBe(false);
+      }
+    });
+
+    it('looks only at the errors of that run', () => {
+      const { state, run } = noScore(['pass', 'pass', 'pass']);
+      state.results.push(result('q02', 'ev-0', 'error'));
+      expect(hasNoScore(state, run)).toBe(false);
     });
   });
 });

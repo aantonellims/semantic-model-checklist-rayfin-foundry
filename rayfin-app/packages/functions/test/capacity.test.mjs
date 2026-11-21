@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { testStore, userToken } from './helpers/store.mjs';
-import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG, CapacityLimitError, isCapacityLimit } from '../dist/core/capacity.js';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG, CapacityLimitError, QUERY_BLOCK_TAG, QUERY_BLOCK_TEXT, QueryBlockedError, isCapacityLimit, isQueryBlock, refusalTag } from '../dist/core/capacity.js';
 import { publicError } from '../dist/errors.js';
 import { capacityCheck, SLOW_AFTER_MS } from '../dist/capacity.js';
 
@@ -38,6 +38,27 @@ test('the text that the app shows is itself recognised, fits where it is kept wh
   assert.match(CAPACITY_LIMIT_TEXT, /recovers by itself/);
   assert.match(CAPACITY_LIMIT_TEXT, /scale it up/);
   assert.equal(CAPACITY_TAG, 'capacity-limit');
+});
+
+test('a block of the account by Power BI is recognised in the shapes it arrives in, told apart from a capacity that is over its limits, and worded for waiting', () => {
+  const real = 'Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: 11/20/2026 8:20:58 PM (UTC)","data":{"errorCode":"RequestBlocked"}},"jsonrpc":"2.0","id":0}';
+  for (const text of [real, 'Request is blocked by the upstream service until: 11/20/2026 8:20:58 PM (UTC)', '{"errorCode":"RequestBlocked"}', QUERY_BLOCK_TEXT]) assert.equal(isQueryBlock(text), true, text);
+  assert.equal(isQueryBlock(new Error(real)), true);
+  for (const text of [FABRIC, CAPACITY_LIMIT_TEXT, 'Request timed out after 245000ms', 'Streamable HTTP error: Error POSTing to endpoint: {"Message":"An error has occurred."}', 'The column Blocked was not found.', '']) {
+    assert.equal(isQueryBlock(text), false, text);
+  }
+  assert.equal(isQueryBlock(undefined), false);
+  assert.equal(isCapacityLimit(real), false, 'not the capacity: nobody can scale anything up');
+  assert.equal(isCapacityLimit(QUERY_BLOCK_TEXT), false);
+
+  const error = new QueryBlockedError();
+  assert.deepEqual([error.message, error.name, error instanceof CapacityLimitError, new CapacityLimitError().message], [QUERY_BLOCK_TEXT, 'QueryBlockedError', true, CAPACITY_LIMIT_TEXT], 'it stops a run as the capacity does, with its own words');
+  assert.deepEqual([refusalTag(error), refusalTag(new CapacityLimitError()), QUERY_BLOCK_TAG, CAPACITY_TAG], [QUERY_BLOCK_TAG, CAPACITY_TAG, 'query-blocked', 'capacity-limit']);
+  // A verdict keeps 300 characters of its reason, and a result 300 of its hint.
+  assert.ok(QUERY_BLOCK_TEXT.length < 300, `${QUERY_BLOCK_TEXT.length} characters`);
+  assert.match(QUERY_BLOCK_TEXT, /lifts by itself/);
+  assert.match(QUERY_BLOCK_TEXT, /Do not start another review or evaluation/);
+  assert.doesNotMatch(QUERY_BLOCK_TEXT, /scale/, 'no administrator can help');
 });
 
 test("an error in Fabric's words reaches the page in the app's, ahead of the text for a capacity that is paused", () => {

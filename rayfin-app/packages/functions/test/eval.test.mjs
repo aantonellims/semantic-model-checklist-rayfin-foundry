@@ -7,7 +7,7 @@ import { loadSnapshot } from '../dist/review.js';
 import { saveRunIdentity } from '../dist/remediation.js';
 import { readArtifact, writeArtifact } from '../dist/store.js';
 import { AGENT_NAMES } from '../dist/foundry.js';
-import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG } from '../dist/core/capacity.js';
+import { CAPACITY_LIMIT_TEXT, CAPACITY_TAG, QUERY_BLOCK_TAG, QUERY_BLOCK_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
 import { fingerprintFiles } from '../src/core/fingerprint.js';
 import { mdCode, mdText, safeFileName } from '../src/core/evalReport.js';
@@ -1630,7 +1630,7 @@ test('a query service that is too slow is reported as that, and is not tried aga
   assert.deepEqual([env.log.queries.length, env.log.sleeps], [1, []]);
 });
 
-test('a block that Power BI says ends within seconds is waited for before the second try, and a block of two minutes is not', async () => {
+test('a block that Power BI says ends within seconds is waited for before the second try, and a longer block is not tried again', async () => {
   const blocked = (until) => `Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: ${until} (UTC)","data":{"errorCode":"RequestBlocked"}}}`;
   const soon = await setup();
   soon.transportError = blocked('3/1/2026 10:00:30 AM');
@@ -1641,14 +1641,16 @@ test('a block that Power BI says ends within seconds is waited for before the se
   assert.equal(soon.log.sleeps.length, 1);
   assert.ok(soon.log.sleeps[0] > 10_000 && soon.log.sleeps[0] <= 31_000, `it waited for the end of the block (${soon.log.sleeps[0]} ms)`);
 
+  // Two minutes is not waited for, and asking again keeps the block alive: the batch stops there, says why and saves nothing.
   const long = await setup();
   long.transportError = blocked('3/1/2026 10:02:00 AM');
   long.flaky.set(Q.total, 2);
   long.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
-  const lost = await json(long.h.evalGenerate(long.ctx, RUN, 0, '', token));
-  assert.equal(lost.added, 0);
-  assert.deepEqual(long.log.sleeps, [1500], 'two minutes is not waited for: the usual pause, one more try, then the plain reason');
-  assert.match(lost.dropped[0].reason, /did not answer/);
+  await assert.rejects(long.h.evalGenerate(long.ctx, RUN, 0, '', token), { message: QUERY_BLOCK_TEXT });
+  assert.deepEqual(long.log.sleeps, [], 'no pause, and no second try');
+  assert.equal(long.log.queries.filter((query) => query === Q.total).length, 1);
+  const state = await long.state();
+  assert.deepEqual([state.questions.length, state.set.batchesDone], [0, []]);
 });
 
 test('an assistant that gives up because the query service did not answer its queries has not failed the model: the question is an error, in no score', async () => {
@@ -1754,6 +1756,86 @@ test('a final query of the assistant that Fabric refuses is not a query that did
   const { result } = await env.run(evalRunId, 'q01');
   assert.deepEqual([result.verdict, result.tags, result.hint], ['error', [CAPACITY_TAG], CAPACITY_LIMIT_TEXT]);
   assert.ok(!result.tags.includes('dax-error'));
+});
+
+// ---- Power BI blocks the account ----
+
+/** What the query service of Power BI answers when it blocks an account: it always says "until two minutes from now", which is no promise. */
+const BLOCKED = new Error('Streamable HTTP error: Error POSTing to endpoint: {"error":{"code":-32002,"message":"Request is blocked by the upstream service until: 3/1/2026 10:02:00 AM (UTC)","data":{"errorCode":"RequestBlocked"}},"jsonrpc":"2.0","id":0}');
+
+test('a question whose queries Power BI blocks is shown as that, is not saved as a result, is not tried again, and is asked again once the block has lifted', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.total, BLOCKED);
+  env.agent = submits(Q.total);
+  const { result, progress } = await env.run(evalRunId, 'q01');
+  assert.deepEqual([result.verdict, result.tags, result.hint, result.fix], ['error', [QUERY_BLOCK_TAG], QUERY_BLOCK_TEXT, []], 'not a question to fix or delete, and not the words of the capacity');
+  assert.deepEqual(progress, { done: 0, total: 3 });
+  assert.equal(env.log.agents.length, 0, 'the assistant was not even asked');
+  assert.equal(env.log.queries.filter((query) => query === Q.total).length, 1, 'the refused query was not sent again');
+  assert.deepEqual(env.log.sleeps, [], 'and nothing was waited for');
+  assert.equal((await env.state()).results.length, 0, 'a refusal is no verdict, so nothing was saved');
+  env.answers.set(Q.total, [{ '[Total]': 1500 }]);
+  env.agent = submits(Q.total);
+  assert.equal((await env.run(evalRunId, 'q01')).result.verdict, 'pass');
+});
+
+test('a query of the assistant that Power BI blocks ends the question there: the assistant is told to stop, and nothing it says afterwards is scored', async () => {
+  const { env, evalRunId } = await prepared();
+  env.answers.set(Q.net, BLOCKED);
+  let stopped;
+  env.agent = async (options) => {
+    await options.tools.get_ai_context({});
+    await assert.rejects(options.tools.run_dax({ query: Q.net }, AbortSignal.timeout(10_000)), { message: QUERY_BLOCK_TEXT });
+    stopped = options.stopWhen();
+    await options.tools.submit_answer({ status: 'cannot_answer', dax: '', answer: 'I could not.', assumptions: '' });
+  };
+  const { result } = await env.run(evalRunId, 'q01');
+  assert.equal(stopped, true);
+  assert.deepEqual([result.verdict, result.tags, result.evaluatorStatus], ['error', [QUERY_BLOCK_TAG], 'none'], 'a "cannot answer" that follows a block is not held against the model');
+  assert.equal(env.log.queries.filter((query) => query === Q.net).length, 1);
+  assert.equal((await env.state()).results.length, 0);
+});
+
+test('questions that a person saves while Power BI blocks the account are kept as not checked yet, with the words of the block, and the others are not asked', async () => {
+  const env = await setup();
+  for (const query of [Q.total, Q.count, Q.byRegion, Q.net]) env.answers.set(query, BLOCKED);
+  const list = [
+    question(), question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
+    question({ text: 'Sales by region?', category: 'group-by', referenceDax: Q.byRegion }), question({ text: 'What were net sales?', referenceDax: Q.net }),
+  ];
+  const saved = await env.save(list);
+  assert.deepEqual(saved.state.questions.map((entry) => entry.status), ['invalid', 'invalid', 'invalid', 'invalid'], 'the changes of the person are kept');
+  for (const entry of saved.state.questions) assert.equal(entry.invalidReason, 'Not checked yet: the Power BI query service is blocking this app. Choose "Check again" when the block has lifted.');
+  assert.ok(env.log.queries.length <= 2, `once Power BI blocked, the others were not asked (${env.log.queries.length} queries)`);
+  assert.deepEqual(env.log.sleeps, []);
+  for (const query of [Q.total, Q.count, Q.byRegion, Q.net]) env.answers.set(query, ANSWERS().get(query));
+  const checked = await env.save(result_ids(list, saved.state));
+  assert.deepEqual(checked.state.questions.map((entry) => entry.status), ['ok', 'ok', 'ok', 'ok']);
+});
+
+test('what the engine says about a query that merely names a column called RequestBlocked is a bad query, not a block of the account', async () => {
+  const env = await setup();
+  const odd = 'EVALUATE ROW("Odd", SUM(Sales[RequestBlocked]))';
+  env.answers.set(odd, new Error("Power BI MCP: DAX query execution failed: Function 'SUM' cannot work with values of type String on column 'RequestBlocked' in table 'Sales'."));
+  const saved = await env.save([question({ text: 'How many requests were blocked?', referenceDax: odd })]);
+  assert.equal(saved.state.questions[0].status, 'invalid');
+  assert.match(saved.state.questions[0].invalidReason, /^The reference query did not run: DAX query execution failed: Function 'SUM' cannot work with values of type String on column 'RequestBlocked'/);
+  assert.doesNotMatch(saved.state.questions[0].invalidReason, /blocking this app/);
+  assert.deepEqual([env.log.queries.length, env.log.sleeps], [1, []], 'the engine\'s word on a query is final: no second try, and no wait');
+});
+
+test('a business-context suggestion stops at the first query that Power BI blocks and says so, instead of ending with "try again"', async () => {
+  const env = await setup();
+  env.answers.set(Q.total, BLOCKED);
+  let stopped;
+  env.agent = async ({ tools, stopWhen }) => {
+    await assert.rejects(tools.run_dax({ query: Q.total }, AbortSignal.timeout(10_000)), { message: QUERY_BLOCK_TEXT });
+    stopped = stopWhen();
+  };
+  await assert.rejects(env.h.evalSuggestContext(env.ctx, RUN, token), { message: QUERY_BLOCK_TEXT });
+  assert.equal(stopped, true, 'the assistant is told to stop');
+  assert.equal(env.log.queries.filter((query) => query === Q.total).length, 1);
+  assert.equal(env.log.closed, 1, 'the connection was closed');
 });
 
 test('an error of the query service that is not about the capacity keeps its own reason, and is saved as before', async () => {
@@ -1992,20 +2074,40 @@ test('a run in which nothing could be answered is an error, not a score of zero'
   assert.equal(env.rows.EvalRun[0].confidencePermille, -1);
 });
 
-test('a question that ended in an error is in no score, and a run in which fewer than half of the questions could be scored has none', async () => {
+test('a question that ended in an error is in no score, and a run in which the questions that could be scored hold too little of its weight has none', async () => {
   const gone = new Error('Power BI MCP: DAX query execution failed: The column was removed.');
-  const env = await setup();
-  await env.save(SET);
-  const evalRunId = await env.start();
-  env.answers.set(Q.total, gone);
-  for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.byRegion]]) {
-    env.agent = submits(dax);
-    await env.run(evalRunId, id);
-  }
-  const [run] = (await env.finish(evalRunId)).runs;
-  assert.deepEqual([run.status, run.confidence, run.answered, run.questionCount], ['complete', 1, 3, 3], 'the two that were scored decide, and the error does not count as a failure');
-  assert.deepEqual(run.counts, { pass: 2, partial: 0, fail: 0, error: 1, abstained: 0 });
-  assert.deepEqual(run.byDifficulty, { simple: { total: 1, passed: 1 }, medium: { total: 1, passed: 1 } }, 'and it is in no group');
+  // Four simple questions (1 each), a medium one (2) and a complex one (3): nine points.
+  const WIDE = [
+    question(), question({ text: 'How many orders were placed?', category: 'count', referenceDax: Q.count }),
+    question({ text: 'Which two regions sold the most?', category: 'ranking', referenceDax: Q.top2sorted }), question({ text: 'What were net sales?', referenceDax: Q.net }),
+    question({ text: 'Sales by region?', difficulty: 'medium', category: 'group-by', referenceDax: Q.byRegion }),
+    question({ text: 'What is the other figure?', difficulty: 'complex', category: 'ratio', referenceDax: Q.other }),
+  ];
+  const runWith = async (broken) => {
+    const env = await setup();
+    env.answers.set(Q.other, [{ '[Other]': 1 }]);
+    await env.save(WIDE);
+    const evalRunId = await env.start();
+    for (const dax of broken) env.answers.set(dax, gone);
+    for (const [id, dax] of [['q01', Q.total], ['q02', Q.count], ['q03', Q.top2sorted], ['q04', Q.net], ['q05', Q.byRegion], ['q06', Q.other]]) {
+      env.agent = submits(dax);
+      await env.run(evalRunId, id);
+    }
+    const state = await env.finish(evalRunId);
+    return { env, state, run: state.runs[0] };
+  };
+
+  const easy = await runWith([Q.total]);
+  assert.deepEqual([easy.run.status, easy.run.confidence, easy.run.answered, easy.run.questionCount], ['complete', 1, 6, 6], 'an easy question that ended in an error is 1 of 9 points: the ones that were scored decide');
+  assert.deepEqual(easy.run.counts, { pass: 5, partial: 0, fail: 0, error: 1, abstained: 0 });
+  assert.deepEqual(easy.run.byDifficulty, { simple: { total: 3, passed: 3 }, medium: { total: 1, passed: 1 }, complex: { total: 1, passed: 1 } }, 'and it is in no group');
+
+  const hard = await runWith([Q.other]);
+  assert.deepEqual([hard.run.status, hard.run.confidence, hard.run.answered, hard.state.gate.state], ['stopped', undefined, 6, 'none'], 'five of six questions were scored, but the missing one is 3 of 9 points: the confidence of the easy part is not the confidence of the model');
+  assert.equal(hard.env.rows.EvalRun[0].confidencePermille, -1);
+
+  const many = await runWith([Q.total, Q.count, Q.top2sorted]);
+  assert.deepEqual([many.run.status, many.run.confidence, many.state.gate.state], ['stopped', undefined, 'none'], 'half of the questions are easy ones, but they are 3 of 9 points');
 
   const mostly = await setup();
   await mostly.save(SET);
@@ -2019,6 +2121,13 @@ test('a question that ended in an error is in no score, and a run in which fewer
   const state = await mostly.finish(mostlyRun);
   assert.deepEqual([state.runs[0].status, state.runs[0].confidence, state.runs[0].answered, state.gate.state], ['stopped', undefined, 3, 'none'], 'one question scored of three says too little: no confidence, and the approval does not use it');
   assert.equal(mostly.rows.EvalRun[0].confidencePermille, -1);
+
+  // Asking the questions that ended in an error again completes the run: the others are kept.
+  hard.env.answers.set(Q.other, [{ '[Other]': 1 }]);
+  hard.env.agent = submits(Q.other);
+  await hard.env.run(hard.run.id, 'q06');
+  const mended = (await hard.env.finish(hard.run.id)).runs[0];
+  assert.deepEqual([mended.status, mended.confidence], ['complete', 1]);
 });
 
 test('finishing twice gives the same answer, and finishing an unknown run is refused', async () => {
