@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { refusalText } from '@/capacity';
 import {
   beyondRoutine, contextSuggestionFrom, exportOutputFrom, gateSignature, generateOutputFrom, latestRunOf, MAX_CONCURRENCY, MAX_CSV_CHARS, parseQuestionCsv, runQuestionOutputFrom, saveOutputFrom,
-  serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions,
+  serializeQuestions, startOutputFrom, stateEnvelopeFrom, toEditable, validQuestions, whyNotContinue,
   type ContextSuggestion, type CsvProblem, type Dropped, type EditableQuestion, type EvalQuestion, type EvalResult, type EvalSettings, type EvalState, type GenerateOutput, type Verdict, DEFAULT_SETTINGS,
 } from '@/eval-data';
 import { improveEnvelopeFrom } from '@/improve-data';
@@ -502,15 +502,20 @@ export function useEvaluation({ client, run, withToken, refreshGate }: Pick<Page
         if (!refusedWith) throw failure;
       }
       if (finished) apply(finished);
+      // A run that cannot be continued (the model or the questions changed since it started) is started again, not continued: the notice must not point to a button that is not there.
+      const finishedRun = finished?.runs.find((entry) => entry.id === evalRunId);
+      const canContinue = !finished || !finishedRun || !whyNotContinue(finished, finishedRun);
       // A retry has nothing to carry on (every question has an answer already): what is left is to ask the questions that ended in an error again, from the results.
       if (refusedWith) {
         setRunNotice(mode === 'retry'
           ? `${refusedWith} The run stopped here and what was answered is kept. When it has recovered, ask the questions that ended in an error again from the results (step 4).`
-          : `${refusedWith} The run stopped here and what was answered is kept. Choose “${CONTINUE_LABEL}” when it has recovered.`);
+          : canContinue
+            ? `${refusedWith} The run stopped here and what was answered is kept. Choose “${CONTINUE_LABEL}” when it has recovered.`
+            : `${refusedWith} The run stopped here and what was answered is kept. Start a new run when it has recovered.`);
       } else if (unanswered.length) {
-        setRunNotice(`The server did not answer for ${unanswered.join(', ')}, even when it was asked twice. ${mode === 'retry' ? 'Ask them again from the results (step 4) to try again.' : 'Choose Continue to try again.'}`);
+        setRunNotice(`The server did not answer for ${unanswered.join(', ')}, even when it was asked twice. ${mode === 'retry' ? 'Ask them again from the results (step 4) to try again.' : canContinue ? 'Choose Continue to try again.' : 'Start a new run to try again.'}`);
       }
-      if (finished?.runs.find((entry) => entry.id === evalRunId)?.status === 'complete') setFinishedTick((tick) => tick + 1);
+      if (finishedRun?.status === 'complete') setFinishedTick((tick) => tick + 1);
     } finally {
       if (alive.current) setRunView(undefined);
     }
