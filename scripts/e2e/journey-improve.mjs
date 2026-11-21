@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, sleep, waitFor } from './ui.mjs';
+import { expect, judgeRerun, sleep, waitFor } from './ui.mjs';
 
 const require = createRequire(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'rayfin-app', 'packages', 'functions', 'package.json'));
 
@@ -189,9 +189,13 @@ export async function improvePhase(world) {
     }
     const file = await view.saveDownload(() => page.getByRole('button', { name: /Export for CI\/CD/ }).click(), { timeout: 120_000 });
     const { unzipSync } = require('fflate');
-    const names = Object.keys(unzipSync(new Uint8Array(file.bytes)));
+    const files = unzipSync(new Uint8Array(file.bytes));
+    const names = Object.keys(files);
     entry.detail = `${file.name}: ${names.length} files (${(file.bytes.length / 1024).toFixed(0)} KB)`;
     for (const wanted of ['change-set.json', 'README.md']) expect(names.some((name) => name.endsWith(wanted)), `the bundle has ${wanted}`);
+    // The apply that follows takes the same selection, so the checks of these proposals are the ones the change is meant to improve (see judgeRerun).
+    const changeSet = names.find((name) => name.endsWith('change-set.json'));
+    try { state.targetedItems = JSON.parse(new TextDecoder().decode(files[changeSet])).changes.map((change) => change.itemId).filter(Boolean); } catch { state.targetedItems = undefined; }
     expect(names.some((name) => /\.SemanticModel\/definition\//.test(name)), 'the bundle has the proposed model folder');
     expect(names.some((name) => /apply-bundle\.(ps1|sh)$/.test(name)), 'the bundle has the apply scripts');
     await waitFor(async () => /Your export was downloaded/.test(await view.bodyText()), { timeout: 30_000, label: 'the page to say the export was downloaded' });
@@ -290,17 +294,16 @@ async function applyAndRestore(world, asked) {
     }, { timeout: 20 * 60_000, every: 10_000, label: 'the re-run to finish' });
     const after = await view.reviewRows();
     const numbersAfter = await view.reviewNumbers();
-    const rank = { pass: 3, not_applicable: 3, warn: 2, fail: 1, error: 0, '': 0 };
-    const changed = after.filter((row) => before[row.id] !== row.status);
-    const worse = changed.filter((row) => rank[row.status] < rank[before[row.id]]);
-    const better = changed.filter((row) => rank[row.status] > rank[before[row.id]]);
-    state.rerun = { changed: changed.map((row) => `${row.id} ${before[row.id]}→${row.status}`), worse: worse.map((row) => row.id), better: better.map((row) => row.id) };
-    entry.detail = `all ${numbersAfter.assessed} of ${numbersAfter.total} checks are assessed again; ${changed.length} verdicts changed (${better.length} better, ${worse.length} worse)${changed.length ? `: ${state.rerun.changed.slice(0, 8).join(', ')}` : ''}`;
-    report.metric('Improve: verdicts after the change', `${better.length} better, ${worse.length} worse, ${changed.length - better.length - worse.length} other`);
+    const judged = judgeRerun({ before, after, targeted: state.targetedItems });
+    const say = (moves) => moves.map((entry) => `${entry.id} ${entry.from}→${entry.to}`);
+    state.rerun = { changed: say(judged.changed), worse: judged.worse.map((entry) => entry.id), better: judged.better.map((entry) => entry.id), drifted: judged.drifted.map((entry) => entry.id) };
+    entry.detail = `all ${numbersAfter.assessed} of ${numbersAfter.total} checks are assessed again; ${judged.changed.length} verdicts changed (${judged.better.length} better, ${judged.worse.length} worse)${judged.changed.length ? `: ${say(judged.changed).slice(0, 8).join(', ')}` : ''}`;
+    report.metric('Improve: verdicts after the change', `${judged.better.length} better, ${judged.worse.length} worse${judged.drifted.length ? ` (${judged.drifted.length} of them not targeted by the change)` : ''}, ${judged.changed.length - judged.better.length - judged.worse.length} other`);
+    if (judged.drifted.length) report.note(`The re-run also ran checks that the change did not target, and ${judged.drifted.length} of them moved one step the other way (${say(judged.drifted).join(', ')}): borderline checks do that between two runs of a model that was not touched, so it is not counted against the change. The targets were ${state.targetedItems.join(', ')}.`);
     state.reviewRows = after;
     expect(numbersAfter.assessed === numbersAfter.total, `every check is assessed again after the re-run (${numbersAfter.assessed} of ${numbersAfter.total})`);
     expect(numbersAfter.error === 0, `no check ended in an execution error in the re-run (${numbersAfter.error} did)`);
-    expect(worse.length === 0, `no check got worse after the change (worse: ${worse.map((row) => `${row.id} ${before[row.id]}→${row.status}`).join(', ')})`);
+    expect(!judged.regressed.length, `no check got worse that the change was meant to improve, and none fell two steps (worse: ${say(judged.regressed).join(', ')})`);
     entry.screenshot = await view.fullShot('10-review-after-apply');
   });
 

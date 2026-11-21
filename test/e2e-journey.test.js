@@ -8,7 +8,7 @@ import { refusalIn } from '../scripts/e2e/journey.mjs';
 import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
 import { envelope, parameterNames, preview } from '../scripts/e2e/rig.mjs';
-import { groupBy, readScore, waitFor } from '../scripts/e2e/ui.mjs';
+import { groupBy, judgeRerun, readScore, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const base = ['--workspace', 'LabDataAgent', '--model', 'ManufacturingOps'];
@@ -148,6 +148,31 @@ test('the score of the readiness card is read in both forms the card uses: out o
   assert.equal(readScore(''), undefined);
   assert.equal(readScore(undefined), undefined);
   assert.equal(readScore('7 of 0'), undefined, 'a score out of nothing is not a score');
+});
+
+test('a re-run after a change counts against the change what it targeted or what fell two steps, and not what an untargeted check did by itself', () => {
+  // The hosted journey on the generic model: the applied change targeted i06, i09, i11, i13 and i77, the re-run also ran i12 and i15 (they share an agent's step with i13),
+  // and i12 said warn the first time and fail the second, with the same counts as two other reviews of the unchanged model that had said fail. The step failed on that.
+  const before = { i06: 'warn', i09: 'fail', i11: 'warn', i12: 'warn', i13: 'fail', i15: 'warn', i77: 'warn' };
+  const rows = (...pairs) => pairs.map(([id, status]) => ({ id, status }));
+  const targeted = ['i06', 'i09', 'i11', 'i13', 'i77'];
+  const seen = judgeRerun({ before, after: rows(['i06', 'warn'], ['i09', 'warn'], ['i11', 'pass'], ['i12', 'fail'], ['i13', 'warn'], ['i15', 'warn'], ['i77', 'warn']), targeted });
+  assert.deepEqual(seen.better.map((entry) => entry.id), ['i09', 'i11', 'i13']);
+  assert.deepEqual(seen.worse, [{ id: 'i12', from: 'warn', to: 'fail' }]);
+  assert.deepEqual(seen.regressed, [], 'a borderline check that the change did not target is not a regression of the change');
+  assert.deepEqual(seen.drifted.map((entry) => entry.id), ['i12']);
+  assert.equal(seen.changed.length, 4);
+  // The targets are not known (nothing was exported): every drop counts, as before.
+  assert.deepEqual(judgeRerun({ before, after: rows(['i12', 'fail']) }).regressed.map((entry) => entry.id), ['i12']);
+  // A check that the change was made for must not get worse, even by one step.
+  assert.deepEqual(judgeRerun({ before: { i11: 'pass', i09: 'warn' }, after: rows(['i11', 'warn'], ['i09', 'fail']), targeted }).regressed.map((entry) => entry.id), ['i11', 'i09']);
+  // A fall of two steps is not what a borderline check does, whatever its target.
+  const fell = judgeRerun({ before: { i57: 'pass', i75: 'warn' }, after: rows(['i57', 'fail'], ['i75', 'fail']), targeted });
+  assert.deepEqual(fell.regressed.map((entry) => entry.id), ['i57']);
+  assert.deepEqual(fell.drifted.map((entry) => entry.id), ['i75']);
+  // A check that does not apply any more, or that applies now, is a change and neither better nor worse; a check that had no verdict before is not compared.
+  const other = judgeRerun({ before: { i22: 'pass', i25: 'not_applicable' }, after: rows(['i22', 'not_applicable'], ['i25', 'pass'], ['i99', 'warn']), targeted });
+  assert.deepEqual([other.changed.length, other.better.length, other.worse.length, other.regressed.length], [2, 0, 0, 0]);
 });
 
 test('a wait goes on when the page could not be read for a moment, and stops at any other error', async () => {
