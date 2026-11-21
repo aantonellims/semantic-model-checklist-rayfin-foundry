@@ -172,7 +172,7 @@ test('a visible measure that depends on something the AI cannot use is found, an
   const spec = aiReady.spec;
   const net = spec.tables.find((table) => table.name === 'Sales').measures.find((measure) => measure.name === 'Net Sales PY');
   const names = new Set(spec.tables.flatMap((table) => (table.measures ?? []).map((measure) => lower(measure.name))));
-  assert.deepEqual([...dependenciesOf(net.expression, spec.tables, names)].sort(), ['Date', "Date[Date]", 'Date[Day of Week]', 'Date[Is Weekend]', '[Latest Sales Date]', '[Net Sales]'].sort());
+  assert.deepEqual([...dependenciesOf(net.expression, spec.tables, names)].sort(), ['Date', "Date[Date]", 'Date[Day of Week]', 'Date[Day of Week Number]', 'Date[Is Weekend]', '[Latest Sales Date]', '[Net Sales]'].sort());
 });
 
 test('reading a definition back is compared by what matters: dropped parts, descriptions, lineage tags and the Copilot parts', () => {
@@ -397,10 +397,11 @@ test('the expectations of the filter checks are the figures the app measured on 
 test('a visible measure that reads a hidden column is reported unless the model lists the column, and a listed column that no measure reads is reported', () => {
   assert.deepEqual(checkSpec(aiReady.spec, aiReadyDefinition), []);
   const accepted = acceptedDependencies(aiReady.spec);
-  assert.deepEqual([...accepted.keys()].sort(), ['Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Expected Date]', 'Purchase Orders[Received Date]', 'Sales[Order Date]', 'Sales[Ship Date]']);
+  assert.deepEqual([...accepted.keys()].sort(), ['Date[Day of Week Number]', 'Inventory Snapshot[Snapshot Date]', 'Purchase Orders[Expected Date]', 'Purchase Orders[Received Date]', 'Sales[Order Date]', 'Sales[Ship Date]']);
   assert.ok(accepted.get('Sales[Ship Date]').includes('Net Sales by Ship Date') && accepted.get('Purchase Orders[Received Date]').includes('Units Received by Receipt Date'));
   assert.deepEqual(accepted.get('Purchase Orders[Expected Date]'), ['Next Expected Delivery Date']);
-  assert.equal(new Set([...accepted.values()].flat()).size, 13, 'the number of visible measures that read a hidden date column');
+  assert.deepEqual(accepted.get('Date[Day of Week Number]'), ['Net Sales PY'], 'the prior year clears the sort key of the weekday with the weekday');
+  assert.equal(new Set([...accepted.values()].flat()).size, 14, 'the number of visible measures that read a hidden column');
 
   const unlisted = buildAiReady(data);
   unlisted.spec.prep.hiddenDependencies = [];
@@ -412,7 +413,7 @@ test('a visible measure that reads a hidden column is reported unless the model 
   assert.ok(checkSpec(stale.spec, buildDefinition(stale.spec)).some((problem) => /Purchase Orders\[PO Date\] is read by no visible measure/.test(problem)));
 });
 
-test('the period measures keep a weekday or weekend selection: it is captured with FILTERS and applied together with the date filter, and no hidden helper column is read', () => {
+test('the period measures keep a weekday or weekend selection: it is captured with FILTERS and applied together with the date filter, and only the prior year reads the sort key of the weekday', () => {
   for (const [name, range] of [['Net Sales YTD', 'DATESYTD'], ['Net Sales QTD', 'DATESQTD'], ['Net Sales MTD', 'DATESMTD']]) {
     const { expression } = aiMeasure(name);
     assert.match(expression, /VAR _SelectedWeekdays = FILTERS\('Date'\[Day of Week\]\)/, name);
@@ -421,8 +422,9 @@ test('the period measures keep a weekday or weekend selection: it is captured wi
     assert.ok(expression.includes("KEEPFILTERS('Date'[Date] <= _LatestDate)"), `${name} is cut at the latest data date before the range is worked out`);
   }
   assert.match(aiMeasure('Net Sales Last 30 Days').expression, /DATESINPERIOD\('Date'\[Date\], \[Latest Sales Date\], -_WindowDays, DAY\),\s*_SelectedWeekdays,\s*_SelectedWeekend/);
-  assert.match(aiMeasure('Net Sales PY').expression, /CALCULATETABLE\(SAMEPERIODLASTYEAR\('Date'\[Date\]\), REMOVEFILTERS\('Date'\[Day of Week\]\), REMOVEFILTERS\('Date'\[Is Weekend\]\)\)/);
-  assert.equal(aiMeasures.some((measure) => measure.expression.includes('Day of Week Number')), false, 'the hidden sort helper of the weekday is not read');
+  // A visual of weekdays groups the weekday name with the column that sorts it, so a row has both filters: the date set of the prior year must clear both, or it is blank (found by a review on 2026-11-21).
+  assert.match(aiMeasure('Net Sales PY').expression, /CALCULATETABLE\(SAMEPERIODLASTYEAR\('Date'\[Date\]\), REMOVEFILTERS\('Date'\[Day of Week\]\), REMOVEFILTERS\('Date'\[Day of Week Number\]\), REMOVEFILTERS\('Date'\[Is Weekend\]\)\)/);
+  assert.deepEqual(aiMeasures.filter((measure) => measure.expression.includes('Day of Week Number')).map((measure) => measure.name), ['Net Sales PY'], 'no other measure reads the hidden sort key of the weekday');
   // VALUES would return the weekday that a single day implies, and a daily trend would count one weekday of the range only: FILTERS returns what was selected, and every value when nothing was.
   assert.equal(aiMeasures.some((measure) => /VALUES\('Date'\[(Day of Week|Is Weekend)\]\)/.test(measure.expression)), false);
   for (const name of ['Net Sales YTD', 'Net Sales QTD', 'Net Sales MTD', 'Net Sales PY', 'Net Sales YoY %', 'Net Sales Last 30 Days']) assert.match(aiMeasure(name).description, /weekday or weekend/, name);
@@ -456,6 +458,12 @@ test('the expectations for weekday and weekend selections are the figures that t
   assert.equal(filter('Net Sales PY, 2024 weekends'), net('2023-01-01', '2023-12-31', weekend), 'the prior year is the weekends of the year before');
   assert.equal(filter('Net Sales PY, September 2025 Electronics Mondays'), net('2024-09-01', '2024-09-30', monday, (row) => electronics.has(row.productKey)));
   assert.equal(filter('Net Sales PY, 2025 weekends'), net('2024-01-01', '2024-09-30', weekend), 'an incomplete year is compared with the same days of the year before');
+  // A row of a weekday visual has the weekday and its sort key: the prior year is the Mondays of the year before (66,194.94, as the live model returned once the sort key was cleared), never blank.
+  const mondayRow = 'Net Sales PY, 2024 Mondays with the sort key of the weekday';
+  assert.equal(filter(mondayRow), net('2023-01-01', '2023-12-31', monday));
+  assert.equal(filter(mondayRow), 66194.94);
+  assert.equal(filter('Net Sales YTD, 2024 Mondays with the sort key of the weekday'), net('2024-01-01', '2024-12-30', monday), 'the range ends on the last Monday of the year');
+  assert.ok(Math.abs(filter('Net Sales YoY %, 2024 Mondays with the sort key of the weekday') - (net('2024-01-01', '2024-12-31', monday) / net('2023-01-01', '2023-12-31', monday) - 1)) < 1e-12);
   assert.ok(Math.abs(filter('Net Sales YoY %, 2024 weekends') - (net('2024-01-01', '2024-12-31', weekend) / net('2023-01-01', '2023-12-31', weekend) - 1)) < 1e-12);
   // The 30 day window ignores the year of the selection and keeps the days.
   assert.equal(filter('Net Sales Last 30 Days, weekends'), net('2025-09-01', '2025-09-30', weekend));

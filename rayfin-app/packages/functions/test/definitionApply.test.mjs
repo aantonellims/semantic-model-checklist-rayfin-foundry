@@ -1056,7 +1056,7 @@ const NOT_EQUIVALENT = [
   ['a column that disappeared', (text) => text.replace(`${AMOUNT.join('\n')}\n`, '')],
   ['a column that appeared', (text) => text.replace(PARTITION[0], ['\tcolumn Extra', '\t\tdataType: string', '', PARTITION[0]].join('\n'))],
   ['columns in another order', () => rows(...HEAD, ...TOTAL, ...MARGIN, ...AMOUNT, ...REGION, ...PARTITION)],
-  ['measures in another order', () => rows(...HEAD, ...MARGIN, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION)],
+  // (The order of the measures is not a difference any more: see the tests of the place of a new measure, below. Columns, partitions and everything else keep their place.)
   ['a measure that moved into another kind of place', () => rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION)],
   ['a space inside an expression', (text) => text.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit],[Revenue])')],
   ['another Power Query step', (text) => text.replace('#table({"Region", "Amount"}, {})', '#table({"Region"}, {})')],
@@ -1080,6 +1080,57 @@ for (const [name, mutate] of NOT_EQUIVALENT) {
     assert.deepEqual(result.problems, [`${SALES_PATH} is not what was sent.`]);
   });
 }
+
+// Found on the live Generic demo model (2026-11-21): the improver put a new measure next to the one it relates to, Fabric stored it after all the others, and the check
+// "is not what was sent" rolled the whole change back. The place of a new measure among the measures is Fabric's, the order of the measures that were there is not.
+const ORDERS = ['\tmeasure Orders = COUNTROWS(Sales)', '\t\tformatString: #,0', TAG(5), ''];
+const SHIPPED = ['\tmeasure Shipped = SUM(Sales[Amount])', '\t\tformatString: #,0', TAG(11), ''];
+const BEFORE_TWO = rows(...HEAD, ...TOTAL, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION);
+const STORED_THREE = rows(...HEAD, ...TOTAL, ...ORDERS, ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION);
+const verifyTwo = (sent, stored, extra = {}) => apply.verifyApplied({ before: withSales(BEFORE_TWO), target: withSales(sent), after: withSales(stored), changedPaths: [SALES_PATH], ...extra });
+
+test('Fabric stores a new measure after the ones the table had: where the text put it does not matter, and nothing else is let through', () => {
+  const accepted = { ok: true, problems: [], changedPaths: [SALES_PATH], unchangedChecked: PARTS.length - 1 };
+  for (const [where, sent] of [
+    ['between two measures', rows(...HEAD, ...TOTAL, ...MARGIN, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION)],
+    ['in front of the measures', rows(...HEAD, ...MARGIN, ...TOTAL, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION)],
+    ['after the columns', rows(...HEAD, ...TOTAL, ...ORDERS, ...REGION, ...AMOUNT, ...MARGIN, ...PARTITION)],
+    ['after the last measure, where Fabric stores it', STORED_THREE],
+    ['with the measures that were there in another order', rows(...HEAD, ...ORDERS, ...MARGIN, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION)],
+  ]) assert.deepEqual(verifyTwo(sent, STORED_THREE), accepted, where);
+  // Two new measures have no place among themselves either.
+  assert.deepEqual(verifyTwo(rows(...HEAD, ...TOTAL, ...SHIPPED, ...ORDERS, ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION), rows(...HEAD, ...TOTAL, ...ORDERS, ...MARGIN, ...SHIPPED, ...REGION, ...AMOUNT, ...PARTITION)), accepted);
+
+  const wrong = (sent, stored, extra) => {
+    const result = verifyTwo(sent, stored, extra);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.problems, [`${SALES_PATH} is not what was sent.`]);
+  };
+  const between = rows(...HEAD, ...TOTAL, ...MARGIN, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION);
+  // What a measure is still matters: its name, its expression and its properties, and no measure may be added or lost. The columns and the partitions keep their order.
+  wrong(between, STORED_THREE.replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit], [Cost])'));
+  wrong(between, STORED_THREE.replace('COUNTROWS(Sales)', 'COUNTROWS(Region)'));
+  wrong(between, STORED_THREE.replace('measure Margin', 'measure Margins'));
+  wrong(between, STORED_THREE.replace(MARGIN.join('\n'), '').replace(/\n{3,}/g, '\n\n'));
+  wrong(rows(...HEAD, ...TOTAL, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION), STORED_THREE);
+  wrong(between, rows(...HEAD, ...TOTAL, ...ORDERS, ...MARGIN, ...SHIPPED, ...REGION, ...AMOUNT, ...PARTITION));
+  wrong(between, rows(...HEAD, ...TOTAL, ...ORDERS, ...MARGIN, ...AMOUNT, ...REGION, ...PARTITION));
+  // A restore is exact, and so is a comparison that is not told that the order of the measures is free.
+  wrong(between, STORED_THREE, { strict: true });
+  assert.equal(apply.tmdlEquivalent(between, STORED_THREE), false);
+  assert.equal(apply.tmdlEquivalent(between, STORED_THREE, true), true);
+});
+
+test('the order of the measures can be left out of a comparison, and a difference in a measure is still a difference', () => {
+  const swapped = rows(...HEAD, ...ORDERS, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION);
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, swapped), false);
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, swapped, true), true);
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, swapped.replace('COUNTROWS(Sales)', 'COUNTROWS(Region)'), true), false);
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, rows(...HEAD, ...TOTAL, ...REGION, ...AMOUNT, ...PARTITION), true), false, 'a measure that went missing');
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, rows(...HEAD, ...TOTAL, ...ORDERS, ...REGION, ...PARTITION), true), false, 'a column that went missing');
+  assert.equal(apply.tmdlEquivalent(BEFORE_TWO, rows(...HEAD, ...TOTAL, ...ORDERS, ...AMOUNT, ...REGION, ...PARTITION), true), false, 'columns in another order');
+  assert.equal(apply.canonicalizeTmdl(BEFORE_TWO), apply.canonicalizeTmdl(BEFORE_TWO.replace(/\n/g, '\r\n')), 'the form that a comparison always had is the one without the flag');
+});
 
 test('the TMDL comparison copes with any text and stays fast on a big file', () => {
   for (const text of ['', '\n\n', 'garbage', '   indented first line', '\t\t\tdeep', 'table', 'table ', "measure 'unterminated", '///only docs', '```', 'a = ```\nunterminated', '\uFEFFtable A\n', 'table A\r\n\tcolumn B\rx\u2028y\u0085z', 'x'.repeat(100_000), `${'\t'.repeat(5000)}x`]) {
@@ -1105,9 +1156,9 @@ test('a BOM at the start of a TMDL text does not matter and a fenced expression 
 
 test('the list of what Fabric rewrites is short, fixed and written for people', () => {
   assert.ok(Object.isFrozen(apply.TOLERATED_NORMALISATIONS));
-  assert.equal(apply.TOLERATED_NORMALISATIONS.length, 9);
+  assert.equal(apply.TOLERATED_NORMALISATIONS.length, 10);
   assert.ok(apply.TOLERATED_NORMALISATIONS.every((text) => typeof text === 'string' && text.length > 20));
-  assert.match(apply.TOLERATED_NORMALISATIONS.join(' '), /CRLF.*indentation.*order of the properties.*flag.*case of enumeration.*quotes.*DAX or Power Query expression.*Copilot JSON/s);
+  assert.match(apply.TOLERATED_NORMALISATIONS.join(' '), /CRLF.*indentation.*order of the properties.*order of the measures.*flag.*case of enumeration.*quotes.*DAX or Power Query expression.*Copilot JSON/s);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1405,6 +1456,56 @@ test('Fabric may store the text of the change in its own way: the change still c
   assert.deepEqual(apply.changedPartPaths(MODEL_PARTS, s.fake.parts), [SALES_PATH]);
   assert.equal(op.appliedFingerprint, fingerprintParts(s.fake.parts));
   assert.notEqual(op.appliedFingerprint, op.targetFingerprint);
+});
+
+test('a change that adds a measure between the existing ones is verified against where Fabric stores it, and asking again finds it done', async () => {
+  // Fabric keeps the measures that the table had in their order and stores a new measure after them, wherever the text that was sent put it (written here on the text, independently of the code under test).
+  const newMeasuresLast = (sent, current) => storeAsFabricDoes(sent, current).map((part) => {
+    if (part.path !== SALES_PATH) return part;
+    const block = /^(?:\t\/\/\/.*\n)*\tmeasure ('[^']+'|[^\s=]+)/;
+    const nameOf = (text) => block.exec(text)?.[1];
+    const had = partText(current, SALES_PATH).split('\n\n').map(nameOf).filter(Boolean);
+    const blocks = partText([part], SALES_PATH).replace(/\n+$/, '').split('\n\n');
+    const measures = blocks.filter(nameOf);
+    const kept = measures.filter((text) => had.includes(nameOf(text))).sort((a, b) => had.indexOf(nameOf(a)) - had.indexOf(nameOf(b)));
+    const fresh = measures.filter((text) => !had.includes(nameOf(text)));
+    const others = blocks.filter((text) => !nameOf(text));
+    return makePart(SALES_PATH, `${[others[0], ...kept, ...fresh, ...others.slice(1)].join('\n\n')}\n\n`);
+  });
+  const before = swapIn(MODEL_PARTS, SALES_PATH, BEFORE_TWO);
+  const sent = rows(...HEAD, ...TOTAL, ...MARGIN, ...ORDERS, ...REGION, ...AMOUNT, ...PARTITION);
+  const target = swapIn(before, SALES_PATH, sent);
+  const s = scenario({ parts: before, target });
+  s.fake.config.transform = newMeasuresLast;
+  const op = await complete(s);
+  assert.equal(op.ok, true, op.message);
+  assert.equal(op.rolledBack, false);
+  assert.equal(partText(s.fake.parts, SALES_PATH), STORED_THREE, 'Fabric stored the new measure last');
+  assert.notEqual(partText(s.fake.parts, SALES_PATH), sent);
+  assert.deepEqual(apply.changedPartPaths(before, s.fake.parts), [SALES_PATH]);
+
+  // The same change asked for again: the model holds it already, where Fabric put the measure is not a reason to write again.
+  const again = scenario({ parts: s.fake.parts, target, expected: false });
+  const done = await complete(again);
+  assert.equal(done.ok, true);
+  assert.match(done.message, /^The model already matches the proposed definition\. Nothing was changed\.$/);
+  assert.equal(again.fake.counts.updateDefinition, 0);
+
+  // The measures that were there may be in another order in the text that was sent: it is the same model, and the check and the "already done" test agree on that, so
+  // an operation cannot go round between them.
+  const reordered = scenario({ parts: before, target: swapIn(before, SALES_PATH, rows(...HEAD, ...ORDERS, ...TOTAL, ...MARGIN, ...REGION, ...AMOUNT, ...PARTITION)) });
+  reordered.fake.config.transform = newMeasuresLast;
+  const reorderedOp = await complete(reordered);
+  assert.equal(reorderedOp.ok, true, reorderedOp.message);
+  assert.equal(partText(reordered.fake.parts, SALES_PATH), STORED_THREE);
+
+  // What a measure says is still checked after the update: a new measure that comes back changed rolls the change back.
+  const corrupted = scenario({ parts: before, target });
+  corrupted.fake.config.transform = (list, current) => newMeasuresLast(list, current).map((part) => (part.path === SALES_PATH ? makePart(SALES_PATH, partText([part], SALES_PATH).replace('DIVIDE([Profit], [Revenue])', 'DIVIDE([Profit], [Cost])')) : part));
+  const failed = await complete(corrupted);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.rolledBack, true);
+  assert.deepEqual(sortedByPath(corrupted.fake.parts), sortedByPath(before));
 });
 
 test('a change can add a file and remove a file, and the check follows', async () => {

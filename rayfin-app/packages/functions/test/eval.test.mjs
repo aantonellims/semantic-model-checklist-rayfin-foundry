@@ -1653,6 +1653,34 @@ test('a block that Power BI says ends within seconds is waited for before the se
   assert.deepEqual([state.questions.length, state.set.batchesDone], [0, []]);
 });
 
+test('the failures of the REST query path are read like those of the MCP server: a service error or a result cut short is a lost connection, and a block is a block', async () => {
+  // As `PowerBiQueries` words them while Power BI blocks its MCP endpoint and the queries go to the REST API.
+  for (const lost of ['Power BI service error (HTTP 503).', 'Power BI service error (the connection ended before the result was read).']) {
+    const once = await setup();
+    once.transportError = lost;
+    once.flaky.set(Q.total, 1);
+    once.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+    assert.equal((await json(once.h.evalGenerate(once.ctx, RUN, 0, '', token))).added, 1, `the second try worked (${lost})`);
+    assert.deepEqual(once.log.sleeps, [1500]);
+
+    const twice = await setup();
+    twice.transportError = lost;
+    twice.flaky.set(Q.total, 2);
+    twice.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+    const gone = await json(twice.h.evalGenerate(twice.ctx, RUN, 0, '', token));
+    assert.deepEqual(gone.dropped.map((entry) => entry.reason), ['The reference query did not run: The Power BI query service did not answer. Try again in a moment.']);
+  }
+
+  // The block of the REST API has no wrapper of the MCP transport: it still ends the batch, and is not asked again.
+  const rest = await setup();
+  rest.transportError = 'Request is blocked by the upstream service until: 3/1/2026 10:02:00 AM (UTC)';
+  rest.flaky.set(Q.total, 2);
+  rest.agent = async ({ tools }) => tools.record_eval_questions({ cases: [written()] });
+  await assert.rejects(rest.h.evalGenerate(rest.ctx, RUN, 0, '', token), { message: QUERY_BLOCK_TEXT });
+  assert.deepEqual(rest.log.sleeps, []);
+  assert.equal(rest.log.queries.filter((query) => query === Q.total).length, 1);
+});
+
 test('an assistant that gives up because the query service did not answer its queries has not failed the model: the question is an error, in no score', async () => {
   const { env, evalRunId } = await prepared();
   env.agent = async ({ tools }) => {

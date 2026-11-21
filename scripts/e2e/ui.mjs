@@ -48,6 +48,27 @@ export function readScore(text) {
   return percent ? { points: Number(percent[1]), outOf: 100, percent: Number(percent[1]), text: `${percent[1]} %` } : undefined;
 }
 
+const RANK = { pass: 3, not_applicable: 3, warn: 2, fail: 1, error: 0, '': 0 };
+
+/**
+ * What the re-run after a change says about the change. `before` maps each check to its verdict before, `after` is the rows of the Review table, and `targeted` lists the
+ * checks that the applied proposals were made for (the ones that are known to be in the change), when they are known.
+ * A check that the change targeted must not get worse, and nothing may fall two steps (pass to fail): an unchanged model does not do that between two runs.
+ * A check that the change did not target and that moved one step (pass to warn, warn to fail) is `drifted`: the re-run also runs the checks that share an agent's step with a
+ * targeted one, and borderline checks flip like that between two runs of a model that was not touched (docs/readiness.md, "How steady the score is between two runs").
+ * Without `targeted`, every drop counts, as it did before the targets were known.
+ */
+export function judgeRerun({ before, after, targeted }) {
+  const rank = (status) => RANK[status] ?? 0;
+  const known = after.filter((row) => before[row.id] !== undefined && before[row.id] !== row.status);
+  const move = (row) => ({ id: row.id, from: before[row.id], to: row.status });
+  const better = known.filter((row) => rank(row.status) > rank(before[row.id])).map(move);
+  const worse = known.filter((row) => rank(row.status) < rank(before[row.id])).map(move);
+  const wanted = targeted ? new Set(targeted) : undefined;
+  const regressed = worse.filter((entry) => !wanted || wanted.has(entry.id) || rank(entry.from) - rank(entry.to) >= 2);
+  return { changed: known.map(move), better, worse, regressed, drifted: worse.filter((entry) => !regressed.includes(entry)) };
+}
+
 const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 export function ui(page, { shotDir, downloadDir }) {

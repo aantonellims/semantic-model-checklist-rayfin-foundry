@@ -331,6 +331,9 @@ To run checks against a deployed environment from your machine without the brows
 - The agents query a model through the Power BI MCP server. For a model in a workspace on a Premium per user capacity it answered "(401) Unauthorized" in the one test made, while the REST
   query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
   capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
+- Power BI can block one account's requests to its MCP server (HTTP 429, `RequestBlocked`) for half an hour to several hours; scaling the capacity did not end a block. While it lasts the app sends the
+  read-only DAX through the REST query API instead, so the checks and the evaluation go on, but the checks of the memory (`i03`), the timings (`i07`, `i74`) and the dependencies (`i18`, `i19`)
+  are less reliable (the REST API answers no storage or dependency function and gives no engine time) and the verified answers (which only the MCP server exports) are reported as "could not be read". See [Troubleshooting](docs/troubleshooting.md#in-the-app).
 - The experimental **Apply automatically** of *Copilot and Microsoft's MCP tools* does not work from the deployed app: Power BI answers the app's own sign-in with HTTP 401 (on 2026-11-18 the same request was accepted
   with the Azure CLI's token, and the portal then showed the setting on), so the app says so, and you turn the setting on in the model's settings page and confirm it in the app. See
   [docs/architecture.md](docs/architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval).

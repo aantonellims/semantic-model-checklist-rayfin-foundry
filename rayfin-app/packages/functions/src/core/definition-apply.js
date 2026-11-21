@@ -18,6 +18,7 @@ export const TOLERATED_NORMALISATIONS = Object.freeze([
   'indentation with spaces instead of tabs',
   'the order of the properties of an object',
   'the order of objects of different kinds (a new measure is moved in front of the columns)',
+  'the order of the measures of a table (Fabric keeps the order of the ones it had and stores a new measure after them, wherever the text that was sent put it)',
   'a true flag written as a bare keyword, and a flag that is off by default (isHidden: false) left out',
   'the case of enumeration values (summarizeBy: None is stored as none)',
   'quotes around a name or a value that does not need them',
@@ -703,22 +704,27 @@ function normalizedProp({ key, value }) {
   return [key, text];
 }
 
-function nodeForm(node, root = false) {
+function nodeForm(node, root = false, anyMeasureOrder = false) {
   const props = node.props.map(normalizedProp).filter(Boolean).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  const children = node.children.map((child, index) => ({ index, rank: root ? 0 : KIND_RANK.get(child.type) ?? 5, form: nodeForm(child) }));
-  if (!root) children.sort((a, b) => a.rank - b.rank || a.index - b.index);
+  const children = node.children.map((child, index) => ({ index, rank: root ? 0 : KIND_RANK.get(child.type) ?? 5, name: child.name, form: nodeForm(child, false, anyMeasureOrder) }));
+  // The measures of a table have no order that means anything (Fabric keeps the order of the ones it had and stores a new one after them, wherever the text that was sent put it).
+  const place = (a, b) => (anyMeasureOrder && a.rank === KIND_RANK.get('measure') ? (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) : 0) || a.index - b.index;
+  if (!root) children.sort((a, b) => a.rank - b.rank || place(a, b));
   return [node.type, node.name, node.expr, node.docs, props, children.map((child) => child.form)];
 }
 
 /**
  * A comparable form of a TMDL file that ignores what Fabric rewrites when it stores a definition (see TOLERATED_NORMALISATIONS).
- * Two texts with the same form mean the same thing; two texts with another form differ in something that matters.
+ * Two texts with the same form mean the same thing; two texts with another form differ in something that matters. With `anyMeasureOrder` the measures
+ * of a table are compared by name and not by place; everything else (the columns, the partitions, every property) keeps its place.
+ * @param {string} text @param {boolean} [anyMeasureOrder]
  */
-export function canonicalizeTmdl(text) {
-  return JSON.stringify(nodeForm(parseTmdlTree(String(text)), true));
+export function canonicalizeTmdl(text, anyMeasureOrder = false) {
+  return JSON.stringify(nodeForm(parseTmdlTree(String(text)), true, anyMeasureOrder));
 }
 
-export const tmdlEquivalent = (expected, actual) => expected === actual || canonicalizeTmdl(expected) === canonicalizeTmdl(actual);
+/** @param {string} expected @param {string} actual @param {boolean} [anyMeasureOrder] */
+export const tmdlEquivalent = (expected, actual, anyMeasureOrder = false) => expected === actual || canonicalizeTmdl(expected, anyMeasureOrder) === canonicalizeTmdl(actual, anyMeasureOrder);
 
 const isTmdlPath = (path) => /^definition\/.+\.tmdl$/i.test(path);
 const isCopilotJsonPath = (path) => /^Copilot\/.+\.json$/.test(path);
@@ -782,7 +788,8 @@ export function modelRisks(parts) {
  * Checks a definition read back after an update: every changed path holds what was sent, every other path is byte for byte what it was
  * before, and no path has appeared or disappeared compared with what was sent. A changed TMDL file may differ from what was sent in the
  * ways Fabric rewrites text (TOLERATED_NORMALISATIONS) and in nothing else; `strict` turns that off. An optional
- * `equivalent({ path, expected, actual })` may accept more.
+ * `equivalent({ path, expected, actual })` may accept more. The order of the measures of a table is one of the things Fabric rewrites: it keeps the order of
+ * the measures that the table had and stores a new one after them, wherever the text that was sent put it.
  * @param {{ before: Part[], after: Part[], target: Part[], changedPaths: string[], strict?: boolean, equivalent?: (file: { path: string, expected: string, actual: string }) => boolean }} input
  */
 export function verifyApplied({ before, after, target, changedPaths, strict = false, equivalent }) {
@@ -819,7 +826,7 @@ export function verifyApplied({ before, after, target, changedPaths, strict = fa
     else if (actual === undefined) flag(path, isChanged ? 'is missing from the model after the update.' : 'disappeared from the model although it was not meant to change.');
     else if (!same(expected, actual)) {
       const accepted = isChanged && !strict && (
-        (isTmdlPath(path) && tmdlEquivalent(expected.toString('utf8'), actual.toString('utf8')))
+        (isTmdlPath(path) && tmdlEquivalent(expected.toString('utf8'), actual.toString('utf8'), true))
         || (isCopilotJsonPath(path) && jsonEquivalent(expected.toString('utf8'), actual.toString('utf8')))
         || (typeof equivalent === 'function' && equivalent({ path, expected: expected.toString('utf8'), actual: actual.toString('utf8') }) === true)
       );

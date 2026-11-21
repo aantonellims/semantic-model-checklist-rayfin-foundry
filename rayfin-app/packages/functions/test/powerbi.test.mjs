@@ -1,19 +1,20 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PowerBiQueries, readServiceCopilot, readServiceCopilotAfterBlock } from '../dist/powerbi.js';
+import { PowerBiQueries, mcpBlock, readServiceCopilot, readServiceCopilotAfterBlock } from '../dist/powerbi.js';
+import { blockedUntil } from '../dist/serviceCopilot.js';
 
 const originalFetch = globalThis.fetch;
-afterEach(() => { globalThis.fetch = originalFetch; });
+afterEach(() => { globalThis.fetch = originalFetch; mcpBlock.forget(); });
 const scope = {
   workspaceId: '00000000-0000-0000-0000-000000000001', modelId: '00000000-0000-0000-0000-000000000002',
   modelName: 'Test model', getWorkspaceName: async () => 'Test workspace', getToken: async () => 'test-owner-token',
 };
 
-function server({ mismatch = false, queryError = false, malformed = false, verified, verifiedRefused, hangExport = false } = {}) {
+function server({ mismatch = false, queryError = false, queryMessage = 'Query permission denied', malformed = false, verified, verifiedRefused, hangExport = false, token = 'test-owner-token' } = {}) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     assert.equal(String(url), 'https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring');
-    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer test-owner-token');
+    assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${token}`);
     if (init.method === 'GET') return new Response(null, { status: 405 });
     const body = JSON.parse(init.body);
     if (body.method === 'notifications/initialized' || body.method === 'notifications/cancelled') return new Response(null, { status: 202 });
@@ -43,7 +44,7 @@ function server({ mismatch = false, queryError = false, malformed = false, verif
         data = malformed ? {} : { rowCount: 1, rows: [{ value: 13 }], executionTimeMs: 42, isTruncated: false };
       }
       result = {
-        content: [{ type: 'text', text: JSON.stringify({ message: queryError && name === 'dax_query_operations' ? 'Query permission denied' : 'OK', data }) }],
+        content: [{ type: 'text', text: JSON.stringify({ message: queryError && name === 'dax_query_operations' ? queryMessage : 'OK', data }) }],
         isError: queryError && name === 'dax_query_operations',
       };
     } else throw new Error(`Unexpected method ${body.method}`);
@@ -96,7 +97,7 @@ test('rejects mutations before establishing a connection', async () => {
 });
 
 test('a connection that Power BI refused is not kept: the next call connects again instead of repeating the refusal', async () => {
-  const calls = server();
+  const calls = server({ verified: '{"contractVersion":1,"summary":{"total":0},"verifiedAnswers":[]}' });
   const inner = globalThis.fetch;
   let refusals = 1;
   globalThis.fetch = async (url, init) => {
@@ -107,10 +108,219 @@ test('a connection that Power BI refused is not kept: the next call connects aga
   };
   const queries = new PowerBiQueries(scope);
   try {
-    await assert.rejects(queries.execute('EVALUATE {1}'), /blocked by the upstream service/);
-    const again = await queries.execute('EVALUATE {1}');
-    assert.equal(again.rows[0].value, 13);
+    // The verified answers can only be read through the MCP endpoint, so they show the refusal and the new connection (queries go to the REST API while a block is remembered).
+    await assert.rejects(queries.exportVerifiedAnswers(), /blocked by the upstream service/);
+    const again = await queries.exportVerifiedAnswers();
+    assert.match(again, /verifiedAnswers/);
     assert.equal(calls.filter((call) => call.name === 'connection_operations').length, 1, 'one connection, made after the refusal');
+  } finally { await queries.close(); }
+});
+
+// ---- Power BI blocks the MCP endpoint: the queries go to the REST API ----
+
+const MCP_ENDPOINT = 'https://api.fabric.microsoft.com/v1/mcp/powerbi/authoring';
+const REST_ENDPOINT = `https://api.powerbi.com/v1.0/myorg/groups/${scope.workspaceId}/datasets/${scope.modelId}/executeQueries`;
+const restRows = (rows) => new Response(JSON.stringify({ results: [{ tables: [{ rows }] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+/** The MCP endpoint refuses every request with Power BI's block; the REST API answers with what `rest` says (a function that makes a new Response each time). */
+function blockedMcp(rest) {
+  const calls = { mcp: 0, rest: [], tokens: [] };
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === MCP_ENDPOINT) {
+      calls.mcp += 1;
+      return new Response(JSON.stringify({ error: { code: -32002, message: 'Request is blocked by the upstream service until: 11/21/2026 1:19:05 PM (UTC)', data: { errorCode: 'RequestBlocked' } }, jsonrpc: '2.0', id: 0 }), { status: 429 });
+    }
+    assert.equal(String(url), REST_ENDPOINT, 'the REST API is asked by the ids of the model');
+    calls.tokens.push(new Headers(init.headers).get('authorization'));
+    calls.rest.push(JSON.parse(init.body));
+    return rest(init);
+  };
+  return calls;
+}
+
+test('while Power BI blocks the MCP endpoint the queries go to the REST API, and the endpoint is left alone until the memory of the block ends', async () => {
+  const calls = blockedMcp(() => restRows([{ '[Total]': 1500 }, { '[Total]': 7 }]));
+  const queries = new PowerBiQueries(scope);
+  try {
+    const first = await queries.execute('EVALUATE ROW("Total", [Total Sales])', 1);
+    assert.deepEqual([first.rowCount, first.rows, first.isTruncated], [2, [{ '[Total]': 1500 }], true], 'the result has the shape that the MCP server gives it, cut to the rows that were asked for');
+    assert.deepEqual(calls.rest, [{ queries: [{ query: 'EVALUATE ROW("Total", [Total Sales])' }], serializerSettings: { includeNulls: true } }]);
+    assert.deepEqual(calls.tokens, ['Bearer test-owner-token'], 'as the signed-in person');
+    assert.ok(calls.mcp >= 1 && mcpBlock.active(), 'the block was met once and is remembered');
+    const asked = calls.mcp;
+
+    const second = await queries.execute('EVALUATE {1}');
+    assert.equal(second.rowCount, 2);
+    assert.equal(calls.mcp, asked, 'the endpoint is not asked again while the block is remembered: a request during a block may only prolong it');
+    assert.equal(calls.rest.length, 2);
+
+    mcpBlock.forget();
+    await queries.execute('EVALUATE {1}');
+    assert.ok(calls.mcp > asked, 'when the memory is over, the endpoint is asked once more');
+    assert.equal(mcpBlock.active(), true, 'and it is blocked again, which is remembered again');
+  } finally { await queries.close(); }
+});
+
+test('a block belongs to the person it was given to: the queries of someone else still go to the MCP endpoint', async () => {
+  const tokenOf = (oid) => `e30.${Buffer.from(JSON.stringify({ oid })).toString('base64url')}.c2ln`;
+  const blocked = tokenOf('00000000-0000-4000-8000-00000000000a');
+  const other = tokenOf('00000000-0000-4000-8000-00000000000b');
+  server({ token: other });
+  const stand = globalThis.fetch;
+  const seen = { refused: 0, rest: [] };
+  globalThis.fetch = async (url, init) => {
+    const bearer = new Headers(init.headers).get('authorization');
+    if (String(url) === REST_ENDPOINT) { seen.rest.push(bearer); return restRows([{ '[Total]': 1 }]); }
+    if (bearer === `Bearer ${blocked}`) {
+      seen.refused += 1;
+      return new Response(JSON.stringify({ error: { code: -32002, message: 'Request is blocked by the upstream service until: 11/21/2026 1:19:05 PM (UTC)' }, jsonrpc: '2.0', id: 0 }), { status: 429 });
+    }
+    return stand(url, init);
+  };
+  const as = (token) => new PowerBiQueries({ ...scope, getToken: async () => token });
+  const [first, second] = [as(blocked), as(other)];
+  try {
+    assert.equal((await first.execute('EVALUATE {1}')).rows[0]['[Total]'], 1, 'the one who was blocked is answered by the REST API');
+    assert.deepEqual(seen.rest, [`Bearer ${blocked}`]);
+    assert.equal((await second.execute('EVALUATE {1}')).rows[0].value, 13, 'someone else is answered by the MCP server, as before');
+    assert.deepEqual(seen.rest, [`Bearer ${blocked}`], 'and not by the REST API');
+    const refused = seen.refused;
+    await as(blocked).execute('EVALUATE {1}');
+    assert.equal(seen.refused, refused, 'the one who was blocked is not asked of the MCP endpoint again, through another connection either');
+  } finally { await Promise.all([first.close(), second.close()]); }
+});
+
+test('the REST API says what a query did in the words the rest of the app reads: the engine, a block, a capacity over its limits, and the rest', async () => {
+  const engine = JSON.stringify({ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { code: 'DatasetExecuteQueriesError', details: [
+    { code: 'DetailsMessage', detail: { type: 1, value: "Query (1, 19) The value for 'No Such Measure' cannot be determined." } }, { code: 'AnalysisServicesErrorCode', detail: { type: 1, value: '-1056' } },
+  ] } } });
+  const capacity = JSON.stringify({ error: { 'pbi.error': { details: [{ detail: { value: "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later." } }] } } });
+  const noReason = JSON.stringify({ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { code: 'DatasetExecuteQueriesError', details: [
+    { code: 'DetailsMessage', detail: { type: 1, value: 'Failed to execute the DAX query.' } }, { code: 'AnalysisServicesErrorCode', detail: { type: 1, value: '3239575574' } },
+  ] } } });
+  const cases = [
+    [() => new Response(engine, { status: 400 }), /^Power BI MCP: DAX query execution failed: Query \(1, 19\) The value for 'No Such Measure' cannot be determined\.$/],
+    [() => new Response(noReason, { status: 400 }), /^Power BI MCP: DAX query execution failed: Failed to execute the DAX query\. \(the REST query API gave no reason: it does not run the raw INFO functions.*only INFO\.VIEW\.\* and ordinary queries\)$/],
+    [() => new Response('{}', { status: 429, headers: { 'Retry-After': '90' } }), /^Request is blocked by the upstream service until: \d{1,2}\/\d{1,2}\/\d{4} \d{1,2}:\d{2}:\d{2} (AM|PM) \(UTC\)$/],
+    [() => new Response(capacity, { status: 429 }), /Fabric capacity is over its limits/],
+    [() => new Response(capacity, { status: 400 }), /Fabric capacity is over its limits/],
+    [() => new Response('', { status: 401 }), /not accept the sign-in.*HTTP 401/],
+    [() => new Response('', { status: 403 }), /Build permission/],
+    [() => new Response('', { status: 404 }), /could not find this model/],
+    [() => new Response('', { status: 503 }), /^Power BI service error \(HTTP 503\)\.$/],
+    [() => new Response('{"results":[{"error":{"code":"DAX","message":"Boom"}}]}', { status: 200 }), /^Power BI MCP: DAX query execution failed: Boom$/],
+    [() => new Response('not json', { status: 200 }), /invalid query result/],
+    [() => new Response('{"results":[{"tables":[]}]}', { status: 200 }), /invalid query result/],
+  ];
+  for (const [answer, expected] of cases) {
+    blockedMcp(answer);
+    const queries = new PowerBiQueries(scope);
+    try { await assert.rejects(queries.execute('EVALUATE {1}'), (error) => { assert.match(error.message, expected); return true; }); }
+    finally { await queries.close(); mcpBlock.forget(); }
+  }
+  // A block that the REST API announces is worded so that the pause before a second try and the stop of a run read it, with the time it gives.
+  blockedMcp(() => new Response('{}', { status: 429, headers: { 'Retry-After': '90' } }));
+  const queries = new PowerBiQueries(scope);
+  try {
+    const error = await queries.execute('EVALUATE {1}').catch((failure) => failure);
+    const wait = blockedUntil(error.message) - Date.now();
+    assert.ok(wait > 80_000 && wait <= 90_000, `the time of Power BI's Retry-After (${wait} ms)`);
+  } finally { await queries.close(); }
+});
+
+test('a query that the REST API does not answer in time is a timeout of the query service, whether the answer or its body is late, and one that the caller gave up on is left as that', async () => {
+  const hangs = (init) => new Promise((_, reject) => { init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }); });
+  // The block is remembered first, so that only the REST API is asked and the wait that is tested is the REST API's.
+  const late = new PowerBiQueries({ ...scope, restTimeoutMs: 30 });
+  const bodyLate = new PowerBiQueries({ ...scope, restTimeoutMs: 30 });
+  const giving = new PowerBiQueries(scope);
+  try {
+    mcpBlock.remember();
+    blockedMcp(hangs);
+    await assert.rejects(late.execute('EVALUATE {1}'), (error) => error.message === 'Request timed out after 30ms');
+
+    // The answer begins and its body never ends: the same timeout.
+    blockedMcp((init) => new Response(new ReadableStream({ start(controller) { init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true }); } }), { status: 200 }));
+    await assert.rejects(bodyLate.execute('EVALUATE {1}'), (error) => error.message === 'Request timed out after 30ms');
+
+    // The caller's own signal is the caller's: its reason is not turned into a timeout of the service.
+    blockedMcp(hangs);
+    await assert.rejects(giving.execute('EVALUATE {1}', 10, AbortSignal.timeout(40)), (error) => error.name === 'TimeoutError' && !/Request timed out/.test(error.message));
+  } finally { await Promise.all([late.close(), bodyLate.close(), giving.close()]); }
+});
+
+test('a result that the REST API began to send and did not finish is a lost connection, not an empty or an invalid result; a refusal is read by its status whatever its body', async () => {
+  const cutShort = (status) => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('terminated')); } }), { status });
+  const cases = [
+    [() => cutShort(200), 'Power BI service error (the connection ended before the result was read).'],
+    [() => cutShort(500), 'Power BI service error (HTTP 500).'],
+    [() => cutShort(429), (message) => /^Request is blocked by the upstream service until: /.test(message)],
+  ];
+  for (const [answer, expected] of cases) {
+    blockedMcp(answer);
+    const queries = new PowerBiQueries(scope);
+    try {
+      await assert.rejects(queries.execute('EVALUATE {1}'), (error) => {
+        if (typeof expected === 'string') assert.equal(error.message, expected); else assert.ok(expected(error.message), error.message);
+        return true;
+      });
+    } finally { await queries.close(); mcpBlock.forget(); }
+  }
+});
+
+test('a block is remembered for ten minutes, for the person who met it, and forgotten after that; a block without a Retry-After is worded as two minutes', async () => {
+  const now = Date.parse('2026-11-21T13:00:00Z');
+  const person = '00000000-0000-4000-8000-00000000000a';
+  assert.equal(mcpBlock.any(now), false, 'nobody is known to be blocked, so a query does not even read whose token it holds');
+  mcpBlock.remember(person, now);
+  assert.deepEqual([mcpBlock.any(now), mcpBlock.active(person, now), mcpBlock.active('00000000-0000-4000-8000-00000000000b', now)], [true, true, false]);
+  assert.equal(mcpBlock.active(person, now + 10 * 60_000 - 1), true);
+  assert.equal(mcpBlock.active(person, now + 10 * 60_000), false, 'the memory ends after ten minutes');
+  assert.equal(mcpBlock.any(now + 10 * 60_000), false, 'and what ended is dropped');
+
+  blockedMcp(() => new Response('{}', { status: 429 }));
+  const queries = new PowerBiQueries(scope);
+  try {
+    const error = await queries.execute('EVALUATE {1}').catch((failure) => failure);
+    const wait = blockedUntil(error.message) - Date.now();
+    assert.ok(wait > 100_000 && wait <= 120_000, `two minutes, as Power BI words its own block (${wait} ms)`);
+  } finally { await queries.close(); }
+});
+
+test('while nobody is blocked a query goes the way it always went: the token is read once, for the connection, and the REST API is not asked', async () => {
+  const calls = server();
+  let tokens = 0;
+  const queries = new PowerBiQueries({ ...scope, getToken: async () => { tokens += 1; return 'test-owner-token'; } });
+  try {
+    await queries.execute('EVALUATE {1}');
+    await queries.execute('EVALUATE {2}');
+    assert.equal(tokens, 1, 'by the connection, and by nothing else');
+    assert.equal(calls.filter((call) => call.name === 'dax_query_operations').length, 2);
+  } finally { await queries.close(); }
+});
+
+test('what the MCP server says about a query is final: the REST API is not asked, even when the answer names a column called RequestBlocked', async () => {
+  for (const queryMessage of ['Query permission denied', "Function 'SUM' cannot work with values of type String on column 'RequestBlocked' in table 'Sales'."]) {
+    server({ queryError: true, queryMessage });
+    const queries = new PowerBiQueries(scope);
+    try {
+      // The stand-in of the MCP server fails any request to another address, so a call to the REST API would not give this error.
+      await assert.rejects(queries.execute('EVALUATE {1}'), (error) => error.message.startsWith('Power BI MCP: ') && error.message.includes(queryMessage.slice(0, 20)));
+      assert.equal(mcpBlock.active(), false, 'and no block is remembered');
+    } finally { await queries.close(); }
+  }
+});
+
+test('the verified answers are still asked of the MCP endpoint while its block is remembered, and say that they could not be read', async () => {
+  const calls = blockedMcp(() => restRows([]));
+  mcpBlock.remember();
+  const queries = new PowerBiQueries(scope);
+  try {
+    const service = await readServiceCopilot(queries, () => '2026-11-21T13:00:00.000Z');
+    assert.equal(service.state, 'unavailable');
+    assert.match(service.reason, /blocked by the upstream service/);
+    assert.ok(calls.mcp >= 1, 'only the MCP endpoint can export them');
+    assert.equal(calls.rest.length, 0);
   } finally { await queries.close(); }
 });
 
