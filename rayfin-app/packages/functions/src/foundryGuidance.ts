@@ -173,6 +173,9 @@ export function daxErrorHint(message: string): string {
   if (/\bSUM function only accepts a column reference/i.test(message)) {
     return ' Hint: SUM takes a column only. Over a table expression use SUMX(INFO.X(), [col]) or GROUPBY(INFO.X(), [key], "Total", SUMX(CURRENTGROUP(), [col])).';
   }
+  if (/the REST query API gave no reason/i.test(message)) {
+    return ' Hint: do not retry it or write variants of it. Use INFO.VIEW.* for the metadata, judge the check from the model files for the rest, and say in the evidence that this live result could not be obtained.';
+  }
   return '';
 }
 

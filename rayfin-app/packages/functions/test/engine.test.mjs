@@ -90,6 +90,10 @@ test('a rejected query comes back with a hint that fixes the cause, not just the
   assert.match(daxErrorHint('Query (15, 32) The SUM function only accepts a column reference as an argument.'), /SUMX\(INFO\.X\(\), \[col\]\)/);
   assert.equal(daxErrorHint('Query (1, 1) The syntax for X is incorrect.'), '');
   assert.ok(daxErrorHint("Column 'X' cannot be found") .length < 300);
+  const restLimit = daxErrorHint('Power BI MCP: DAX query execution failed: Failed to execute the DAX query. (the REST query API gave no reason: it does not run the raw INFO functions such as INFO.CALCDEPENDENCY, only INFO.VIEW.* and ordinary queries)');
+  assert.match(restLimit, /do not retry it or write variants.*INFO\.VIEW\.\*.*could not be obtained/);
+  assert.ok(restLimit.length < 300);
+  assert.equal(daxErrorHint('Power BI MCP: DAX query execution failed: Failed to execute the DAX query.'), '', 'the same words without the explanation are not the limit of the REST API');
 });
 
 test('run_dax gives the agent the hint along with the engine error, and still reports other errors unchanged', async (t) => {

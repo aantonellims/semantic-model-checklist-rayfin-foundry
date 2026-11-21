@@ -101,6 +101,10 @@ function restReason(text: string): string {
   return said.replace(/\s+/g, ' ').slice(0, 500);
 }
 
+/** What the REST API says when it will not run a query and gives no reason. It is what it says for every raw INFO function (INFO.CALCDEPENDENCY, INFO.STORAGE*, INFO.PARTITIONS, INFO.TABLES, ...): only INFO.VIEW.* and ordinary queries run. */
+const REST_NO_REASON = /^Failed to execute the DAX query\.?$/i;
+const REST_NO_REASON_WHY = '(the REST query API gave no reason: it does not run the raw INFO functions such as INFO.CALCDEPENDENCY, INFO.STORAGETABLECOLUMNS or INFO.PARTITIONS, only INFO.VIEW.* and ordinary queries)';
+
 /**
  * The failure of a query sent to the REST API, in the words the rest of the app already reads. What the engine says about a query starts with "Power BI MCP:", whichever way
  * the query was sent, and is final; a block is worded as Power BI words it; a capacity that is over its limits is worded as the app words it everywhere (`CAPACITY_LIMIT_TEXT`).
@@ -112,7 +116,7 @@ function restFailure(status: number, text: string, retryAfter: string | null, no
     const seconds = Number(retryAfter);
     return new Error(blockSentence(now + (Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 120_000)));
   }
-  if (status === 400) return new Error(`Power BI MCP: DAX query execution failed: ${reason || 'the query was refused.'}`);
+  if (status === 400) return new Error(`Power BI MCP: DAX query execution failed: ${REST_NO_REASON.test(reason) ? `${reason} ${REST_NO_REASON_WHY}` : reason || 'the query was refused.'}`);
   if (status === 401) return new Error('Power BI did not accept the sign-in for this query (HTTP 401). Sign in again.');
   if (status === 403) return new Error('Power BI refused the query (HTTP 403): the signed-in person needs the Build permission on this model.');
   if (status === 404) return new Error('Power BI could not find this model (HTTP 404).');

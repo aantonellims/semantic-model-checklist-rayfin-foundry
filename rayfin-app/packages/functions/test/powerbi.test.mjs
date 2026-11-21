@@ -195,8 +195,12 @@ test('the REST API says what a query did in the words the rest of the app reads:
     { code: 'DetailsMessage', detail: { type: 1, value: "Query (1, 19) The value for 'No Such Measure' cannot be determined." } }, { code: 'AnalysisServicesErrorCode', detail: { type: 1, value: '-1056' } },
   ] } } });
   const capacity = JSON.stringify({ error: { 'pbi.error': { details: [{ detail: { value: "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits. Try again later." } }] } } });
+  const noReason = JSON.stringify({ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { code: 'DatasetExecuteQueriesError', details: [
+    { code: 'DetailsMessage', detail: { type: 1, value: 'Failed to execute the DAX query.' } }, { code: 'AnalysisServicesErrorCode', detail: { type: 1, value: '3239575574' } },
+  ] } } });
   const cases = [
     [() => new Response(engine, { status: 400 }), /^Power BI MCP: DAX query execution failed: Query \(1, 19\) The value for 'No Such Measure' cannot be determined\.$/],
+    [() => new Response(noReason, { status: 400 }), /^Power BI MCP: DAX query execution failed: Failed to execute the DAX query\. \(the REST query API gave no reason: it does not run the raw INFO functions.*only INFO\.VIEW\.\* and ordinary queries\)$/],
     [() => new Response('{}', { status: 429, headers: { 'Retry-After': '90' } }), /^Request is blocked by the upstream service until: \d{1,2}\/\d{1,2}\/\d{4} \d{1,2}:\d{2}:\d{2} (AM|PM) \(UTC\)$/],
     [() => new Response(capacity, { status: 429 }), /Fabric capacity is over its limits/],
     [() => new Response(capacity, { status: 400 }), /Fabric capacity is over its limits/],
