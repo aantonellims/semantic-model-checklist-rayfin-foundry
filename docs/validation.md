@@ -781,6 +781,42 @@ The one failed step of those journeys ("After a reload the last review comes bac
 - **The counts of the agents.** The checks other than `i09` are counted by agents, and their counts vary between two runs ([Copilot readiness](readiness.md#how-steady-the-score-is-between-two-runs)): the figures above are one run each.
 - **A whole review of the AI ready model with the corrected guidance of `i57`.** `i57` was run alone, twice through the harness and once on the deployed page, and said warn each time; the other 60 checks were not run again after the change, and a whole review tests other contexts from one run to the next.
 
+### The README, followed as written, on the final build (2026-11-21)
+
+**The question.** A person who is not us follows the README from a fresh clone: does the app come up with the defaults, and can it be removed again, today?
+
+**What was run.** `node scripts/acceptance.mjs --subscription <id> --capacity-id <id> --azd-path <path> --model-capacity 300 --review-model <the generic demo model>` cloned GitHub `main` (commit `f362e0f`, the merge of #28: its app code is the deployed final build) into a temporary folder and ran the README's own commands in order, on a new environment of its own, with the default model (`gpt-5.4`) and the default region. It differs from the README in the capacity (given, though the preflight picks it alone, see below), the path of azd, the names, and a model capacity of 300 where the README says 500 (only 420 were free).
+
+| Step | Result | Time |
+|---|---|---|
+| Preflight | ok | 22 s |
+| Step 1, `provision.mjs` (Foundry account, project and model deployment, the Entra app, nine Skills, the Power BI MCP connection, eight agents) | ok | 18.4 min |
+| Step 2, `deploy-rayfin.mjs` (workspace, Rayfin app, sign-in app, secrets) | ok | 8.0 min |
+| The address answers HTTP 401 (a protected UI) | ok | 1.9 min after `rayfin up` reported it |
+| `smoke.mjs` | 13 ok, 2 warnings (below) | 52 s |
+| Teardown preview, and a clean working tree | ok | 0 s |
+| Two real checks (`i01`, `i09`) through the new agents on the generic demo model | ok: `i01` warn, `i09` fail (no descriptions, 0 % in place); the model was unchanged | 2.0 min |
+| Teardown with `--delete-workspace` | ok | 3.0 min |
+
+**Left in the cloud: nothing**, checked again afterwards (no resource group, soft-deleted Foundry account, Entra app registration or workspace of the run). The model quota was 2,580 before, 2,880 while deployed and 2,580 after.
+
+**What it showed, and what was done.**
+
+- **The first attempt stopped in the preflight, before anything was created**: *Microsoft Entra: cannot read your directory identity, sign in again*. The same command passed 25 s later with the same sign-in. The first call to Microsoft Graph on a new sign-in can fail once (it was seen once before); because every deployment script runs the preflight first, it is the most likely first failure of a person. The two Graph reads are now asked up to three times, 3 s apart (a test fails without the retry), and [Troubleshooting](troubleshooting.md#deployment) says so.
+- **The default quota did not fit** (420 free of 3,000; the README asks for 500). The preflight said so with the command that fixes it (*Use --model-capacity 120 (or less), another --location, or ask for more quota*), and the run used 300. *What you need* now says that `--model-capacity` asks for less (a review peaked near 84 thousand tokens a minute) and that `gpt-6.1-terra` is the faster option.
+- **The capacities.** The account also has a Premium Per User capacity that is Active. The preflight did not offer it and said that the F32 "is the only active one and will be used", so a person in this situation does not need `--capacity-id`.
+- **Step 1 was slower than before**: 18.4 min against 12.6, 12.8, 13.2 and 15.7 in the earlier runs (the eight agents are published one after another, 30 to 60 s each, which is the longest part). The README, the guide and the notebook now say 12 to 20.
+- **A Node.js newer than the supported lines** (v26 for npm) only produced `EBADENGINE` warnings; the deployment passed, as the README says.
+- **Nothing that a person follows or runs names an environment of ours.** A scan of the shipped files (the README, the guides other than this log and the plans, the scripts, the infrastructure, the notebook and the app code: 241 files) for the lab's names, GUIDs, regions and hostnames found one default, `smcfeatai` in the end-to-end kit, which is now "the only deployment recorded on the machine"; a test keeps it that way (it fails when a name is put back). The state and the secrets of a deployment (`infra/.deployment`, `rayfin-app/rayfin/.deployments.json`, `.env`) are git-ignored and were never committed, and no tracked file holds a secret value.
+
+**Not verified.**
+
+- **The default model on a full review.** The two checks ran on `gpt-5.4` with 300 thousand tokens a minute. Every journey of these notes since 12 November, [the final build](#the-final-build-on-both-demo-models-with-power-bi-blocking-the-mcp-endpoint-2026-11-21-branch-featrest-dax-when-mcp-blocked) included, ran on `gpt-6.1-terra`, which is faster ([Which model for the agents](#which-model-for-the-agents)).
+- **A person signing in to the new app.** The smoke check could not ask the app itself (the Azure CLI sign-in lacks `Item.Execute.All`; one `az login --scope …` adds it) and the tenant consent was not granted (step 4, a tenant administrator): the same two warnings as in every earlier run. The pages, functions and database were exercised on `smcfeatai`, which `rayfin up` has upgraded many times, not on a freshly created environment.
+- **The notebook route deployed for real** (its self-test passed in Fabric), **a deployment from macOS or Linux, and from a tenant other than this lab's.**
+- **The tenant setting** *Users can use the Power BI Model Context Protocol server endpoint*, which no script can read.
+- **The first two screenshots of the README** carry the card wording of 2026-11-19 (their captions say so); they have to be taken again from a signed-in browser.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

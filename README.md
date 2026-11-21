@@ -115,7 +115,7 @@ One phase at a time, from a clean machine to a working app. Every phase is safe 
 |---|---|---|---|---|---|
 | 0 | **Get ready** | The tools, an Azure subscription you own, a Fabric capacity that is running, permission to create Microsoft Entra app registrations ([what you need](#1-what-you-need)) | You | 10 min | n/a |
 | 1 | **Check** | `node scripts/preflight.mjs --subscription <id>` reads only and says what to fix, for both steps | Anyone who can sign in | 1 min | yes |
-| 2 | **Provision** | `node scripts/provision.mjs --subscription <id>`: the Microsoft Foundry account, project and model deployment, the Entra service principal that calls the agents, the Skills and the eight agents | Owner of the subscription; can create app registrations | 12 to 16 min | yes |
+| 2 | **Provision** | `node scripts/provision.mjs --subscription <id>`: the Microsoft Foundry account, project and model deployment, the Entra service principal that calls the agents, the Skills and the eight agents | Owner of the subscription; can create app registrations | 12 to 20 min | yes |
 | 3 | **Deploy the app** | `node scripts/deploy-rayfin.mjs`: the Fabric workspace and the Rayfin app (UI, database, authentication, functions), the sign-in app registration, the secrets, and a check of the result | Can create a workspace and a Rayfin app on the capacity | 7 to 8 min | yes |
 | 4 | **Approve the sign-in** | A tenant administrator approves the delegated Power BI scopes once, so that nobody sees Microsoft's consent screen ([step 4](#4-approve-the-sign-in-once-a-tenant-administrator)) | Global, Privileged Role or Cloud Application Administrator | 2 min | n/a |
 | 5 | **Open and verify** | Open the link the script printed and wait for *Microsoft Foundry agents ready*; `node scripts/smoke.mjs` checks the deployment again | Anyone with access to the app | 5 min | yes |
@@ -190,7 +190,7 @@ to start answering, and connections to it can time out for a minute or two: the 
 The names are checked before anything is created, a Foundry name that is already taken and a resource group that belongs to someone else are refused, and a name you chose is kept for the reruns of that environment.
 [docs/deployment.md](docs/deployment.md#choosing-names-and-the-capacity) has the rules and an example.
 
-On a clean machine step 1 takes **12 to 16 minutes** (Azure and Entra about 3, the Foundry Skills and agents the rest) and step 2 **7 to 8** (the app's dependencies and the
+On a clean machine step 1 takes **12 to 20 minutes** (Azure and Entra about 3, the Foundry Skills and agents the rest) and step 2 **7 to 8** (the app's dependencies and the
 Rayfin deployment; about 5 when the dependencies are already installed); a rerun that changes nothing takes a few minutes. Each script prints what it does.
 
 | Step | Phase | What is created |

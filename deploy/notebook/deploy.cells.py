@@ -805,7 +805,7 @@ def do_deploy(p):
     """Mode deploy: the checks of both steps, then step 1, then step 2. Returns the output lines of step 2."""
     heading("Deploy: the prerequisite checks of both steps, before anything is created")
     run_script("preflight", p, "preflight")
-    heading("Deploy, step 1 of 2: Azure, Microsoft Entra and Microsoft Foundry (about 12 to 16 minutes)")
+    heading("Deploy, step 1 of 2: Azure, Microsoft Entra and Microsoft Foundry (about 12 to 20 minutes)")
     run_script("provision", p, "step 1 (scripts/provision.mjs)")
     heading("Deploy, step 2 of 2: the Fabric app, created and deployed with the Rayfin CLI (about 7 to 8 minutes)")
     return run_script("deploy-rayfin", p, "step 2 (scripts/deploy-rayfin.mjs)").lines
