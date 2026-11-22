@@ -11,7 +11,11 @@ import type { ServiceCopilot } from './serviceCopilot.js';
 export interface AiColumn { name: string; dataType: string; description: string; synonyms: string[]; hidden: boolean }
 export interface AiMeasure { name: string; formatString: string; description: string; synonyms: string[] }
 export interface AiTable { name: string; description: string; synonyms: string[]; columns: AiColumn[]; measures: AiMeasure[] }
-export interface AiRelationship { from: string; to: string; active: boolean; crossFilter: string }
+export interface AiRelationship {
+  from: string; to: string; active: boolean; crossFilter: string;
+  /** A key column of the relationship is not exposed to the AI (a well prepared model hides its keys), so `from` and `to` name the tables, not the columns. */
+  keysHidden?: boolean;
+}
 export interface AiVerifiedAnswer { title: string; triggerQuestions: string[]; fields: string[] }
 /** The objects left out of the AI's view, by their names in the model: `Table`, `Table[Column]` and `Table[Measure]`. */
 export interface AiHidden { tables: string[]; columns: string[]; measures: string[] }
@@ -269,6 +273,8 @@ export function buildAiContext(files: Map<string, string>, info: { displayName: 
   const synonyms = readSynonyms(files);
   const hidden: AiHidden = { tables: [], columns: [], measures: [] };
   const left = new Set<string>();
+  /** The tables that have something to show (lower case), whatever the visibility of their key columns. */
+  const shown = new Set<string>();
   const tables: AiTable[] = [];
   for (const table of [...scanned.tables.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })).slice(0, MAX_TABLES)) {
     const chosen = selection.tables.get(lower(table.name));
@@ -304,6 +310,7 @@ export function buildAiContext(files: Map<string, string>, info: { displayName: 
       });
     }
     if (!columns.length && !measures.length) continue;
+    shown.add(lower(table.name));
     tables.push({
       name: oneLine(table.name, MAX_NAME), description: oneLine(table.description, MAX_DESCRIPTION),
       synonyms: synonyms.find('table', table.name, '', table.lineageTag), columns, measures,
@@ -311,11 +318,18 @@ export function buildAiContext(files: Map<string, string>, info: { displayName: 
   }
   const visible = (table: string, column: string) => !left.has(`table|${lower(table)}`) && !left.has(`column|${lower(table)}|${lower(column)}`)
     && scanned.tables.has(lower(table));
+  // A relationship joins two tables whatever the visibility of its key columns, and a well prepared model hides its keys: when both tables are
+  // shown, the relationship is too, by the names of the tables when a key column is not.
   const relationships = scanned.relationships.flatMap((relationship): AiRelationship[] => {
     const { from, to } = relationship;
-    if (!from || !to || !visible(from.table, from.column) || !visible(to.table, to.column)) return [];
-    const name = (side: { table: string; column: string }) => `${scanned.tables.get(lower(side.table))?.name ?? side.table}[${side.column}]`;
-    return [{ from: oneLine(name(from), MAX_NAME), to: oneLine(name(to), MAX_NAME), active: relationship.active, crossFilter: oneLine(relationship.crossFilter, 40) }];
+    if (!from || !to || !shown.has(lower(from.table)) || !shown.has(lower(to.table))) return [];
+    const tableName = (side: { table: string }) => scanned.tables.get(lower(side.table))?.name ?? side.table;
+    const columnName = (side: { table: string; column: string }) => `${tableName(side)}[${side.column}]`;
+    const settings = { active: relationship.active, crossFilter: oneLine(relationship.crossFilter, 40) };
+    if (!visible(from.table, from.column) || !visible(to.table, to.column)) {
+      return [{ from: oneLine(tableName(from), MAX_NAME), to: oneLine(tableName(to), MAX_NAME), ...settings, keysHidden: true }];
+    }
+    return [{ from: oneLine(columnName(from), MAX_NAME), to: oneLine(columnName(to), MAX_NAME), ...settings }];
   });
   const usable = (field: FieldRef) => field.kind === 'column'
     ? visible(field.table, field.name)
@@ -387,7 +401,7 @@ export function renderAiContext(context: AiContext, limit = AI_CONTEXT_LIMIT): s
     ...section('Example prompts:', context.examplePrompts.map((prompt) => `- "${prompt}"`), BUDGET.examplePrompts),
     ...section(
       'Relationships (many side -> one side):',
-      context.relationships.map((relationship) => `- ${relationship.from} -> ${relationship.to}${relationship.active ? '' : ' (inactive)'}${relationship.crossFilter ? ` (filters ${relationship.crossFilter})` : ''}`),
+      context.relationships.map((relationship) => `- ${relationship.from} -> ${relationship.to}${relationship.keysHidden ? ' (the key columns are not exposed; a query still follows the relationship, so use the columns of both tables together)' : ''}${relationship.active ? '' : ' (inactive)'}${relationship.crossFilter ? ` (filters ${relationship.crossFilter})` : ''}`),
       BUDGET.relationships,
     ),
   ];

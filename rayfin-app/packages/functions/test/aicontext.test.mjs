@@ -190,12 +190,30 @@ test('synonyms are read from the schema, by name or by the id of the object afte
   assert.deepEqual(table(context, 'Date').synonyms, []);
 });
 
-test('relationships are listed with their direction and settings, and left out when an end is hidden', () => {
+test('relationships are listed with their direction and settings, and left out when a table at an end is hidden', () => {
   const context = buildAiContext(plain, info);
   assert.deepEqual(context.relationships, [
     { from: 'Sales[ProductKey]', to: 'Product[ProductKey]', active: true, crossFilter: 'bothDirections' },
     { from: 'Sales[OrderDate]', to: 'Date[Date]', active: false, crossFilter: '' },
   ]);
+});
+
+test('a relationship whose key columns are hidden is still listed, by the names of its tables, and the hidden keys are not named', () => {
+  const schema = json({
+    tables: [
+      { name: 'Sales', visibility: 'Visible', columns: [{ name: 'ProductKey', visibility: 'Hidden' }], measures: [] },
+      { name: 'Product', visibility: 'Visible', columns: [{ name: 'ProductKey', visibility: 'Hidden' }], measures: [] },
+    ],
+  });
+  const context = buildAiContext(withFiles({ 'Copilot/schema.json': schema }), info);
+  assert.deepEqual(context.relationships, [
+    { from: 'Sales', to: 'Product', active: true, crossFilter: 'bothDirections', keysHidden: true },
+    { from: 'Sales[OrderDate]', to: 'Date[Date]', active: false, crossFilter: '' },
+  ]);
+  const text = renderAiContext(context);
+  assert.match(text, /^- Sales -> Product \(the key columns are not exposed; a query still follows the relationship, so use the columns of both tables together\) \(filters bothDirections\)$/m);
+  assert.match(text, /^- Sales\[OrderDate\] -> Date\[Date\] \(inactive\)$/m);
+  assert.ok(!text.includes('Sales[ProductKey]') && !text.includes('Product[ProductKey]'), 'a hidden key stays out of what the assistant reads');
 });
 
 test('the names of a relationship may be quoted, and an odd one is skipped', () => {

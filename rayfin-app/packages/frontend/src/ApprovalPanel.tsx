@@ -138,10 +138,12 @@ function SettingCard({ title, description, setting, who, icon: Icon, children }:
 }
 
 function evaluationHelp(gate: EvaluationGate): string {
+  // The way out, accepting the result, is only mentioned when the server asks for it: the approval never waits for the evaluation otherwise.
+  const orAccept = gate.ackRequired;
   switch (gate.state) {
-    case 'none': return 'The model has not been tested with questions yet. A test shows how well an AI assistant answers real questions from it. To continue without one, accept this result.';
-    case 'stale': return `${gate.score === undefined ? 'The last evaluation' : `The last evaluation, which scored ${percentText(gate.score)},`} was made before the model changed. Test it again, or accept this result to continue.`;
-    case 'low': return 'The questions the assistant got wrong show where the model needs work. Improve it and test again, or accept this result to continue.';
+    case 'none': return `The model has not been tested with questions yet. A test shows how well an AI assistant answers real questions from it.${orAccept ? ' To continue without one, accept this result.' : ''}`;
+    case 'stale': return `${gate.score === undefined ? 'The last evaluation' : `The last evaluation, which scored ${percentText(gate.score)},`} was made before the model changed. Test it again${orAccept ? ', or accept this result to continue' : ''}.`;
+    case 'low': return `The questions the assistant got wrong show where the model needs work. Improve it and test again${orAccept ? ', or accept this result to continue' : ''}.`;
     case 'ok': return '';
   }
 }
