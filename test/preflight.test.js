@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ELIGIBLE_SKU, MIN_AZD, atLeast, describeCapacity, discoverCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, nodeNewer, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
+  ELIGIBLE_SKU, MIN_AZD, atLeast, describeCapacity, discoverCapacity, eligibleCapacities, findCapacityByName, findModelDeployment, formatChecks, listCapacities, lookUpModelDeployment, nodeNewer, nodeSupported, parseVersion,
+  pickCapacity, quotaCheck, runPreflight,
 } from '../scripts/preflight.mjs';
 import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY } from '../scripts/lib/model.mjs';
 
@@ -97,6 +98,57 @@ test('a capacity that was not chosen is lowered to the free quota down to the mi
   assert.match(low.detail, new RegExp(`below the ${MIN_CAPACITY} the app is validated with`));
 });
 
+test('a model deployment that Azure already holds counts as free quota, and a capacity that was not chosen stays what it is deployed with', () => {
+  const usages = (free) => [{ name: { value: `OpenAI.GlobalStandard.${DEFAULT_MODEL}` }, currentValue: 3000 - free, limit: 3000 }];
+  const base = { model: DEFAULT_MODEL, location: 'swedencentral', capacity: String(DEFAULT_CAPACITY) };
+  // 600 is deployed and 507 is free besides: a first deployment would be lowered to 507, a rerun keeps the 600.
+  const kept = quotaCheck(usages(507), { ...base, adjustable: true, existing: 600 });
+  assert.deepEqual([kept.status, kept.capacity], ['ok', 600]);
+  assert.match(kept.detail, /already in place with 600[^]*keeps it/);
+  const tight = quotaCheck(usages(100), { ...base, adjustable: true, existing: 600 });
+  assert.deepEqual([tight.status, tight.capacity], ['ok', 600], 'where a first deployment would stop for want of quota, the rerun of one that exists does not');
+  assert.deepEqual([quotaCheck(usages(100), { ...base, adjustable: true }).status, quotaCheck(usages(100), { ...base, adjustable: true }).capacity], ['fail', undefined], 'without it, as before');
+  // A capacity that was chosen is compared with what is free once the quota of the deployment itself is counted.
+  assert.equal(quotaCheck(usages(100), { ...base, capacity: '700', existing: 600 }).status, 'ok');
+  const over = quotaCheck(usages(100), { ...base, capacity: '800', existing: 600 });
+  assert.equal(over.status, 'fail');
+  assert.match(over.detail, /700 of 3000[^]*counting the 600 that its deployment holds/);
+  assert.match(over.fix, /--model-capacity 700/);
+});
+
+test('the model deployment that Azure holds is found by its name and model, in the resource group of the environment, and what is not found is not an error', () => {
+  const listed = [
+    { name: 'other', sku: { name: 'GlobalStandard', capacity: 50 }, properties: { model: { name: 'gpt-5.4' } } },
+    { name: 'checklist-gpt-61-terra', sku: { name: 'GlobalStandard', capacity: 600 }, properties: { model: { name: 'gpt-6.1-terra' } } },
+  ];
+  assert.deepEqual(findModelDeployment(listed, { deployment: 'checklist-gpt-61-terra', model: 'gpt-6.1-terra' }), { name: 'checklist-gpt-61-terra', capacity: 600 });
+  assert.equal(findModelDeployment(listed, { deployment: 'checklist-gpt-61-terra', model: 'gpt-5.4' }), undefined, 'the name of another model is not this deployment');
+  assert.equal(findModelDeployment(listed, { deployment: 'missing', model: 'gpt-6.1-terra' }), undefined);
+  assert.equal(findModelDeployment([{ name: 'x', sku: { capacity: 'none' } }], { deployment: 'x', model: 'm' }), undefined, 'a capacity that is not a number says nothing');
+  assert.equal(findModelDeployment(undefined, { deployment: 'x', model: 'm' }), undefined);
+
+  const asked = [];
+  const run = (command, args) => {
+    const line = `${command} ${args.join(' ')}`;
+    asked.push(line);
+    if (line.startsWith('az cognitiveservices account list')) return ok(JSON.stringify([{ name: 'aif-envx-abc' }]));
+    if (line.startsWith('az cognitiveservices account deployment list')) return ok(JSON.stringify(listed));
+    return failed('unscripted');
+  };
+  const where = { subscription: 'sub-1', resourceGroup: 'rg-envx-foundry', deployment: 'checklist-gpt-61-terra', model: 'gpt-6.1-terra' };
+  assert.deepEqual(lookUpModelDeployment(run, where), { account: 'aif-envx-abc', name: 'checklist-gpt-61-terra', capacity: 600 });
+  assert.deepEqual(asked, [
+    'az cognitiveservices account list --resource-group rg-envx-foundry --subscription sub-1 -o json',
+    'az cognitiveservices account deployment list --name aif-envx-abc --resource-group rg-envx-foundry --subscription sub-1 -o json',
+  ]);
+  asked.length = 0;
+  assert.equal(lookUpModelDeployment(run, { ...where, foundryName: 'mine' })?.account, 'mine', 'a Foundry account that was chosen is not looked for');
+  assert.ok(!asked.some((line) => line.startsWith('az cognitiveservices account list')));
+  assert.equal(lookUpModelDeployment(() => failed('ResourceGroupNotFound'), where), undefined, 'a group that does not exist holds nothing');
+  assert.equal(lookUpModelDeployment(() => ok('not json'), where), undefined, 'an answer that cannot be read holds nothing');
+  assert.equal(lookUpModelDeployment(() => ok('{"value":1}'), where), undefined, 'an answer of another shape holds nothing');
+});
+
 // A scripted az/azd: each key is "<command> <first args>" and the first match wins.
 function scripted(answers) {
   const calls = [];
@@ -152,6 +204,31 @@ test('a healthy machine passes every check and nothing is created', async () => 
   assert.ok(scenario.calls.every((line) => !/\b(create|delete|set|install|register)\b/.test(line)), scenario.calls.join('\n'));
   assert.match(formatChecks(result.checks), /Ready to deploy\./);
   assert.match(formatChecks(result.checks), /Power BI Model Context Protocol/);
+});
+
+test('a rerun without the local record keeps the capacity that Azure says is deployed, instead of lowering it to what is free', async () => {
+  const usage = (used) => ok(JSON.stringify([{ name: { value: `OpenAI.GlobalStandard.${DEFAULT_MODEL}` }, currentValue: used, limit: 2000 }]));
+  const options = { ...baseOptions, model: DEFAULT_MODEL, modelCapacity: String(DEFAULT_CAPACITY), modelCapacityAuto: true };
+  const holds = {
+    'az cognitiveservices usage list': usage(1493),
+    'az cognitiveservices account list': ok(JSON.stringify([{ name: 'aif-envx-abc' }])),
+    'az cognitiveservices account deployment list': ok(JSON.stringify([{ name: 'checklist-gpt-61-terra', sku: { capacity: 600 }, properties: { model: { name: DEFAULT_MODEL } } }])),
+  };
+  const kept = await runPreflight(options, deps(healthy(holds)));
+  const quota = kept.checks.find((entry) => entry.id === 'quota');
+  assert.deepEqual([quota.status, quota.capacity], ['ok', 600], 'the 600 that are deployed are kept; 507 is what is free besides them');
+  assert.equal(kept.ok, true);
+  // The same usage with nothing deployed under that name is a first deployment: lowered to what is free, as before.
+  const lowered = (await runPreflight(options, deps(healthy({ 'az cognitiveservices usage list': usage(1493) })))).checks.find((entry) => entry.id === 'quota');
+  assert.deepEqual([lowered.status, lowered.capacity], ['warn', 507]);
+  // With the local record the check does not look at Azure for it.
+  const recorded = deps(healthy(holds));
+  await runPreflight(options, { ...recorded, state: { azure: { modelDeploymentName: 'checklist-gpt-61-terra', modelCapacity: 600 } } });
+  assert.ok(!recorded.calls.some((line) => line.startsWith('az cognitiveservices account')), recorded.calls.join(' | '));
+  // A capacity that was chosen is never changed by what is deployed: it is compared with what is free once the deployment's own quota is counted.
+  const chosen = await runPreflight({ ...options, modelCapacity: '1000', modelCapacityAuto: false }, deps(healthy(holds)));
+  const asked = chosen.checks.find((entry) => entry.id === 'quota');
+  assert.deepEqual([asked.status, asked.capacity], ['ok', undefined]);
 });
 
 test('a missing Azure CLI or sign-in stops the checks at once, with the command that fixes it', async () => {
