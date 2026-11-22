@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { azureToken, exec, fabric, GUID, isMain, log, root, sameTenant, tenantLogin, tenantSelect } from './lib/cli.mjs';
-import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, movesToAnotherDeployment } from './lib/model.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, deploymentNameFor, movesToAnotherDeployment } from './lib/model.mjs';
 
 export const MIN_AZD = [1, 37, 0];
 export const MIN_AZ = [2, 50, 0];
@@ -95,15 +95,24 @@ export function lookUpResourceGroup(run, name, subscription) {
 // ---------- model quota ----------
 // A capacity that was not chosen (adjustable) is lowered to the quota that is free, as long as the app still works with it; a capacity that was chosen is never changed,
 // and a refusal says what to do. The result of a lowered one carries the capacity to deploy.
-export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', location, adjustable = false }) {
+// `existing` is the capacity of the model deployment that this run updates, when it is already in Azure: the usage counts it, so it is free for this run, and a capacity
+// that was not chosen stays what it is, as a rerun with the local record does.
+export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', location, adjustable = false, existing = 0 }) {
   const row = (usages ?? []).find((usage) => usage?.name?.value === `OpenAI.${sku}.${model}`);
   if (!row) {
     return check('quota', 'Model quota', 'warn', `no ${sku} quota is listed for ${model} in ${location}; the deployment fails if the model is not offered there`,
       `Pick a region and model that are offered: az cognitiveservices usage list --location ${location} -o table`);
   }
-  const free = Number(row.limit) - Number(row.currentValue);
+  if (adjustable && existing > 0) {
+    return {
+      ...check('quota', 'Model quota', 'ok', `${model} ${sku} in ${location}: the model deployment is already in place with ${existing} (thousand tokens per minute), and this run keeps it`,
+        `To change it, give --model-capacity <n> (the quota that is free for it is ${Number(row.limit) - Number(row.currentValue) + existing}).`),
+      capacity: existing,
+    };
+  }
+  const free = Number(row.limit) - Number(row.currentValue) + existing;
   const asked = Number(capacity);
-  const detail = `${model} ${sku} in ${location}: ${free} of ${row.limit} (thousand tokens per minute) free, ${capacity} requested`;
+  const detail = `${model} ${sku} in ${location}: ${free} of ${row.limit} (thousand tokens per minute) free${existing ? `, counting the ${existing} that its deployment holds` : ''}, ${capacity} requested`;
   const tooLittle = `below the ${MIN_CAPACITY} the app is validated with: its busiest steps are rate limited, and some of them have to be run again`;
   if (free >= asked) {
     return asked < MIN_CAPACITY
@@ -124,6 +133,36 @@ export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', lo
   }
   return check('quota', 'Model quota', 'fail', detail,
     free > 0 ? `Use --model-capacity ${free} (or less), another --location, or ask for more quota in the Azure portal (Quotas).` : 'Use another --location, or ask for more quota in the Azure portal (Quotas).');
+}
+
+// The model deployment of this run in the list that Azure gives for a Foundry account: the one with its name, when it runs the model asked for. Its capacity is in thousand
+// tokens per minute.
+export function findModelDeployment(deployments, { deployment, model }) {
+  const found = Array.isArray(deployments) ? deployments.find((entry) => entry?.name === deployment) : undefined;
+  if (!found || (found.properties?.model?.name && found.properties.model.name !== model)) return undefined;
+  const capacity = Number(found.sku?.capacity);
+  return Number.isFinite(capacity) && capacity > 0 ? { name: found.name, capacity } : undefined;
+}
+
+// What Azure already holds for the model deployment of this run, found by looking in the resource group of the environment. The local record says the same, but a rerun from
+// a new notebook session, or from another machine, has none, and would take the deployment for a new one: it would count the quota the deployment holds as used, lower its
+// capacity to what is left, or stop for want of quota. Nothing found, or a call that fails, is "not there": the run then goes on as for a first deployment.
+export function lookUpModelDeployment(run, { subscription, resourceGroup, foundryName, deployment, model }) {
+  const read = (args) => {
+    try {
+      const answer = run('az', [...args, '--resource-group', resourceGroup, ...(subscription ? ['--subscription', subscription] : []), '-o', 'json']);
+      return answer.status === 0 ? JSON.parse(answer.stdout || 'null') : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const listed = foundryName ? undefined : read(['cognitiveservices', 'account', 'list']);
+  const accounts = foundryName ? [foundryName] : (Array.isArray(listed) ? listed : []).map((entry) => entry?.name).filter(Boolean);
+  for (const account of accounts) {
+    const found = findModelDeployment(read(['cognitiveservices', 'account', 'deployment', 'list', '--name', account]), { deployment, model });
+    if (found) return { account, ...found };
+  }
+  return undefined;
 }
 
 // ---------- the checks ----------
@@ -239,7 +278,13 @@ export async function runPreflight(options, deps = {}) {
       await attempt('quota', 'Model quota', async () => {
         const location = options.location ?? 'swedencentral';
         const usages = json('az', ['cognitiveservices', 'usage', 'list', '--location', location, ...(options.subscription ? ['--subscription', options.subscription] : [])]);
-        return quotaCheck(usages, { model: options.model ?? DEFAULT_MODEL, capacity: options.modelCapacity ?? String(DEFAULT_CAPACITY), location, adjustable: options.modelCapacityAuto === true });
+        const model = options.model ?? DEFAULT_MODEL;
+        // Without the local record (a new notebook session, another machine) the deployment may still be in Azure: its capacity is part of the usage, and a rerun keeps it.
+        const held = options.environment ? lookUpModelDeployment(run, {
+          subscription: options.subscription, resourceGroup: options.resourceGroup ?? deps.state?.azure?.resourceGroupName ?? `rg-${options.environment}-foundry`,
+          foundryName: options.foundryName, deployment: deploymentNameFor({ model, modelDeployment: options.modelDeployment }), model,
+        }) : undefined;
+        return quotaCheck(usages, { model, capacity: options.modelCapacity ?? String(DEFAULT_CAPACITY), location, adjustable: options.modelCapacityAuto === true, existing: held?.capacity ?? 0 });
       });
     }
   }
