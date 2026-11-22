@@ -916,7 +916,7 @@ The check of a deployment ([`node scripts/smoke.mjs`](../scripts/smoke.mjs)) loo
 because that needs their password and second factor. Do this once on a new environment, as a user who is not the deployer if you can:
 
 1. Open the link the deployment printed. Fabric may first show its own **Sign in required** page: that is the platform's step. Sign in.
-2. **Without** the tenant-wide approval (README, step 4) the app says that Microsoft needs a one-time approval that cannot be shown inside Fabric, and links to the app in its own tab. Open it, approve the permissions it lists once, and return.
+2. **Without** the tenant-wide approval (README, "Approve the sign-in once") the app says that Microsoft needs a one-time approval that cannot be shown inside Fabric, and links to the app in its own tab. Open it, approve the permissions it lists once, and return.
    **With** the approval nothing is asked: the page says "Signing you in…" for a moment and shows the pickers.
 3. The status shows **Microsoft Foundry agents ready**, the model deployment name and eight agents. (If not: `node scripts/smoke.mjs` names the cause.)
 4. The workspace picker lists the workspaces that account can see, without a click, and only those. Pick one, then a semantic model (and optionally a Data Agent), and **Load model**.

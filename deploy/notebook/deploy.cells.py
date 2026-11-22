@@ -79,7 +79,7 @@ github_token_secret = ""        # a private repository without a zip: the Azure 
 environment = "smchecklist"     # 3 to 20 lowercase letters or digits; every name the deployment creates starts from it
 location = "swedencentral"      # Azure region of the Foundry resources
 model_capacity = ""             # blank: 600 thousand tokens per minute for the model deployment, or what is free when that is less (300 at least); a number sets it exactly
-fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models use it too
+fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models go on the capacity of the deployment
 workspace_name = ""             # blank: the workspace "Semantic Model Checklist" (created when it does not exist, used as it is when it does); name another one for a second environment
 model_writes = "disabled"       # "enabled" lets the Improve page apply approved changes to a model, after a backup
 grant_admin_consent = False     # True approves the app's sign-in permissions for the whole tenant (needs an administrator)
@@ -891,9 +891,34 @@ def option_in_help(help_text, option):
     return re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", help_text) is not None
 
 
-def demo_command(p, help_text):
+def json_from(command, args):
+    """What a quick command printed, as JSON, or None when it failed or did not print JSON."""
+    try:
+        return json.loads(probe(command, args))
+    except ValueError:
+        return None
+
+
+def deployment_capacity(p):
+    """The Fabric capacity that the workspace of the deployment is on, as (id, display name), or None when it cannot be read: a capacity that the script
+    chooses for itself can be another one, because it also counts a Premium Per User capacity, which every PPU user can see. Only reads."""
+    workspace_id = state_facts(p["environment"]).get("workspace_id")
+    if not workspace_id:
+        return None
+    fabric = ["rest", "--method", "get", "--resource", "https://api.fabric.microsoft.com", "--only-show-errors", "--output", "json", "--url"]
+    workspace = json_from("az", fabric + [f"https://api.fabric.microsoft.com/v1/workspaces/{workspace_id}"])
+    capacity_id = workspace.get("capacityId") if isinstance(workspace, dict) else None
+    if not capacity_id:
+        return None
+    listed = json_from("az", fabric + ["https://api.fabric.microsoft.com/v1/capacities"])
+    named = [item.get("displayName", "") for item in (listed or {}).get("value", []) if str(item.get("id", "")).lower() == capacity_id.lower()] if isinstance(listed, dict) else []
+    return capacity_id, (named[0] if named else "")
+
+
+def demo_command(p, help_text, capacity=None):
     """The command line of the demo-models script for these parameters, and the sentences that say what was passed to it or left out. An option is passed only
-    when the usage text of the script (help_text) names it, so that an older version of the script, which lacks the option, still runs."""
+    when the usage text of the script (help_text) names it, so that an older version of the script, which lacks the option, still runs. capacity is the
+    (id, name) of the capacity of the deployment, which is used when fabric_capacity_name is blank."""
     command, notes = ["node", "scripts/demo-models.mjs"], []
     if p["fabric_capacity_name"]:
         if option_in_help(help_text, "--capacity"):
@@ -903,9 +928,15 @@ def demo_command(p, help_text):
         else:
             notes.append("The usage text of the demo-models script does not mention --capacity (an older version, or it could not be read), so fabric_capacity_name was "
                          "not passed to it: the script chooses the capacity itself.")
+    elif capacity and option_in_help(help_text, "--capacity-id"):
+        command += ["--capacity-id", capacity[0]]
+        label = f'"{capacity[1]}" ({capacity[0]})' if capacity[1] else capacity[0]
+        notes.append(f"Capacity: the workspace of the deployment is on {label}, so the demo workspace is created there (--capacity-id). It is used only when the "
+                     "workspace has to be created, and it must be Active.")
     elif option_in_help(help_text, "--capacity"):
-        notes.append("Capacity: fabric_capacity_name is blank, so none is named. The script uses the only Active capacity that the account can see, and stops and "
-                     "lists them when there are several (set fabric_capacity_name to choose).")
+        notes.append("Capacity: fabric_capacity_name is blank and the capacity of the deployment could not be read, so none is named. The script uses the only Active "
+                     "capacity that the account can see (a Premium Per User capacity counts), and stops and lists them when there are several (set fabric_capacity_name "
+                     "to choose).")
     if p["demo_workspace_name"]:
         if option_in_help(help_text, "--workspace-name"):
             command += ["--workspace-name", p["demo_workspace_name"]]
@@ -942,11 +973,24 @@ def do_demo_models(p):
     heading("Demo models: node scripts/demo-models.mjs")
     usage = run(["node", "scripts/demo-models.mjs", "--help"], "scripts/demo-models.mjs --help", cwd=REPO_DIR, quiet=True, check=False)
     help_text = "\n".join(usage.lines) if usage.code == 0 else ""
-    command, notes = demo_command(p, help_text)
+    command, notes = demo_command(p, help_text, None if p["fabric_capacity_name"] else deployment_capacity(p))
     account = account_json() or {}
     for line in demo_plan_lines(p, help_text, account.get("user", {}).get("name", ""), notes):
         say(line)
     run(command, "scripts/demo-models.mjs", cwd=REPO_DIR)
+
+
+def try_demo_models(p):
+    """Section 6 of the notebook. The demo models are an extra: when they fail, the deployment before them is complete and the app works, so the failure is
+    shown and returned instead of stopping the notebook before its summary, which gives the address of the app. Returns "" when the models were built."""
+    try:
+        do_demo_models(p)
+    except Exception as error:
+        say("")
+        say(f"[WARNING] The demo models were not built: {str(error).splitlines()[0]}")
+        say("The deployment itself is complete: the summary below gives the address of the app, and says how to try the demo models again.")
+        return str(error)
+    return ""
 
 
 def state_facts(environment):
@@ -969,8 +1013,8 @@ def teardown_command(environment):
     return f"node scripts/teardown.mjs --environment {environment} --yes"
 
 
-def summary_lines(p, facts, deploy_output):
-    """The closing text for the mode that ran. It builds the lines; the cell prints them."""
+def summary_lines(p, facts, deploy_output, demo_failure=""):
+    """The closing text for the mode that ran. It builds the lines; the cell prints them. demo_failure is what stopped the demo models, or "" when they were not asked for or were built."""
     environment = p["environment"]
     if p["mode"] == "check":
         return ["The check found no problem and nothing was created.", 'To deploy, set mode = "deploy" in the parameters cell and select Run all again.']
@@ -986,6 +1030,11 @@ def summary_lines(p, facts, deploy_output):
     if facts.get("consent_url"):
         lines += ["  Sign-in approval:   a tenant administrator approves the app's sign-in once (skip this when the report below says consent is in place):",
                   f"                      {facts['consent_url']}"]
+    if demo_failure:
+        lines += ["", "Demo models: NOT built. The deployment above is complete and the app works without them. What stopped them:",
+                  f"  {demo_failure.splitlines()[0]}",
+                  "  The output of section 6 above says why. To try them again without deploying again, run a new cell in this session with:   do_demo_models(p)",
+                  "  (fabric_capacity_name names the capacity of the demo workspace, demo_workspace_name its name.)"]
     closing = [index for index, line in enumerate(deploy_output) if line.startswith("Done.")]
     if closing:
         lines += ["", "What the deployment script reported at its end:"] + deploy_output[closing[-1]:]
@@ -1119,12 +1168,15 @@ elif p["mode"] == "update-agents":
 # With `build_demo_models = True`, and only after a deployment (`mode = "deploy"`), runs the demo-models script of the downloaded repository
 # (`node scripts/demo-models.mjs`), if that version of the repository has it. It builds the two Aurora Retail semantic models in a Fabric workspace, and the
 # output says which workspace and which models. The account that signed in creates the workspace and becomes its Admin; nobody else is added.
-# `fabric_capacity_name`, when it is set, is passed as `--capacity`, so that the demo workspace is on the same capacity as the deployment, and
-# `demo_workspace_name`, when it is set, as `--workspace-name`. An older version of the script that has no such option is run without it, and the output says so.
+# The demo workspace is created on the capacity of the deployment: `fabric_capacity_name`, when it is set, is passed as `--capacity`, and otherwise the capacity that
+# the app's workspace is on is passed as `--capacity-id`. `demo_workspace_name`, when it is set, is passed as `--workspace-name`. An older version of the script that has
+# no such option is run without it, and the output says so. The models are an extra: when they fail, the deployment is complete, so this cell shows a warning
+# instead of an error and the summary below still gives the address of the app.
 
 # %%
+demo_failure = ""
 if p["build_demo_models"] and p["mode"] == "deploy":
-    do_demo_models(p)
+    demo_failure = try_demo_models(p)
 elif p["build_demo_models"]:
     say('build_demo_models only applies to mode = "deploy"; nothing was done.')
 else:
@@ -1135,5 +1187,5 @@ else:
 
 # %%
 heading("Summary")
-for line in summary_lines(p, state_facts(p["environment"]) if p["mode"] == "deploy" else {}, deploy_output):
+for line in summary_lines(p, state_facts(p["environment"]) if p["mode"] == "deploy" else {}, deploy_output, demo_failure):
     say(line)
