@@ -290,6 +290,9 @@ result = {
               vault("https://myvault.vault.azure.net/keys/a"), vault("http://myvault.vault.azure.net/secrets/a"), vault("myvault")],
     "hidden": hide_secrets(secrets_line),
     "banner": shown.getvalue(),
+    "expired": [expired_code_message("ERROR: AADSTS70016: OAuth 2.0 device flow error. Authorization is pending. Continue polling."),
+                expired_code_message("ERROR: AADSTS70019: Verification code expired."),
+                expired_code_message("ERROR: AADSTS53003: Access has been blocked by Conditional Access policies.")],
 }
 `);
   assert.deepEqual(outcome.versions, [[1, 37, 2], [24, 11, 1], null]);
@@ -302,6 +305,9 @@ result = {
   assert.match(outcome.banner, /SIGN IN NOW/);
   assert.match(outcome.banner, /https:\/\/login\.microsoft\.com\/device/);
   assert.match(outcome.banner, /ABCD1234/);
+  assert.match(outcome.expired[0], /has expired\. Run this cell again.*multi-factor, passkey or Windows Hello/);
+  assert.equal(outcome.expired[1], outcome.expired[0]);
+  assert.equal(outcome.expired[2], null, 'a policy refusal is not called an expired code');
 });
 
 test('a command is run with its output shown as it arrives, a failure stops with the end of its own output, and a command can be stopped', withPython, () => {
