@@ -14,7 +14,7 @@ the [deployment guide](deployment.md) is the reference for the terminal route.
 |---|---|
 | You have a browser and a Fabric workspace, but no machine with Node.js, the Azure CLI and azd, or you do not want to install them. | You have those tools, or can install them, and you deploy often. |
 | You want a deployment that can be handed over: one cell of parameters, then Run all. | You run several environments: your clone keeps the state of each. |
-| You are happy with the options in the table below. | You need an option the notebook does not have: your own names for the Azure resources, an existing workspace, another model. |
+| You are happy with the options in the table below. | You need an option the notebook does not have: your own names for the Azure resources and the app item, a workspace you pick by id, another model. |
 | | You will want to remove the deployment, or update only the agents, later: both read the state that the first run recorded, and a notebook session does not keep it ([Update and remove](#update-and-remove)). |
 
 ## What you need
@@ -65,6 +65,7 @@ the [deployment guide](deployment.md) is the reference for the terminal route.
 | `location` | `"swedencentral"` | The Azure region of the Foundry resources. | `--location` |
 | `model_capacity` | blank | Thousand tokens per minute of the model deployment. Blank means 600, or what is free when that is less (300 at least; the check says what is free), and a number sets it exactly and is never lowered. [Model and quota](deployment.md#model-and-quota). | `--model-capacity` |
 | `fabric_capacity_name` | blank | The Fabric capacity on which the workspace is created. Blank means the only active capacity you can use; with several, the run stops and lists them, and you set this. The demo models, when asked for, are built on the same capacity. | `--capacity-name`, and `--capacity` of the demo-models script |
+| `workspace_name` | blank | The Fabric workspace that the app is deployed into. Blank means `Semantic Model Checklist`. A workspace of that name that exists is **used as it is** (the app item is added to it or, when one of that name is there already, updated), so give another name for a second environment, or whenever that name is already taken in your tenant. | `--workspace-name` |
 | `model_writes` | `"disabled"` | `"enabled"` lets the Improve page apply approved changes to a model, after a backup ([Letting the Improve page write to a model](deployment.md#letting-the-improve-page-write-to-a-model)). It is passed on every run, so it is what the run sets. | `--model-writes` |
 | `grant_admin_consent` | `False` | `True` approves the app's sign-in permissions for the whole tenant. It needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator. | `--grant-admin-consent` |
 | `build_demo_models` | `False` | `True` also builds the two demo semantic models of the repository (the fictional retailer Aurora Retail, one model built generically and one prepared for AI) after a deployment, with the repository's demo-models script (`demo-models.mjs` in its `scripts` folder), when the downloaded version of the repository has it. Without the script the cell says so and does nothing. It applies to `mode = "deploy"` only. The account that signs in creates the workspace and becomes its Admin; nobody else is added. | |
@@ -73,7 +74,7 @@ the [deployment guide](deployment.md) is the reference for the terminal route.
 | `sp_client_id_secret`, `sp_client_secret_secret` | blank | Advanced. Key Vault secret URLs that hold the client id and the client secret of a service principal. With both and `tenant_id`, the notebook signs in with it and asks nobody ([Signing in without a device code](#signing-in-without-a-device-code)). | |
 
 A parameter that is blank leaves its option out, so the default of the script applies. Names that the terminal route lets you choose (the resource group, the Foundry account and project,
-the service principal, the workspace and the app item) are not parameters: the notebook uses the defaults of [deployment.md](deployment.md#options).
+the service principal and the app item) are not parameters: the notebook uses the defaults of [deployment.md](deployment.md#options).
 
 When the notebook is run by a pipeline, a schedule or the job API, Fabric overrides these values by name, because the second cell is tagged as the parameters cell.
 
