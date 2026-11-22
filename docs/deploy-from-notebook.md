@@ -125,8 +125,10 @@ run(["node", "scripts/teardown.mjs", "--environment", "smchecklist", "--yes"], "
 ```
 
 It is the command `node scripts/teardown.mjs --environment <environment> --yes`, which [Remove everything](deployment.md#remove-everything) describes (without `--yes` it only prints what it would delete). It reads the state
-file, so it works only while the session that deployed is still alive. After that, remove the deployment from a terminal, or by hand: the resource group `rg-<environment>-foundry` (and purge the soft-deleted Foundry account),
-the two app registrations `sp-<environment>-rayfin` and `sp-<environment>-rayfin-signin`, and the app item in the Fabric workspace.
+file, so it works only while the session that deployed is still alive: a session ends after about 20 minutes without a cell running (the one of the test ended 18 minutes after its last cell, and its state went with it), so remove a
+deployment that you only wanted to try in the same sitting. After that, remove the deployment from a terminal, or by hand: the resource group `rg-<environment>-foundry` (and purge the soft-deleted Foundry account: `az cognitiveservices account list-deleted`
+shows it, then `az cognitiveservices account purge --name <account> --resource-group rg-<environment>-foundry --location <location>`), the two app registrations `sp-<environment>-rayfin` and `sp-<environment>-rayfin-signin`, and the app item in
+the Fabric workspace (or the whole workspace, when the deployment created it for the app). This hand removal was done for the test deployment, and a check afterwards found nothing of it left.
 
 ## Signing in without a device code
 
@@ -171,6 +173,7 @@ This path was **not** tested, and the terminal route's [Non-interactive deployme
 | The summary says `Demo models: NOT built` | The deployment is complete and the app works. Only the optional demo step failed: its output, in section 6, says why. Fix that, then run `do_demo_models(p)` in a new cell of the same session, or run the notebook again. |
 | The demo step says that the usage text of the script "does not mention --capacity" | The downloaded version of the demo-models script is older than the notebook expects, or its usage text could not be read. The script was run without the option, and chose the capacity itself. Use a newer `ref`. |
 | The check fails on model quota | `model_capacity` is more than the free quota in `location`. The line says the free amount: use it, another `location`, or ask for more quota. |
+| The app item shows a blank page with a spinner for more than a minute or two the first time you open it | Reload the page once. In the test the page stayed blank for more than three minutes after the first opening, and the app showed within 30 seconds of a reload. |
 | `update-agents needs the state that step 1 recorded` | The session has no state: it is a new session. Use `mode = "deploy"`, which brings the agents, the Skills and the app up to date. |
 | The scripts' own errors | They are the terminal route's errors: see [troubleshooting.md](troubleshooting.md). |
 
@@ -188,12 +191,30 @@ Tested while writing this page (2026-11-20), and what it showed:
   the Foundry account, project and model deployment, and one role assignment).
 - **In Fabric:** the self-test, run as a job in a demo workspace. It passed: the tools were installed in 55 s together, the project was downloaded and unpacked in 1 s, the five scripts started, and Microsoft Entra
   issued a device code. [The Fabric self-test](#the-fabric-self-test) has the numbers.
-- **In Fabric, following the steps of the README as a person does (2026-11-22, an F2 capacity, with a browser driven by a test tool):** the zip was downloaded with **Code**, **Download ZIP**; a workspace was created in the portal;
-  the notebook was imported from the zip (**Import**, **Notebook**, **From this computer**) and opened. The parameters (`mode = "check"`, `subscription_id`, `source_zip = "builtin/<name>.zip"`, `environment`,
-  `workspace_name`) were set through Fabric's REST API, not typed into the cell. In the Python 3.12 session (2 vCPU, 15.6 GB) the cells then did what they should: all 11 addresses answered (1.4 s), the project was found as
-  `builtin/<name>.zip` and unpacked (629 files, 0.6 s), Node.js 24.22.3 was downloaded (3.4 s), the Azure CLI 2.93.0 was installed (50.8 s), azd 1.39.1 was downloaded (1.7 s), and the sign-in cell printed its code in the box.
-  The code was entered on Microsoft's page, which listed the accounts and then asked the account of the test for **Face, fingerprint, PIN or security key**, a Windows security prompt that a person has to answer and that the test
-  tool does not answer. The code ran out after 15 minutes and the cell ended with `AADSTS70016`, "Authorization is pending": that is why the notebook now says that the code expired and what to do.
+- **In Fabric, the five steps of the README, from the zip to the app (2026-11-22, an F2 capacity, a browser driven by a test tool).** A person answered the Windows security prompt of the sign-in and clicked **Accept** on the approval
+  page; the rest was done by the tool.
+  - The zip was downloaded with **Code**, **Download ZIP** (7.9 MB); a workspace was created in the portal; the notebook was imported from the zip (**Import**, **Notebook**, **From this computer**); and the zip was uploaded to the
+    **Built-in** folder of the **Resources** pane with **Upload files** in the menu of that folder (a dialog says that a file has to be under 100 MB, **Next** opens the file picker). It appeared as `builtin/<name>.zip`. The tool
+    reached the menu with the keyboard, because its button shows only while the pointer is over the row.
+  - The parameters (`mode = "check"`, `subscription_id`, `source_zip = "builtin/<name>.zip"`, `environment`, `workspace_name`) were set through Fabric's REST API, not typed into the cell: typing into the cell editor with the
+    test tool was not reliable.
+  - **Run all**, in the Python 3.12 session (2 vCPU, 15.6 GB): all 11 addresses answered (1.4 s), the project was found as `builtin/<name>.zip` and unpacked (629 files, 0.7 s), Node.js 24.22.3 (3.2 s), the Azure CLI 2.93.0 (50.3 s)
+    and azd 1.39.1 (2.0 s) were installed, and the sign-in cell printed its code. The code was entered on Microsoft's page, the account chosen and the Windows security prompt answered: the notebook was signed in 146 s after the code
+    was shown. (A first attempt, in which nobody answered that prompt, ended after 15 minutes with `AADSTS70016`, "Authorization is pending": that is why the notebook now says that the code expired and what to do.)
+  - `mode = "check"` ended with "Ready to deploy" and the Azure preview, and created nothing.
+  - `mode = "deploy"`, with `build_demo_models = True`: the preflight, step 1 (the Foundry account, project and model deployment, the Skills and the eight agents), then step 2 (`npm ci`, `rayfin up`, the sign-in app registration,
+    the secrets and the check of the deployment): about 14 minutes in all. The check found no problem and two warnings, both expected at that point: the tenant had not approved the sign-in yet, and the app itself was not asked
+    (the Azure CLI sign-in does not carry the `Item.Execute.All` permission that the app asks for).
+  - **The demo step then failed, and the summary was not reached** (the two defects below). The notebook of the item was replaced by the fixed one, through Fabric's REST API, and run again in the same session: the deployment,
+    which found everything in place, took about 3 minutes, the demo models 95 s (both models built on the F2 capacity, refreshed and verified, and the small report), and the summary gave the address of the app.
+  - The approval address was opened and accepted by a person. Read back from Microsoft Graph, the grant was for all users and the six Power BI scopes, and the check of the rerun said that the tenant-wide approval is in place.
+  - The app, opened from the link of the summary, showed **Microsoft Foundry agents ready**, `checklist-gpt-61-terra`, 8 agents; signed the account in with no consent screen; and listed its workspaces, the demo workspace and
+    both models among them. **Load model** on **Aurora Retail - Generic** stored a review of it: read from the app's database, one review with the status `ready` and 180 parts of the model definition. One call to the
+    `smc-native-model-reviewer` agent from a terminal, through the harness endpoint that the app uses and with the signed-in user's token, answered in 12 s (9,130 tokens in, 5 out). The first opening of the app item in the Fabric
+    portal stayed blank for more than three minutes and showed the app after one reload.
+  - **Two defects were found and fixed.** The demo step passed no capacity, and the demo-models script counts every active capacity, including the Premium Per User capacity that the account sees next to its Fabric capacity, so it
+    stopped with "2 of the 7 capacities that this account can see are Active, so the script cannot choose": the notebook now passes the capacity that the deployment's workspace is on. And that failure ended **Run all**
+    before the summary that gives the address of the app: a failed demo step is now a warning, and the summary says so.
 - **In Fabric, the whole notebook in a fresh session** (the same notebook item run as a job, `mode = "selftest"`, 2026-11-22, F2). It passed, in 107 s. The project came from `builtin/<name>.zip`: the zip that had been put into
   the Resources in the first session was still there, so the Resources belong to the notebook and not to a session, which is what the instructions rest on. The tools were installed (Node.js 3.3 s, Azure CLI 50.3 s, azd 1.8 s) and
   the five scripts started. A cell that is not in the repository also did, without any sign-in, what the second script does first: `npm ci` in `rayfin-app` took 20 s, the Rayfin CLI 1.36.2 started, and `npm run build:fabric`,
@@ -202,16 +223,13 @@ Tested while writing this page (2026-11-20), and what it showed:
 
 **Not tested**, and why:
 
-- **The click that uploads the zip to the Resources.** The test tool could not reach the **Upload** command of the **Built-in** folder, which appears only while the pointer is over the folder's row. The zip was put into
-  the resource folder of the notebook (`/synfs/nb_resource/builtin/`) by a cell that is not in the repository, and the notebook found it there as `builtin/<name>.zip`, in that session and in a fresh one (what Microsoft
-  documents about the Resources is what the instructions rest on). A path in a lakehouse that is the default lakehouse of the notebook was not run, and neither was a download from GitHub in the notebook, because the repository is private.
-- A **device-code sign-in completed by a person** (the account of the test needed a security prompt that only a person can answer), and therefore everything after it: a `deploy` run (step 1 and step 2 from the notebook, so `provision`,
-  `azd` and `rayfin up` themselves), `update-agents`, the summary of a real deployment, and the removal command. The scripts they run are the ones the terminal route uses and has validated; what is new, and untried, is the sign-in
-  and running them in a Fabric session after it. What was tried in that session is above: the installation of the tools, `npm ci`, the Rayfin CLI and the build.
+- **A full review from the browser on that deployment** (**Run full checklist**, then **Improve** and **Evaluate**): the test stopped after **Load model** and one call to an agent, because the computer of the test locked. The app's
+  reviews were validated that way, with the same code, on an earlier deployment ([the validation notes](validation.md)).
+- **The removal from the notebook**, the cell that runs `teardown.mjs` in the session that deployed: the computer of the test locked, and the session ended 18 minutes after its last cell, taking the state with it. The test deployment was
+  removed by hand instead, with the list in [Update and remove](#update-and-remove) (the resource group and the purge of the Foundry account, the two app registrations, the workspaces), and a check afterwards found nothing of it left.
+- A **zip in a lakehouse** (a path of the default lakehouse of the notebook), and a **download from GitHub in the notebook**: the repository is private. `update-agents` was not run either.
 - The **service principal sign-in**, and a **GitHub token read from Azure Key Vault** (`github_token_secret`): no Key Vault was available. The self-test downloaded the private repository through `source_zip` instead.
 - A **rerun in a new session** (an update when the state of the first run is gone), and `rayfin up` finding an existing app without its local deployment record.
-- **`build_demo_models`, run for real**: no demo models were built from the notebook. What was tested is the command that the cell builds and what it says, against the real usage text and argument parser of the script and
-  against a stub of it, not the building of the models in Fabric.
 - The tool installation on **macOS or Windows**: the notebook installs tools on Linux only, the system of Fabric notebooks. On another system it uses the tools it finds.
 
 ## The Fabric self-test
@@ -247,7 +265,7 @@ What the run showed about reading a result back from a job, which is why the sel
 Not shown by this run: an install on a machine that is slower than the test's, and a runtime where `/tmp` is small. The first cell prints the free disk and the memory so that a failure there is recognised.
 
 The notebook was changed after this run: the demo step now passes `--capacity` and `--workspace-name` to the demo-models script, and there is a new parameter, `demo_workspace_name`. The self-test ends before that step, so the
-demo step is covered by the tests described above. The self-test was run again in Fabric on 2026-11-22, on the notebook as it is now, in a fresh session of an F2 capacity ([What was tested](#what-was-tested)).
+demo step is covered by the tests described above and, since 2026-11-22, by a real run in Fabric. The self-test was run again in Fabric on 2026-11-22, in a fresh session of an F2 capacity ([What was tested](#what-was-tested)).
 
 ## Building the notebook
 
