@@ -206,6 +206,22 @@ export function warmAzdToken(command, scope = FOUNDRY_SCOPE) {
   }
 }
 
+// Publishing an agent (`azd deploy <agent>`, about a minute) makes azd ask for a token again and again, and one request that is cut off at its ten seconds ends the whole
+// publication with "AzureDeveloperCLICredential: exit status 1", although the next try works (a deployment whose first four agents were published failed on the fifth while the
+// machine was busy, and the same command, run again, finished). Its output goes straight to the screen, so the error that is thrown has no text to tell that cause apart from another:
+// publishing is safe to repeat (an agent that is already there is replaced by the same definition), so it is tried once more before the step stops.
+export function publishWithRetry(run, { attempts = 2, waitMs = 15_000, say = console.log, sleep = blockingSleep } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return run();
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      say('  publishing that agent failed; it is safe to repeat, so it is tried once more...');
+      sleep(waitMs);
+    }
+  }
+}
+
 // The extensions run whichever `azd` comes first on PATH to get that token, so when a particular azd was chosen (--azd, for a PATH that
 // only has an older one) it is put first there too: the version this script checked is then the one that signs the extensions in.
 export function withAzdOnPath(env, azd) {
@@ -338,7 +354,7 @@ export function deployNative(args = process.argv.slice(2)) {
         } catch { /* it is missing or no longer matches (another model deployment included): publish it again below */ }
       }
       console.log(`Deploying ${agent.name} with Copilot harness and ${agent.skills.length} native Skills...`);
-      command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false);
+      publishWithRetry(() => command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false));
       const published = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
       verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName);
       nativeState.agents[agent.key] = { name: agent.name, published, definitionHash: hash };
