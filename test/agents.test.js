@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, retryTransient, validateSkillPackage, verifyNativeDefinition, warmAzdToken, withAzdOnPath } from '../scripts/deploy-agents.mjs';
+import { asList, buildNativeProject, definitionHash, ensureAzdProject, parseNativeArgs, prepareAzd, publishWithRetry, retryTransient, validateSkillPackage, verifyNativeDefinition, warmAzdToken, withAzdOnPath } from '../scripts/deploy-agents.mjs';
 
 const base = fileURLToPath(new URL('../infra/foundry-native/', import.meta.url));
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -378,6 +378,33 @@ test('the azd token request the Foundry extensions make is made once first, with
   assert.equal(warmAzdToken((args) => { calls.push(args); return '{"token":"not printed"}'; }), true);
   assert.deepEqual(calls, [['auth', 'token', '--scope', 'https://ai.azure.com/.default', '--output', 'json', '--no-prompt']]);
   assert.equal(warmAzdToken(() => { throw new Error('azd auth token failed'); }), false, 'it never stops the deployment');
+});
+
+test('publishing an agent is tried once more when azd fails it, since a token request cut off at ten seconds ends it although the next try works', () => {
+  const waits = [];
+  const messages = [];
+  const options = { waitMs: 3, say: (message) => messages.push(message), sleep: (ms) => waits.push(ms) };
+  let calls = 0;
+  const hiccup = () => { if (++calls < 2) throw new Error('azd deploy smc-native-fix-author --environment failed: '); return 'published'; };
+  assert.equal(publishWithRetry(hiccup, options), 'published');
+  assert.deepEqual(waits, [3]);
+  assert.match(messages[0], /safe to repeat/);
+
+  let broken = 0;
+  assert.throws(() => publishWithRetry(() => { broken++; throw new Error('azd deploy smc-native-fix-author --environment failed: '); }, options), /failed/);
+  assert.equal(broken, 2, 'a failure that stays is reported after the second attempt');
+  assert.equal(waits.length, 2, 'one wait before the second attempt of each run, and none after the last one');
+
+  let first = 0;
+  assert.equal(publishWithRetry(() => { first++; return 'ok'; }, options), 'ok');
+  assert.equal(first, 1, 'a publication that works is not repeated');
+
+  // Left to its defaults, one more attempt is made, a quarter of a minute later.
+  const defaultWaits = [];
+  let byDefault = 0;
+  assert.throws(() => publishWithRetry(() => { byDefault++; throw new Error('azd deploy failed'); }, { say: () => {}, sleep: (ms) => defaultWaits.push(ms) }), /azd deploy failed/);
+  assert.equal(byDefault, 2);
+  assert.deepEqual(defaultWaits, [15_000]);
 });
 
 test('a chosen azd is put first on PATH for the extensions, which run whichever azd they find there', () => {
