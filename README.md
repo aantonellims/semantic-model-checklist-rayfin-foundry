@@ -93,7 +93,7 @@ You deploy with a notebook, and need nothing on your computer. **[The detailed g
    | `mode` | `"check"` first: it creates nothing, and says what to fix. Then `"deploy"` |
    | `subscription_id` | The Azure subscription that will hold the Foundry resources |
    | `source_zip` | `"builtin/<the name of your zip>"` for a private repository; blank downloads a public one from GitHub |
-   | more | `environment`, `location`, `model_capacity`, `fabric_capacity_name`, `model_writes`, `grant_admin_consent`, `build_demo_models` and others, all optional: [the parameters](docs/deploy-from-notebook.md#the-parameters) |
+   | more | `environment`, `location`, `model_capacity`, `fabric_capacity_name`, `workspace_name`, `model_writes`, `grant_admin_consent`, `build_demo_models` and others, all optional: [the parameters](docs/deploy-from-notebook.md#the-parameters) |
 
 4. **Run all cells.** When the sign-in cell shows a code, open the address it gives, enter the code and sign in with your account. Read the result of the check, set `mode = "deploy"` and run all cells again: a first deployment takes about 20 to 30 minutes, and the tab has to stay open.
 5. **Open the app** at the address that the last cell prints, and have a tenant administrator [approve the sign-in](#approve-the-sign-in-once-a-tenant-administrator) once, so that nobody sees Microsoft's consent screen.

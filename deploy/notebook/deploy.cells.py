@@ -80,6 +80,7 @@ environment = "smchecklist"     # 3 to 20 lowercase letters or digits; every nam
 location = "swedencentral"      # Azure region of the Foundry resources
 model_capacity = ""             # blank: 600 thousand tokens per minute for the model deployment, or what is free when that is less (300 at least); a number sets it exactly
 fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models use it too
+workspace_name = ""             # blank: the workspace "Semantic Model Checklist" (created when it does not exist, used as it is when it does); name another one for a second environment
 model_writes = "disabled"       # "enabled" lets the Improve page apply approved changes to a model, after a backup
 grant_admin_consent = False     # True approves the app's sign-in permissions for the whole tenant (needs an administrator)
 build_demo_models = False       # True also builds the two demo semantic models after a deployment, when the repository has the demo-models script
@@ -461,7 +462,7 @@ REACHABILITY = [
     ("Fabric API", "https://api.fabric.microsoft.com/"),
 ]
 PARAMETER_NAMES = ("mode", "environment", "repo", "ref", "github_token_secret", "subscription_id", "tenant_id", "location", "model_capacity",
-                   "fabric_capacity_name", "model_writes", "grant_admin_consent", "build_demo_models", "demo_workspace_name", "source_zip",
+                   "fabric_capacity_name", "workspace_name", "model_writes", "grant_admin_consent", "build_demo_models", "demo_workspace_name", "source_zip",
                    "sp_client_id_secret", "sp_client_secret_secret")
 # The options of the project's scripts that a parameter sets: (parameter, option, the scripts that take it). An empty parameter leaves the option out.
 VALUE_OPTIONS = [
@@ -470,6 +471,7 @@ VALUE_OPTIONS = [
     ("location", "--location", ("preflight", "provision")),
     ("model_capacity", "--model-capacity", ("preflight", "provision")),
     ("fabric_capacity_name", "--capacity-name", ("preflight", "deploy-rayfin")),
+    ("workspace_name", "--workspace-name", ("deploy-rayfin",)),
     ("model_writes", "--model-writes", ("deploy-rayfin",)),
 ]
 
@@ -544,6 +546,8 @@ def read_parameters(values):
         problems.append('model_writes must be "enabled" or "disabled"')
     if len(p["demo_workspace_name"]) > 256 or not p["demo_workspace_name"].isprintable():
         problems.append("demo_workspace_name must be a workspace name of at most 256 characters")
+    if len(p["workspace_name"]) > 256 or not p["workspace_name"].isprintable():
+        problems.append("workspace_name must be a workspace name of at most 256 characters")
     if p["source_zip"] and not (p["source_zip"].lower().startswith("https://") or local_zip(p["source_zip"])):
         problems.append("source_zip is not a zip that this session can see: upload the zip to the Resources of this notebook (the left pane, Built-in, Upload) and give its path "
                         "as builtin/<name>.zip; a zip in the default lakehouse of this notebook is /lakehouse/default/Files/<name>.zip; or give an https address")

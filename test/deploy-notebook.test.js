@@ -84,7 +84,7 @@ test('the notebook is nbformat 4 with the metadata of a Fabric Python notebook a
   assert.equal(parameters[0].cell_type, 'code');
   assert.equal(parameters[0], notebook.cells.find((cell) => cell.cell_type === 'code'), 'the parameters cell is the first code cell');
   const text = sourceOf(parameters[0]);
-  for (const name of ['mode', 'environment', 'repo', 'ref', 'github_token_secret', 'subscription_id', 'tenant_id', 'location', 'model_capacity', 'fabric_capacity_name', 'model_writes', 'grant_admin_consent', 'build_demo_models', 'demo_workspace_name']) {
+  for (const name of ['mode', 'environment', 'repo', 'ref', 'github_token_secret', 'subscription_id', 'tenant_id', 'location', 'model_capacity', 'fabric_capacity_name', 'workspace_name', 'model_writes', 'grant_admin_consent', 'build_demo_models', 'demo_workspace_name']) {
     assert.match(text, new RegExp(`^${name} = `, 'm'), `${name} is a parameter`);
   }
   assert.match(text, /^mode = "check"/m, 'the first run only reads');
@@ -177,6 +177,8 @@ const PARAMETER_PROBLEMS = [
   [{ model_writes: 'maybe' }, 'model_writes'],
   [{ demo_workspace_name: 'x'.repeat(257) }, 'demo_workspace_name'],
   [{ demo_workspace_name: 'two\nlines' }, 'demo_workspace_name'],
+  [{ workspace_name: 'x'.repeat(257) }, 'workspace_name'],
+  [{ workspace_name: 'two\nlines' }, 'workspace_name'],
   [{ github_token_secret: 'ghp_notaurl' }, 'github_token_secret'],
   [{ sp_client_id_secret: 'https://v.vault.azure.net/secrets/a', tenant_id: GUID }, 'go together'],
   [{ sp_client_id_secret: 'https://v.vault.azure.net/secrets/a', sp_client_secret_secret: 'https://v.vault.azure.net/secrets/b' }, 'needs tenant_id'],
@@ -211,7 +213,7 @@ test('the options the notebook passes are the options the scripts accept, and th
   const commands = inNotebook(`
 defaults = {name: globals()[name] for name in PARAMETER_NAMES}
 full = read_parameters({**defaults, "mode": "deploy", "subscription_id": "${GUID}", "tenant_id": "contoso.onmicrosoft.com", "environment": "contoso",
-                        "location": "westeurope", "model_capacity": 300, "fabric_capacity_name": "My Capacity", "model_writes": "enabled", "grant_admin_consent": True})
+                        "location": "westeurope", "model_capacity": 300, "fabric_capacity_name": "My Capacity", "workspace_name": "My Checklist Workspace", "model_writes": "enabled", "grant_admin_consent": True})
 blank = read_parameters(defaults)
 scripts = ("preflight", "provision", "deploy-rayfin", "deploy-agents")
 result = {"full": {name: script_command(name, full) for name in scripts}, "blank": {name: script_command(name, blank) for name in scripts},
@@ -229,6 +231,8 @@ result = {"full": {name: script_command(name, full) for name in scripts}, "blank
   assert.deepEqual([provision.subscription, provision.environment, provision.location, provision.modelCapacity], [GUID, 'contoso', 'westeurope', '300']);
   const rayfin = parseArgs(argv(full['deploy-rayfin'], 'deploy-rayfin'), 'rayfin');
   assert.deepEqual([rayfin.subscription, rayfin.environment, rayfin.capacityName, rayfin.modelWrites, rayfin.grantAdminConsent], [GUID, 'contoso', 'My Capacity', 'enabled', true]);
+  assert.equal(rayfin.workspaceName, 'My Checklist Workspace', 'the workspace that the app is deployed into is the one that the parameter names');
+  assert.ok(!argv(full.provision, 'provision').includes('--workspace-name') && !argv(full.preflight, 'preflight').includes('--workspace-name'), 'only step 2 takes the workspace name');
   assert.equal(parseNativeArgs(argv(full['deploy-agents'], 'deploy-agents')).environment, 'contoso');
   assert.equal(parseArgs(argv(commands.what_if, 'provision'), 'provision').whatIf, true);
 
@@ -239,6 +243,7 @@ result = {"full": {name: script_command(name, full) for name in scripts}, "blank
   // A blank parameter leaves its option out, so the script's own default applies: the recommended capacity, which the prerequisite checks may lower to the quota that is free.
   assert.deepEqual(argv(blank.provision, 'provision'), ['--environment', 'smchecklist', '--location', 'swedencentral']);
   assert.deepEqual(argv(blank['deploy-rayfin'], 'deploy-rayfin'), ['--environment', 'smchecklist', '--model-writes', 'disabled']);
+  assert.equal(parseArgs(argv(blank['deploy-rayfin'], 'deploy-rayfin'), 'rayfin').workspaceName, 'Semantic Model Checklist', 'a blank workspace_name leaves the default workspace of the script');
   assert.deepEqual(argv(blank.preflight, 'preflight'), ['--environment', 'smchecklist', '--location', 'swedencentral']);
   const unset = parseArgs(argv(blank.provision, 'provision'), 'provision');
   assert.deepEqual([unset.modelCapacity, unset.modelCapacityAuto], ['600', true]);
