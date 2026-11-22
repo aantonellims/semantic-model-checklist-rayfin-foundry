@@ -188,7 +188,7 @@ export async function approvalPhase(world) {
       entry.detail = `${listed} showstoppers listed with the caution that their latest check still reports a problem`;
     });
 
-    await step('The evaluation of the model is shown next to the approval as advice, never as a gate: it can be accepted when it is missing, old or low', async (entry) => {
+    await step('The evaluation of the model is shown next to the approval as advice, never as a gate: the approval stays open when it is missing, old or low', async (entry) => {
       const gate = panel.locator('[data-evaluation]');
       expect(await gate.count() === 1, 'the panel shows the evaluation of the model');
       const kind = await gate.getAttribute('data-evaluation');
@@ -200,6 +200,11 @@ export async function approvalPhase(world) {
       } else if (/You accepted this evaluation result\./.test(said) && !(await gate.getByRole('button', { name: 'I accept this evaluation result' }).count())) {
         // A review that an earlier run of the journey already took to the approval keeps that acceptance (the records are append-only): there is nothing left to accept.
         entry.detail = `${kind}: already accepted by an earlier run on this review (${said.slice(0, 120)})`;
+      } else if (!(await gate.getByRole('button', { name: 'I accept this evaluation result' }).count())) {
+        // The server no longer asks for an acceptance (the approval never waits for the evaluation): the evaluation is advice, there is nothing to accept and nothing locked.
+        expect(await allOn(), `the buttons are on although the evaluation is ${kind}: the evaluation is advice`);
+        if (/accept this result/i.test(said)) report.note(`The evaluation panel says "${said.match(/[^.]*accept this result[^.]*\./i)?.[0].trim()}" but offers nothing to accept: the approval never waits for the evaluation, so the sentence has no button to go with.`);
+        entry.detail = `${kind}: shown as advice, nothing to accept, the buttons are on (${said.slice(0, 120)})`;
       } else {
         expect(await allOn(), `the buttons are on although the evaluation is ${kind}: accepting it is a record, not a key`);
         await gate.getByRole('button', { name: 'I accept this evaluation result' }).click();
