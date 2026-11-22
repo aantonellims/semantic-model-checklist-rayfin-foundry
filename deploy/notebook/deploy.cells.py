@@ -69,7 +69,7 @@ github_token_secret = ""        # private fork only: the Azure Key Vault secret 
 subscription_id = ""            # the Azure subscription that will hold the Foundry resources (needed by check and deploy)
 tenant_id = ""                  # blank: the tenant of the account that signs in
 location = "swedencentral"      # Azure region of the Foundry resources
-model_capacity = 500            # thousand tokens per minute of the model deployment
+model_capacity = ""             # blank: 600 thousand tokens per minute for the model deployment, or what is free when that is less (300 at least); a number sets it exactly
 fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models use it too
 model_writes = "disabled"       # "enabled" lets the Improve page apply approved changes to a model, after a backup
 grant_admin_consent = False     # True approves the app's sign-in permissions for the whole tenant (needs an administrator)
@@ -513,8 +513,8 @@ def read_parameters(values):
         problems.append("tenant_id must be a tenant GUID or a domain name")
     if not re.fullmatch(r"[a-z0-9]+", p["location"]):
         problems.append("location must be an Azure region name such as swedencentral")
-    if not re.fullmatch(r"[1-9][0-9]*", p["model_capacity"]):
-        problems.append("model_capacity must be a whole number greater than 0")
+    if p["model_capacity"] and not re.fullmatch(r"[1-9][0-9]*", p["model_capacity"]):
+        problems.append("model_capacity must be blank or a whole number greater than 0")
     if p["model_writes"] not in ("enabled", "disabled"):
         problems.append('model_writes must be "enabled" or "disabled"')
     if len(p["demo_workspace_name"]) > 256 or not p["demo_workspace_name"].isprintable():

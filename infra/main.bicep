@@ -14,16 +14,16 @@ param location string = 'swedencentral'
 param resourceGroupName string = 'rg-${environmentName}-foundry'
 
 @description('Azure OpenAI model name to deploy for the agents.')
-param modelName string = 'gpt-5.4'
+param modelName string = 'gpt-6.1-terra'
 
 @description('Model version.')
-param modelVersion string = '2026-03-05'
+param modelVersion string = '2026-10-26'
 
 @description('Deployment SKU. GlobalStandard has the broadest regional availability.')
 param modelSkuName string = 'GlobalStandard'
 
-@description('Capacity in thousands of tokens per minute. One checklist item uses about 100K tokens, so reviews need generous capacity.')
-param modelCapacity int = 500
+@description('Capacity in thousands of tokens per minute. A full run (Review, Evaluate, Improve) needs about 250K sustained and bursts of up to about 600K; below 300K its busiest steps are rate limited and some have to be run again.')
+param modelCapacity int = 600
 
 @description('Entra object ID of the person or pipeline that deploys and creates agents. Receives Azure AI User on the Foundry account.')
 param deployerPrincipalId string

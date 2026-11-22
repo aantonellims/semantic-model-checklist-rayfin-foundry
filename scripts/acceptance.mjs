@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { az, fabric, GUID, isMain, log, root, sleep } from './lib/cli.mjs';
 import { modelWritesProblem } from './deploy.mjs';
+import { DEFAULT_MODEL } from './lib/model.mjs';
 
 const HELP = `Usage: node scripts/acceptance.mjs --subscription <id> [options]
 
@@ -299,7 +300,7 @@ export async function runAcceptance(options, deps = {}) {
   const random = deps.random ?? (() => Math.random().toString(36).slice(2, 6).padEnd(4, '0'));
   const environment = options.environment ?? `smcacc${random()}`;
   const workspaceName = options.workspaceName ?? `SMC Acceptance ${environment}`;
-  const target = { environment, workspaceName, subscription: options.subscription, location: options.location ?? 'swedencentral', model: 'gpt-5.4' };
+  const target = { environment, workspaceName, subscription: options.subscription, location: options.location ?? 'swedencentral', model: DEFAULT_MODEL };
   const planOptions = { ...options, environment, workspaceName };
   const logFile = deps.logFile ?? path.join(root, 'infra', '.deployment', 'acceptance', `${environment}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`);
   const report = { environment, source: '', rows: [], problems: [], differences: [], result: 'FAIL', leftovers: undefined, quota: {}, dir: undefined, kept: false };

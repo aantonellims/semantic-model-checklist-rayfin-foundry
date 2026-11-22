@@ -10,9 +10,10 @@ import {
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
   applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest, resolveWorkspace, tenantGuardedGraph,
-  DEFAULT_MODEL_WRITES, MODEL_WRITES_VALUES, modelWritesProblem, modelWritesSummary, resolveModelWrites,
+  DEFAULT_MODEL_WRITES, MODEL_WRITES_VALUES, modelWritesProblem, modelWritesSummary, resolveModelWrites, rememberedCapacity, fittedCapacity, azureRecord,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, deploymentNameFor, movesToAnotherDeployment } from '../scripts/lib/model.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
   assert.equal(parseArgs([]).grantAdminConsent, undefined);
@@ -42,6 +43,51 @@ test('deployment arguments reject typos and incomplete inputs', () => {
   assert.throws(() => parseArgs(['--skip-agent']), /Unknown option/);
   assert.throws(() => parseArgs(['--subscription']), /Missing value/);
   assert.equal(parseArgs(['--model-capacity', '500']).modelCapacity, '500');
+});
+
+test('the model defaults are the shared ones, a known model needs no version, and a capacity that is typed is never lowered by the checks', () => {
+  const defaults = parseArgs([]);
+  assert.deepEqual([defaults.model, defaults.modelVersion, defaults.modelCapacity, defaults.modelCapacityAuto], [DEFAULT_MODEL, MODEL_VERSIONS[DEFAULT_MODEL], String(DEFAULT_CAPACITY), true]);
+  assert.ok(DEFAULT_CAPACITY > MIN_CAPACITY && MODEL_VERSIONS[FALLBACK_MODEL], 'the default asks for more than the minimum, and the fallback has a version');
+  const older = parseArgs(['--model', FALLBACK_MODEL]);
+  assert.deepEqual([older.model, older.modelVersion], [FALLBACK_MODEL, MODEL_VERSIONS[FALLBACK_MODEL]]);
+  assert.equal(parseArgs(['--model', FALLBACK_MODEL, '--model-version', '1999-01-01']).modelVersion, '1999-01-01');
+  assert.equal(parseArgs(['--model', 'unknown-model']).modelVersion, undefined);
+  const typed = parseArgs(['--model-capacity', '300']);
+  assert.deepEqual([typed.modelCapacity, typed.modelCapacityAuto], ['300', false]);
+});
+
+test('infra/main.bicep deploys the model and the capacity that the scripts deploy by default', () => {
+  const bicep = readFileSync(new URL('../infra/main.bicep', import.meta.url), 'utf8');
+  const param = (name) => new RegExp(`^param ${name} \\w+ = '?([^'\\r\\n]+)'?`, 'm').exec(bicep)?.[1];
+  assert.deepEqual([param('modelName'), param('modelVersion'), param('modelCapacity')], [DEFAULT_MODEL, MODEL_VERSIONS[DEFAULT_MODEL], String(DEFAULT_CAPACITY)]);
+});
+
+test('the deployment a run uses is named as the template names it, and an environment that holds another one gets a new deployment beside it', () => {
+  assert.equal(deploymentNameFor({ model: 'gpt-6.1-terra' }), 'checklist-gpt-61-terra');
+  assert.equal(deploymentNameFor({ model: 'gpt-5.4', modelDeployment: 'mine' }), 'mine');
+  const foundry = readFileSync(new URL('../infra/modules/foundry.bicep', import.meta.url), 'utf8');
+  assert.match(foundry, /empty\(modelDeploymentName\) \? 'checklist-\$\{replace\(modelName, '\.', ''\)\}' : modelDeploymentName/, 'the template and the scripts name the deployment alike');
+  const state = (name) => ({ azure: { modelDeploymentName: name } });
+  assert.equal(movesToAnotherDeployment({ model: 'gpt-6.1-terra' }, state('checklist-gpt-54')), true);
+  assert.equal(movesToAnotherDeployment({ model: 'gpt-6.1-terra' }, state('checklist-gpt-61-terra')), false);
+  assert.equal(movesToAnotherDeployment({ model: 'gpt-6.1-terra', modelDeployment: 'mine' }, state('mine')), false, 'a deployment that was named is the same one');
+  assert.equal(movesToAnotherDeployment({ model: 'gpt-6.1-terra' }, {}), false, 'nothing is recorded: a new environment');
+});
+
+test('the capacity that is deployed is fitted to the free quota, kept by a rerun, never changed when it was typed, and recorded', () => {
+  const quota = (capacity) => ({ id: 'quota', status: 'warn', ...(capacity ? { capacity } : {}) });
+  const auto = parseArgs([]);
+  assert.equal(fittedCapacity(auto, [{ id: 'az', status: 'ok' }, quota(450)]), '450');
+  assert.equal(fittedCapacity(auto, [quota()]), String(DEFAULT_CAPACITY), 'nothing was fitted: what was asked');
+  assert.equal(fittedCapacity(parseArgs(['--model-capacity', '800']), [quota(450)]), '800');
+  assert.equal(rememberedCapacity(auto, { azure: { modelCapacity: 450 } }), '450', 'a rerun keeps what is deployed');
+  assert.equal(rememberedCapacity(auto, {}), String(DEFAULT_CAPACITY));
+  assert.equal(rememberedCapacity(auto, { azure: { modelCapacity: 450, modelDeploymentName: 'checklist-gpt-61-terra' } }), '450', 'the same deployment: what is deployed is kept');
+  assert.equal(rememberedCapacity(auto, { azure: { modelCapacity: 450, modelDeploymentName: 'checklist-gpt-54' } }), String(DEFAULT_CAPACITY), 'another model is a new deployment, with the capacity that is asked for it');
+  assert.equal(rememberedCapacity(parseArgs(['--model-capacity', '700']), { azure: { modelCapacity: 450 } }), '700', 'and a typed capacity wins');
+  assert.deepEqual(azureRecord({ subscription: 'sub', modelCapacity: '450', resourceGroup: 'rg-x' }, { accountName: 'aif-x' }), { subscription: 'sub', accountName: 'aif-x', modelCapacity: 450, chosen: { resourceGroup: 'rg-x' } });
+  assert.equal(azureRecord({ subscription: 'sub', modelCapacity: '600' }, {}).chosen, undefined);
 });
 
 test('Azure what-if never creates an app registration, a credential, or any cloud resource', () => {
@@ -637,7 +683,7 @@ function makeSandbox({ tenant = newTenant() } = {}) {
   box.stateFile = join(stateDir, 'state.json');
   // The copy resolves its repo root from its own location, so it reads and writes only the state inside the sandbox.
   mkdirSync(join(box.repo, 'scripts', 'lib'), { recursive: true });
-  for (const file of ['deploy.mjs', 'provision.mjs', 'deploy-rayfin.mjs', 'preflight.mjs', join('lib', 'cli.mjs'), join('lib', 'names.mjs'), join('lib', 'prompt.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
+  for (const file of ['deploy.mjs', 'provision.mjs', 'deploy-rayfin.mjs', 'preflight.mjs', join('lib', 'cli.mjs'), join('lib', 'model.mjs'), join('lib', 'names.mjs'), join('lib', 'prompt.mjs')]) copyFileSync(fileURLToPath(new URL(`../scripts/${file}`, import.meta.url)), join(box.repo, 'scripts', file));
   writeFileSync(box.stateFile, JSON.stringify({
     azure: { subscription: SUBSCRIPTION, projectEndpoint: 'https://example.invalid/api/projects/p', modelDeploymentName: 'model' },
     servicePrincipal: { displayName: 'sp-signin-rayfin', tenantId: TENANT, clientId: 'foundry-app', objectId: 'foundry-object', clientSecret: SECRET },
@@ -1799,6 +1845,16 @@ test('end to end (sandbox): a name that is not valid, or that renames what is al
     const both = runScript(box, 'deploy-rayfin.mjs', ['--environment', 'signin', '--capacity-id', ID_A, '--capacity-name', 'cap', '--skip-preflight']);
     assert.equal(both.status, 1);
     assert.match(both.stderr, /Give --capacity-id or --capacity-name, not both/);
+    assert.deepEqual(takeCalls(box), [], 'nothing ran');
+  } finally { rmSync(box.dir, { recursive: true, force: true }); }
+});
+
+test('end to end (sandbox): a model whose version is not known is refused before any cloud call', () => {
+  const box = makeSandbox();
+  try {
+    const bad = runScript(box, 'provision.mjs', ['--subscription', SUBSCRIPTION, '--environment', 'signin', '--model', 'mystery-model', '--skip-preflight']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /--model mystery-model needs --model-version <version>: only gpt-6\.1-terra, gpt-5\.4/);
     assert.deepEqual(takeCalls(box), [], 'nothing ran');
   } finally { rmSync(box.dir, { recursive: true, force: true }); }
 });

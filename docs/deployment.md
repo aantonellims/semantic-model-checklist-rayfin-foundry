@@ -51,9 +51,9 @@ configuration and sign-in are not touched. Set `AZD_CONFIG_DIR` yourself if you 
 - The Fabric capacity must be **Active**. Rayfin runs on F2 or larger, a trial capacity, or P1+. Power BI Embedded (A) and Premium Per User cannot host it.
   With none of `--capacity-name`, `--capacity-id` and `--workspace-id`, the script uses your only active capacity; with several, it asks which one when it is run in a terminal, and otherwise
   (a pipeline) stops and lists them. The preflight only reads and never asks, so with several active capacities it also stops and lists them until you give it the same `--capacity-name` or `--capacity-id`.
-- Model quota is checked for the chosen region: the default is 500 (thousand tokens per minute) of `gpt-5.4` GlobalStandard in Sweden Central.
-  If you have less, pass `--model-capacity <n>` (the preflight tells you the free amount) or another `--location`. One checklist item uses roughly 100K tokens, so very
-  small capacities make reviews slow or throttled.
+- Model quota is checked for the chosen region: by default **600** (thousand tokens per minute) of `gpt-6.1-terra` GlobalStandard in Sweden Central. With less free, the deployment
+  takes what is free, down to **300**, and the preflight says so; below that it stops and names the ways out (more quota in the Azure portal, another `--location`, or the older `gpt-5.4`).
+  A capacity you give with `--model-capacity <n>` is never changed. What the numbers are based on, and what happens with less, is in [Model and quota](#model-and-quota).
 
 ### Tenant settings
 
@@ -99,8 +99,8 @@ The notebook has a mode that creates nothing (`check`), one that deploys, one th
 | `--model-writes <enabled\|disabled>` | the value recorded for the environment, else `disabled` | 2 | Whether the Improve page may write approved changes to a semantic model, after a backup (the `MODEL_WRITES` secret). Anything but the two words is refused before anything is done. It is recorded, so a rerun without the option keeps it. See [Letting the Improve page write to a model](#letting-the-improve-page-write-to-a-model). |
 | `--environment <name>` | `smchecklist` | both | 3-20 lowercase letters or digits; prefixes every Azure and Entra name and selects the state folder. One environment per workspace. Give step 2 the one of step 1. |
 | `--location <region>` | `swedencentral` | 1 | Azure region of the Foundry resources. |
-| `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` | 1 | Model, version and capacity (thousand tokens per minute). |
-| `--model-deployment <name>` | `checklist-<model>`, for example `checklist-gpt-54` | 1 | Name of the model deployment the agents use. |
+| `--model`, `--model-version`, `--model-capacity` | `gpt-6.1-terra`, `2026-10-26`, `600` (or what is free, 300 at least) | 1 | Model, version and capacity (thousand tokens per minute). `--model` alone is enough for `gpt-6.1-terra`, `gpt-5.4`, `gpt-6.2-sol` and `gpt-6.1-sol`; any other model needs `--model-version`. A capacity you give is never lowered; see [Model and quota](#model-and-quota). |
+| `--model-deployment <name>` | `checklist-<model>`, for example `checklist-gpt-61-terra` | 1 | Name of the model deployment the agents use. |
 | `--resource-group <name>` | `rg-<environment>-foundry` | 1 | Azure resource group to create. Teardown deletes all of it, so it must be one only this deployment uses. |
 | `--foundry-name <name>` | `aif-<environment>-<suffix>` | 1 | Microsoft Foundry account. It is the first part of the endpoint address, so it must be unique across Azure. |
 | `--foundry-project <name>` | `<environment>-project` | 1 | Microsoft Foundry project. |
@@ -309,9 +309,53 @@ Use another `--model`, `--model-version`, `--model-capacity` (same region) and r
 A different `--location` creates new Azure resources in that region for the same environment name's resource group,
 so prefer a new `--environment`.
 
-**Which model.** The default is `gpt-5.4`: it is what a fresh deployment from the README is checked with ([the last run](validation.md#the-readme-followed-as-written-on-the-final-build-2026-11-21): the deployment, the smoke check and two real checks through its agents). The journeys of the validation notes since 12 November, the final build included, ran on `gpt-6.1-terra`, which is also the measured answer when steps run out of their 190 seconds (a review that ends with "Some checks could not finish" although the model deployment shows no throttling):
-`--model gpt-6.1-terra --model-version 2026-10-26 --model-capacity 300` (GlobalStandard; about 300 thousand tokens a minute is ample, one check uses roughly 100 thousand tokens). On the same 13 checks it needed about half the time and had no stalled response; `gpt-6.1-sol`, `gpt-6-luna` and `gpt-5.5` are slower per call and were not taken further
-(the table, the other agents and what was not verified are in [Which model for the agents](validation.md#which-model-for-the-agents)). More quota does not make a call faster: the quota was never reached. Which model a subscription can use depends on its quota in the region, and the preflight checks the one you choose.
+**Which model.** See [Model and quota](#model-and-quota) below.
+
+### Model and quota
+
+**The default.** `gpt-6.1-terra` (version `2026-10-26`, GlobalStandard) with 600 thousand tokens a minute. Every journey of the validation notes since 12 November ran on it, and on the same 13 checks of one model it needed about half the time of `gpt-5.4` with no stalled response ([Which model for the agents](validation.md#which-model-for-the-agents)). The one-call comparison of 2026-11-22 (one 14,000-token reviewer prompt, three interleaved trials per model, each model in its own deployment of one account; [the table](validation.md#model-and-quota-measured-2026-11-22)) is the other evidence:
+
+| Model | Version | Retires (Azure, listed 2026-11-22) | One call | What is known |
+|---|---|---|---:|---|
+| `gpt-6.1-terra` (default) | `2026-10-26` | 2027-10-26 | 7.3 s | Every journey since 12 November; the final build on both demo models. |
+| `gpt-5.4` (fallback) | `2026-03-05` | 2027-09-02 | 7.3 s | Every journey before that, and the README acceptance run; about twice the time on 13 checks, and one stalled response. |
+| `gpt-6.2-sol` | `2026-11-17` | 2027-11-17 | 5.3 s | The fastest call, with the same three verdicts in each trial. **Not run through the app yet.** |
+| `gpt-6.1-sol` | `2026-09-29` | 2028-03-11 | 11.5 s | Slower per call; not taken further. |
+
+A retirement date is what `az cognitiveservices model list --location <region> -o table` shows for the model; look before you rely on one, and plan the move to a newer model before the date of the one you use. To try another model for the whole app: `node scripts/provision.mjs --subscription <id> --model gpt-6.2-sol` (the version of the four models above is known), then step 2, as in [Change the model, region or capacity](#change-the-model-region-or-capacity), and run a review and an evaluation before you rely on it: a model that answers one call faster has not been shown to review as well.
+
+**One model for all eight agents.** Each agent definition has its own `model`, so the agents could run on different deployments (for example a fast one for the summary and a stronger one for the reviewers), but the app does not do it. The calls of the models that were tried differ by seconds, while a step has 190 seconds and is limited by its rounds and by stalls; the slower reasoning models (`gpt-5.5` 46 s, `gpt-6-luna` 16 s, `gpt-6.1-sol` 12 s per call) cost more than a step can spare; and every extra deployment needs its own quota, template, record, preflight check and teardown. A mix would also need a full journey for each combination, which was not run. The simpler choice is one deployment that every agent shares.
+
+**Quota (thousand tokens per minute, TPM).** Measured on the final build on both demo models (the metrics of the Foundry account, one-minute totals):
+
+| | Generic demo model | AI ready demo model |
+|---|---:|---:|
+| Model calls | 487 | 290 |
+| Tokens | 14.2 million | 7.1 million |
+| Average of the minutes in use | 273 | 215 |
+| 95th percentile | 544 | 400 |
+| Busiest minute | 934 | 401 |
+| Most calls in one minute | 23 | 26 |
+
+A call costs 25 to 29 thousand tokens on average; even a call with almost no input costs about 16 thousand (the instructions, Skills and tool definitions of the agent). The review alone is much lighter than the whole journey (a review of one model peaked near 84 thousand on `gpt-5.4`), so the figure to plan with is the whole journey: Review, Evaluate and Improve. The deployment asks for **600** and takes what is free down to **300** (below that even the average of a journey does not fit). A deployment served up to about 1.1 times its capacity in a minute before it refused calls (about 330 on a deployment of 300, about 700 on one of 600). Each further person who runs a journey at the same time adds about 250. Quota costs nothing to hold, tokens are billed as used, and `--model-capacity` limits the rate, not the spend.
+
+**What happens when the capacity is too small.** The model deployment answers a call it has no tokens for with HTTP 429, and the Foundry agent service does not repeat it: the run *fails* with `rate_limit_exceeded`. The app repeats such a run itself: it waits 4 seconds (then 8, 12, 16, 20 and 24, each with up to half as much again, so that parallel runs do not come back together), starts again in a new conversation from what is already recorded, and does so at most six times and only while the step has time left for it. A run that has already called application tools and has no way to continue from what they recorded is not repeated, so that nothing is done twice. When the repeats are used up the step ends with *The model deployment is out of capacity for the moment (rate limit exceeded)*, its finished results are kept, and running the check again after a minute is the answer; if it keeps happening, raise the capacity. Load test of the agents alone, with no Fabric capacity and no semantic model involved (the summarizer agent, which has no tools; 24 runs a minute for 3 or 4 minutes; [details](validation.md#model-and-quota-measured-2026-11-22)):
+
+| Deployment | Asked of it | Result |
+|---|---:|---|
+| 300, the harness alone (no repeat) | about 390 TPM | 72 of 72 completed, median 9 s |
+| 300, the harness alone (no repeat) | about 1,080 TPM | 27 of 72 completed, 44 failed with `rate_limit_exceeded`, 1 lost connection |
+| 300, through the app (with repeats) | about 1,080 TPM | 38 of 72 completed (median 60 s); the others ran out of the step's time or of repeats |
+| 300, through the app (with repeats) | about 700 TPM | 49 of 96 completed |
+| 600, through the app (with repeats) | about 700 TPM | 96 of 96 completed, none repeated, median 13 s |
+
+So repeating rescues a short burst and cannot make a deployment serve more than it has: a capacity below what the journey asks for in its busiest minutes (400 to 550, now and then 900) shows up as slower steps and steps that have to be run again. The test sends runs at a fixed rate whether or not the earlier ones have finished, while a real journey waits for its answers and slows down when the deployment does, so its demand is lower than a fixed rate of the same size; that is why 300 is called the least that works, not the amount to choose.
+
+**Change it later.** Rerun step 1 with `--model-capacity <n>`: the deployment is updated in place (add `--skip-agents` to leave the agents alone). A rerun without the option keeps the capacity that is deployed, so that a capacity that was lowered to the quota that was free is not raised again by itself; if you change the capacity in the Azure portal instead, give the same number to the later runs of step 1, which would otherwise set the recorded one again. When there is no quota in the region, ask for more under Quotas in the Azure portal, choose another `--location` (the model is not offered everywhere: `az cognitiveservices usage list --location <region> -o table` lists what is), or use `--model gpt-5.4`, whose quota is a separate one.
+
+**An environment deployed before 2026-11-22** runs `gpt-5.4`. Step 1 run again adds the deployment of the new default beside it (it needs quota of its own, which the preflight checks), moves every agent to it, and says so; the old deployment keeps its quota until you delete it. To stay on the old model, run step 1 again with `--model gpt-5.4`; the deployment it recorded is kept.
+
+**What was not verified.** The final-build journeys ran at a capacity of 893; the new default of 600 was load-tested through the app's runner and its agents, not through a full journey on a Fabric capacity, which was paused when it was chosen. `gpt-6.2-sol` was measured on one call, not through the app.
 
 ### The app is unreachable or loading fails with a capacity message
 

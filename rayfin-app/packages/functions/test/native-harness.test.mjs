@@ -260,6 +260,79 @@ test('a failed or cancelled native response is reported, never treated as an ans
   await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 5_000 }), /failed: model overloaded/);
 });
 
+const rateLimited = { id: 'resp_limited', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'Model deployment rate limit exceeded. Retry later.' } };
+
+test('a run that the model deployment rate limited is repeated in a fresh conversation after a wait, and finishes', async () => {
+  let conversations = 0;
+  const submissions = [];
+  const events = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    submissions.push(JSON.parse(init.body));
+    return reply(submissions.length < 3 ? rateLimited : complete([message]));
+  };
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 120_000, throttleMs: 5, onProgress: (event, unusual) => events.push([event, unusual]),
+  });
+  assert.equal(result.text, 'Finished.');
+  assert.equal(result.conversationId, 'conversation-3');
+  assert.deepEqual(submissions.map((body) => [body.conversation, body.input]), [['conversation-1', 'Review'], ['conversation-2', 'Review'], ['conversation-3', 'Review']]);
+  assert.equal(result.toolCalls.filter((call) => call === 'restart:rate-limited').length, 2);
+  assert.deepEqual(events.filter(([, unusual]) => unusual).map(([event]) => event.replace(/waiting \d+s/, 'waiting Ns')), [
+    'restart: the model deployment is rate limited, waiting Ns (repeat 1)', 'restart: the model deployment is rate limited, waiting Ns (repeat 2)',
+  ]);
+});
+
+test('a rate limited run is repeated from the rebuilt prompt once application tools have run, and never from the first prompt', async () => {
+  let conversations = 0;
+  const submissions = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return reply({ id: `conversation-${++conversations}` });
+    submissions.push(JSON.parse(init.body));
+    if (submissions.length === 1) return reply(complete([{ type: 'function_call', name: 'record', call_id: 'call-1', arguments: '{}' }]));
+    if (submissions.length === 2) return reply(rateLimited);
+    return reply(complete([message]));
+  };
+  const recorded = [];
+  const tools = { record: async () => { recorded.push('i01'); return 'Saved'; } };
+  const result = await runAgent(client, {
+    agent: AGENT_NAMES.model, input: 'Review i01 and i02', timeoutMs: 120_000, throttleMs: 5, tools, maxRestarts: 1, restartInput: () => 'Review i02 only',
+  });
+  assert.equal(result.text, 'Finished.');
+  assert.equal(submissions[2].conversation, 'conversation-2');
+  assert.equal(submissions[2].input, 'Review i02 only');
+  assert.deepEqual(recorded, ['i01']);
+  submissions.length = 0;
+  conversations = 0;
+  await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review i01 and i02', timeoutMs: 120_000, throttleMs: 5, tools }), /out of capacity for the moment/);
+  assert.equal(submissions.length, 2);
+});
+
+test('a model deployment that stays rate limited ends the step with what to do, after a bounded number of repeats', async () => {
+  let submissions = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    submissions++;
+    return reply(rateLimited);
+  };
+  await assert.rejects(
+    runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 120_000, throttleMs: 1 }),
+    /out of capacity for the moment \(rate limit exceeded\).*run the check again in a minute.*raise the capacity of the model deployment/s,
+  );
+  assert.equal(submissions, 7);
+});
+
+test('a rate limited run is not repeated when the step has too little time left to finish it', async () => {
+  let submissions = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/conversations?')) return reply({ id: 'conversation' });
+    submissions++;
+    return reply(rateLimited);
+  };
+  await assert.rejects(runAgent(client, { agent: AGENT_NAMES.model, input: 'Review', timeoutMs: 30_000, throttleMs: 1 }), /out of capacity for the moment/);
+  assert.equal(submissions, 1);
+});
+
 /** A request the service never answers: it only ends when the caller gives up on it, as a real connection does. */
 const silent = (init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
 

@@ -12,7 +12,7 @@ see only the workspaces and models their own account can see, and need no local 
 
 ![A finished review of 61 checks in the deployed app: the four steps, the Review, Improve and Evaluate tabs, the verdict bar and the Copilot readiness card: the verdict (Not ready yet, 56 %), where its points come from, and the six showstoppers that apply, three that fail and three that only have a warning, each with why it matters](docs/img/rayfin-02-results-and-signoff.png)
 
-<sub>Screenshots of the deployed app, opened the way a person opens it (in its item page in Fabric), taken on 2026-11-19 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment uses the `gpt-6.1-terra` option of [docs/deployment.md](docs/deployment.md)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>Screenshots of the deployed app, opened the way a person opens it (in its item page in Fabric), taken on 2026-11-19 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment ran on the default model, `gpt-6.1-terra`, see [docs/deployment.md](docs/deployment.md#model-and-quota)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
 
 > **Preview services.** Rayfin (Fabric Apps) and the Foundry Microsoft Copilot harness are preview features. This repository pins the
 > versions it was built and verified with, and its deployment script checks what it publishes. Behavior can still change upstream.
@@ -134,11 +134,25 @@ One phase at a time, from a clean machine to a working app. Every phase is safe 
 | **Tools** | [Node.js](https://nodejs.org) 20, 22 or 24 LTS (a newer one works, with a warning) · [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.50+ · [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) **1.37 or newer** · Git |
 | **GitHub** | Read access to this repository (it is private for now) and a GitHub sign-in on this machine, such as `gh auth login` or Git Credential Manager, so that `git clone` works. |
 | **Azure** | A subscription where you are **Owner** (or Contributor plus User Access Administrator): the deployment creates a resource group, a Foundry account, a model deployment and role assignments. |
-| **Model quota** | About 500 (thousand tokens per minute) of `gpt-5.4` **GlobalStandard** in the region (default Sweden Central). Check with `az cognitiveservices usage list --location swedencentral -o table`. If less is free, `--model-capacity <n>` asks for less (a review of one model peaked near 84 thousand), and `gpt-6.1-terra` is the faster alternative ([which model](docs/deployment.md#change-the-model-region-or-capacity)). |
+| **Model quota** | **About 600** (thousand tokens per minute) of `gpt-6.1-terra` **GlobalStandard** in the region (default Sweden Central); with less free, the deployment takes what is free, **300 at least**. Check with `az cognitiveservices usage list --location swedencentral -o table`. [Model and quota](#model-and-quota) below says what that is based on and what to do when there is less. |
 | **Microsoft Entra** | Permission to create app registrations (for example the *Application Developer* role). Two are created. You do not need to be an administrator to deploy; step 4 covers the one approval that does need one. |
 | **Fabric** | An **active** Fabric capacity (F2 or larger, trial, or P1+) on which you can create workspaces and Rayfin apps, with Fabric Apps (Rayfin) available in your tenant. |
 | **Tenant setting** | A Fabric administrator turns on **Users can use the Power BI Model Context Protocol server endpoint** for the people who will use the app. The deployment cannot check this. |
 | **App users** | A Fabric account that can run the app, and **Read + Write** on each semantic model they review (Fabric's *Get definition* requires it). The app writes to a model only if the deployment enabled it (`--model-writes enabled`) and the user confirms, and then with their own permission. |
+
+#### Model and quota
+
+The agents run on **`gpt-6.1-terra`** (GlobalStandard): every journey of the [validation notes](docs/validation.md#model-and-quota-measured-2026-11-22) since 12 November ran on it, and on the same 13 checks it needed about half the time of `gpt-5.4` with no stalled response. `gpt-5.4` is the fallback for a region or subscription with no quota for it (`--model gpt-5.4`).
+
+| What | Thousand tokens per minute |
+|---|---:|
+| A full run of one model (Review, Evaluate, Improve): average | about 250 |
+| Its busiest minutes | 400 to 550 (one minute reached 930) |
+| **Asked for by default** | **600** |
+| Least that is accepted without a choice of yours (the deployment takes what is free, down to this) | 300 |
+| Each further person running at the same time | about 250 more |
+
+Quota costs nothing to hold: tokens are billed as they are used. When the model deployment is out of tokens for a moment, a step waits and repeats itself. With a small quota, or several people at once, a step can still end with *out of capacity for the moment*: run the check again, or raise the capacity (`--model-capacity <n>` on step 1, which changes the deployment in place; give the same number on later runs of step 1). In a load test of the agents alone, a deployment of 300 failed about half of the runs when about 700 were asked of it, and a deployment of 600 none ([measurements](docs/validation.md#model-and-quota-measured-2026-11-22), [other models and what to do](docs/deployment.md#model-and-quota)).
 
 ### 2. Get the code and sign in
 
@@ -178,8 +192,8 @@ to start answering, and connections to it can time out for a minute or two: the 
 | Azure resource group (teardown deletes all of it) | `--resource-group <name>` | `rg-<environment>-foundry` |
 | Microsoft Foundry account (starts its endpoint address, so unique across Azure) | `--foundry-name <name>` | `aif-<environment>-<suffix>` |
 | Foundry project | `--foundry-project <name>` | `<environment>-project` |
-| Model deployment the agents use | `--model-deployment <name>` | `checklist-gpt-54` |
-| Model, version and quota | `--model`, `--model-version`, `--model-capacity` | `gpt-5.4`, `2026-03-05`, `500` |
+| Model deployment the agents use | `--model-deployment <name>` | `checklist-gpt-61-terra` |
+| Model, version and quota | `--model`, `--model-version`, `--model-capacity` | `gpt-6.1-terra`, `2026-10-26`, `600` (or what is free, 300 at least). `--model gpt-5.4` is the fallback; the models the README names need no `--model-version` |
 | Azure region | `--location <region>` | `swedencentral` |
 | Microsoft Entra app registration (the sign-in app adds `-signin`) | `--service-principal <name>` | `sp-<environment>-rayfin` |
 | Fabric capacity for a new workspace | `--capacity-name <name>` or `--capacity-id <guid>` | the only active one; with several, you are asked |
@@ -221,7 +235,7 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 ### 5. Open the app
 
 The script ends with the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
-model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about 20 to 40 minutes on a small model (22 minutes for the 61 checks of a demo model on the `gpt-6.1-terra` option, 30 and 39 minutes for the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
+model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about 20 to 40 minutes on a small model (22 minutes for the 61 checks of a demo model on `gpt-6.1-terra`, 30 and 39 minutes for the `ManufacturingOps` sample, 68 minutes for all 79 checks), longer on a large one, and
 needs the browser tab to stay open; **Resume** continues one that was interrupted. When the checks are done, the **Copilot readiness** card says whether the model can be enabled, with a score and the showstoppers that decide it, and the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
 **Final approval** at the end of **Review**, before you make the model available to Copilot. See [docs/usage.md](docs/usage.md).
 

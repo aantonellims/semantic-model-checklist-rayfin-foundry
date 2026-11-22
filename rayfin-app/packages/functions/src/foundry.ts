@@ -297,6 +297,8 @@ export async function runAgent(client: FoundryClient, options: {
   /** Native runtime only: how long a request may go unanswered before it is asked again, and how long one may take before it is reported. */
   requestMs?: number;
   slowRequestMs?: number;
+  /** Native runtime only: the first wait before a run that the model deployment rate limited is repeated (4 s by default; the nth repeat waits n times as long). */
+  throttleMs?: number;
 }): Promise<RunResult> {
   if (client.runtime === 'copilot') return await runCopilotAgent(client, options);
   return await withinDeadline(options.timeoutMs, async (signal) => {
@@ -388,6 +390,20 @@ async function nativeRequest(client: FoundryClient, method: 'GET' | 'POST', path
 /** A native response that stayed in progress far longer than any healthy turn and had to be cancelled. */
 class StalledResponseError extends Error {}
 
+/** A run the model deployment turned away because it had no tokens left for the moment (`rate_limit_exceeded`). The harness does not repeat it, so the app does. */
+class ThrottledResponseError extends Error {}
+
+/** The first wait before a rate limited run is repeated; the nth wait is n times as long, and a random share of it is added so that parallel runs do not come back together. */
+const THROTTLE_WAIT_MS = 4_000;
+/** Repetitions of one run that was rate limited; the waits add up to about 84 s, which the deadline of the step has to leave room for. */
+const MAX_THROTTLE_REPEATS = 6;
+
+function isRateLimited(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { code, message } = error as { code?: unknown; message?: unknown };
+  return code === 'rate_limit_exceeded' || (typeof message === 'string' && /\brate.?limit/i.test(message));
+}
+
 /** A healthy harness turn takes seconds, but one that digests large tool results can take 40 s or more; the preview occasionally keeps a response open forever. */
 const STALL_MS = 55_000;
 /** A restart needs a fresh conversation start-up plus at least one round, so do not begin one with less time left. */
@@ -425,6 +441,8 @@ async function runCopilotAgent(client: FoundryClient, options: {
   onProgress?: (event: string, unusual?: boolean) => void;
   /** Tuning hooks for how long a request may go unanswered and when a slow one is reported. */
   requestMs?: number; slowRequestMs?: number;
+  /** The first wait before a run that the model deployment rate limited is repeated. */
+  throttleMs?: number;
 }): Promise<RunResult> {
   // What the step was last seen doing, so that running out of time can say where it was.
   let lastActivity = 'starting';
@@ -447,6 +465,7 @@ async function runCopilotAgent(client: FoundryClient, options: {
     let conversationId = await startConversation();
     progress('conversation started');
     let restarts = 0;
+    let throttles = 0;
     let input: unknown = options.input;
     const toolCalls: string[] = [];
     for (let round = 1; round <= (options.maxRounds ?? 60); round++) {
@@ -458,7 +477,23 @@ async function runCopilotAgent(client: FoundryClient, options: {
           conversation: conversationId, store: true, background: true, input,
         }, deadline, signal, requests(`round ${round}`));
         response = await settleResponse(client, base, submitted, deadline, signal, { stallMs: options.stallMs ?? STALL_MS, pollMs: options.pollMs });
+        if (response.status === 'failed' && isRateLimited(response.error)) throw new ThrottledResponseError(messageFrom({ error: response.error }, 0));
       } catch (error) {
+        if (error instanceof ThrottledResponseError) {
+          throttles++;
+          const wait = Math.round((options.throttleMs ?? THROTTLE_WAIT_MS) * Math.min(throttles, MAX_THROTTLE_REPEATS) * (1 + Math.random() * 0.5));
+          // A run that already called application tools may only start again from a prompt that knows what is recorded; without one it would repeat their effects.
+          const repeatable = options.restartInput !== undefined || !toolCalls.some((call) => !call.startsWith('restart:'));
+          if (!repeatable || throttles > MAX_THROTTLE_REPEATS || deadline - Date.now() < wait + MIN_RESTART_MS) {
+            throw new Error('The model deployment is out of capacity for the moment (rate limit exceeded). Completed results are saved; run the check again in a minute. If it keeps happening, the owner of the app can raise the capacity of the model deployment (see "Model quota" in the README).');
+          }
+          progress(`restart: the model deployment is rate limited, waiting ${Math.round(wait / 1000)}s (repeat ${throttles})`, true);
+          toolCalls.push('restart:rate-limited');
+          await sleep(wait, undefined, { signal });
+          conversationId = await startConversation();
+          input = options.restartInput ? options.restartInput() : options.input;
+          continue;
+        }
         // The preview sometimes reports tool-call ids it never stored; like a stalled response, only a fresh conversation recovers.
         // So does a service that did not answer a request even when it was repeated.
         const silent = error instanceof RequestTimedOutError;

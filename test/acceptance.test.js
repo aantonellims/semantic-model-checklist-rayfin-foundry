@@ -7,6 +7,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildPlan, findTraces, formatReport, parseAcceptanceArgs, readmeCommands, runAcceptance, shown, tableCommand, tokenize } from '../scripts/acceptance.mjs';
 import { parseArgs as parseDeployArgs } from '../scripts/deploy.mjs';
+import { DEFAULT_MODEL } from '../scripts/lib/model.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const README = readFileSync(join(root, 'README.md'), 'utf8');
@@ -182,7 +183,7 @@ function harness({ readme = README, cloud = {}, steps = {}, treeStatus = '', opt
       if (line.startsWith('group exists')) return reply(String(world.group));
       if (line.startsWith('cognitiveservices account list-deleted')) return reply(world.deleted);
       if (line.startsWith('ad app list')) return reply(world.apps);
-      if (line.startsWith('cognitiveservices usage list')) return reply([{ name: { value: 'OpenAI.GlobalStandard.gpt-5.4' }, currentValue: world.quota }]);
+      if (line.startsWith('cognitiveservices usage list')) return reply([{ name: { value: `OpenAI.GlobalStandard.${DEFAULT_MODEL}` }, currentValue: world.quota }]);
       return { status: 1, stdout: '', stderr: `unscripted ${line}` };
     },
     fabric: async () => ({ status: 200, json: { value: world.workspaces } }),
