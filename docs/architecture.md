@@ -2,6 +2,10 @@
 
 How the app, the agents and the identities fit together, and why. To deploy it, see the [deployment guide](deployment.md); to use it, see [using the app](usage.md).
 
+![The architecture of the app: people sign in with Microsoft Entra ID to the checklist app, a Rayfin item in a Fabric workspace; its functions read the semantic models that a person chooses, read-only and with that person's own token, and run the agents of a Microsoft Foundry project; Improve can export changes to your own pipeline; a deployment notebook creates all of it](img/architecture.svg)
+
+<sub>Generated from the repository by `scripts/build-architecture-diagram.mjs`: the agents come from the manifest, the secrets from the app's declaration and the model from the deployment defaults, so the picture cannot drift from them. The icons are Microsoft's official icons ([notice](img/icons/NOTICE.md)).</sub>
+
 ## Identities and boundaries
 
 ```text

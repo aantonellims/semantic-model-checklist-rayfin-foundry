@@ -372,6 +372,114 @@ result = {"first": first, "same": same, "after_same": after_same, "newer": newer
   assert.deepEqual([outcome.new_file, outcome.deploy, outcome.staging_left, outcome.marker], [true, true, false, 'def5678']);
 });
 
+test('a folder that Windows refuses to replace for a moment (a scan holding what was just unpacked) is replaced on a later try, and the error is given after the last one', withPython, () => {
+  const outcome = inNotebook(`
+import tempfile
+folder = Path(tempfile.mkdtemp())
+slept = []
+time = SimpleNamespace(sleep=lambda seconds: slept.append(seconds))
+
+class Refuses:
+    def __init__(self, times):
+        self.times, self.calls = times, 0
+    def replace(self, target):
+        self.calls += 1
+        if self.calls <= self.times:
+            raise PermissionError(13, "Access is denied")
+        Path(target).mkdir()
+
+target = folder / "repo"
+target.mkdir()
+(target / "old.txt").write_text("old")
+later = Refuses(3)
+replace_folder(later, target)
+after = {"calls": later.calls, "slept": list(slept), "old_gone": not (target / "old.txt").exists(), "there": target.is_dir()}
+
+slept.clear()
+never = Refuses(99)
+try:
+    replace_folder(never, folder / "other")
+    error = None
+except PermissionError as refused:
+    error = str(refused)
+result = {"after": after, "calls": never.calls, "slept": len(slept), "error": error}
+`);
+  assert.deepEqual(outcome.after, { calls: 4, slept: [0.5, 1, 1.5], old_gone: true, there: true });
+  assert.equal(outcome.calls, 8, 'it gives up after eight tries');
+  assert.equal(outcome.slept, 7, 'and does not wait after the last one');
+  assert.match(outcome.error, /Access is denied/);
+});
+
+test('a zip that was uploaded is found as a path or by its name in the Resources of the notebook, is used as the project, and a missing one is explained', withPython, () => {
+  const outcome = inNotebook(`
+import tempfile
+folder = Path(tempfile.mkdtemp())
+resources = folder / "resources"
+(resources / "builtin").mkdir(parents=True)
+(resources / "builtin" / "project.zip").write_bytes(b"the zip")
+(folder / "lake.zip").write_bytes(b"the zip")
+WORK = folder
+looked = ["builtin/project.zip", "./builtin/project.zip", "builtin/other.zip", "/builtin/project.zip", str(folder / "lake.zip")]
+outside = [str(local_zip(text)) if local_zip(text) else None for text in looked]
+notebookutils = SimpleNamespace(nbResPath=str(resources))
+inside = [Path(str(local_zip(text))).name if local_zip(text) else None for text in looked]
+defaults = {name: globals()[name] for name in PARAMETER_NAMES}
+accepted = read_parameters({**defaults, "source_zip": "./builtin/project.zip"})["source_zip"]
+try:
+    read_parameters({**defaults, "source_zip": "builtin/missing.zip"})
+    refused = None
+except ValueError as error:
+    refused = str(error)
+copied = folder / "copied.zip"
+origin = fetch_repo_zip({**defaults, "source_zip": "builtin/project.zip"}, copied)
+try:
+    fetch_repo_zip({**defaults, "source_zip": "builtin/missing.zip"}, folder / "never.zip")
+    missing = None
+except FileNotFoundError as error:
+    missing = str(error)
+result = {"outside": outside, "inside": inside, "accepted": accepted, "refused": refused, "origin": origin, "copied": copied.read_bytes().decode(), "missing": missing}
+`);
+  assert.deepEqual(outcome.outside.map((value) => value !== null), [false, false, false, false, true], 'outside Fabric only a path that exists is found');
+  assert.deepEqual(outcome.inside, ['project.zip', 'project.zip', null, null, 'lake.zip'], 'in Fabric a relative name is also looked for in the Resources, a name that is not there and a rooted path that does not exist are not');
+  assert.equal(outcome.accepted, './builtin/project.zip');
+  assert.match(outcome.refused, /^Fix the parameters cell:\n- source_zip is not a zip that this session can see[^]*Resources of this notebook[^]*builtin\/<name>\.zip[^]*\/lakehouse\/default\/Files\/<name>\.zip/);
+  assert.deepEqual([outcome.origin, outcome.copied], ['the zip project.zip of this session', 'the zip']);
+  assert.match(outcome.missing, /not a file of this session: upload the zip to the Resources of this notebook and give builtin\/<name>\.zip/);
+});
+
+test('a private repository is pointed to the zip, which needs no token, and a zip that GitHub names after its branch is told apart by its content so that a rerun keeps what was installed', withPython, () => {
+  const outcome = inNotebook(`
+import tempfile, zipfile
+folder = Path(tempfile.mkdtemp())
+WORK = folder
+REPO_DIR = folder / "repo"
+p = {"repo": "owner/repo", "ref": "main"}
+
+def branch_zip(name, content):
+    archive = folder / name
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("semantic-model-checklist-rayfin-foundry-main/scripts/deploy.mjs", content)
+    return archive
+
+first_zip = branch_zip("first.zip", "// one")
+first = unpack_repo(first_zip)
+(REPO_DIR / "rayfin-app").mkdir()
+(REPO_DIR / "rayfin-app" / "installed.txt").write_text("dependencies")
+same = unpack_repo(first_zip)
+kept = (REPO_DIR / "rayfin-app" / "installed.txt").exists()
+other = unpack_repo(branch_zip("other.zip", "// two"))
+result = {"not_found": github_refusal(404, p), "limited": github_refusal(429, p), "refused_token": github_refusal(401, p), "first": first, "same": same, "kept": kept,
+          "other": other, "replaced": (REPO_DIR / "scripts" / "deploy.mjs").read_text(), "gone": (REPO_DIR / "rayfin-app").exists()}
+`);
+  for (const key of ['not_found', 'limited']) assert.match(outcome[key], /source_zip to builtin\/<name>\.zip/, key);
+  assert.match(outcome.not_found, /Code, Download ZIP/);
+  assert.match(outcome.refused_token, /github_token_secret/);
+  assert.match(outcome.first[0], /^zip-[0-9a-f]{10}$/);
+  assert.deepEqual([outcome.first[1], outcome.same, outcome.kept], [false, [outcome.first[0], true], true], 'the same zip is not unpacked again, and what was installed is kept');
+  assert.notEqual(outcome.other[0], outcome.first[0]);
+  assert.deepEqual([outcome.other[1], outcome.replaced, outcome.gone], [false, '// two', false], 'another zip replaces the project');
+});
+
 test('the closing text names what the deployment script reported and where the state is, and never shows the secret that the state file holds', withPython, () => {
   const secret = 'SECRET-VALUE-THAT-MUST-NOT-APPEAR';
   const outcome = inNotebook(`
