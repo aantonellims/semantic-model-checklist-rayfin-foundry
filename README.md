@@ -95,12 +95,12 @@ You deploy with a notebook, and need nothing on your computer. **[The detailed g
    | `source_zip` | `"builtin/<the name of your zip>"` for a private repository; blank downloads a public one from GitHub |
    | more | `environment`, `location`, `model_capacity`, `fabric_capacity_name`, `workspace_name`, `model_writes`, `grant_admin_consent`, `build_demo_models` and others, all optional: [the parameters](docs/deploy-from-notebook.md#the-parameters) |
 
-4. **Run all cells.** When the sign-in cell shows a code, open the address it gives, enter the code and sign in with your account. Read the result of the check, set `mode = "deploy"` and run all cells again: a first deployment takes about 20 to 30 minutes, and the tab has to stay open.
+4. **Run all cells.** When the sign-in cell shows a code, open the address it gives, enter the code and sign in with your account, answering any security prompt that your account needs (the code lasts 15 minutes). Read the result of the check, set `mode = "deploy"` and run all cells again: a first deployment takes about 20 to 30 minutes, and the tab has to stay open.
 5. **Open the app** at the address that the last cell prints, and have a tenant administrator [approve the sign-in](#approve-the-sign-in-once-a-tenant-administrator) once, so that nobody sees Microsoft's consent screen.
 
 To update, upload the new zip (or set `ref`) and run the notebook again with the same parameters; to remove a deployment, see [Update, move, remove](#update-move-remove).
 
-> **Status of the notebook.** It runs the same two scripts that the terminal route has validated end to end. Its self-test passed in a Fabric workspace, and its check mode ran from a computer against a real subscription (it creates nothing); a complete deployment from the notebook, as a person follows these five steps, has not been run yet. [What was tested, and what was not](docs/deploy-from-notebook.md#what-was-tested).
+> **Status of the notebook.** It runs the same two scripts that the terminal route has validated end to end. Its self-test passed in a Fabric workspace, including in a fresh session on the committed notebook, and its check mode ran from a computer against a real subscription (it creates nothing). The steps of this section were followed in Fabric, in a browser, as far as the sign-in: the zip download, the workspace, the import and the installation of the tools worked, and the app's dependencies and build (`npm ci`, `npm run build:fabric`, 41 s together) ran in the notebook's session. The sign-in of the test account needed a security prompt that only a person can answer, so a complete deployment from the notebook, as a person follows these five steps, has not been run yet. [What was tested, and what was not](docs/deploy-from-notebook.md#what-was-tested).
 
 ### Or deploy from a terminal
 

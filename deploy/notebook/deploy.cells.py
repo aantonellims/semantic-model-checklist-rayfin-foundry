@@ -775,6 +775,15 @@ def sign_in_service_principal(p):
         "az login (service principal)", show=False)
 
 
+def expired_code_message(text):
+    """What to tell a person whose device code ran out before the sign-in was finished, or None for any other failure. When nobody finishes it, the Azure CLI
+    ends its wait with Microsoft Entra's last answer, AADSTS70016 ("Authorization is pending"), which does not say that the code has expired."""
+    if re.search(r"AADSTS70016|AADSTS70019|code (has )?expired", text, re.IGNORECASE):
+        return ("The device code was not used to finish the sign-in within 15 minutes, so it has expired. Run this cell again to get a new code, open the address, "
+                "enter the code at once and complete every prompt that follows, such as a multi-factor, passkey or Windows Hello prompt on the computer where you opened the page.")
+    return None
+
+
 def sign_in(p):
     """Signs in to Azure and selects the subscription. azd needs nothing more: the project's scripts configure azd (in its own profile) to use this account."""
     if p["sp_client_id_secret"]:
@@ -785,7 +794,13 @@ def sign_in(p):
         command = ["az", "login", "--use-device-code", "--output", "none"]
         if p["tenant_id"]:
             command += ["--tenant", p["tenant_id"]]
-        run(command, "az login", on_line=show_device_code, timeout=20 * 60)
+        try:
+            run(command, "az login", on_line=show_device_code, timeout=20 * 60)
+        except StepFailed as error:
+            advice = expired_code_message(str(error))
+            if advice is None:
+                raise
+            raise StepFailed(advice) from None
     if p["subscription_id"]:
         run(["az", "account", "set", "--subscription", p["subscription_id"]], "az account set")
     account = account_json()

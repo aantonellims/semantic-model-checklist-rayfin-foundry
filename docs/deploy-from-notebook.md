@@ -157,7 +157,7 @@ This path was **not** tested, and the terminal route's [Non-interactive deployme
 | `GitHub refused the download` | The limit on anonymous downloads from your network is used up. Upload the zip and set `source_zip`, or set `github_token_secret`; a token raises the limit. |
 | `source_zip is not a zip that this session can see` | The path does not name a file. A zip uploaded to the Resources is `builtin/<name>.zip`, with the name exactly as the Resources pane shows it; a zip in a lakehouse is `/lakehouse/default/Files/<name>.zip`, and the lakehouse has to be the default one of the notebook (restart the session after pinning it). A high concurrency session cannot read a relative path (Microsoft's note on notebook resources): use a standard session. |
 | `Key Vault secrets can be read only inside a Fabric notebook` | The notebook ran outside Fabric. `github_token_secret` and the service principal secrets need `notebookutils`. |
-| The device code expired, or `az login` stopped | The code is valid for about 15 minutes. Select **Run all** again, or run the sign-in cell again, and finish the sign-in sooner. |
+| The cell stops with "The device code was not used to finish the sign-in within 15 minutes" (the last line of the Azure CLI is `AADSTS70016`, "Authorization is pending"), or `az login` stopped | Nobody finished the sign-in in time. Run the sign-in cell again (or select **Run all**), open the address, enter the code at once and complete every prompt that follows: when your account needs a multi-factor, passkey or Windows Hello prompt, it opens on the computer where you opened the page, and the sign-in waits for you there. |
 | The sign-in is refused by a policy | Your tenant may block the device-code flow for this account. Use [the service principal sign-in](#signing-in-without-a-device-code), or deploy from a terminal. |
 | `Node.js download` or `nodejs.org` is not reachable | Allow `nodejs.org`, or start the session from an environment that already has Node.js 20, 22 or 24 (the notebook uses it when it is there). |
 | `pip install azure-cli` fails | Look at the end of the output it shows. A blocked `pypi.org` or `files.pythonhosted.org` is the usual cause; a package index mirror set in the environment is the next. Then run again: it continues from the folder it made. |
@@ -185,15 +185,26 @@ Tested while writing this page (2026-11-20), and what it showed:
   the Foundry account, project and model deployment, and one role assignment).
 - **In Fabric:** the self-test, run as a job in a demo workspace. It passed: the tools were installed in 55 s together, the project was downloaded and unpacked in 1 s, the five scripts started, and Microsoft Entra
   issued a device code. [The Fabric self-test](#the-fabric-self-test) has the numbers.
+- **In Fabric, following the steps of the README as a person does (2026-11-22, an F2 capacity, with a browser driven by a test tool):** the zip was downloaded with **Code**, **Download ZIP**; a workspace was created in the portal;
+  the notebook was imported from the zip (**Import**, **Notebook**, **From this computer**) and opened. The parameters (`mode = "check"`, `subscription_id`, `source_zip = "builtin/<name>.zip"`, `environment`,
+  `workspace_name`) were set through Fabric's REST API, not typed into the cell. In the Python 3.12 session (2 vCPU, 15.6 GB) the cells then did what they should: all 11 addresses answered (1.4 s), the project was found as
+  `builtin/<name>.zip` and unpacked (629 files, 0.6 s), Node.js 24.22.3 was downloaded (3.4 s), the Azure CLI 2.93.0 was installed (50.8 s), azd 1.39.1 was downloaded (1.7 s), and the sign-in cell printed its code in the box.
+  The code was entered on Microsoft's page, which listed the accounts and then asked the account of the test for **Face, fingerprint, PIN or security key**, a Windows security prompt that a person has to answer and that the test
+  tool does not answer. The code ran out after 15 minutes and the cell ended with `AADSTS70016`, "Authorization is pending": that is why the notebook now says that the code expired and what to do.
+- **In Fabric, the whole notebook in a fresh session** (the same notebook item run as a job, `mode = "selftest"`, 2026-11-22, F2). It passed, in 107 s. The project came from `builtin/<name>.zip`: the zip that had been put into
+  the Resources in the first session was still there, so the Resources belong to the notebook and not to a session, which is what the instructions rest on. The tools were installed (Node.js 3.3 s, Azure CLI 50.3 s, azd 1.8 s) and
+  the five scripts started. A cell that is not in the repository also did, without any sign-in, what the second script does first: `npm ci` in `rayfin-app` took 20 s, the Rayfin CLI 1.36.2 started, and `npm run build:fabric`,
+  the build that `rayfin up` runs, took 21 s. The app's dependencies and its build therefore work in a notebook session, with about 17 GB of disk left. The notebook was then put back exactly as the zip has it (no test cell,
+  no lakehouse, only the zip in the Resources) and run again as a job in a fresh session: it completed, in 81 s, which is how a passed self-test ends.
 
 **Not tested**, and why:
 
-- **The five steps as a person follows them in Fabric**, changed on 2026-11-22 and **not run in Fabric since**: all six Fabric capacities of the lab were paused that day, and these scripts never resume a capacity, so the notebook could neither be
-  imported nor run as a job. That covers the **upload of the zip to the Resources** and a relative path such as `builtin/<name>.zip` as Fabric resolves it (the code looks for the path as given, then under `notebookutils.nbResPath`; the tests use a stand-in
-  for that folder), a path in a lakehouse, and the first cell's table of reachable addresses with no GitHub address needed. What is tested is described above; what Microsoft documents about the Resources (a relative `builtin/` path, 100 MB a file) is what the
-  instructions rest on.
-- A **device-code sign-in completed by a person**, and therefore everything after it: a `deploy` run (step 1 and step 2 from the notebook), `update-agents`, the summary of a real deployment, and the removal command. The scripts
-  they run are the ones the terminal route uses and has validated; what is new, and untried, is running them in a Fabric session.
+- **The click that uploads the zip to the Resources.** The test tool could not reach the **Upload** command of the **Built-in** folder, which appears only while the pointer is over the folder's row. The zip was put into
+  the resource folder of the notebook (`/synfs/nb_resource/builtin/`) by a cell that is not in the repository, and the notebook found it there as `builtin/<name>.zip`, in that session and in a fresh one (what Microsoft
+  documents about the Resources is what the instructions rest on). A path in a lakehouse that is the default lakehouse of the notebook was not run, and neither was a download from GitHub in the notebook, because the repository is private.
+- A **device-code sign-in completed by a person** (the account of the test needed a security prompt that only a person can answer), and therefore everything after it: a `deploy` run (step 1 and step 2 from the notebook, so `provision`,
+  `azd` and `rayfin up` themselves), `update-agents`, the summary of a real deployment, and the removal command. The scripts they run are the ones the terminal route uses and has validated; what is new, and untried, is the sign-in
+  and running them in a Fabric session after it. What was tried in that session is above: the installation of the tools, `npm ci`, the Rayfin CLI and the build.
 - The **service principal sign-in**, and a **GitHub token read from Azure Key Vault** (`github_token_secret`): no Key Vault was available. The self-test downloaded the private repository through `source_zip` instead.
 - A **rerun in a new session** (an update when the state of the first run is gone), and `rayfin up` finding an existing app without its local deployment record.
 - **`build_demo_models`, run for real**: no demo models were built from the notebook. What was tested is the command that the cell builds and what it says, against the real usage text and argument parser of the script and
@@ -232,8 +243,8 @@ What the run showed about reading a result back from a job, which is why the sel
 
 Not shown by this run: an install on a machine that is slower than the test's, and a runtime where `/tmp` is small. The first cell prints the free disk and the memory so that a failure there is recognised.
 
-The notebook was changed after this run: the demo step now passes `--capacity` and `--workspace-name` to the demo-models script, and there is a new parameter, `demo_workspace_name`. The self-test ends before that step and
-was not run again in Fabric; the change is covered by the tests described above.
+The notebook was changed after this run: the demo step now passes `--capacity` and `--workspace-name` to the demo-models script, and there is a new parameter, `demo_workspace_name`. The self-test ends before that step, so the
+demo step is covered by the tests described above. The self-test was run again in Fabric on 2026-11-22, on the notebook as it is now, in a fresh session of an F2 capacity ([What was tested](#what-was-tested)).
 
 ## Building the notebook
 
