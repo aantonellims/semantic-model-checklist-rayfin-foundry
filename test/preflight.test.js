@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ELIGIBLE_SKU, MIN_AZD, atLeast, describeCapacity, discoverCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, nodeNewer, nodeSupported, parseVersion, pickCapacity, quotaCheck, runPreflight,
 } from '../scripts/preflight.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY } from '../scripts/lib/model.mjs';
 
 const capacity = (overrides = {}) => ({ id: '00000000-0000-4000-8000-000000000a01', displayName: 'cap-one', sku: 'F8', state: 'Active', region: 'West US 3', ...overrides });
 const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
@@ -68,6 +69,32 @@ test('quota is compared with what is free, and an unlisted model is a warning ra
   const unlisted = quotaCheck(usages, { model: 'gpt-9', location: 'westus', capacity: '10' });
   assert.equal(unlisted.status, 'warn');
   assert.match(unlisted.fix, /az cognitiveservices usage list --location westus/);
+});
+
+test('a capacity that was not chosen is lowered to the free quota down to the minimum, and one that was chosen is never changed', () => {
+  const usages = (free, model = DEFAULT_MODEL) => [{ name: { value: `OpenAI.GlobalStandard.${model}` }, currentValue: 3000 - free, limit: 3000 }];
+  const base = { model: DEFAULT_MODEL, location: 'swedencentral', capacity: String(DEFAULT_CAPACITY) };
+  const enough = quotaCheck(usages(900), { ...base, adjustable: true });
+  assert.deepEqual([enough.status, enough.capacity], ['ok', undefined], 'enough is free: nothing to fit');
+
+  const fitted = quotaCheck(usages(450), { ...base, adjustable: true });
+  assert.deepEqual([fitted.status, fitted.capacity], ['warn', 450], 'less than asked but enough to work: the capacity to deploy comes with the warning');
+  assert.match(fitted.detail, /450 of 3000[^]*600 is recommended[^]*will use 450/);
+  assert.match(fitted.fix, /rate limited waits and is repeated[^]*ask for more quota/);
+  assert.equal(quotaCheck(usages(MIN_CAPACITY), { ...base, adjustable: true }).capacity, MIN_CAPACITY, 'exactly the minimum still fits');
+
+  const short = quotaCheck(usages(MIN_CAPACITY - 1), { ...base, adjustable: true });
+  assert.deepEqual([short.status, short.capacity], ['fail', undefined]);
+  assert.match(short.fix, new RegExp(`${MIN_CAPACITY - 1} is free and the app needs at least ${MIN_CAPACITY}[^]*another --location[^]*--model ${FALLBACK_MODEL}[^]*--model-capacity ${MIN_CAPACITY - 1}`));
+  assert.doesNotMatch(quotaCheck(usages(MIN_CAPACITY - 1, FALLBACK_MODEL), { ...base, model: FALLBACK_MODEL, adjustable: true }).fix, /--model gpt-5\.4/, 'the older model is not told to fall back on itself');
+  assert.doesNotMatch(quotaCheck(usages(0), { ...base, adjustable: true }).fix, /--model-capacity/, 'nothing is free: a smaller capacity would not help');
+
+  const chosen = quotaCheck(usages(450), { ...base, adjustable: false });
+  assert.deepEqual([chosen.status, chosen.capacity], ['fail', undefined], 'a capacity that was chosen is never lowered');
+  assert.match(chosen.fix, /--model-capacity 450/);
+  const low = quotaCheck(usages(900), { ...base, capacity: '200' });
+  assert.deepEqual([low.status, low.capacity], ['warn', undefined], 'a capacity under the minimum is allowed, with a warning that says why it is not recommended');
+  assert.match(low.detail, new RegExp(`below the ${MIN_CAPACITY} the app is validated with`));
 });
 
 // A scripted az/azd: each key is "<command> <first args>" and the first match wins.
@@ -183,6 +210,17 @@ test('each blocking problem is reported with its own fix', async () => {
   assert.match(byId.quota.detail, /5000 requested/);
 });
 
+test('the prerequisite checks hand the fitted capacity to the deployment, and a refusal still stops it', async () => {
+  const rows = (free) => ({ 'az cognitiveservices usage list': ok(JSON.stringify([{ name: { value: `OpenAI.GlobalStandard.${DEFAULT_MODEL}` }, currentValue: 3000 - free, limit: 3000 }])) });
+  const options = { ...baseOptions, model: DEFAULT_MODEL, modelCapacity: String(DEFAULT_CAPACITY), modelCapacityAuto: true };
+  const fitted = await runPreflight(options, deps(healthy(rows(450))));
+  assert.equal(fitted.ok, true);
+  assert.equal(fitted.checks.find((entry) => entry.id === 'quota').capacity, 450);
+  assert.match(formatChecks(fitted.checks), /\[warn\] Model quota[^]*will use 450[^]*Ready to deploy \(1 warning\)/);
+  assert.equal((await runPreflight(options, deps(healthy(rows(100))))).ok, false, 'under the minimum the deployment is stopped');
+  assert.equal((await runPreflight({ ...options, modelCapacityAuto: false }, deps(healthy(rows(450))))).ok, false, 'a capacity that was typed is not lowered for you');
+});
+
 test('the capacity and workspace checks follow what was asked for', async () => {
   const paused = await runPreflight(baseOptions, deps(healthy(), { fabric: capacities([capacity({ state: 'Inactive' })]) }));
   assert.match(paused.checks.find((entry) => entry.id === 'fabric').detail, /is Inactive/);
@@ -228,6 +266,13 @@ test('phases that are skipped, and a what-if, do not need their tools', async ()
 
   const redeploy = await runPreflight(baseOptions, deps(healthy({ 'az cognitiveservices': failed('would fail') }), { state: { azure: { subscription: 'sub-1' } } }));
   assert.match(redeploy.checks.find((entry) => entry.id === 'quota').detail, /already deployed/);
+  // The deployment that is recorded is the one this run uses: its quota is in the usage. Another model is a new deployment beside it, which needs quota of its own.
+  const same = await runPreflight(baseOptions, deps(healthy({ 'az cognitiveservices': failed('would fail') }), { state: { azure: { modelDeploymentName: 'checklist-gpt-54' } } }));
+  assert.match(same.checks.find((entry) => entry.id === 'quota').detail, /already deployed/);
+  const moves = await runPreflight({ ...baseOptions, model: DEFAULT_MODEL, modelCapacity: String(DEFAULT_CAPACITY), modelCapacityAuto: true }, deps(healthy({
+    'az cognitiveservices usage list': ok(JSON.stringify([{ name: { value: `OpenAI.GlobalStandard.${DEFAULT_MODEL}` }, currentValue: 3000 - 450, limit: 3000 }])),
+  }), { state: { azure: { modelDeploymentName: 'checklist-gpt-54' } } }));
+  assert.deepEqual([moves.checks.find((entry) => entry.id === 'quota').status, moves.checks.find((entry) => entry.id === 'quota').capacity], ['warn', 450]);
 });
 
 test('a Node.js newer than the supported lines is a warning that does not block the deployment', async () => {

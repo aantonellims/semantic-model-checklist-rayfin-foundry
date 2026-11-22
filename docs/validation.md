@@ -817,6 +817,65 @@ The one failed step of those journeys ("After a reload the last review comes bac
 - **The tenant setting** *Users can use the Power BI Model Context Protocol server endpoint*, which no script can read.
 - **The first two screenshots of the README** carry the card wording of 2026-11-19 (their captions say so); they have to be taken again from a signed-in browser.
 
+### Model and quota, measured (2026-11-22)
+
+*(Branch `feat/default-model-and-quota`. Azure only: the Fabric capacities of the lab were paused when this was done, so nothing in this entry ran through Fabric or a semantic model. The temporary deployments it made were removed afterwards.)* **The question** was whether the default (`gpt-5.4`, 500 thousand tokens a minute) was right, whether the 6.x models are better, and whether the quota in the README is enough. The 500 came from the busiest minute of a *review* (84 thousand, on `gpt-5.4`); nobody had measured a whole journey.
+
+**1. One call, six models.** One real reviewer prompt (the TMDL of `ManufacturingOps` and three checklist rows, 14,191 tokens), three trials in turn over the models so that the time of day affects all alike, each model in its own deployment of one account (the new ones at 100 thousand, deleted afterwards). Medians:
+
+| Model | Whole answer | First text | Output tokens | Reasoning tokens | Statuses of the three rows (`i09`, `i13`, `i15`) in the three trials |
+|---|---:|---:|---:|---:|---|
+| `gpt-6.2-sol` | **5.3 s** | 3.1 s | 474 | 42 | warn, fail, pass; the same in all three |
+| `gpt-6.1-terra` (default) | 7.3 s | 4.5 s | 527 | 131 | warn, fail, warn; the same in all three |
+| `gpt-5.4` | 7.3 s | 2.4 s | 465 | 0 | warn, warn, warn; then pass, warn, warn twice |
+| `gpt-6.2-astra` | 7.2 s | 2.7 s | 386 | 0 | pass, fail, pass; the same in all three |
+| `gpt-6-astra` | 10.4 s | 5.2 s | 508 | 86 | warn, fail, pass; the same in all three |
+| `gpt-6.1-sol` | 11.5 s | 4.6 s | 513 | 60 | warn, fail, pass; the same in all three |
+
+The statuses are a sanity check, not a score: the prompt holds the first part of one model and there is no ground truth for the three rows. They say that every model returned three parseable verdicts, that `gpt-5.4` gave a different answer from one trial to the next, and that `gpt-6.2-astra` is the most lenient. `gpt-6.2-sol` is the fastest by a margin (about 190 tokens a second) and the most repeatable, but it was not run through the app. Together with the earlier table ([Which model for the agents](#which-model-for-the-agents): the same 13 checks took 515 s on `gpt-6.1-terra` and 911 s on `gpt-5.4`, with no stalled response against one) this makes `gpt-6.1-terra` the default: it is the model that every journey since 12 November ran on.
+
+**2. What a whole journey needs.** The metrics of the Foundry account of the environment `smcfeatai` for the two journeys of the final build on 2026-11-21 (the deployment `checklist-gpt-61-terra`, then 893; one-minute totals of *Processed Inference Tokens*, and the request counts):
+
+| | Generic demo model (18:41 to 19:35 UTC) | AI ready demo model (19:37 to 20:10 UTC) |
+|---|---:|---:|
+| Requests | 487 | 290 |
+| Tokens | 14,216,117 | 7,092,612 |
+| Minutes with traffic | 52 | 33 |
+| Average of those minutes | 273,387 | 214,928 |
+| 95th percentile | 543,519 | 399,569 |
+| Busiest minute | 934,054 (19:09) | 400,754 (20:05) |
+| Most requests in a minute | 23 | 26 |
+
+The request metrics of Azure record every call as HTTP 200, **including the 44 calls that the test in the next section was turned away from** (a check of the last two hours shows 3,615 calls, all 200), so they cannot tell whether a journey was throttled; they show the tokens that were processed, and that is what this table is. The busiest minutes of the Generic model were 19:07 to 19:13, with 520 to 930 thousand; the journey ran Review, Improve (32 proposals in 14 minutes) and Evaluate in that window, and Improve is the likeliest cause, but the metrics do not say. **The old claim in the guide, that about 300 is ample, was true of a review and not of a journey**; it is corrected.
+
+**3. What a deployment that is too small does.** The agent endpoint of the summarizer (no tools), with the capacity of its deployment set to a value, and runs started at a fixed rate whatever happened to the earlier ones (`files/bench/throttle.mjs` of the session, not shipped). A call carries about 16 thousand tokens with no input at all (the agent's instructions, Skills and tools); with 13 thousand tokens of input a run is about 45 thousand.
+
+| Capacity | Runs, rate, size | Asked per minute | Through | Outcome |
+|---|---|---:|---|---|
+| 300 | 72, 24 a minute, 16 K | ~390 K | the agent endpoint | 72 completed, median 9.0 s; the metrics show 408 K processed in a minute |
+| 300 | 72, 24 a minute, 45 K | ~1,080 K | the agent endpoint | **27 completed, 44 failed** `rate_limit_exceeded: Model deployment rate limit exceeded. Retry later.`, 1 lost connection |
+| 300 | 72, 24 a minute, 45 K | ~1,080 K | the app's runner, with the repeats | 38 completed (median 60 s, longest 182 s); 21 ended with the *out of capacity* message after six repeats, 12 ran out of the step's 190 s, 1 stopped responding |
+| 300 | 96, 24 a minute, 29 K | ~700 K | the app's runner | 49 completed (median 36 s); 34 *out of capacity*, 13 out of time; the metrics show about 320 K processed a minute |
+| 600 | 96, 24 a minute, 29 K | ~700 K | the app's runner | **96 completed**, none repeated, median 12.8 s, longest 20 s; about 700 K processed a minute |
+
+What it showed: the model deployment turns a call away with HTTP 429 and **the agent service does not repeat it**, so a run fails (before this, a step would have ended with *The Copilot harness run failed: …*). A deployment served up to about 1.1 times its capacity in a minute before it refused calls. Repeating helps a short burst only; a capacity below the demand cannot be repaired by waiting. The test is open loop (runs start at a fixed rate whether or not the earlier ones are done); a journey waits for its answers, so it asks for less than a fixed rate of the same size, and this is not a prediction of what a journey does at 300 or 600.
+
+**4. What was changed.**
+
+- **A run that was rate limited is repeated** ([`foundry.ts`](../rayfin-app/packages/functions/src/foundry.ts)): a wait of 4 s, 8 s, 12 s, 16 s, 20 s and 24 s (each with up to half as much again), a fresh conversation, the prompt rebuilt from what is recorded, at most six times, only when the step has the time for it, and never for a run that has called application tools and has no way to continue from what they recorded. Four tests in `native-harness.test.mjs`. A first version counted its own marker as a tool call and stopped after one repeat, which the first test found; two mutations (no guard against repeating after tools, no check of the time left) each failed the test that was written for it.
+- **The default is `gpt-6.1-terra`, `2026-10-26`, 600.** One module ([`scripts/lib/model.mjs`](../scripts/lib/model.mjs)) holds the defaults, the versions of the four models the guide names (so that `--model gpt-5.4` is enough) and the minimum; `infra/main.bicep` carries the same values and a test keeps them equal. A model that is not one of them needs `--model-version`, and is refused before any cloud call otherwise.
+- **The capacity is fitted to the quota that is free, when you did not choose one.** Enough free: 600. Between 300 and 599: a warning, and the deployment takes what is free (`will use 450`). Under 300: it stops, and names more quota, another region and `--model gpt-5.4`. A capacity you give is never changed, and under 300 it is allowed with a warning. A rerun keeps the capacity that is deployed. An environment that already holds another model's deployment (every environment deployed before today holds `gpt-5.4`) gets the new default beside it, with its own quota check, and a notice that says so and how to stay (`--model gpt-5.4`); the agents move to it, as they do for any change of model. The notebook parameter is blank by default for the same reason. Tests for the check, the parser, the small decisions and the notebook; four mutations (the limit at the minimum, a typed capacity that was fitted anyway, a parser that forgot that it was typed, a check that never saw another deployment) each failed their test.
+- **The documents** say what the model and the quota are and why: the README (*Model and quota*), [Model and quota](deployment.md#model-and-quota), the troubleshooting tables, the architecture notes on the harness, and the notebook guide.
+
+**5. The new defaults, live (Azure only).** Step 1 of the README flow, `node scripts/provision.mjs --subscription <id> --environment smcdflt` with **no model option**, from this branch, on a throwaway environment (14.5 min): the preflight said *1400 of 2000 free, 600 requested*; Azure holds `checklist-gpt-61-terra` (`gpt-6.1-terra`, `2026-10-26`, GlobalStandard, **600**, provisioning *Succeeded*); each of the eight agents was published with *Using model deployment "checklist-gpt-61-terra"*; and the state recorded the capacity (600). Through the app's runner on that deployment, 72 runs at 24 a minute of about 29 thousand tokens all completed (none repeated, median 13.9 s, longest 21 s). A what-if of the same command said that the environment is already deployed (its quota is in the usage). The read-only preflight on the subscription, with 507 free: *600 is recommended, so the deployment will use 507*; with `--model-capacity 700`: **failed**, naming `--model-capacity 507`; with `--model-capacity 200`: a warning that it is below the 300 the app is validated with; with `--model gpt-5.4` (420 free): *will use 420*, with no `--model-version` needed. The teardown removed the resource group, the soft-deleted account and the app registration, and a check afterwards found nothing of the environment; the quota went from 1,200 to 893 (the `smcfeatai` deployment, put back to its 893 after the tests, with its `gpt-5.4` deployment at 780 as before).
+
+**6. Not verified.**
+
+- **A whole journey at 600 (or at 300) on a Fabric capacity.** The final-build journeys ran at 893. The 600 was tested with the agents alone, in an open-loop load of the size of a journey's busiest minutes, which does not wait for answers as a journey does.
+- **`gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.1-sol` through the agents.** One call each; the quality of their reviews was not compared, and no ground truth for a severity exists.
+- **A mix of deployments** (one per agent) was not built or tested; the guide says why it is not recommended.
+- **The retirement dates** are what Azure listed on the day; they change.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
@@ -1361,7 +1420,7 @@ A first run on `gpt-6.1-terra` took 575 s with no stall, but every `run_dax` of 
 
 **What changed, and what did not.**
 
-- **The default stays `gpt-5.4`.** Every earlier validation ran on it, and which model a subscription has quota for varies. `gpt-6.1-terra` is the recommendation when steps run out of time: `--model gpt-6.1-terra --model-version 2026-10-26` (see [Change the model](deployment.md#change-the-model-region-or-capacity)). `smcfeatai` was moved to it for the further tests; the live demonstration environment was not touched.
+- **The default stays `gpt-5.4`.** *(Superseded on 2026-11-22: the default is now `gpt-6.1-terra`, with 600 thousand tokens a minute; see [Model and quota, measured](#model-and-quota-measured-2026-11-22).)* Every earlier validation ran on it, and which model a subscription has quota for varies. `gpt-6.1-terra` is the recommendation when steps run out of time: `--model gpt-6.1-terra --model-version 2026-10-26` (see [Change the model](deployment.md#change-the-model-region-or-capacity)). `smcfeatai` was moved to it for the further tests; the live demonstration environment was not touched.
 - **A bug in the documented way to change the model was found and fixed.** The rendered definition of an agent holds only a placeholder for its model, and the script decided that an agent was "unchanged" by the hash of that definition, so rerunning step 1 with another `--model` created the new deployment and left every agent on the old one. The script now compares the model the agent is **published** with (`definition.model`) with the deployment recorded for the environment, and publishes the agents that differ (tested on the throw-away environment, without `--republish`: the three reviewers went from `gpt-5.4` to `gpt-6.1-terra`, version 2 to 3).
 - **A second bug, found when the throw-away environment was removed.** The extensions of `azd` resolve azd's *default* environment in their hooks, not the one `--environment` names, and the script only created its environment (which made it the default) when it was missing. Step 1 for `smcfeatai` then failed with "`'smcbench-native': environment not found`", because the last environment that had been created, and so the default, was the one that had just been torn down (and with two environments in one checkout, a deployment for one would have run the hooks of the other). The script now selects its own environment (`azd env select`) before it publishes, and a test keeps that call between the creation and the publishing.
 - **Not verified:** a full 79-check review on `gpt-6.1-terra` in the deployed app; its behaviour at other times of day (the stalls of the user's run were at 18:00 to 21:00 UTC, and one stall in eight steps was seen on `gpt-5.4` at 23:00 UTC, none in sixteen on terra, which is a small sample); `gpt-6.1-sol`, `gpt-6-luna` and `gpt-5.5` in the harness (only one call each, as above); a provisioned-throughput deployment (it would make the latency steadier, at a cost that was not measured); any ground truth for the severities.

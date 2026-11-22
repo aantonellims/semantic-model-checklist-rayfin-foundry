@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { azureToken, exec, fabric, GUID, isMain, log, root, sameTenant, tenantLogin, tenantSelect } from './lib/cli.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, movesToAnotherDeployment } from './lib/model.mjs';
 
 export const MIN_AZD = [1, 37, 0];
 export const MIN_AZ = [2, 50, 0];
@@ -92,15 +93,35 @@ export function lookUpResourceGroup(run, name, subscription) {
 }
 
 // ---------- model quota ----------
-export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', location }) {
+// A capacity that was not chosen (adjustable) is lowered to the quota that is free, as long as the app still works with it; a capacity that was chosen is never changed,
+// and a refusal says what to do. The result of a lowered one carries the capacity to deploy.
+export function quotaCheck(usages, { model, capacity, sku = 'GlobalStandard', location, adjustable = false }) {
   const row = (usages ?? []).find((usage) => usage?.name?.value === `OpenAI.${sku}.${model}`);
   if (!row) {
     return check('quota', 'Model quota', 'warn', `no ${sku} quota is listed for ${model} in ${location}; the deployment fails if the model is not offered there`,
       `Pick a region and model that are offered: az cognitiveservices usage list --location ${location} -o table`);
   }
   const free = Number(row.limit) - Number(row.currentValue);
+  const asked = Number(capacity);
   const detail = `${model} ${sku} in ${location}: ${free} of ${row.limit} (thousand tokens per minute) free, ${capacity} requested`;
-  if (free >= Number(capacity)) return check('quota', 'Model quota', 'ok', detail);
+  const tooLittle = `below the ${MIN_CAPACITY} the app is validated with: its busiest steps are rate limited, and some of them have to be run again`;
+  if (free >= asked) {
+    return asked < MIN_CAPACITY
+      ? check('quota', 'Model quota', 'warn', `${detail}, ${tooLittle}`, `Use --model-capacity ${Math.min(free, DEFAULT_CAPACITY)} for a run without that, or ask for more quota in the Azure portal (Quotas).`)
+      : check('quota', 'Model quota', 'ok', detail);
+  }
+  if (adjustable && free >= MIN_CAPACITY) {
+    return {
+      ...check('quota', 'Model quota', 'warn', `${model} ${sku} in ${location}: ${free} of ${row.limit} (thousand tokens per minute) free; ${capacity} is recommended, so the deployment will use ${free}`,
+        `A full run still works: a step that is rate limited waits and is repeated. For the full ${capacity}, ask for more quota in the Azure portal (Quotas) and deploy again.`),
+      capacity: free,
+    };
+  }
+  const older = model === FALLBACK_MODEL ? '' : `, or the older model with --model ${FALLBACK_MODEL} (see its quota: az cognitiveservices usage list --location ${location} -o table)`;
+  if (adjustable) {
+    return check('quota', 'Model quota', 'fail', detail,
+      `${free} is free and the app needs at least ${MIN_CAPACITY}: ask for more quota in the Azure portal (Quotas), use another --location${older}${free > 0 ? `. Or accept slower runs that need repeating with --model-capacity ${free}` : ''}.`);
+  }
   return check('quota', 'Model quota', 'fail', detail,
     free > 0 ? `Use --model-capacity ${free} (or less), another --location, or ask for more quota in the Azure portal (Quotas).` : 'Use another --location, or ask for more quota in the Azure portal (Quotas).');
 }
@@ -211,13 +232,14 @@ export async function runPreflight(options, deps = {}) {
 
   if (phases.azure) {
     const recorded = options.environment ? deps.state?.azure : undefined;
-    if (recorded) {
+    // An environment that already holds the deployment this run would use has its quota counted in the usage; one that would get another model is a new deployment.
+    if (recorded && !movesToAnotherDeployment({ model: options.model ?? DEFAULT_MODEL, modelDeployment: options.modelDeployment }, deps.state)) {
       checks.push(check('quota', 'Model quota', 'ok', 'this environment is already deployed; its model deployment is part of the current usage'));
     } else {
       await attempt('quota', 'Model quota', async () => {
         const location = options.location ?? 'swedencentral';
         const usages = json('az', ['cognitiveservices', 'usage', 'list', '--location', location, ...(options.subscription ? ['--subscription', options.subscription] : [])]);
-        return quotaCheck(usages, { model: options.model ?? 'gpt-5.4', capacity: options.modelCapacity ?? '500', location });
+        return quotaCheck(usages, { model: options.model ?? DEFAULT_MODEL, capacity: options.modelCapacity ?? String(DEFAULT_CAPACITY), location, adjustable: options.modelCapacityAuto === true });
       });
     }
   }

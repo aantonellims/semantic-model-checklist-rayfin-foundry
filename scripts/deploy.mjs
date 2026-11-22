@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, explainFailure, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, deploymentNameFor, movesToAnotherDeployment, versionOf } from './lib/model.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
 import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
 
@@ -52,8 +53,8 @@ const OPTION_HELP = {
   'model-writes': ['--model-writes <enabled|disabled>', 'Whether the Improve page may write approved changes to a semantic model, after a backup (the MODEL_WRITES secret).\n"disabled" still lets it propose changes and export them for your own pipeline. Default: what the\nenvironment already has, else "disabled". Turn it on for a development or demonstration environment.'],
   environment: ['--environment <name>', 'Resource name prefix, 3-20 lowercase letters/digits (default "smchecklist"). One environment per Fabric workspace.'],
   location: ['--location <region>', 'Azure region (default "swedencentral").'],
-  model: ['--model <name>', 'Model to deploy (default "gpt-5.4"); with --model-version and --model-capacity (thousand tokens per minute, default 500).'],
-  'model-deployment': ['--model-deployment <name>', 'Name of the model deployment the agents use (default "checklist-<model>", for example "checklist-gpt-54").'],
+  model: ['--model <name>', `Model to deploy (default "${DEFAULT_MODEL}"; "${FALLBACK_MODEL}" is the older one to use when the default has no quota). The versions of the models\nthe README names are known; another model needs --model-version <version>. --model-capacity sets the quota of the deployment in thousand\ntokens per minute (default ${DEFAULT_CAPACITY}, or what is free when that is less, ${MIN_CAPACITY} at least).`],
+  'model-deployment': ['--model-deployment <name>', 'Name of the model deployment the agents use (default "checklist-<model>", for example "checklist-gpt-61-terra").'],
   'resource-group': ['--resource-group <name>', 'Azure resource group to create (default "rg-<environment>-foundry"). Teardown deletes all of it, so it must be one only this deployment uses.'],
   'foundry-name': ['--foundry-name <name>', 'Microsoft Foundry account (default "aif-<environment>-<suffix>"). It starts the endpoint address, so it must be unique across Azure.'],
   'foundry-project': ['--foundry-project <name>', 'Microsoft Foundry project (default "<environment>-project").'],
@@ -121,7 +122,8 @@ function refuseOtherStep(key, phase) {
 }
 
 export function parseArgs(argv, phase = 'all') {
-  const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: 'gpt-5.4', modelVersion: '2026-03-05', modelCapacity: '500', workspaceName: 'Semantic Model Checklist' };
+  // modelCapacityAuto: no --model-capacity was given, so the default is only what is asked for first; the prerequisite checks may lower it to the quota that is free.
+  const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: DEFAULT_MODEL, modelCapacity: String(DEFAULT_CAPACITY), modelCapacityAuto: true, workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
   const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
@@ -139,9 +141,12 @@ export function parseArgs(argv, phase = 'all') {
       // The value of a switch that lets the app write to a model is never guessed at: anything but the two words is refused before any work is done.
       const problem = key === 'model-writes' ? modelWritesProblem(value) : undefined;
       if (problem) throw new Error(problem);
+      if (key === 'model-capacity') options.modelCapacityAuto = false;
       options[camel] = value;
     }
   }
+  // --model alone is enough for the models whose version is known; whether another model was given its version is checked by runDeployment, before any cloud call.
+  options.modelVersion ??= versionOf(options.model);
   return options;
 }
 
@@ -202,6 +207,21 @@ export function applyRecordedNames(options, state) {
 // The names that were chosen with an option, to be kept for the reruns.
 export const chosenNames = (options) => Object.fromEntries(['resourceGroup', 'foundryName', 'foundryProject', 'modelDeployment'].filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
 
+// A rerun keeps the capacity that is deployed (it may have been lowered to the quota that was free), unless --model-capacity says another, or the run adds another model.
+export const rememberedCapacity = (options, state) => (options.modelCapacityAuto && state.azure?.modelCapacity && !movesToAnotherDeployment(options, state) ? String(state.azure.modelCapacity) : options.modelCapacity);
+
+// When less quota is free than the default asks for, the prerequisite checks say what the deployment is made with (and the check above the call says so); never more than that.
+export const fittedCapacity = (options, checks) => {
+  const fitted = checks.find((entry) => entry.id === 'quota' && entry.capacity);
+  return options.modelCapacityAuto && fitted ? String(fitted.capacity) : options.modelCapacity;
+};
+
+// What step 1 records about the Azure deployment: its outputs, the capacity that was deployed and the names that were chosen.
+export const azureRecord = (options, values) => {
+  const chosen = chosenNames(options);
+  return { subscription: options.subscription, ...values, modelCapacity: Number(options.modelCapacity), ...(Object.keys(chosen).length ? { chosen } : {}) };
+};
+
 // What infra/main.bicep is given. A name is only passed when one was chosen; the template makes the others from the environment name.
 export function azureParameters(options, principal, appPrincipalId = '') {
   return [
@@ -251,8 +271,7 @@ function deployAzure(options, state) {
   step('Provisioning Azure resources (resource group, Foundry account/project, model deployment, RBAC)');
   const outputs = azJson(['deployment', 'sub', 'create', '--name', `${options.environment}-foundry`, ...base, '--query', 'properties.outputs']);
   const values = Object.fromEntries(Object.entries(outputs).map(([key, entry]) => [key, entry.value]));
-  const chosen = chosenNames(options);
-  state.azure = { subscription: options.subscription, ...values, ...(Object.keys(chosen).length ? { chosen } : {}) };
+  state.azure = azureRecord(options, values);
   saveState(options.environment, state);
   log(`Resource group: ${values.resourceGroupName}\nFoundry project endpoint: ${values.projectEndpoint}\nModel deployment: ${values.modelDeploymentName}`);
   return values;
@@ -792,6 +811,10 @@ export async function runDeployment(argv, phase = 'all') {
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('--environment must be 3-20 lowercase letters or digits.');
   const badNames = nameProblems(options);
   if (badNames.length) throw new Error(badNames.join('\n'));
+  // A model the scripts do not know by name needs its version: Azure would refuse it only after the run began.
+  if (phase !== 'rayfin' && !options.modelVersion) {
+    throw new Error(`--model ${options.model} needs --model-version <version>: only ${Object.keys(MODEL_VERSIONS).join(', ')} are known by name. The versions Azure offers: az cognitiveservices model list --location ${options.location} -o table`);
+  }
   if (options.capacityId && options.capacityName) throw new Error('Give --capacity-id or --capacity-name, not both.');
   if (phase === 'provision') options.skipRayfin = true;
   if (phase === 'rayfin') Object.assign(options, { skipAzure: true, skipAgents: true });
@@ -805,6 +828,10 @@ export async function runDeployment(argv, phase = 'all') {
   options.servicePrincipal ??= state.servicePrincipal?.displayName;
   // The same holds for the names chosen with --resource-group, --foundry-name, --foundry-project and --model-deployment.
   if (!options.skipAzure) applyRecordedNames(options, state);
+  if (!options.skipAzure) options.modelCapacity = rememberedCapacity(options, state);
+  if (!options.skipAzure && movesToAnotherDeployment(options, state)) {
+    log(`This environment already runs the model deployment "${state.azure.modelDeploymentName}". This run adds "${deploymentNameFor(options)}" beside it and moves the agents to it; the old deployment keeps its quota until you delete it. To stay on the old model, run again with its --model (for example --model ${FALLBACK_MODEL}).`);
+  }
   // Fail before any cloud call if the sign-in app name could not be used later; step 1 checks it too, because step 2 cannot rename the service principal.
   if (!options.whatIf && (phase === 'provision' || (!options.skipRayfin && !options.skipSignin))) userSignInDisplayName(options);
   if (state.azure?.subscription && state.azure.subscription !== options.subscription) {
@@ -836,6 +863,7 @@ export async function runDeployment(argv, phase = 'all') {
     const preflight = await runPreflight(options, { state });
     log(formatChecks(preflight.checks));
     if (!preflight.ok) throw new Error('The prerequisite checks found problems that would stop the deployment (above). Fix them and run again, or pass --skip-preflight to continue anyway.');
+    options.modelCapacity = fittedCapacity(options, preflight.checks);
   }
   exec('az', ['account', 'set', '--subscription', options.subscription]);
 

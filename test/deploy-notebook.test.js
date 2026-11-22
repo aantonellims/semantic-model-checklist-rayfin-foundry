@@ -173,6 +173,7 @@ const PARAMETER_PROBLEMS = [
   [{ tenant_id: 'a b' }, 'tenant_id'],
   [{ location: 'Sweden Central' }, 'location'],
   [{ model_capacity: '0' }, 'model_capacity'],
+  [{ model_capacity: 'lots' }, 'model_capacity'],
   [{ model_writes: 'maybe' }, 'model_writes'],
   [{ demo_workspace_name: 'x'.repeat(257) }, 'demo_workspace_name'],
   [{ demo_workspace_name: 'two\nlines' }, 'demo_workspace_name'],
@@ -235,10 +236,13 @@ result = {"full": {name: script_command(name, full) for name in scripts}, "blank
   for (const option of argv(full.provision, 'provision').filter((word) => word.startsWith('--'))) assert.ok(!STEP_TWO_OPTIONS.includes(option.slice(2)), option);
   for (const option of argv(full['deploy-rayfin'], 'deploy-rayfin').filter((word) => word.startsWith('--'))) assert.ok(!STEP_ONE_OPTIONS.includes(option.slice(2)), option);
 
-  // A blank parameter leaves its option out, so the script's own default applies.
-  assert.deepEqual(argv(blank.provision, 'provision'), ['--environment', 'smchecklist', '--location', 'swedencentral', '--model-capacity', '500']);
+  // A blank parameter leaves its option out, so the script's own default applies: the recommended capacity, which the prerequisite checks may lower to the quota that is free.
+  assert.deepEqual(argv(blank.provision, 'provision'), ['--environment', 'smchecklist', '--location', 'swedencentral']);
   assert.deepEqual(argv(blank['deploy-rayfin'], 'deploy-rayfin'), ['--environment', 'smchecklist', '--model-writes', 'disabled']);
-  assert.deepEqual(argv(blank.preflight, 'preflight'), ['--environment', 'smchecklist', '--location', 'swedencentral', '--model-capacity', '500']);
+  assert.deepEqual(argv(blank.preflight, 'preflight'), ['--environment', 'smchecklist', '--location', 'swedencentral']);
+  const unset = parseArgs(argv(blank.provision, 'provision'), 'provision');
+  assert.deepEqual([unset.modelCapacity, unset.modelCapacityAuto], ['600', true]);
+  assert.equal(provision.modelCapacityAuto, false, 'a capacity that is typed is never changed by the checks');
   assert.ok(!argv(blank['deploy-rayfin'], 'deploy-rayfin').includes('--grant-admin-consent'), 'administrator consent is never given unless it is asked for');
 
   // The removal command is shown as text; it is a command that teardown accepts.
