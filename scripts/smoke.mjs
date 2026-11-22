@@ -278,7 +278,7 @@ export async function runSmoke(options, deps = {}) {
     await attempt('consent', 'Tenant consent', async () => (tenantConsentInPlace(graph, state.userSignIn.clientId, SIGNIN_SCOPES)
       ? check('consent', 'Tenant consent', 'ok', 'approved for the whole tenant: users are not asked to approve anything')
       : check('consent', 'Tenant consent', 'warn', 'not approved for the tenant (or not readable with your account): each user sees Microsoft\'s one-time consent screen, and inside Fabric the app asks them to open it in its own tab',
-        'A tenant administrator approves once: node scripts/deploy-rayfin.mjs --grant-admin-consent (README, step 4).')));
+        'A tenant administrator approves once: node scripts/deploy-rayfin.mjs --grant-admin-consent (README: "Approve the sign-in once").')));
   }
 
   let capacityPaused = false;

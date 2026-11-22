@@ -655,7 +655,7 @@ result = {
 
   assert.deepEqual(blank.argv, [], 'nothing is passed when nothing is set');
   assert.match(blank.text, /in the Fabric workspace "Default Workspace" \(the default name of the script\)/);
-  assert.match(blank.text, /fabric_capacity_name is blank, so none is named/);
+  assert.match(blank.text, /fabric_capacity_name is blank and the capacity of the deployment could not be read, so none is named/);
 
   assert.deepEqual(old.argv, ['--workspace-name', 'My Aurora demo'], 'an older script that has no --capacity option is run without it');
   assert.match(old.text, /does not mention --capacity[^]*fabric_capacity_name was not passed to it/);
@@ -679,7 +679,8 @@ named = read_parameters({**defaults, "fabric_capacity_name": "My Capacity", "dem
 blank = read_parameters(defaults)
 named_command, named_notes = demo_command(named, usage)
 blank_command, blank_notes = demo_command(blank, usage)
-result = {"named": named_command, "named_notes": named_notes, "blank": blank_command, "blank_notes": blank_notes,
+deployed_command, deployed_notes = demo_command(blank, usage, ("${GUID}", "Team F64"))
+result = {"named": named_command, "named_notes": named_notes, "blank": blank_command, "blank_notes": blank_notes, "deployed": deployed_command, "deployed_notes": deployed_notes,
           "named_plan": demo_plan_lines(named, usage, "me@contoso.com", named_notes), "blank_plan": demo_plan_lines(blank, usage, "me@contoso.com", blank_notes),
           "in_help": [option_in_help(usage, "--capacity"), option_in_help(usage, "--workspace-name")]}
 `);
@@ -691,9 +692,100 @@ result = {"named": named_command, "named_notes": named_notes, "blank": blank_com
   assert.equal(outcome.blank.length, 2, 'nothing is passed when nothing is set');
   const blank = parseDemoArgs(outcome.blank.slice(2));
   assert.deepEqual([blank.capacityName, blank.capacityId, blank.workspaceName], [undefined, undefined, DEFAULT_WORKSPACE_NAME]);
+  const deployed = parseDemoArgs(outcome.deployed.slice(2));
+  assert.deepEqual([deployed.capacityId, deployed.capacityName], [GUID, undefined], 'the capacity of the deployment is passed as --capacity-id, which the real parser reads');
+  assert.deepEqual(outcome.deployed_notes.filter((note) => /does not mention/.test(note)), [], 'nothing is left out for the real script');
   assert.ok(outcome.blank_plan[0].includes(`"${DEFAULT_WORKSPACE_NAME}"`), 'the default workspace is read from the real usage text');
   assert.ok(!/the two Aurora Retail demo models/.test(outcome.blank_plan[0]), 'the model names are read from the real usage text, not guessed');
   assert.ok(outcome.named_plan[0].includes('"My Aurora demo"') && outcome.named_plan[1].includes('becomes its Admin'));
+});
+
+test('the demo workspace goes on the capacity of the deployment when none is named, and a failed demo step leaves the summary that gives the address of the app', withPython, () => {
+  const outcome = inNotebook(`
+import io, tempfile
+from contextlib import redirect_stdout
+defaults = {name: globals()[name] for name in PARAMETER_NAMES}
+account_json = lambda: {"user": {"name": "me@contoso.com"}}
+CALLS = []
+
+def fake_probe(name, args, timeout=120):
+    """What the Azure CLI answers to the two reads of the capacity: the workspace of the deployment, and the capacities that the account can see."""
+    CALLS.append(list(args))
+    url = args[-1]
+    if url.endswith("/v1/workspaces/ws-1"):
+        return json.dumps({"id": "ws-1", "capacityId": "1111-aaaa"})
+    if url.endswith("/v1/capacities"):
+        return json.dumps({"value": [{"id": "9999-ppu", "displayName": "Premium Per User - Reserved"}, {"id": "1111-AAAA", "displayName": "Team F64"}]})
+    return ""
+
+probe = fake_probe
+
+def project(usage, body):
+    """A repository folder whose demo script runs body after --help, with the state that step 2 records for the environment contoso."""
+    folder = Path(tempfile.mkdtemp())
+    (folder / "scripts").mkdir()
+    script = "const argv = process.argv.slice(2);\\nif (argv.includes('--help')) { console.log(" + json.dumps(usage) + "); process.exit(0); }\\n" + body + "\\n"
+    (folder / "scripts" / "demo-models.mjs").write_text(script)
+    state = folder / "infra" / ".deployment" / "contoso" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"rayfin": {"portalUrl": "https://app.fabric.microsoft.com/groups/ws-1/apps/item", "workspaceId": "ws-1"}}))
+    return folder
+
+PRINT_ARGV = "console.log('ARGV:' + JSON.stringify(argv));"
+FAIL = "console.log('2 of the 7 capacities that this account can see are Active, so the script cannot choose'); process.exit(1);"
+
+def demo(folder, **changes):
+    global REPO_DIR
+    REPO_DIR = folder
+    CALLS.clear()
+    p = read_parameters({**defaults, "mode": "deploy", "subscription_id": "${GUID}", "environment": "contoso", "build_demo_models": True, **changes})
+    shown = io.StringIO()
+    with redirect_stdout(shown):
+        failure = try_demo_models(p)
+    text = shown.getvalue()
+    arguments = [json.loads(line[len("ARGV:"):]) for line in text.splitlines() if line.startswith("ARGV:")]
+    return {"argv": arguments[0] if arguments else None, "text": text, "failure": failure, "reads": len(CALLS), "p": p}
+
+NEW = ${JSON.stringify(NEW_USAGE)}
+NO_ID = NEW.replace("  --capacity-id <guid>       The capacity of a new workspace, by id.\\n", "")
+blank = demo(project(NEW, PRINT_ARGV))
+named = demo(project(NEW, PRINT_ARGV), fabric_capacity_name="My Capacity")
+no_id = demo(project(NO_ID, PRINT_ARGV))
+probe = lambda *args, **kwargs: ""
+unread = demo(project(NEW, PRINT_ARGV))
+probe = fake_probe
+failed = demo(project(NEW, FAIL))
+facts = state_facts("contoso")
+output = ["step 2 started", "Done. Open the app in Fabric:", "https://app.fabric.microsoft.com/groups/ws-1/apps/item"]
+result = {"blank": {k: v for k, v in blank.items() if k != "p"}, "named": {k: v for k, v in named.items() if k != "p"}, "no_id": {k: v for k, v in no_id.items() if k != "p"},
+          "unread": {k: v for k, v in unread.items() if k != "p"}, "failed": {k: v for k, v in failed.items() if k != "p"},
+          "with_failure": summary_lines(failed["p"], facts, output, failed["failure"]), "without": summary_lines(blank["p"], facts, output, blank["failure"])}
+`);
+  const { blank, named, no_id: noId, unread, failed } = outcome;
+
+  assert.deepEqual(blank.argv, ['--capacity-id', '1111-aaaa'], 'the demo workspace is created on the capacity that the workspace of the deployment is on');
+  assert.equal(blank.reads, 2, 'two reads: the workspace, then the capacities, for the name');
+  assert.match(blank.text, /Capacity: the workspace of the deployment is on "Team F64" \(1111-aaaa\), so the demo workspace is created there \(--capacity-id\)/);
+  assert.equal(blank.failure, '');
+
+  assert.deepEqual(named.argv, ['--capacity', 'My Capacity'], 'a capacity that is named wins');
+  assert.equal(named.reads, 0, 'and nothing is read from Fabric then');
+
+  assert.deepEqual(noId.argv, [], 'a script that does not name --capacity-id is not given it');
+  assert.match(noId.text, /the capacity of the deployment could not be read, so none is named[^]*a Premium Per User capacity counts/);
+
+  assert.deepEqual(unread.argv, [], 'when the capacity of the deployment cannot be read, the script chooses as before');
+  assert.match(unread.text, /fabric_capacity_name is blank and the capacity of the deployment could not be read/);
+
+  assert.ok(failed.failure.startsWith('scripts/demo-models.mjs stopped with exit code 1.'), failed.failure);
+  assert.match(failed.text, /\[WARNING\] The demo models were not built: scripts\/demo-models\.mjs stopped with exit code 1\./);
+  assert.match(failed.text, /The deployment itself is complete/);
+
+  const lines = outcome.with_failure.join('\n');
+  assert.match(lines, /App address: +https:\/\/app\.fabric\.microsoft\.com\/groups\/ws-1\/apps\/item/, 'the summary still gives the address of the app');
+  assert.match(lines, /Demo models: NOT built\. The deployment above is complete and the app works without them/);
+  assert.match(lines, /do_demo_models\(p\)/);
+  assert.ok(!outcome.without.join('\n').includes('NOT built'), 'a summary without a failure says nothing about the demo models');
 });
 
 test('the documentation names every parameter of the notebook', () => {
