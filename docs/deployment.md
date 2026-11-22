@@ -82,7 +82,7 @@ at once, says so, and lists the environments that are recorded. Each script refu
 ### The plan at a glance, and the two ways to run it
 
 [The deployment plan](../README.md#the-deployment-plan) in the README lists the phases in order (get ready, check, provision, deploy the app, approve the sign-in, open and verify, try it), who can do each and how long it takes.
-Phases 1 to 3 can be run from a terminal, as above, or from a **Fabric notebook** that installs Node.js, the Azure CLI and azd in its own session, downloads this repository, signs you in with a device code and runs the same scripts.
+Phases 1 to 3 can be run from a **Fabric notebook** (the recommended way: nothing to install on your computer), which installs Node.js, the Azure CLI and azd in its own session, takes this repository from a zip that you upload to it (or downloads it), signs you in with a device code and runs the same scripts, or from a terminal, as above.
 The notebook has a mode that creates nothing (`check`), one that deploys, one that brings only the Foundry Skills and agents up to date and a self-test, and it can build the demo models at the end; it never removes anything:
 [Deploy from a Fabric notebook](deploy-from-notebook.md). It keeps no state between sessions, so use the terminal when you deploy often, run several environments or want to remove a deployment later.
 

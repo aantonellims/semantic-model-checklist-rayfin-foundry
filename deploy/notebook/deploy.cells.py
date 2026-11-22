@@ -19,14 +19,17 @@
 #
 # Every step can be run again, so run the notebook again to update. The full guide is `docs/deploy-from-notebook.md` in the repository.
 #
-# **How to run it**
+# **Deploy in 5 steps**
 #
-# 1. Import this notebook into a Fabric workspace that is on a capacity. It uses the Python runtime (not Spark) and needs no lakehouse.
-# 2. Edit the parameters in the next cell. Leave `mode = "check"` the first time and fill in `subscription_id`.
-# 3. Select **Run all**. The notebook downloads the project, installs the tools it needs in this session and asks you to sign in: it prints a code
-#    and an address; open the address in a browser, enter the code and sign in.
-# 4. Read the result of the check. When it is clean, set `mode = "deploy"` and select **Run all** again. A first deployment takes about 20 to 30
-#    minutes; keep this tab open while it runs.
+# 1. **Check what you need** (the list is below, and in the README). This notebook uses the Python runtime (not Spark) and needs no lakehouse.
+# 2. **Get the project.** A public repository needs nothing: the notebook downloads it. For a private one, choose **Code, Download ZIP** on GitHub, open
+#    **Resources** in this notebook (the left pane), choose **Built-in** and upload the zip there.
+# 3. **Set the parameters** in the next cell: `subscription_id`, and for a private repository `source_zip = "builtin/<the name of the zip>"`. Leave
+#    `mode = "check"` the first time.
+# 4. **Select Run all.** The notebook installs the tools it needs in this session and asks you to sign in: it prints a code and an address; open the
+#    address in a browser, enter the code and sign in. Read the result of the check. When it is clean, set `mode = "deploy"` and select **Run all** again.
+#    A first deployment takes about 20 to 30 minutes; keep this tab open while it runs.
+# 5. **Open the app** at the address that the last cell prints. A tenant administrator approves its sign-in once (the last cell says how).
 #
 # **The modes**
 #
@@ -50,8 +53,8 @@
 # - The notebook never prints a token or a secret. The deployment state, which holds the client secret of the Foundry service principal, stays in the
 #   temporary folder of this session and is never printed.
 # - The Azure CLI sign-in is kept in that folder too. Both disappear when the session ends.
-# - A private fork needs a GitHub token. Put it in an Azure Key Vault secret and give its address in `github_token_secret`; it is read with
-#   `notebookutils` and sent to GitHub only.
+# - A private repository needs either its zip (upload it to the Resources of this notebook and set `source_zip`: nothing else to create) or a GitHub token.
+#   A token goes in an Azure Key Vault secret whose address you give in `github_token_secret`; it is read with `notebookutils` and sent to GitHub only.
 #
 # **Signing in without a device code (not tested)**
 #
@@ -60,14 +63,20 @@
 # same Azure and Entra rights as a person, and your Fabric tenant has to let service principals use the Fabric APIs.
 
 # %% tags=["parameters"]
-# Edit these values, then select Run all. Only mode and subscription_id need your attention at first.
+# Edit these values, then select Run all. Only mode, subscription_id and, for a private repository, source_zip need your attention at first.
+
+# ---- What to do ---------------------------------------------------------------------------------------------------------------------------
 mode = "check"                  # "check" (reads only), "deploy", "update-agents" or "selftest"
-environment = "smchecklist"     # 3 to 20 lowercase letters or digits; every name the deployment creates starts from it
-repo = "aantonellims/semantic-model-checklist-rayfin-foundry"
-ref = "main"                    # a branch, a tag or a commit of the repository
-github_token_secret = ""        # private fork only: the Azure Key Vault secret URL of a GitHub token that can read the repository
 subscription_id = ""            # the Azure subscription that will hold the Foundry resources (needed by check and deploy)
-tenant_id = ""                  # blank: the tenant of the account that signs in
+
+# ---- Where the project comes from ---------------------------------------------------------------------------------------------------------
+source_zip = ""                 # blank: download the project from GitHub (public). Private: the zip (Code, Download ZIP) uploaded to the Resources of this notebook, e.g. "builtin/semantic-model-checklist-rayfin-foundry-main.zip"
+repo = "aantonellims/semantic-model-checklist-rayfin-foundry"   # the GitHub download: owner/name
+ref = "main"                    # the GitHub download: a branch, a tag or a commit of the repository
+github_token_secret = ""        # a private repository without a zip: the Azure Key Vault secret URL of a GitHub token that can read it
+
+# ---- What is deployed, and where ----------------------------------------------------------------------------------------------------------
+environment = "smchecklist"     # 3 to 20 lowercase letters or digits; every name the deployment creates starts from it
 location = "swedencentral"      # Azure region of the Foundry resources
 model_capacity = ""             # blank: 600 thousand tokens per minute for the model deployment, or what is free when that is less (300 at least); a number sets it exactly
 fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models use it too
@@ -75,7 +84,9 @@ model_writes = "disabled"       # "enabled" lets the Improve page apply approved
 grant_admin_consent = False     # True approves the app's sign-in permissions for the whole tenant (needs an administrator)
 build_demo_models = False       # True also builds the two demo semantic models after a deployment, when the repository has the demo-models script
 demo_workspace_name = ""        # the workspace of the demo models; blank: the name that the demo-models script uses by default
-source_zip = ""                 # advanced: an https address, or a file of this session, of a zip of the repository, instead of the GitHub download
+
+# ---- Signing in ---------------------------------------------------------------------------------------------------------------------------
+tenant_id = ""                  # blank: the tenant of the account that signs in
 sp_client_id_secret = ""        # advanced: Key Vault secret URL holding a service principal's client id, to sign in without a device code
 sp_client_secret_secret = ""    # advanced: Key Vault secret URL holding that service principal's client secret
 
@@ -490,6 +501,20 @@ def read_secret(url):
     return utils.credentials.getSecret(vault, name)
 
 
+def local_zip(path_text):
+    """The zip file that `path_text` names in this session, or None. A path is taken as it is (for example /lakehouse/default/Files/x.zip); a relative path such
+    as builtin/x.zip, which is how a file uploaded to the Resources of the notebook is named, is also looked for in the Resources folder of the notebook."""
+    path = Path(path_text).expanduser()
+    if path.is_file():
+        return path
+    resources = getattr(notebook_utils(), "nbResPath", None)
+    if resources and not path.anchor:
+        inside = Path(resources) / path
+        if inside.is_file():
+            return inside
+    return None
+
+
 def read_parameters(values):
     """Takes the variables of the parameters cell (a dict such as globals()), checks them and returns them as one clean dict. A wrong value stops the
     notebook before anything is done."""
@@ -519,8 +544,9 @@ def read_parameters(values):
         problems.append('model_writes must be "enabled" or "disabled"')
     if len(p["demo_workspace_name"]) > 256 or not p["demo_workspace_name"].isprintable():
         problems.append("demo_workspace_name must be a workspace name of at most 256 characters")
-    if p["source_zip"] and not (p["source_zip"].lower().startswith("https://") or Path(p["source_zip"]).expanduser().is_file()):
-        problems.append("source_zip must be an https address or a file that exists in this session")
+    if p["source_zip"] and not (p["source_zip"].lower().startswith("https://") or local_zip(p["source_zip"])):
+        problems.append("source_zip is not a zip that this session can see: upload the zip to the Resources of this notebook (the left pane, Built-in, Upload) and give its path "
+                        "as builtin/<name>.zip; a zip in the default lakehouse of this notebook is /lakehouse/default/Files/<name>.zip; or give an https address")
     for name in ("github_token_secret", "sp_client_id_secret", "sp_client_secret_secret"):
         if p[name]:
             try:
@@ -619,13 +645,14 @@ def folder_stats(folder):
 def github_refusal(status, p):
     where = f"{p['repo']} at {p['ref']}"
     if status == 404:
-        return (f"GitHub does not have {where}, or the repository is private and the token is missing or cannot read it. Check repo and ref; for a "
-                "private repository set github_token_secret.")
+        return (f"GitHub does not have {where}, or the repository is private and the token is missing or cannot read it. Check repo and ref. For a "
+                "private repository, either upload its zip to the Resources of this notebook (Code, Download ZIP on GitHub) and set source_zip to builtin/<name>.zip, "
+                "or set github_token_secret.")
     if status == 401:
         return "GitHub refused the token of github_token_secret: it is wrong, expired or revoked."
     if status in (403, 429):
         return ("GitHub refused the download. The usual reason is the limit on anonymous downloads from this network; set github_token_secret, "
-                "which raises the limit.")
+                "which raises the limit, or upload the zip of the project to the Resources of this notebook and set source_zip to builtin/<name>.zip.")
     return f"GitHub answered HTTP {status} for {where}."
 
 
@@ -633,8 +660,11 @@ def fetch_repo_zip(p, archive):
     """Puts a zip of the repository at `archive` and says where it came from. The GitHub token, when there is one, goes to api.github.com only."""
     source = p["source_zip"]
     if source and not source.lower().startswith("https://"):
-        shutil.copyfile(Path(source).expanduser(), archive)
-        return "a file of this session"
+        found = local_zip(source)
+        if found is None:
+            raise FileNotFoundError(f"source_zip {source!r} is not a file of this session: upload the zip to the Resources of this notebook and give builtin/<name>.zip.")
+        shutil.copyfile(found, archive)
+        return f"the zip {found.name} of this session"
     if source:
         url, headers, origin = source, {}, f"{urlparse(source).netloc}"
     else:
@@ -650,10 +680,24 @@ def fetch_repo_zip(p, archive):
     return origin
 
 
+def replace_folder(source, target):
+    """Puts the folder source where target is, removing what is there. On Windows an antivirus scan or the search indexer can hold a folder that was just written, and
+    the removal or the rename is then refused for a moment, so it is tried again a few times. Fabric notebooks run on Linux, where the first try works."""
+    for attempt in range(8):
+        shutil.rmtree(target, ignore_errors=True)
+        try:
+            source.replace(target)
+            return
+        except OSError:
+            if attempt == 7:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+
+
 def unpack_repo(archive):
-    """Unpacks the zip into REPO_DIR and returns (commit, reused). The zip of a GitHub archive holds one folder named owner-repo-<commit>. When REPO_DIR
-    already holds that commit nothing is replaced, so the deployment state and the installed dependencies stay. A new commit replaces the folder
-    and keeps the deployment state."""
+    """Unpacks the zip into REPO_DIR and returns (version, reused). The zip of a GitHub archive holds one folder named owner-repo-<commit>, which is the version. The zip
+    that "Download ZIP" makes names its folder after the branch, so its own content (a hash of the file) stands for the version. When REPO_DIR already holds that version
+    nothing is replaced, so the deployment state and the installed dependencies stay. A new version replaces the folder and keeps the deployment state."""
     staging = WORK / "repo-new"
     shutil.rmtree(staging, ignore_errors=True)
     with zipfile.ZipFile(archive) as bundle:
@@ -661,16 +705,15 @@ def unpack_repo(archive):
     entries = list(staging.iterdir())
     top = entries[0] if len(entries) == 1 and entries[0].is_dir() else staging
     match = re.search(r"-([0-9a-f]{7,40})$", top.name)
-    commit = match.group(1) if match else "unknown"
+    commit = match.group(1) if match else "zip-" + hashlib.sha256(Path(archive).read_bytes()).hexdigest()[:10]
     marker = REPO_DIR / ".smc-commit"
-    if commit != "unknown" and marker.is_file() and marker.read_text().strip() == commit:
+    if marker.is_file() and marker.read_text().strip() == commit:
         shutil.rmtree(staging, ignore_errors=True)
         return commit, True
     state = REPO_DIR / "infra" / ".deployment"
     if state.is_dir():
         shutil.copytree(state, top / "infra" / ".deployment", dirs_exist_ok=True)
-    shutil.rmtree(REPO_DIR, ignore_errors=True)
-    top.replace(REPO_DIR)
+    replace_folder(top, REPO_DIR)
     shutil.rmtree(staging, ignore_errors=True)
     marker.write_text(commit + "\n")
     return commit, False
@@ -687,8 +730,9 @@ def download_repo(p):
     if not (REPO_DIR / "scripts" / "deploy.mjs").is_file():
         raise RuntimeError("This zip does not look like the project: scripts/deploy.mjs is not in it.")
     files, size = folder_stats(REPO_DIR)
-    kept = "; the folder of this commit was kept as it was" if reused else ""
-    return f"{origin}, commit {commit}, zip {zip_size / 1e6:.1f} MB, {files} files, {size / 1e6:.1f} MB unpacked{kept}"
+    kept = "; the folder of this version was kept as it was" if reused else ""
+    what = "version" if commit.startswith("zip-") else "commit"
+    return f"{origin}, {what} {commit}, zip {zip_size / 1e6:.1f} MB, {files} files, {size / 1e6:.1f} MB unpacked{kept}"
 
 
 def account_json():
@@ -983,9 +1027,10 @@ attempt(p, "outbound", check_outbound)
 # %% [markdown]
 # ## 2. The project
 #
-# Downloads the repository at `ref` as a zip from GitHub (the way FUAM's deployment notebook does), or from `source_zip`, and unpacks it. Running this
-# again in the same session keeps the folder when the commit is the same, with its deployment state and installed dependencies. The app's own
-# dependencies are installed by the project's scripts (`npm ci` in `rayfin-app`), so the notebook does not do it.
+# Takes the project from the zip in `source_zip` (a zip uploaded to the Resources of this notebook, such as `builtin/<name>.zip`, or a file of a lakehouse), or, when
+# that is blank, downloads the repository at `ref` as a zip from GitHub (the way FUAM's deployment notebook does), and unpacks it. Running this again in the same
+# session keeps the folder when the version is the same, with its deployment state and installed dependencies. The app's own dependencies are installed by the
+# project's scripts (`npm ci` in `rayfin-app`), so the notebook does not do it.
 
 # %%
 attempt(p, "repository", download_repo, p)

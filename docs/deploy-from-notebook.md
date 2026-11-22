@@ -1,53 +1,54 @@
 # Deploy from a Fabric notebook
 
-The [README](../README.md#deploy-it-in-your-tenant) and the [deployment guide](deployment.md) deploy from a terminal. This page describes the other way: a Fabric
-notebook, [`deploy/Deploy_Semantic_Model_Checklist.ipynb`](../deploy/Deploy_Semantic_Model_Checklist.ipynb), that you import into a Fabric workspace, set up in one cell
-and run with **Run all**. It installs what it needs in its own session, downloads this repository from GitHub, signs you in to Azure with a device code, and runs the same
+This is the recommended way to deploy, and **it needs nothing installed on your computer**: a Fabric notebook,
+[`deploy/Deploy_Semantic_Model_Checklist.ipynb`](../deploy/Deploy_Semantic_Model_Checklist.ipynb), that you import into a Fabric workspace, set up in one cell and run with **Run all**.
+It installs what it needs in its own session, takes the project from a zip that you uploaded to the notebook (or downloads it from GitHub), signs you in to Azure with a device code, and runs the same
 two scripts as the terminal route: `scripts/provision.mjs` (step 1: Azure, Microsoft Entra, Microsoft Foundry) and `scripts/deploy-rayfin.mjs` (step 2: the Fabric app).
-It does not re-implement them, so what [deployment.md](deployment.md) says about what each step creates still holds. The idea, and the way it downloads the project and
-updates it by running again, follow the deployment notebook of FUAM (Fabric Unified Admin Monitoring, in Microsoft's fabric-toolbox).
+It does not re-implement them, so what [deployment.md](deployment.md) says about what each step creates still holds. The idea, and the way it takes the project and
+updates it by running again, follow the deployment notebook of FUAM (Fabric Unified Admin Monitoring, in Microsoft's fabric-toolbox). The [README](../README.md#deploy-it-in-your-tenant) shows the five steps;
+the [deployment guide](deployment.md) is the reference for the terminal route.
 
 ## When to use it, and when to use the terminal
 
 | Use the notebook when | Use the terminal when |
 |---|---|
-| The person who deploys has a browser and a Fabric workspace, but no machine with Node.js, the Azure CLI and azd. | You have those tools, or can install them. |
-| You want a deployment that can be handed over: one cell of parameters, then Run all. | You deploy often, or several environments: your clone keeps the state of each. |
+| You have a browser and a Fabric workspace, but no machine with Node.js, the Azure CLI and azd, or you do not want to install them. | You have those tools, or can install them, and you deploy often. |
+| You want a deployment that can be handed over: one cell of parameters, then Run all. | You run several environments: your clone keeps the state of each. |
 | You are happy with the options in the table below. | You need an option the notebook does not have: your own names for the Azure resources, an existing workspace, another model. |
 | | You will want to remove the deployment, or update only the agents, later: both read the state that the first run recorded, and a notebook session does not keep it ([Update and remove](#update-and-remove)). |
 
 ## What you need
 
 - **A Fabric workspace on a capacity**, where you can create a notebook. The notebook uses the Python runtime, not Spark, and needs no lakehouse. The self-test ran on the default size (2 vCores, 16 GB of memory); a
-  deployment was not tried on any size.
+  deployment was not tried on any size. Use a standard session: Microsoft notes that reading and writing a relative path, which is how the uploaded zip is named, does not work in a high concurrency session.
 - **Permissions of the person who signs in**, the same as for the terminal route: Owner of the Azure subscription (or Contributor with User Access Administrator), permission to
   create Microsoft Entra app registrations, and an active Fabric capacity on which they can create a workspace and a Rayfin app. See [Permissions](deployment.md#permissions)
   and [Capacity and quota](deployment.md#capacity-and-quota). A tenant administrator turns on the Fabric tenant setting described in [Tenant settings](deployment.md#tenant-settings),
-  and approves the app's sign-in once ([step 7](#steps)).
+  and approves the app's sign-in once ([step 5](#steps)).
 - **Outbound internet access from the notebook session.** If your tenant restricts outbound traffic from workspaces (outbound access protection, managed private endpoints),
-  allow these addresses: `api.github.com` and `codeload.github.com` (the project), `nodejs.org` (Node.js), `pypi.org` and `files.pythonhosted.org` (the Azure CLI, installed with pip),
+  allow these addresses: `api.github.com` and `codeload.github.com` (the project, only when it is downloaded and not uploaded as a zip), `nodejs.org` (Node.js), `pypi.org` and `files.pythonhosted.org` (the Azure CLI, installed with pip),
   `azuresdkartifacts.z5.web.core.windows.net` (azd), `ms-feed-25.pkgs.visualstudio.com` (the npm packages of the Rayfin app, which the deployment installs), `login.microsoftonline.com`,
   `management.azure.com`, `graph.microsoft.com` and `api.fabric.microsoft.com` (Microsoft), and the Foundry endpoint that the deployment creates. The first cell that does something tests
   each address and names those it cannot reach.
-- **A GitHub token for a private fork**, kept in an Azure Key Vault secret that the person who runs the notebook can read ([Security](#security)). This repository is private for now,
-  so it applies to it too.
+- **The project.** For a public repository nothing: the notebook downloads it. For a private one (this repository is private for now), the zip that GitHub makes of it (**Code**, **Download ZIP**, which needs read access to the
+  repository), uploaded to the Resources of the notebook (up to 100 MB a file; the project is about 7 MB). A GitHub token kept in an Azure Key Vault secret is the other way ([Security](#security)).
 - **Model quota** in the region, as for the terminal route. The check says how much is free.
 
 ## Steps
 
-1. **Get the notebook.** Download `deploy/Deploy_Semantic_Model_Checklist.ipynb` from the repository (the raw file, or a release that carries it; it is the same file). For a private
-   repository, someone who can read it downloads the file.
-2. **Import it.** In Fabric, open a workspace that is on a capacity, choose **Import** and then **Notebook**, and select the file. It opens as a Python notebook.
-3. **Set the parameters.** Edit the second cell, the one with the parameters ([the table below](#the-parameters)). The first time, leave `mode = "check"` and fill in `subscription_id`.
-   For a private repository, also `github_token_secret`.
-4. **Select Run all.** The notebook checks the parameters, tests the network, downloads the project, installs the tools it lacks (a few minutes the first time, mostly the Azure CLI),
+1. **Check what you need** ([above](#what-you-need)).
+2. **Get the notebook and the project.** On the GitHub page of the repository choose **Code**, **Download ZIP**, keep the zip, and unzip a copy to take `deploy/Deploy_Semantic_Model_Checklist.ipynb` out of it (or download that
+   file alone with **Raw**; it is the same file). In Fabric, open a workspace that is on a capacity, choose **Import**, **Notebook**, **From this computer**, and select the file. It opens as a Python notebook. In the
+   left pane choose **Resources**, then **Built-in**, and **Upload** the zip (do not unzip it). A public repository needs no zip. A zip in a lakehouse also works: add that lakehouse to the notebook as its default one and give the path
+   `/lakehouse/default/Files/<name>.zip`.
+3. **Set the parameters.** Edit the second cell, the one with the parameters ([the table below](#the-parameters)). The first time, leave `mode = "check"` and fill in `subscription_id`, and for a private repository
+   `source_zip = "builtin/<the name of the zip>"`.
+4. **Select Run all.** The notebook checks the parameters, tests the network, unpacks the project, installs the tools it lacks (a few minutes the first time, mostly the Azure CLI),
    and then asks you to sign in: a box with an address and a code appears in the output. Open the address in a browser, enter the code and sign in with the account described above.
-   The code is valid for about 15 minutes, and the cell waits.
-5. **Read the check.** It prints the same list as `node scripts/preflight.mjs`, then a preview of the Azure part. Each line that fails says how to fix it. Nothing is created in this mode. When the
-   check is clean, set `mode = "deploy"` and select **Run all** again.
-6. **Wait for the deployment.** It runs the checks of both steps, then step 1 (about 12 to 20 minutes), then step 2 (about 7 to 8 minutes), and shows the output of the scripts as it comes. Keep the
-   tab open. If a step fails, the notebook stops there with that script's own message; fix the cause and run again, which continues where it stopped.
-7. **Read the summary and approve the sign-in.** The last cell gives the address of the app and the workspace, then what the deployment script printed at its end, including the address that a tenant
+   The code is valid for about 15 minutes, and the cell waits. The check prints the same list as `node scripts/preflight.mjs`, then a preview of the Azure part; each line that fails says how to fix it, and nothing is
+   created in this mode. When the check is clean, set `mode = "deploy"` and select **Run all** again. It runs the checks of both steps, then step 1 (about 12 to 20 minutes), then step 2 (about 7 to 8 minutes), and shows
+   the output of the scripts as it comes. Keep the tab open. If a step fails, the notebook stops there with that script's own message; fix the cause and run again, which continues where it stopped.
+5. **Read the summary and approve the sign-in.** The last cell gives the address of the app and the workspace, then what the deployment script printed at its end, including the address that a tenant
    administrator opens once to approve the app's sign-in (or `grant_admin_consent = True` for an administrator who runs the notebook). The reasons are in [Approve the sign-in](deployment.md#approve-the-sign-in-once-a-tenant-administrator).
 
 ## The parameters
@@ -55,12 +56,12 @@ updates it by running again, follow the deployment notebook of FUAM (Fabric Unif
 | Parameter | Default | What it is | Passed to the scripts as |
 |---|---|---|---|
 | `mode` | `"check"` | `"check"`, `"deploy"`, `"update-agents"` or `"selftest"`. See [the modes](#the-modes). | |
-| `environment` | `"smchecklist"` | 3 to 20 lowercase letters or digits. Every name the deployment creates starts from it, and it selects the state. | `--environment` |
-| `repo` | the project's repository | `owner/name` of the repository to download. A fork can be used. | |
-| `ref` | `"main"` | A branch, a tag or a commit. A new commit replaces the downloaded project in the session and keeps its deployment state. | |
-| `github_token_secret` | blank | The Azure Key Vault secret URL of a GitHub token, for a private repository, such as `https://<vault>.vault.azure.net/secrets/<name>`. Blank means an anonymous download. | |
 | `subscription_id` | blank | The Azure subscription that will hold the Foundry resources. Needed by `check` (without it the Azure preview is skipped) and by `deploy`. | `--subscription` |
-| `tenant_id` | blank | The tenant to sign in to. Blank means the tenant of the account that signs in. | `az login --tenant` |
+| `source_zip` | blank | Where the project comes from. Blank means the GitHub download of `repo` at `ref`. A zip that you uploaded to the Resources of the notebook is `"builtin/<name>.zip"` (a relative path, and `./builtin/<name>.zip` is the same); a zip in the default lakehouse of the notebook is `"/lakehouse/default/Files/<name>.zip"`; an `https` address also works (a mirror, a release asset). The zip that GitHub makes with **Code**, **Download ZIP** is the one to upload; it is told apart from another version by its content, so running again with the same zip keeps the unpacked project. No GitHub token is involved. | |
+| `repo` | the project's repository | `owner/name` of the repository to download when `source_zip` is blank. A fork can be used. | |
+| `ref` | `"main"` | A branch, a tag or a commit, for the GitHub download. A new commit replaces the downloaded project in the session and keeps its deployment state. | |
+| `github_token_secret` | blank | The Azure Key Vault secret URL of a GitHub token, for a private repository that you download instead of uploading its zip, such as `https://<vault>.vault.azure.net/secrets/<name>`. Blank means an anonymous download. | |
+| `environment` | `"smchecklist"` | 3 to 20 lowercase letters or digits. Every name the deployment creates starts from it, and it selects the state. | `--environment` |
 | `location` | `"swedencentral"` | The Azure region of the Foundry resources. | `--location` |
 | `model_capacity` | blank | Thousand tokens per minute of the model deployment. Blank means 600, or what is free when that is less (300 at least; the check says what is free), and a number sets it exactly and is never lowered. [Model and quota](deployment.md#model-and-quota). | `--model-capacity` |
 | `fabric_capacity_name` | blank | The Fabric capacity on which the workspace is created. Blank means the only active capacity you can use; with several, the run stops and lists them, and you set this. The demo models, when asked for, are built on the same capacity. | `--capacity-name`, and `--capacity` of the demo-models script |
@@ -68,7 +69,7 @@ updates it by running again, follow the deployment notebook of FUAM (Fabric Unif
 | `grant_admin_consent` | `False` | `True` approves the app's sign-in permissions for the whole tenant. It needs a Global Administrator, Privileged Role Administrator or Cloud Application Administrator. | `--grant-admin-consent` |
 | `build_demo_models` | `False` | `True` also builds the two demo semantic models of the repository (the fictional retailer Aurora Retail, one model built generically and one prepared for AI) after a deployment, with the repository's demo-models script (`demo-models.mjs` in its `scripts` folder), when the downloaded version of the repository has it. Without the script the cell says so and does nothing. It applies to `mode = "deploy"` only. The account that signs in creates the workspace and becomes its Admin; nobody else is added. | |
 | `demo_workspace_name` | blank | The workspace of the demo models. Blank means the default name of the demo-models script (`SMC Demo - Aurora Retail`). The script creates the workspace when it does not exist, on the capacity of `fabric_capacity_name`, and uses one that exists as it is. | `--workspace-name` of the demo-models script |
-| `source_zip` | blank | Advanced. An `https` address, or a file of the session, of a zip of the repository, used instead of the GitHub download: a mirror, a release asset, a copy of a private fork. The GitHub token is never sent to it. | |
+| `tenant_id` | blank | The tenant to sign in to. Blank means the tenant of the account that signs in. | `az login --tenant` |
 | `sp_client_id_secret`, `sp_client_secret_secret` | blank | Advanced. Key Vault secret URLs that hold the client id and the client secret of a service principal. With both and `tenant_id`, the notebook signs in with it and asks nobody ([Signing in without a device code](#signing-in-without-a-device-code)). | |
 
 A parameter that is blank leaves its option out, so the default of the script applies. Names that the terminal route lets you choose (the resource group, the Foundry account and project,
@@ -89,8 +90,10 @@ When the notebook is run by a pipeline, a schedule or the job API, Fabric overri
 
 1. **Parameters and session.** Checks every parameter (a wrong one stops the run before anything is done), keeps the Azure CLI's sign-in in a temporary folder of the session, prints the runtime
    (Python, CPU, memory, disk) and tests the addresses listed above.
-2. **The project.** Downloads the repository at `ref` as a zip through the GitHub API, like FUAM's notebook, or from `source_zip`, and unpacks it to a folder of the session. The GitHub token, if
-   there is one, is read with `notebookutils` and sent to `api.github.com` only. The notebook does not run `npm ci`: `scripts/deploy-rayfin.mjs` installs the app's dependencies itself, on the first run.
+2. **The project.** Takes the zip from `source_zip` (a zip uploaded to the Resources of the notebook, a file of a lakehouse, or an address), or, when that is blank, downloads the repository at `ref` as a zip
+   through the GitHub API, like FUAM's notebook, and unpacks it to a folder of the session. The GitHub token, if there is one, is read with `notebookutils` and sent to `api.github.com` only. A zip is known by the
+   commit in the name of its folder (GitHub's API) or, for the zip of **Download ZIP** whose folder is named after the branch, by a hash of its content: the same version again keeps the folder, its deployment state
+   and its installed dependencies. The notebook does not run `npm ci`: `scripts/deploy-rayfin.mjs` installs the app's dependencies itself, on the first run.
 3. **The tools.** Uses a Node.js of line 20, 22 or 24, an Azure CLI of 2.50 or newer and an azd of 1.37 or newer when the session has them. Otherwise it installs them in a folder of the session, without
    administrator rights: Node.js from the portable archive of nodejs.org (its SHA-256 checked against nodejs.org's list), the Azure CLI with pip into a virtual environment of its own, azd from the
    archive that `https://aka.ms/install-azd.sh` also uses. A rerun in the same session reuses them.
@@ -137,6 +140,8 @@ This path was **not** tested, and the terminal route's [Non-interactive deployme
 - **State stays in the session.** The deployment state, `infra/.deployment/<environment>/state.json`, holds the client secret of the Foundry service principal, and the Azure CLI's sign-in cache holds refresh tokens. Both live in
   a temporary folder of the session, and are gone when it ends. The notebook never prints the state file; its summary reads only the fields that are safe to show. The secrets the app needs are kept as Rayfin secrets by step 2, as in the
   terminal route. Anyone who can open the session while it runs, or run code in the notebook, has what it has: keep the workspace to the people who may deploy.
+- **The zip of a private repository** holds no secret of its own, but it is the code of the project: upload it only to a workspace whose members may read it, and delete it from the Resources when the deployment is done. It needs no
+  GitHub token, which is why it is the way to start with.
 - **A GitHub token for a private fork** is a secret too. Keep it in Azure Key Vault, with the least access that works (a fine-grained token that can only read this repository), and give the secret's address in `github_token_secret`. It
   is read with `notebookutils.credentials.getSecret`, held in memory, and sent only to `api.github.com`; `source_zip` never receives it.
 - **Downloads are checked where a check exists:** Node.js against the SHA-256 list of nodejs.org. The Azure CLI comes from PyPI and azd from Microsoft's release archive over HTTPS; neither has a published checksum that the notebook checks.
@@ -147,8 +152,9 @@ This path was **not** tested, and the terminal route's [Non-interactive deployme
 | Symptom | Cause and fix |
 |---|---|
 | The first cell lists addresses as "NOT reachable" | The workspace cannot open outbound connections. Allow the addresses in [What you need](#what-you-need), or deploy from a terminal. |
-| `GitHub does not have ... or the repository is private` | The repository is private or `repo` and `ref` are wrong. For a private repository, set `github_token_secret` to a Key Vault secret that holds a token that can read it. |
-| `GitHub refused the download` | The limit on anonymous downloads from your network is used up. Set `github_token_secret`; a token raises the limit. |
+| `GitHub does not have ... or the repository is private` | The repository is private or `repo` and `ref` are wrong. For a private repository, upload its zip to the Resources of the notebook and set `source_zip = "builtin/<name>.zip"` (no token needed), or set `github_token_secret` to a Key Vault secret that holds a token that can read it. |
+| `GitHub refused the download` | The limit on anonymous downloads from your network is used up. Upload the zip and set `source_zip`, or set `github_token_secret`; a token raises the limit. |
+| `source_zip is not a zip that this session can see` | The path does not name a file. A zip uploaded to the Resources is `builtin/<name>.zip`, with the name exactly as the Resources pane shows it; a zip in a lakehouse is `/lakehouse/default/Files/<name>.zip`, and the lakehouse has to be the default one of the notebook (restart the session after pinning it). A high concurrency session cannot read a relative path (Microsoft's note on notebook resources): use a standard session. |
 | `Key Vault secrets can be read only inside a Fabric notebook` | The notebook ran outside Fabric. `github_token_secret` and the service principal secrets need `notebookutils`. |
 | The device code expired, or `az login` stopped | The code is valid for about 15 minutes. Select **Run all** again, or run the sign-in cell again, and finish the sign-in sooner. |
 | The sign-in is refused by a policy | Your tenant may block the device-code flow for this account. Use [the service principal sign-in](#signing-in-without-a-device-code), or deploy from a terminal. |
@@ -172,14 +178,19 @@ Tested while writing this page (2026-11-20), and what it showed:
   that cannot be tried without Fabric (versions, Node.js archive selection, Key Vault addresses, hiding of tokens, the command runner, keeping the state across a rerun) behave as intended, and every option the notebook
   passes is accepted by the parser of the script that receives it, with the effect the parameter names. The demo step is tested against a stub of the demo-models script (options passed only when they are set and the
   usage text names them, an older script that lacks `--capacity`, a script whose usage text cannot be read, a repository without the script) and against the real usage text and argument parser of `demo-models.mjs`.
-- **On a Windows ARM64 computer, with Python 3.12:** all cells, run in one namespace as a kernel would, in `selftest` mode (the tools were found, not installed; the project was unpacked from a zip of the repository; every
-  script started with `--help`; a device-code sign-in was started and stopped), and in `check` mode against a real subscription (the preflight and the Azure preview ran and created nothing; it correctly reported that the
-  subscription had less model quota free than the default asks for).
+- **On a Windows ARM64 computer, with Python 3.12:** all cells, run in one namespace as a kernel would, in `selftest` mode (the tools were found, not installed; the project was unpacked from a zip made like the one that GitHub's
+  **Code**, **Download ZIP** makes, whose folder is named after the branch, so its version is a hash of the zip, `zip-<hash>`; every script started with `--help`; a device-code sign-in was started and stopped), and in `check` mode
+  against a real subscription (the preflight and the Azure preview ran and created nothing; on 2026-11-22 the only problem it reported was that every Fabric capacity of that tenant was paused, and the preview listed the resource group,
+  the Foundry account, project and model deployment, and one role assignment).
 - **In Fabric:** the self-test, run as a job in a demo workspace. It passed: the tools were installed in 55 s together, the project was downloaded and unpacked in 1 s, the five scripts started, and Microsoft Entra
   issued a device code. [The Fabric self-test](#the-fabric-self-test) has the numbers.
 
 **Not tested**, and why:
 
+- **The five steps as a person follows them in Fabric**, changed on 2026-11-22 and **not run in Fabric since**: all six Fabric capacities of the lab were paused that day, and these scripts never resume a capacity, so the notebook could neither be
+  imported nor run as a job. That covers the **upload of the zip to the Resources** and a relative path such as `builtin/<name>.zip` as Fabric resolves it (the code looks for the path as given, then under `notebookutils.nbResPath`; the tests use a stand-in
+  for that folder), a path in a lakehouse, and the first cell's table of reachable addresses with no GitHub address needed. What is tested is described above; what Microsoft documents about the Resources (a relative `builtin/` path, 100 MB a file) is what the
+  instructions rest on.
 - A **device-code sign-in completed by a person**, and therefore everything after it: a `deploy` run (step 1 and step 2 from the notebook), `update-agents`, the summary of a real deployment, and the removal command. The scripts
   they run are the ones the terminal route uses and has validated; what is new, and untried, is running them in a Fabric session.
 - The **service principal sign-in**, and a **GitHub token read from Azure Key Vault** (`github_token_secret`): no Key Vault was available. The self-test downloaded the private repository through `source_zip` instead.
