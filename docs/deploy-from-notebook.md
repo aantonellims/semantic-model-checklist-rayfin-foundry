@@ -116,7 +116,9 @@ When the notebook is run by a pipeline, a schedule or the job API, Fabric overri
 **Update.** Run the notebook again with the same parameters and `mode = "deploy"`. Every step of the scripts is safe to run again, and an update is a rerun, as in [Re-running](deployment.md#re-running).
 Set `ref` to the branch, tag or commit you want. In the same session, a rerun keeps the downloaded project and its state when the commit is the same, and carries the state over when it is another.
 In a new session nothing is kept: step 1 then finds what exists by its name and adds a new client secret to the existing app registration, as [Where state lives](deployment.md#where-state-lives) describes for a lost state
-file. That case is reasoned from the scripts, not tried ([What was tested](#what-was-tested)). `mode = "update-agents"` changes only the Foundry Skills and agents and works only in the session that deployed.
+file, and step 2 uses the workspace of that name and updates the same app item with `rayfin up`. That was tried ([What was tested](#what-was-tested)): it also showed that the model deployment was taken for a new one and lowered
+to what the quota had left beside it, which the preflight now avoids by looking for the deployment in Azure and keeping its capacity. `mode = "update-agents"` changes only the Foundry Skills and agents (an agent whose content did not change is not
+published again) and works only in the session that deployed.
 
 **Remove.** The notebook never removes anything. To remove a deployment, run this in a new cell of the same notebook, in the session that deployed, with the environment you used:
 
@@ -124,7 +126,10 @@ file. That case is reasoned from the scripts, not tried ([What was tested](#what
 run(["node", "scripts/teardown.mjs", "--environment", "smchecklist", "--yes"], "teardown", cwd=REPO_DIR)
 ```
 
-It is the command `node scripts/teardown.mjs --environment <environment> --yes`, which [Remove everything](deployment.md#remove-everything) describes (without `--yes` it only prints what it would delete). It reads the state
+It is the command `node scripts/teardown.mjs --environment <environment> --yes`, which [Remove everything](deployment.md#remove-everything) describes (without `--yes` it only prints what it would delete; `--delete-workspace` also deletes the Fabric workspace, but only one
+that the deployment itself created, so a workspace that a rerun found by its name is kept). It was tried in the session that had deployed (2026-11-22): the plan listed the app, the Azure resource group with the Foundry account and the two app registrations
+and deleted nothing; the run then deleted the app, the resource group **and purged the soft-deleted Foundry account**, deleted the two app registrations and removed the local record, and a check afterwards found no resource group, no soft-deleted account and no app registration
+or service principal of the environment. It reads the state
 file, so it works only while the session that deployed is still alive: a session ends after about 20 minutes without a cell running (the one of the test ended 18 minutes after its last cell, and its state went with it), so remove a
 deployment that you only wanted to try in the same sitting. After that, remove the deployment from a terminal, or by hand: the resource group `rg-<environment>-foundry` (and purge the soft-deleted Foundry account: `az cognitiveservices account list-deleted`
 shows it, then `az cognitiveservices account purge --name <account> --resource-group rg-<environment>-foundry --location <location>`), the two app registrations `sp-<environment>-rayfin` and `sp-<environment>-rayfin-signin`, and the app item in
@@ -221,15 +226,29 @@ Tested while writing this page (2026-11-20), and what it showed:
   the build that `rayfin up` runs, took 21 s. The app's dependencies and its build therefore work in a notebook session, with about 17 GB of disk left. The notebook was then put back exactly as the zip has it (no test cell,
   no lakehouse, only the zip in the Resources) and run again as a job in a fresh session: it completed, in 81 s, which is how a passed self-test ends.
 
+- **In Fabric, every mode of the notebook, then the whole app on that deployment (2026-11-22, an F32 capacity; the details and the numbers are in [the validation notes](validation.md#every-notebook-mode-and-the-whole-app-on-a-fresh-deployment-2026-11-22-f32)).** The zip was in the Files of a lakehouse (`source_zip = /lakehouse/default/Files/<name>.zip`).
+  - `selftest`, run as a job in a fresh session: 96 s. `check`: the first code expired unanswered, after 15 minutes, and the notebook said so and what to do; the second was answered, 565 s after it was shown, by a person at the keyboard
+    (this tenant asks for a passkey that a headless browser cannot give), and the check ended clean, with the preview of the Azure part and nothing created.
+  - The first deployment of the round was made from a terminal with the same two scripts, because of that passkey. A transient failure of azd stopped it at one agent, which led to a retry in the script
+    ([#36](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/36)).
+  - `mode = "deploy"` **in a new session**, with `model_writes` changed from `enabled` to `disabled` and the demo models asked for: 11 minutes. Step 1 found everything by its name and added a client secret to the existing app registration; step 2
+    used the workspace of that name, **updated the same app item** with `rayfin up`, left the sign-in app and the tenant approval as they were, and set the seven secrets (`MODEL_WRITES` now `disabled`); the demo models were updated in place
+    (the same item ids), refreshed and checked in 49 s. It also lowered the model deployment from 600 to 507: the preflight had taken the deployment for a new one. That is fixed
+    ([#37](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/37)): without the local record the preflight looks for the deployment in Azure and keeps its capacity.
+  - `mode = "update-agents"` in the same session: the eight agents were reported unchanged and not published again, and `scripts/smoke.mjs` (in a cell that is not in the repository) ended with exit code 0 and its one expected warning.
+    A deployment from a zip of another version in that session carried the state over and updated the app in place.
+  - **The removal from the notebook**: in the session that had deployed, a cell with `node scripts/teardown.mjs --environment smcfull --yes --delete-workspace`, after one without `--yes` that only printed the plan. It deleted the app, the Azure resource group
+    and, with it, the soft-deleted Foundry account (purged), the two app registrations and the local record; a check from outside found nothing of the environment left (no resource group, no soft-deleted account, no app registration or service principal).
+    It kept the workspace, because the deployment had not created it (the rerun found it by its name); the workspace was deleted by hand.
+  - The app, on that deployment, page by page: **Review** (8 of 8 steps, 61 of 61 checks), **Evaluate** (17 of 17 steps, 89 % on 25 questions), **Improve** with its apply (18 of 18 steps, 11 files changed and read back from Fabric, and the exported ZIP applied
+    with its own kit), **Evaluate** again on the improved model, the **final approval** in the Fabric portal (23 of 23 steps once the journey's own step was fixed, [#38](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/38)), and the AI ready model's Review and Evaluate
+    (20 of 20 steps, 100 %). Evaluate fell to 60 % on the improved model, which is an effect in the app, not in the deployment ([#39](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/39), a draft).
+
 **Not tested**, and why:
 
-- **A full review from the browser on that deployment** (**Run full checklist**, then **Improve** and **Evaluate**): the test stopped after **Load model** and one call to an agent, because the computer of the test locked. The app's
-  reviews were validated that way, with the same code, on an earlier deployment ([the validation notes](validation.md)).
-- **The removal from the notebook**, the cell that runs `teardown.mjs` in the session that deployed: the computer of the test locked, and the session ended 18 minutes after its last cell, taking the state with it. The test deployment was
-  removed by hand instead, with the list in [Update and remove](#update-and-remove) (the resource group and the purge of the Foundry account, the two app registrations, the workspaces), and a check afterwards found nothing of it left.
-- A **zip in a lakehouse** (a path of the default lakehouse of the notebook), and a **download from GitHub in the notebook**: the repository is private. `update-agents` was not run either.
+- A **download from GitHub in the notebook**: the repository is private. The zip routes were tried instead: the Resources of the notebook (the earlier round) and the Files of a lakehouse (this one).
 - The **service principal sign-in**, and a **GitHub token read from Azure Key Vault** (`github_token_secret`): no Key Vault was available. The self-test downloaded the private repository through `source_zip` instead.
-- A **rerun in a new session** (an update when the state of the first run is gone), and `rayfin up` finding an existing app without its local deployment record.
+- A **first deployment from the notebook** was not repeated in this round (the first deployment of the round came from a terminal, for the passkey); the earlier round made one from the notebook, in about 14 minutes on an F2 capacity.
 - The tool installation on **macOS or Windows**: the notebook installs tools on Linux only, the system of Fabric notebooks. On another system it uses the tools it finds.
 
 ## The Fabric self-test
