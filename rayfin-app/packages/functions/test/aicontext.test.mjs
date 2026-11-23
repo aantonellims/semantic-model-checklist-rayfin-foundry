@@ -325,6 +325,28 @@ test('a text longer than the limit loses its last tables, says so, and never exc
   assert.equal(AI_CONTEXT_LIMIT, 60_000);
 });
 
+test('a model with a hundred relationships whose keys are hidden still lists every one of them', () => {
+  const dimensions = Array.from({ length: 100 }, (_, index) => `Dim${String(index).padStart(3, '0')}`);
+  const files = new Map([
+    ['definition/tables/Fact.tmdl', tmdl('table Fact', '\tcolumn Amount', ...dimensions.flatMap((name) => [`\tcolumn ${name}Key`, '\t\tdataType: int64', '']))],
+    ...dimensions.map((name) => [`definition/tables/${name}.tmdl`, tmdl(`table ${name}`, '\tcolumn Key', '\t\tdataType: int64', '', '\tcolumn Label', '\t\tdataType: string', '')]),
+    ['definition/relationships.tmdl', dimensions.map((name, index) => tmdl(`relationship r${index}`, `\tfromColumn: Fact.${name}Key`, `\ttoColumn: ${name}.Key`, '')).join('\n')],
+    ['Copilot/schema.json', json({
+      tables: [
+        { name: 'Fact', visibility: 'Visible', columns: [{ name: 'Amount', visibility: 'Visible' }, ...dimensions.map((name) => ({ name: `${name}Key`, visibility: 'Hidden' }))], measures: [] },
+        ...dimensions.map((name) => ({ name, visibility: 'Visible', columns: [{ name: 'Key', visibility: 'Hidden' }, { name: 'Label', visibility: 'Visible' }], measures: [] })),
+      ],
+    })],
+  ]);
+  const context = buildAiContext(files, info);
+  assert.equal(context.relationships.length, 100);
+  assert.ok(context.relationships.every((relationship) => relationship.keysHidden));
+  const text = renderAiContext(context);
+  const section = text.slice(text.indexOf('Relationships (many side -> one side):'), text.indexOf('Tables ('));
+  assert.equal(section.split('\n').filter((line) => line.startsWith('- ')).length, 100, 'every relationship is listed');
+  assert.ok(!section.includes('not shown'), 'none is left out for want of room');
+});
+
 test('a long list of verified answers cannot push the tables out of the text', () => {
   const answers = Object.fromEntries(Array.from({ length: 60 }, (_, index) => [`Copilot/VerifiedAnswers/definitions/fa${String(index).padStart(6, '0')}-0000-4000-8000-00000000e002/definition.json`, json({ triggerPrompts: Array.from({ length: 25 }, (_, prompt) => ({ prompt: `Question ${index} variant ${prompt} ${'y'.repeat(250)}` })) })]));
   const context = buildAiContext(withFiles(answers), info);

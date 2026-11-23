@@ -242,7 +242,7 @@ Tested while writing this page (2026-11-20), and what it showed:
     It kept the workspace, because the deployment had not created it (the rerun found it by its name); the workspace was deleted by hand.
   - The app, on that deployment, page by page: **Review** (8 of 8 steps, 61 of 61 checks), **Evaluate** (17 of 17 steps, 89 % on 25 questions), **Improve** with its apply (18 of 18 steps, 11 files changed and read back from Fabric, and the exported ZIP applied
     with its own kit), **Evaluate** again on the improved model, the **final approval** in the Fabric portal (23 of 23 steps once the journey's own step was fixed, [#38](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/38)), and the AI ready model's Review and Evaluate
-    (20 of 20 steps, 100 %). Evaluate fell to 60 % on the improved model, which is an effect in the app, not in the deployment ([#39](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/39), a draft).
+    (20 of 20 steps, 100 %). Evaluate fell to 60 % on the improved model, which was an effect in the app, not in the deployment, and is fixed ([#39](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/39)): the same questions scored 89 % again.
 
 **Not tested**, and why:
 
