@@ -34,6 +34,7 @@ What it does
   --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
   --parallel <n>          review: how many backend steps the page runs at the same time, 1 to 4 (default: what the browser kept; the page starts with 1)
   --skip <kinds>          review: leave these kinds of check out of the review before it runs: important, nice, or important,nice (the showstoppers always run)
+  --reuse                 review: turn on "Reuse conversations" (the quick checks of one agent go on in one conversation; it applies with one step at a time, so it cannot be combined with --parallel above 1)
   --min-questions <n>     how many answerable questions the assistant must have written for Evaluate to count as working (default 20; a tiny model supports fewer)
   --wait <minutes>        start by waiting up to that long for the model's capacity to answer (local rig only; default: do not wait)
 
@@ -52,7 +53,7 @@ export function parseE2eArgs(argv) {
     const flag = argv[index];
     if (!flag.startsWith('--')) throw new Error(`Unexpected argument "${flag}".\n${USAGE}`);
     const key = flag.slice(2);
-    if (['headed', 'no-build', 'help', 'keep-applied', 'quick-wins', 'keep-questions'].includes(key)) { options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = true; continue; }
+    if (['headed', 'no-build', 'help', 'keep-applied', 'quick-wins', 'keep-questions', 'reuse'].includes(key)) { options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = true; continue; }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`--${key} needs a value.\n${USAGE}`);
     index += 1;
@@ -89,7 +90,8 @@ export function parseE2eArgs(argv) {
   if (options.apply !== undefined && !options.phases.includes('improve') && !options.phases.includes('approve')) throw new Error('--apply belongs to the improve and approve phases, which --phases leaves out.');
   if (options.keepApplied && (options.apply === undefined || !options.phases.includes('improve'))) throw new Error('--keep-applied belongs to the apply of the improve phase: it needs --apply "<the model\'s exact name>" and improve in --phases.');
   if (options.keepQuestions && !options.phases.includes('evaluate')) throw new Error('--keep-questions belongs to the evaluate phase, which --phases leaves out.');
-  if ((options.parallel !== undefined || options.skip !== undefined) && !options.phases.includes('review')) throw new Error('--parallel and --skip belong to the review phase, which --phases leaves out.');
+  if ((options.parallel !== undefined || options.skip !== undefined || options.reuse) && !options.phases.includes('review')) throw new Error('--parallel, --skip and --reuse belong to the review phase, which --phases leaves out.');
+  if (options.reuse && options.parallel > 1) throw new Error('--reuse goes with one step at a time: the quick checks of an agent can only go on in one conversation when no other step runs at the same time. Use --parallel 1 or leave --parallel out.');
   // The approval turns the two Copilot settings of the model on and then puts them back: that is a write to the model, to be asked for as the apply of Improve is.
   if (options.phases.includes('approve') && options.apply === undefined) throw new Error(`--phases with approve needs --apply "${options.model}": the approval changes the model's two Copilot settings (and puts them back), so name the model again, and use a copy you own.`);
   // The plan of the Improve page and the sign-offs of the approval are made of the findings of a Review; a rig that starts with the journey has none to resume.

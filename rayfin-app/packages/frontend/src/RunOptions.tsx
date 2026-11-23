@@ -12,17 +12,19 @@ const HINTS: Record<Tier, string> = {
 };
 
 /**
- * What the person can choose before the checks run: which kinds of check to run (the showstoppers always do, and the score is read out of what ran), and how many
- * backend steps to run at the same time (more is sooner, and needs more of the model quota).
+ * What the person can choose before the checks run: which kinds of check to run (the showstoppers always do, and the score is read out of what ran), how many
+ * backend steps to run at the same time (more is sooner, and needs more of the model quota), and whether the quick checks of one agent go on in one conversation.
  */
-export function RunOptions({ scope, counts, parallel, disabled, onScope, onParallel }: {
+export function RunOptions({ scope, counts, parallel, reuse, disabled, onScope, onParallel, onReuse }: {
   scope: ReviewScope;
   /** How many checks there are of each kind, those that are left out included. */
   counts: Record<Tier, number>;
   parallel: number;
+  reuse: boolean;
   disabled: boolean;
   onScope: (tiers: Tier[]) => void;
   onParallel: (steps: number) => void;
+  onReuse: (on: boolean) => void;
 }) {
   const parallelId = useId();
   const toggle = (tier: Tier, on: boolean) => onScope(TIERS.filter((kind) => kind === ALWAYS || (kind === tier ? on : scope.tiers.includes(kind))));
@@ -44,6 +46,10 @@ export function RunOptions({ scope, counts, parallel, disabled, onScope, onParal
           {Array.from({ length: MAX_PARALLEL }, (_, index) => index + 1).map((steps) => <option key={steps} value={steps}>{steps}</option>)}
         </select>
       </div>
+      <label title="The quick checks of one agent go on in one conversation, one step after the other, so the agent does not read its rules and the model again at every step: in tests with the deployed agents those checks cost a fifth to two fifths less and mostly ran quicker, with the same verdicts. It applies when the steps run one at a time; the checks that run live queries keep a conversation of their own. Turn it off to compare." className="inline-flex items-center gap-2">
+        <input type="checkbox" className="size-4 accent-primary" checked={reuse && parallel === 1} disabled={disabled || parallel !== 1} onChange={(event) => onReuse(event.target.checked)} />
+        <span>Reuse conversations{parallel !== 1 && <span className="text-slate-500"> (one step at a time only)</span>}</span>
+      </label>
     </div>
   );
 }

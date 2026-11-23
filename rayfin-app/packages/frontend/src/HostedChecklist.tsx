@@ -27,13 +27,14 @@ import {
   NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
-import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, runSteps, type StepTask } from '@/review-schedule';
+import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
 import { ROUTE_TONES, toneOf } from '@/status-tones';
 import { Stepper, type Step } from '@/Stepper';
 import { TierBadge } from '@/TierBadge';
+import { addUsage, noUsage, usageFrom, usageText, type TokenUsage } from '@/token-usage';
 import { button, callout, card, iconTile, primary, quiet, stop } from '@/ui';
 import { useUserSession } from '@/use-user-session';
 
@@ -82,6 +83,15 @@ function storedParallel(): number {
   }
 }
 
+/** What the browser kept of whether the quick checks go on in one conversation (a browser that keeps nothing gives off). */
+function storedReuse(): boolean {
+  try {
+    return reuseFrom(localStorage.getItem(REUSE_KEY));
+  } catch {
+    return false;
+  }
+}
+
 /** What the page says at the end of a run that went on with fewer steps at the same time than it was asked to, because the model deployment ran out of capacity. */
 const slowedText = (from: number, to: number) => `The model deployment ran out of capacity for a moment, so the checks ran ${to === 1 ? 'one step' : `${to} steps`} at a time instead of ${from}. To run more at the same time, raise the capacity of the model deployment (see Model quota in the README).`;
 
@@ -107,6 +117,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   // Which kinds of check the review runs (the server keeps it with the review), and how many steps the page runs at the same time (the browser keeps it).
   const [scope, setScope] = useState<ReviewScope>(EVERY_KIND);
   const [parallel, setParallel] = useState(storedParallel);
+  const [reuse, setReuse] = useState(storedReuse);
   const [busy, setBusy] = useState('Loading app...');
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<{ item: Item; html: string }>();
@@ -116,6 +127,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
+  // What the model deployment counted for the last run of the checks, which belongs to the review it was run on.
+  const [spent, setSpent] = useState<{ runId: string; usage: TokenUsage }>();
   // What Fabric's capacity said when the last run began, when it was slow to answer: it belongs to the review it was said about.
   const [capacityNote, setCapacityNote] = useState<{ runId: string; text: string }>();
   const [pendingSignoffs, setPendingSignoffs] = useState<ReadonlySet<string>>(new Set());
@@ -508,6 +521,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setError('');
     setNotice('');
     setCapacityNote(undefined);
+    setSpent(undefined);
     setDetail(undefined);
     setFix(undefined);
     setReport(undefined);
@@ -528,6 +542,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     const merging = parallel > 1;
     let answered = false;
     let reconciled = false;
+    // What the steps of this run used of the model deployment, as they report it.
+    const used = noUsage();
     try {
       let latest = results;
       let prepared = questionsReady;
@@ -617,15 +633,18 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         if (!Array.isArray(answer.results)) return object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
         return answer;
       };
-      // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
-      const callStep = async (batch: Item[], slot: string) => {
+      // One call per batch, each with a fresh token so long reviews keep working after the first token expires. The quick checks of a first attempt go on in the conversation
+      // of the earlier steps when the person asked for it and the steps run one at a time: a retry or a step that is repeated after a silence has a conversation of its own.
+      const callStep = async (batch: Item[], slot: string, goOn = false) => {
         // The step is sent with the Rayfin session as it is now and the server cannot renew it: a session that would end during the step is renewed first.
         await renewSessionBeforeLongCall(client.auth);
         // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
         const exportsDefinitions = !!run.dataAgentUrl || batch.some((item) => item.id === REPORT_SCAN_ITEM);
         const answer = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
-          runId: run.id, itemIds: batch.map((item) => item.id), userToken,
+          runId: run.id, itemIds: batch.map((item) => item.id), userToken, session: goOn && reuse && parallel === 1,
         }, { timeoutMs: 245_000 }))));
+        // What the step used is counted before anything else is done with its answer: a step whose results are handed back still spent it.
+        addUsage(used, usageFrom(answer.usage));
         // The model deployment turned a run of this step away for lack of tokens: the steps that start from now on are fewer at the same time.
         if (typeof answer.throttled === 'number' && answer.throttled > 0 && atOnce > 1) atOnce -= 1;
         // Fabric refused the queries of the step because its capacity is over its limits: no other call is started from now on, while the step still saves what it handed back.
@@ -713,12 +732,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           }
         }
       };
-      const check = async (batch: Item[], title: string, activity: string, slot: string, suffix = '') => {
+      const check = async (batch: Item[], title: string, activity: string, slot: string, suffix = '', goOn = false) => {
         say(slot, `${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
         const startedAt = recoveryTiming.now();
         const before = new Map(batch.map((item) => [item.id, latest.find((result) => result.itemId === item.id)?.updatedAt]));
         try {
-          await callStep(batch, slot);
+          await callStep(batch, slot, goOn);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
           await recoverLostStep(batch, title, startedAt, before, slot);
@@ -729,7 +748,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const slot = batch.map((item) => item.id).join('+');
         try {
           if (halted()) return;
-          await check(batch, section.title, 'Foundry agent checking', slot);
+          await check(batch, section.title, 'Foundry agent checking', slot, '', !onlyFailed && !options.retrying);
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
@@ -797,6 +816,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           // See above.
         }
       }
+      if (used.input || used.output) setSpent({ runId: run.id, usage: used });
       operation.current = false;
       setRunning(false);
       setBusy('');
@@ -836,6 +856,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     setParallel(chosen);
     try {
       localStorage.setItem(PARALLEL_KEY, String(chosen));
+    } catch {
+      // A browser that keeps nothing keeps the choice for this visit only.
+    }
+  }
+
+  /** Whether the quick checks go on in one conversation is kept in the browser too. */
+  function chooseReuse(on: boolean) {
+    setReuse(on);
+    try {
+      localStorage.setItem(REUSE_KEY, on ? 'on' : 'off');
     } catch {
       // A browser that keeps nothing keeps the choice for this visit only.
     }
@@ -1167,11 +1197,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               setReload((value) => value + 1);
             }}><RotateCw className="size-4" aria-hidden />Reload app</button>
           </div>
-          {!!run && <RunOptions scope={scope} counts={kindCounts} parallel={parallel} disabled={!canRun || running} onScope={(tiers) => void changeScope(tiers)} onParallel={chooseParallel} />}
+          {!!run && <RunOptions scope={scope} counts={kindCounts} parallel={parallel} reuse={reuse} disabled={!canRun || running} onScope={(tiers) => void changeScope(tiers)} onParallel={chooseParallel} onReuse={chooseReuse} />}
           <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm text-slate-600">
             {!!busy && <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />}
             {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
           </div>
+          {!!spent && spent.runId === run?.id && !busy && <p className="text-xs text-slate-500">{usageText(spent.usage)}</p>}
           {!!run && !!authSettings && !account && <p className={callout.info}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />Finish the Microsoft sign-in above to run checks with your own access.</p>}
           {!!pendingIds.length && (
             <div role="group" aria-label="Results waiting to be saved" className={callout.warn}>

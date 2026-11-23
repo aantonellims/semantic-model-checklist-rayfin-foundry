@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import type { Finding, Section, Tier } from '@/review-data';
-import { PARALLEL_KEY } from '@/review-schedule';
+import { PARALLEL_KEY, REUSE_KEY } from '@/review-schedule';
 import { recoveryTiming } from '@/session-recovery';
 import { api, authSettings, finding, getClient, resetHarness, resumeLastReview, reviewJson, sections, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
@@ -442,5 +442,103 @@ describe('the checks to run', () => {
     }
     await screen.findByText(done);
     expect(screen.getByRole('group', { name: 'Checks to run' })).toBeEnabled();
+  });
+});
+
+describe('reusing conversations', () => {
+  const sessionsAsked = () => api.runReviewItems.invoke.mock.calls.map(([call]) => call.session);
+  const checkbox = () => screen.getByRole('checkbox', { name: /Reuse conversations/ });
+
+  it('is off until the person turns it on, and every step then says that it does not ask for it', async () => {
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
+    const backend = held();
+    await openSavedReview();
+    expect(checkbox()).not.toBeChecked();
+    expect(checkbox()).toBeEnabled();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(1));
+    await act(async () => { backend.steps[0].end(); });
+    await waitFor(() => expect(calls()).toBe(2));
+    await act(async () => { backend.steps[1].end(); });
+    await screen.findByText(done);
+    expect(sessionsAsked()).toEqual([false, false]);
+  });
+
+  it('asks the steps of a first attempt to go on in one conversation once it is turned on, and the browser keeps the choice', async () => {
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
+    const backend = held();
+    await openSavedReview();
+    fireEvent.click(checkbox());
+    expect(checkbox()).toBeChecked();
+    expect(localStorage.getItem(REUSE_KEY)).toBe('on');
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(1));
+    expect(checkbox(), 'it cannot be changed while the checks run').toBeDisabled();
+    await act(async () => { backend.steps[0].end(); });
+    await waitFor(() => expect(calls()).toBe(2));
+    await act(async () => { backend.steps[1].end(); });
+    await screen.findByText(done);
+    expect(sessionsAsked()).toEqual([true, true]);
+    fireEvent.click(checkbox());
+    expect(localStorage.getItem(REUSE_KEY)).toBe('off');
+  });
+
+  it('starts on when the browser kept it on, and is not asked for when steps run at the same time', async () => {
+    localStorage.setItem(REUSE_KEY, 'on');
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
+    atOnce(2);
+    const backend = held();
+    await openSavedReview();
+    expect(checkbox(), 'with several steps at once there is no conversation to go on in').toBeDisabled();
+    expect(checkbox()).not.toBeChecked();
+    expect(screen.getByText('(one step at a time only)')).toBeVisible();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    await act(async () => { backend.steps[0].end(); backend.steps[1].end(); });
+    await screen.findByText(done);
+    expect(sessionsAsked()).toEqual([false, false]);
+  });
+
+  it('is not asked for when failed checks are retried: a retry has a conversation of its own', async () => {
+    localStorage.setItem(REUSE_KEY, 'on');
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
+    store.saved.results = [finding('i01', 'error'), finding('i02', 'pass'), finding('i03', 'pass'), finding('i04', 'pass')];
+    const backend = held();
+    await openSavedReview();
+    expect(checkbox()).toBeChecked();
+    press('Retry failed checks');
+    await waitFor(() => expect(calls()).toBe(1));
+    await act(async () => { backend.steps[0].end(); });
+    await screen.findByText(done);
+    expect(sessionsAsked()).toEqual([false]);
+  });
+});
+
+describe('what a run used of the model deployment', () => {
+  it('is told once the run ends, adding up the steps, and not before', async () => {
+    atOnce(2);
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    expect(screen.queryByText(/The model deployment counted/)).toBeNull();
+    await act(async () => {
+      backend.steps[0].end({ usage: { responses: 3, input: 95_103, cached: 61_645, output: 2_022 } });
+      backend.steps[1].end({ usage: { responses: 2, input: 40_000, cached: 10_000, output: 1_000 } });
+    });
+    await screen.findByText(done);
+    expect(screen.getByText('The model deployment counted 135.1K input tokens (53 % from the prompt cache, which is billed at a fraction) and 3K output tokens for this run.')).toBeVisible();
+  });
+
+  it('says nothing when the server reports nothing that can be counted', async () => {
+    store.saved.sections = [sectionOf('s1', ['i01'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(1));
+    await act(async () => { backend.steps[0].end({ usage: 'a lot' }); });
+    await screen.findByText(done);
+    expect(screen.queryByText(/The model deployment counted/)).toBeNull();
   });
 });

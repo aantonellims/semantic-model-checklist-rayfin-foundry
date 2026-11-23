@@ -255,9 +255,9 @@ export async function reviewPhase(world) {
   const { page, view, report, step, target, options, state } = world;
   report.startPhase('2. Review: the checks');
 
-  // What a person may choose before the checks run, when the journey is asked to: which kinds of check to leave out, and how many steps to run at the same time.
-  if (options.skip?.length || options.parallel) {
-    const wanted = [options.skip?.length ? `without the ${options.skip.join(' and ')} checks` : '', options.parallel ? `${options.parallel} steps at the same time` : ''].filter(Boolean).join(', ');
+  // What a person may choose before the checks run, when the journey is asked to: which kinds of check to leave out, how many steps to run at the same time, and whether the quick checks go on in one conversation.
+  if (options.skip?.length || options.parallel || options.reuse) {
+    const wanted = [options.skip?.length ? `without the ${options.skip.join(' and ')} checks` : '', options.parallel ? `${options.parallel} steps at the same time` : '', options.reuse ? 'reusing conversations' : ''].filter(Boolean).join(', ');
     await step(`Choose what to run: ${wanted}`, async (entry) => {
       const before = (await view.reviewNumbers()).total;
       for (const kind of options.skip ?? []) {
@@ -265,15 +265,23 @@ export async function reviewPhase(world) {
         await box.click();
         await waitFor(async () => !(await box.isChecked()) && await box.isEnabled(), { timeout: 60_000, label: `the ${kind} checks to be left out` });
       }
-      if (options.parallel) {
+      if (options.parallel || options.reuse) {
+        // The conversations are only reused when the steps run one at a time, and the browser keeps the choice of an earlier run: with the reuse alone, the choice is set to one.
+        const steps = options.parallel ?? 1;
         const choice = page.getByRole('combobox', { name: 'Steps at the same time' });
-        await choice.selectOption(String(options.parallel));
-        expect((await choice.inputValue()) === String(options.parallel), `the page runs ${options.parallel} steps at the same time`);
+        await choice.selectOption(String(steps));
+        expect((await choice.inputValue()) === String(steps), `the page runs ${steps} steps at the same time`);
+      }
+      if (options.reuse) {
+        const box = page.getByRole('checkbox', { name: /^Reuse conversations/ });
+        if (!(await box.isChecked())) await box.click();
+        expect(await box.isChecked(), 'the quick checks of an agent go on in one conversation');
       }
       const after = (await view.reviewNumbers()).total;
-      entry.detail = `${before} checks before, ${after} to run${options.parallel ? `, ${options.parallel} steps at the same time` : ''}`;
+      entry.detail = `${before} checks before, ${after} to run${options.parallel ? `, ${options.parallel} steps at the same time` : ''}${options.reuse ? ', reusing conversations' : ''}`;
       expect(!options.skip?.length || after < before, `the checks that were left out are no longer part of the review (${before} before, ${after} now)`);
       report.metric('Review: checks to run', `${after} of ${before}`);
+      if (options.reuse) report.metric('Review: reusing conversations', 'yes');
     }, { fatal: true });
   }
 
@@ -316,6 +324,14 @@ export async function reviewPhase(world) {
     const atOnce = await page.getByRole('combobox', { name: 'Steps at the same time' }).inputValue().catch(() => undefined);
     if (atOnce) report.metric('Review: steps at the same time', atOnce);
     report.metric('Review: duration in seconds', `${Math.round((Date.now() - started) / 1000)}`);
+    // What the model deployment counted for the run, as the page says it under the status line (it adds the steps up): the one figure that compares two runs of the kit.
+    const used = await page.getByText(/^The model deployment counted /).first().innerText({ timeout: 5_000 }).catch(() => undefined);
+    if (used) {
+      report.metric('Review: model deployment usage', used.replace(/^The model deployment counted /, '').replace(/ for this run\.$/, ''));
+      const input = /([\d.]+)([KMB]?) input tokens/.exec(used);
+      const times = { '': 1, K: 1_000, M: 1_000_000, B: 1_000_000_000 };
+      if (input) report.metric('Review: input tokens (rounded)', `${Math.round(Number(input[1]) * times[input[2]])}`);
+    }
     entry.screenshot = await view.fullShot('04-review-done');
     expect(numbers.assessed === numbers.total, `all ${numbers.total} checks are assessed (${numbers.assessed} are)`);
     expect(numbers.error === 0, `no check ended in an execution error (${numbers.error} did: ${state.reviewRows.filter((row) => row.status === 'error').map((row) => row.id).join(', ')})`);

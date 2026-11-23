@@ -367,6 +367,219 @@ test('a step that Foundry answered with HTTP 429 before it served it says so too
   assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the request was repeated, and the check has its verdict');
 });
 
+const sessionOf = (rows, agent = 'model') => {
+  const text = rows.AgentArtifact.filter((row) => row.name === `session-${agent}`).sort((a, b) => a.part - b.part).map((row) => row.content).join('');
+  return text ? JSON.parse(text) : undefined;
+};
+const conversationsStarted = () => requests.filter(({ target }) => target.includes('/conversations?')).length;
+const firstInputs = () => requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').map(({ init }) => JSON.parse(init.body));
+
+test('quick steps that ask for it go on in one conversation, one after the other, and say so in their trace', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const first = sessionOf(rows);
+  assert.deepEqual([first.steps, first.busy, first.tokens >= 0], [1, false, true]);
+  assert.match(first.conversationId, /^conversation-\d+$/);
+  assert.equal(conversationsStarted(), 1);
+  assert.match(firstInputs()[0].input, /^Use the harness skill tool to load/, 'the first step is told everything');
+
+  requests.length = 0;
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(conversationsStarted(), 0, 'the second step starts no conversation');
+  const [second] = firstInputs();
+  assert.equal(second.conversation, first.conversationId);
+  assert.match(second.input, /^Next step of this review, in the same conversation/);
+  assert.doesNotMatch(second.input, /How to decide the status of each item/);
+  assert.deepEqual([sessionOf(rows).steps, sessionOf(rows).conversationId, sessionOf(rows).busy], [2, first.conversationId, false]);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /conversation: going on in the one of the earlier steps \(step 2, about \d+K tokens in it\)/);
+  assert.match(events, /conversation continued/);
+});
+
+test('a step that does not ask for it, and the checks that run live queries, keep a conversation of their own and leave the session as it was', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(sessionOf(rows), undefined, 'a step that does not ask for it writes and reads no session');
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const kept = sessionOf(rows);
+  for (const [ids, why] of [[['i02'], 'i02 runs live queries'], [['i70'], 'i70 prepares the questions']]) {
+    requests.length = 0;
+    output = ids.map((id) => verdict(id, 'warn'));
+    if (ids[0] === 'i70') output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+    await runReviewItems(ctx, run.id, ids, token, { session: true });
+    assert.equal(conversationsStarted(), 1, `${why}: its own conversation`);
+    assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+    assert.deepEqual(sessionOf(rows), kept, `${why}: the session is as it was`);
+  }
+});
+
+test('a session that is busy, old, full or of another agent is not gone on in, and the step says why', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const saved = () => rows.AgentArtifact.filter((row) => row.name === 'session-model');
+  const stored = sessionOf(rows);
+  const reasons = [
+    [{ busy: true }, /in use, or a step was cut off/],
+    [{ at: Date.now() - 6 * 60_000 }, /idle 6 min, cache expired/],
+    [{ tokens: 60_000 }, /already 60K tokens/],
+    [{ steps: 6 }, /already 6 steps/],
+    [{ conversationId: '' }, /none yet/],
+  ];
+  for (const [change, why] of reasons) {
+    saved().forEach((row) => { row.content = JSON.stringify({ ...stored, ...change }); });
+    requests.length = 0;
+    output = [verdict('i04', 'warn')];
+    await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+    assert.equal(conversationsStarted(), 1, JSON.stringify(change));
+    assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+    assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), new RegExp(`conversation: a new one, kept for the next step \\(the earlier one was not used: ${why.source}`));
+    assert.deepEqual([sessionOf(rows).steps, sessionOf(rows).busy], [1, false], 'the new conversation is the session from now on');
+  }
+  // The agent of the Prep for AI configuration has a session of its own.
+  requests.length = 0;
+  output = [verdict('i23', 'warn')];
+  await runReviewItems(ctx, run.id, ['i23'], token, { session: true });
+  assert.equal(conversationsStarted(), 1);
+  assert.ok(sessionOf(rows, 'prepai'), 'it keeps its own');
+  assert.equal(sessionOf(rows).conversationId === sessionOf(rows, 'prepai').conversationId, false);
+});
+
+test('a step that did not finish all its checks, or failed, does not leave a conversation to go on in', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  assert.ok(sessionOf(rows).conversationId);
+  output = [];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(sessionOf(rows).conversationId, '', 'nothing was recorded: the conversation is not kept');
+  assert.equal(sessionOf(rows).busy, false);
+
+  // A step whose requests fail ends in execution errors, and the conversation that may be half way through a response is not kept either.
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.ok(sessionOf(rows).conversationId);
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) throw new Error('The connection was reset.');
+    return inner(target, init);
+  };
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i05'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i05').status, 'error');
+  assert.equal(sessionOf(rows).conversationId, '');
+  assert.equal(sessionOf(rows).busy, false);
+});
+
+test('a step that runs next to another step of the same review never goes on in a conversation, and says nothing of it', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await held;
+    return inner(target, init);
+  };
+  const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
+  output = [verdict('i01', 'warn')];
+  const first = runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  await until(() => sessionOf(rows)?.busy === true);
+  output = [verdict('i01', 'warn'), verdict('i04', 'warn')];
+  const second = runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  await until(() => rows.AgentArtifact.some((row) => row.name === 'step-trace-i04'));
+  release();
+  await Promise.all([first, second]);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i04')).events.join('\n');
+  assert.doesNotMatch(events, /conversation: /, 'the step that began second has a conversation of its own');
+});
+
+test('a step that Foundry cannot go on in the earlier conversation for starts a new one from the whole task, and keeps that', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const earlier = sessionOf(rows).conversationId;
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && JSON.parse(init.body).conversation === earlier) {
+      return new Response(JSON.stringify({ error: { code: 'not_found', message: `Conversation '${earlier}' not found.` } }), { status: 404 });
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn');
+  const now = sessionOf(rows);
+  assert.notEqual(now.conversationId, earlier);
+  assert.equal(now.steps, 1, 'it counts from its own start');
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the conversation of the earlier step could not be gone on in/);
+});
+
+test('a step does not go on in a conversation that read a copy of the model that the review has since replaced', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const first = sessionOf(rows);
+  assert.equal(first.stamp, (await loadSnapshot(ctx, run.id)).stamp, 'the session says which copy of the model its conversation read');
+  // An applied change or a reload stores a new copy of the model.
+  await writeArtifact(ctx, run.id, 'model-definition', await readArtifact(ctx, run.id, 'model-definition'));
+  assert.notEqual((await loadSnapshot(ctx, run.id)).stamp, first.stamp);
+  requests.length = 0;
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(conversationsStarted(), 1, 'the conversation holds files that were replaced, so a new one is started');
+  assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the earlier one was not used: the model changed since/);
+  const now = sessionOf(rows);
+  assert.notEqual(now.conversationId, first.conversationId);
+  assert.equal(now.stamp, (await loadSnapshot(ctx, run.id)).stamp, 'the new conversation read the new copy');
+  // The step after that goes on in it.
+  requests.length = 0;
+  output = [verdict('i05', 'warn')];
+  await runReviewItems(ctx, run.id, ['i05'], token, { session: true });
+  assert.equal(conversationsStarted(), 0);
+  assert.equal(sessionOf(rows).conversationId, now.conversationId);
+});
+
+test('a step whose closing round fails keeps its verdicts, starts no conversation for them and leaves no conversation to go on in', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && typeof JSON.parse(init.body).input !== 'string') {
+      return new Response(JSON.stringify({ error: { code: 'bad_request', message: 'Unknown call ids: record_item_result' } }), { status: 400 });
+    }
+    return inner(target, init);
+  };
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i01').status, 'warn', 'the verdict was recorded before the closing round');
+  assert.equal(conversationsStarted(), 1, 'no conversation is started for a task that has nothing left in it');
+  assert.equal(sessionOf(rows).conversationId, '', 'a conversation whose results were not handed back is not kept');
+  assert.equal(sessionOf(rows).busy, false);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the closing round failed/);
+});
+
+test('a step whose verdicts the database refused still gives its conversation back for the next step', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  failing(ctx, { onFindingSelect: () => refuses('HTTP Error 401')() });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
+  assert.match(answer.saveError, /HTTP Error 401/);
+  const kept = sessionOf(rows);
+  assert.match(kept.conversationId, /^conversation-\d+$/, 'the agent finished its work: it is the database that refused');
+  assert.deepEqual([kept.busy, kept.steps], [false, 1]);
+});
+
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
   const { ctx, rows } = testStore();
   const prepared = JSON.parse(await prepareReview(ctx, url, '', token));

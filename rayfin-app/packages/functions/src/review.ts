@@ -6,7 +6,7 @@ import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinit
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
 import { deterministicId, ownerId, readArtifact, readArtifactOptional, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
+import { agentForSection, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries, readServiceCopilotAfterBlock } from './powerbi.js';
@@ -26,6 +26,8 @@ import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationS
 import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
 import { withRoute } from './routes.js';
+import { describeUsage, type TokenUsage } from './usage.js';
+import { claimSession, releaseSession } from './session.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -286,9 +288,11 @@ interface StepState {
   concurrent?: boolean;
   /** How many times the model deployment turned a run of this step away for lack of tokens. */
   throttled?: number;
+  /** The page asked for the quick checks of this step to go on in the conversation of the earlier steps (it only does when it runs one step at a time). */
+  session?: boolean;
 }
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
-interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean; throttled?: number }
+interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean; throttled?: number; usage?: TokenUsage }
 /** The steps of each review that are running in this process: a step that begins while another one runs writes its trace under a name of its own (see stepTrace.ts). */
 const runningSteps = new Map<string, number>();
 /** The steps of each review that are renewing the reading of the verified answers in this process: they take turns (see `renewService`). */
@@ -328,8 +332,8 @@ function dataCalls(note: (event: string, unusual?: boolean) => void, expired?: (
   return { observer, stats, summary: () => (said() ? `database calls: ${stats.repeated} repeated, ${stats.slow} slow, the slowest ${Math.round(stats.slowestMs / 1000)}s` : undefined) };
 }
 
-export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number } = {}): Promise<string> {
-  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS };
+export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number; session?: boolean } = {}): Promise<string> {
+  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS, session: options.session === true };
   const calls = dataCalls((event, unusual) => step.trace?.note(event, unusual), () => Date.now() - step.startedAt > step.deadlineMs - NO_RETRY_LAST_MS);
   return observeData(calls.observer, async () => {
     step.concurrent = (runningSteps.get(id) ?? 0) > 0;
@@ -375,6 +379,7 @@ function unsavedAnswer(ctx: StoreContext, id: string, step: StepState, pending: 
     unsaved: sealVerdicts(ctx, id, pending.verdicts, { ...step.trace?.describe(), saveError }), saveError, errors: pending.errors, tools: pending.tools,
     ...(pending.capacityLimited ? { capacityLimited: true } : {}),
     ...(pending.throttled ? { throttled: pending.throttled } : {}),
+    ...(pending.usage ? { usage: pending.usage } : {}),
   });
 }
 
@@ -481,23 +486,44 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
       if (renewals.get(id) === turn) renewals.delete(id);
     }
   };
-  const [, reportScan, git] = await Promise.all([
+  // The quick checks of a step go on in the conversation that the quick checks of the earlier steps of this agent left, when the page asks for it (it does when it runs one step at a time).
+  // A step of heavy checks, one that starts the question set and one that runs while another step of this review runs here are a conversation of their own, as they always were.
+  const agentKey = agentForSection(targets[0].id);
+  const quick = !itemIds.includes('i70') && targets[0].items.filter((item) => itemIds.includes(item.id)).every((item) => item.heavy !== true);
+  const claiming = step.session === true && quick && !step.concurrent;
+  const [, reportScan, git, , claimed] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
-    scanReports(), readGit(), renewService(),
+    scanReports(), readGit(), renewService(), claiming ? claimSession(ctx, id, agentKey, undefined, snapshot.stamp) : undefined,
   ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
-  const result = await (async () => {
-    try {
-      return await reviewSection(foundryClient(ctx), {
-        section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
-        timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: progress,
-      });
-    } finally {
-      await queries.close();
-    }
-  })();
+  if (claiming) {
+    note(claimed?.earlier
+      ? `conversation: going on in the one of the earlier steps (step ${claimed.earlier.steps + 1}, about ${Math.round(claimed.earlier.tokens / 1000)}K tokens in it)`
+      : claimed ? `conversation: a new one, kept for the next step (the earlier one was not used: ${claimed.why})` : 'conversation: its own, the earlier conversation could not be read or marked');
+  }
+  let result: Awaited<ReturnType<typeof reviewSection>>;
+  try {
+    result = await (async () => {
+      try {
+        return await reviewSection(foundryClient(ctx), {
+          section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
+          timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: progress,
+          ...(claimed ? { session: { conversationId: claimed.earlier?.conversationId } } : {}),
+        });
+      } finally {
+        await queries.close();
+      }
+    })();
+  } catch (error) {
+    // A step that failed leaves a conversation that may be half way through a response: it is not gone on in.
+    if (claimed) await within(5_000, releaseSession(ctx, id, agentKey, undefined).catch(() => undefined), undefined);
+    throw error;
+  }
   note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
+  // What the model deployment counted for this step: the one place that shows what a step cost, and the page adds it up for the review.
+  const usage = result.usage.responses ? result.usage : undefined;
+  if (usage) note(`agent usage: ${describeUsage(usage)}`);
   if (result.capacityLimited) note('Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors', true);
   const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
@@ -518,8 +544,19 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
   // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
-  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited, throttled };
+  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited, throttled, usage };
   step.pending = pending;
+  // What the next quick step may go on in: the conversation this one ended in, when it finished every check it was given, left nothing owed to it and nothing half done.
+  const keepSession = async () => {
+    if (!claimed) return;
+    const conversationId = Object.values(result.conversations)[0];
+    const clean = conversationId !== undefined && result.reusable && result.failures.size === 0 && !result.capacityLimited;
+    // A step that could not go on in the earlier conversation (and so started another) counts from its own start.
+    const same = claimed.earlier !== undefined && claimed.earlier.conversationId === conversationId;
+    const held = usage ? usage.input - usage.cached + usage.output : 0;
+    await releaseSession(ctx, id, agentKey, clean ? { conversationId, steps: (same ? claimed.earlier?.steps ?? 0 : 0) + 1, tokens: (same ? claimed.earlier?.tokens ?? 0 : 0) + held, stamp: snapshot.stamp } : undefined)
+      .catch(() => console.error('Could not save the conversation of this step for the next one.'));
+  };
   let kept: string[] = [];
   try {
     const saved = await saveVerdicts(ctx, id, verdicts);
@@ -529,6 +566,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     if (!pending) throw error;
     step.problem = true;
     note(`the verdicts were not saved: ${publicError(error)}`, true);
+    // The agent's work is whole and only the database refused it: the conversation is still given back, when the database lets it be.
+    await within(5_000, keepSession(), undefined);
     try {
       return unsavedAnswer(ctx, id, step, pending, error);
     } catch {
@@ -542,6 +581,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const spare = () => Math.max(2_000, step.startedAt + step.deadlineMs - TAIL_MARGIN_MS - Date.now());
   await within(spare(), Promise.all([
     withdrawStaleSignoffs(ctx, id, changed),
+    keepSession(),
     ...Object.entries(result.conversations).map(([itemId, conversationId]) => writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
       .catch(() => console.error('Could not save a conversation reference.'))),
   ]), undefined);
@@ -558,6 +598,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     ...(result.capacityLimited ? { capacityLimited: true } : {}),
     // Said so that the page runs fewer steps at once: the model deployment cannot serve as many conversations as the page started.
     ...(throttled ? { throttled } : {}),
+    // Said so that the page can add up what the run used of the model deployment.
+    ...(usage ? { usage } : {}),
   });
 }
 

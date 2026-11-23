@@ -3,7 +3,7 @@ import { createElement, useEffect } from 'react';
 import { vi } from 'vitest';
 import type { AuthSettings, UserAccount } from '@/auth';
 import type { PageProps } from '@/page-contracts';
-import { PARALLEL_KEY } from '@/review-schedule';
+import { PARALLEL_KEY, REUSE_KEY } from '@/review-schedule';
 import { TIERS, tierOf, type Approval, type Choice, type EvaluationGate, type Finding, type Readiness, type ReviewScope, type Route, type Run, type Section, type SettingKey, type Signoffs, type Tier, type TierSummary } from '@/review-data';
 
 // Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
@@ -209,6 +209,7 @@ export function resetHarness() {
   pages.evaluate = undefined;
   // The specs that were written for a review that runs one step after another keep running that way; the ones about steps at the same time choose it themselves.
   localStorage.setItem(PARALLEL_KEY, '1');
+  localStorage.removeItem(REUSE_KEY);
   seed();
   getClient.mockResolvedValue({ functions: api });
   createUserAuth.mockReturnValue(userAuth);

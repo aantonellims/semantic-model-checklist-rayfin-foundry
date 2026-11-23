@@ -16,6 +16,14 @@ export const PREPARES_QUESTIONS = 'i70';
 export const DEFAULT_PARALLEL = 1;
 export const MAX_PARALLEL = 4;
 export const PARALLEL_KEY = 'smc.review.parallel';
+/**
+ * Whether the quick checks of one agent go on in one conversation, step after step (see the server's session.ts). Off unless the person turns it on: it was measured against the
+ * deployed agents but not on a live model, where the checks run queries (see validation.md). It only applies when the steps run one at a time.
+ */
+export const REUSE_KEY = 'smc.review.reuse-conversations';
+
+/** Whether to reuse conversations, from what the browser kept (anything but "on" is off). */
+export const reuseFrom = (stored: unknown): boolean => stored === true || stored === 'on';
 
 /** The number of steps to run at once, from what the browser kept (anything that is not a whole number from 1 to the most is the default). */
 export function parallelFrom(stored: unknown): number {
