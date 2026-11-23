@@ -61,7 +61,7 @@ const calls = () => api.runReviewItems.invoke.mock.calls.length;
 describe('steps at the same time', () => {
   it('runs as many steps together as the person chose, and says which', async () => {
     atOnce(2);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i07'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
     press('Run full checklist');
@@ -70,7 +70,7 @@ describe('steps at the same time', () => {
     expect(screen.getByText('Foundry agents checking 2 steps at the same time (0 of 3 done): i01, i02, i03 · i04, i05, i06...')).toBeVisible();
     await act(async () => { backend.steps[1].end(); });
     await waitFor(() => expect(calls()).toBe(3));
-    expect(backend.started()[2]).toEqual(['i07']);
+    expect(backend.started()[2]).toEqual(['i08']);
     await act(async () => { backend.steps[0].end(); backend.steps[2].end(); });
     await screen.findByText(done);
     expect(screen.getByText('7 / 7 checks assessed')).toBeVisible();
@@ -99,7 +99,7 @@ describe('steps at the same time', () => {
 
   it('starts with two steps at a time when the browser kept nothing', async () => {
     localStorage.removeItem(PARALLEL_KEY);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i07'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
     expect(screen.getByRole('combobox', { name: 'Steps at the same time' })).toHaveValue('2');
@@ -149,7 +149,7 @@ describe('steps at the same time', () => {
 
   it('keeps the newest verdict of each check when the answers come in the order the steps end', async () => {
     atOnce(2);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i07'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
     press('Run full checklist');
@@ -199,7 +199,7 @@ describe('steps at the same time', () => {
 
   it('starts nothing new after Stop, lets the running steps end, and says that it stopped', async () => {
     atOnce(2);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i07'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
     press('Run full checklist');
@@ -215,9 +215,10 @@ describe('steps at the same time', () => {
 
   it('ends the run when a step fails, after the steps that run have ended, and keeps what they saved', async () => {
     atOnce(2);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i07'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
+    api.reviewState.invoke.mockClear();
     press('Run full checklist');
     await waitFor(() => expect(calls()).toBe(2));
     await act(async () => { backend.steps[0].fail(new Error('The server refused the step.')); });
@@ -225,6 +226,7 @@ describe('steps at the same time', () => {
     await act(async () => { backend.steps[1].end(); });
     expect(await screen.findByRole('alert')).toHaveTextContent('The server refused the step.');
     expect(calls(), 'no step was started after the failure').toBe(2);
+    expect(api.reviewState.invoke, 'the review is read once more, as after a run that ends well').toHaveBeenCalledTimes(1);
     expect(screen.getByText('3 / 7 checks assessed')).toBeVisible();
     expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
   });
@@ -248,6 +250,112 @@ describe('steps at the same time', () => {
     await act(async () => { backend.steps[1].end(); backend.steps[2].end(); });
     await screen.findByText(done);
     expect(screen.getByText('6 / 6 checks assessed')).toBeVisible();
+  });
+
+  it('keeps the order of the checklist when one step runs at a time, whatever the checks are', async () => {
+    atOnce(1);
+    store.saved.sections = [sectionOf('s1', ['i47'], 'Tests', () => undefined, ['i47']), sectionOf('s2', ['i07'], 'Speed', () => undefined, ['i07']), sectionOf('s3', ['i01'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    for (const turn of [1, 2, 3]) {
+      await waitFor(() => expect(calls()).toBe(turn));
+      await act(async () => { backend.steps[turn - 1].end(); });
+    }
+    await screen.findByText(done);
+    expect(backend.started()).toEqual([['i47'], ['i07'], ['i01']]);
+  });
+
+  it('runs the step that times queries alone, after the others, and the step that reads the findings so far after it', async () => {
+    atOnce(3);
+    store.saved.sections = [sectionOf('s1', ['i47'], 'Tests', () => undefined, ['i47']), sectionOf('s2', ['i07'], 'Speed', () => undefined, ['i07']), sectionOf('s3', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06']]);
+    await act(async () => { backend.steps[0].end(); });
+    expect(calls(), 'the queries of the step that is still running would slow the ones that are timed').toBe(2);
+    await act(async () => { backend.steps[1].end(); });
+    await waitFor(() => expect(calls()).toBe(3));
+    expect(backend.started()[2]).toEqual(['i07']);
+    expect(calls(), 'it runs alone').toBe(3);
+    await act(async () => { backend.steps[2].end(); });
+    await waitFor(() => expect(calls()).toBe(4));
+    expect(backend.started()[3]).toEqual(['i47']);
+    await act(async () => { backend.steps[3].end(); });
+    await screen.findByText(done);
+    expect(screen.getByText('8 / 8 checks assessed')).toBeVisible();
+  });
+
+  it('starts no retry in a step that is still running when another step failed', async () => {
+    atOnce(2);
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    await act(async () => { backend.steps[1].fail(new Error('The server refused the step.')); });
+    // The first step does not finish i02, which would be retried on its own if nothing else had gone wrong.
+    await act(async () => {
+      store.saved = { ...store.saved, results: [finding('i01', 'pass'), { ...finding('i02', 'error'), fixable: false }, finding('i03', 'pass')] };
+      backend.steps[0].end({ results: store.saved.results });
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server refused the step.');
+    expect(calls(), 'no call was made after the failure, the retry of i02 included').toBe(2);
+  });
+
+  it('starts no retry in a step that is still running when Fabric refused the queries of another one', async () => {
+    atOnce(2);
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    await act(async () => { backend.steps[1].end({ capacityLimited: true }); });
+    await act(async () => {
+      store.saved = { ...store.saved, results: [finding('i01', 'pass'), { ...finding('i02', 'error'), fixable: false }, finding('i03', 'pass')] };
+      backend.steps[0].end({ results: store.saved.results });
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Fabric refused the queries of i04, i05, i06');
+    expect(calls(), 'the run ended there').toBe(2);
+  });
+
+  it('reads the review once more when a run of several steps at a time is stopped, so that the approval, the sign-offs and the questions are those of one moment', async () => {
+    atOnce(2);
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
+    const backend = held();
+    await openSavedReview();
+    api.reviewState.invoke.mockClear();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop after current batch' }));
+    await act(async () => { backend.steps[0].end(); backend.steps[1].end(); });
+    expect(await screen.findByText(/Stopped after the current batch/)).toBeVisible();
+    expect(api.reviewState.invoke).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('6 / 7 checks assessed')).toBeVisible();
+  });
+
+  it('keeps the questions as prepared when the answer of a step that read the review earlier comes in after the one that prepared them', async () => {
+    atOnce(2);
+    store.saved.sections = [sectionOf('s1', ['i70', 'i71', 'i01'], 'Questions', () => undefined, ['i71'])];
+    const backend = held();
+    await openSavedReview();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    expect(backend.started()).toEqual([['i70'], ['i01']]);
+    await act(async () => { backend.steps[0].end(); });
+    await waitFor(() => expect(calls()).toBe(3));
+    expect(backend.started()[2]).toEqual(['i71']);
+    // The step of i01 read the review before the questions existed, and is answered after the step that prepared them.
+    await act(async () => { backend.steps[1].end({ questionsReady: false }); });
+    api.reviewState.invoke.mockRejectedValueOnce(new Error('The server did not answer.'));
+    await act(async () => { backend.steps[2].fail(new Error('The server refused the step.')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The server refused the step.');
+    // Resuming asks for i71 alone: the page still knows that the questions exist, so it does not prepare them again.
+    press('Resume remaining checks');
+    await waitFor(() => expect(calls()).toBe(4));
+    expect(backend.started()[3]).toEqual(['i71']);
   });
 });
 

@@ -349,6 +349,24 @@ test('a step says that the model deployment turned a run away for lack of tokens
   assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the run was repeated, and the check has its verdict');
 });
 
+test('a step that Foundry answered with HTTP 429 before it served it says so too, so that the page runs fewer steps at once', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let refused = false;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && !refused) {
+      refused = true;
+      return new Response(JSON.stringify({ error: { code: 'TooManyRequests', message: 'Too many requests' } }), { status: 429, headers: { 'retry-after': '0' } });
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token));
+  assert.equal(answer.throttled, 1);
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the request was repeated, and the check has its verdict');
+});
+
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
   const { ctx, rows } = testStore();
   const prepared = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -1015,6 +1033,44 @@ test('the summary and the report of a review that left checks out follow what is
   await assert.rejects(summarizeReview(ctx, run.id), /Retry the failed checks|Run all checklist items/);
 });
 
+test('verdicts that a step handed back before the choice of checks was narrowed are saved with the ones that stay, and the one that is left out stays hidden', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const mine = (itemId) => ({ itemId, status: 'warn', headline: `Finding ${itemId}`, evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: false });
+  // i01 is an important check and i04 a nice-to-have one, and the choice is narrowed while the page still holds what the step handed back.
+  const sealed = sealVerdicts(ctx, run.id, [mine('i01'), mine('i04')]);
+  await setReviewScope(ctx, run.id, 'important');
+  const answer = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.deepEqual([...answer.saved].sort(), ['i01', 'i04'], 'neither verdict is refused because of the other');
+  assert.deepEqual(answer.results.map((result) => result.itemId), ['i01'], 'the one that is left out is not shown');
+  assert.ok(rows.ReviewFinding.some((row) => row.itemId === 'i04'), 'but it is kept for when the check is included again');
+  const unknown = sealVerdicts(ctx, run.id, [mine('i99')]);
+  await assert.rejects(saveReviewFindings(ctx, run.id, unknown.payload, unknown.seal), /out-of-scope/, 'a check that is not in this review at all is still refused');
+});
+
+test('a summary that was written while the checks to run changed is not kept as the summary of the review', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  for (const item of itemsOf(narrowed)) {
+    rows.ReviewFinding.push({
+      id: `${run.id}-${item.id}`, owner_id: 'test-owner', runId: run.id, itemId: item.id, status: 'pass',
+      headline: 'Verified', evidence: '- **Fact:** Verified from the definition.', recommendation: '', fixable: false, updatedAt: new Date(),
+    });
+  }
+  output = [{ type: 'message', content: [{ type: 'output_text', text: '### Verdict\nEverything that was checked was reviewed.' }] }];
+  const original = globalThis.fetch;
+  // Another tab includes the nice-to-have checks while the agent writes the summary.
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await setReviewScope(ctx, run.id, 'important,nice');
+    return original(target, init);
+  };
+  await assert.rejects(summarizeReview(ctx, run.id), /The checks to run changed while the summary was written/);
+  assert.notEqual(rows.ReviewRun[0].status, 'complete', 'the review is not complete: checks of the new scope have no result');
+  assert.equal(rows.ReviewRun[0].scope, '');
+  assert.ok(!rows.AgentArtifact.some((row) => row.name === 'summary'), 'no summary was stored');
+});
+
 test('actionable findings carry the route of the change they ask for; a stale fixable flag on a user setting becomes a draft', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -1152,6 +1208,30 @@ test('a block of two minutes on Power BI is not waited for by the page: the step
   await runReviewItems(ctx, run.id, ['i25'], token);
   assert.equal(exports(), 1, 'the next step uses what was kept and does not ask again');
   assert.match(lastPrompt(), /- Verified answers: 1 configured/);
+});
+
+test('steps of one review that run at the same time ask Power BI for the verified answers once, and leave the stored copy whole', async () => {
+  const { ctx } = testStore();
+  mcpBlockedUntil = Date.now() + 120_000;
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const first = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.equal(first.state, 'unavailable');
+  mcpBlockedUntil = undefined;
+  await writeArtifact(ctx, run.id, 'copilot-service', JSON.stringify({ ...first, reason: first.reason.replace(/until: .*? \(UTC\)/, `until: ${blockedWords(Date.now() - 60_000)} (UTC)`) }));
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?'], status: 'translated', error: null, filters: [] }],
+  });
+  const exports = () => requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i24', 'pass'), verdict('i25', 'pass')];
+  // Two steps that both need the answers begin together, as when the page runs two steps at a time.
+  const [one, two] = await Promise.all([runReviewItems(ctx, run.id, ['i24'], token), runReviewItems(ctx, run.id, ['i25'], token)]);
+  assert.deepEqual([JSON.parse(one).errors, JSON.parse(two).errors], [{}, {}]);
+  assert.equal(exports(), 1, 'the second step takes the reading of the first instead of asking Power BI again');
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length], ['read', 1], 'the stored copy can be read, and says what Power BI said');
+  const traces = await Promise.all(['step-trace', 'step-trace-i24', 'step-trace-i25'].map((name) => readArtifact(ctx, run.id, name).catch(() => '')));
+  assert.match(traces.join('\n'), /were read by another step \(1\)/);
 });
 
 test('a block that ends within seconds is waited for while the model loads, and a block that is still on is not asked about by a step', async () => {

@@ -85,6 +85,9 @@ function storedParallel(): number {
 /** What the page says at the end of a run that went on with fewer steps at the same time than it was asked to, because the model deployment ran out of capacity. */
 const slowedText = (from: number, to: number) => `The model deployment ran out of capacity for a moment, so the checks ran ${to === 1 ? 'one step' : `${to} steps`} at a time instead of ${from}. To run more at the same time, raise the capacity of the model deployment (see Model quota in the README).`;
 
+/** How long the page waits for the one reading of the review that it makes when a run that went several steps at a time ends without its usual final reading. */
+const RECONCILE_TIMEOUT_MS = 20_000;
+
 export default function HostedChecklist({ signInHint }: { signInHint?: string }) {
   const [client, setClient] = useState<Client>();
   const [sections, setSections] = useState<Section[]>([]);
@@ -249,7 +252,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     if (page === 'review' && before.page !== 'review' && before.runId === runId) cameBackToReview();
   }, [page, runId]);
 
-  const applyReview = useCallback((value: unknown, known?: Finding[]) => {
+  const applyReview = useCallback((value: unknown, known?: { results: Finding[]; questionsReady: boolean }) => {
     const state = object(functionOutput(value));
     const next = runFrom(state.run);
     const nextSections = sectionsFrom(state.sections);
@@ -258,13 +261,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     const nextApproval = state.approval === undefined || state.approval === null ? undefined : approvalFrom(state.approval);
     setRun(next);
     setSections(nextSections);
-    // Steps that run at the same time are answered in the order they end: `known` holds what the page has made of the answers so far, never older than any of them.
-    setResults(known ?? nextResults);
+    // Steps that run at the same time are answered in the order they end: `known` holds what the page has made of the answers so far (the newest verdict of each check,
+    // and the questions once they exist), never older than any of them.
+    setResults(known?.results ?? nextResults);
     setSignoffs(nextSignoffs);
     setScope(scopeFrom(state.scope));
     // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
     putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
-    setQuestionsReady(state.questionsReady === true);
+    setQuestionsReady(known ? known.questionsReady : state.questionsReady === true);
   }, [putApproval]);
 
   useEffect(() => {
@@ -519,6 +523,11 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       setNotice('Stopped after the current batch. Saved findings are available; resume the remaining checks when ready.');
       return true;
     };
+    // With several steps at once the answer that comes in last is not always the newest read of the review: however the run ends, the server is asked once more for
+    // what it holds, so that the verdicts, the approval, the sign-offs and the questions that the page shows are all of one moment (see the end of this function).
+    const merging = parallel > 1;
+    let answered = false;
+    let reconciled = false;
     try {
       let latest = results;
       let prepared = questionsReady;
@@ -526,14 +535,17 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       const repeated = new Set<string>();
       // How many steps run at the same time. It is lowered for the rest of the run when the model deployment turns a run away for lack of tokens.
       let atOnce = parallel;
-      const merging = parallel > 1;
+      // A step that fails ends the run, as it does with one step at a time: the steps that are still running start no other call, a retry and a recovery included.
+      let failed = false;
+      const halted = () => failed || stopped();
       // What the page makes of an answer of the server: the checks it holds, and whether the validation questions exist. With several steps at once the answers
       // come in the order the steps end, so each check keeps the newest verdict and the questions, once they exist, stay.
       const take = (state: Record<string, unknown>) => {
         const reply = validateResults(state.results, sections);
         latest = merging ? mergeFindings(latest, reply) : reply;
         prepared = merging ? prepared || state.questionsReady === true : state.questionsReady === true;
-        applyReview(state, merging ? latest : undefined);
+        answered = true;
+        applyReview(state, merging ? { results: latest, questionsReady: prepared } : undefined);
       };
       // What each step that is running says it is doing: with one step the page says that, with several it says them all.
       const doing = new Map<string, string>();
@@ -616,6 +628,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         }, { timeoutMs: 245_000 }))));
         // The model deployment turned a run of this step away for lack of tokens: the steps that start from now on are fewer at the same time.
         if (typeof answer.throttled === 'number' && answer.throttled > 0 && atOnce > 1) atOnce -= 1;
+        // Fabric refused the queries of the step because its capacity is over its limits: no other call is started from now on, while the step still saves what it handed back.
+        if (answer.capacityLimited === true) failed = true;
         const response = await settle(answer, batch, slot);
         take(response);
         // Fabric refused the queries of the step because its capacity is over its limits: what the step could not check is an error to run again, and every step that
@@ -667,7 +681,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         while (stillRunning().length && elapsed() < recoveryTiming.stepCeilingMs) {
           say(slot, `The server did not answer for ${names}. Waiting for the step to finish on the server...`);
           await new Promise((resolve) => setTimeout(resolve, Math.min(recoveryTiming.pollMs, recoveryTiming.stepCeilingMs - elapsed())));
-          if (stopped()) return;
+          if (halted()) return;
           try {
             await readSaved(Math.min(60_000, Math.max(5_000, recoveryTiming.stepCeilingMs - elapsed())));
             lastReadFailed = undefined;
@@ -686,7 +700,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           }
         }
         for (const item of toRepeat()) {
-          if (stopped()) return;
+          if (halted()) return;
           if (dependent(item) && !prepared) continue;
           say(slot, `Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
           repeated.add(item.id);
@@ -714,7 +728,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       const runStep = async ({ batch, section, alone }: StepTask) => {
         const slot = batch.map((item) => item.id).join('+');
         try {
-          if (stopped()) return;
+          if (halted()) return;
           await check(batch, section.title, 'Foundry agent checking', slot);
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
@@ -722,10 +736,13 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
           if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) return;
           for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
-            if (stopped()) return;
+            if (halted()) return;
             if (dependent(item) && !prepared) continue;
             await check([item], section.title, 'Foundry agent re-checking', slot, ' on its own');
           }
+        } catch (failure) {
+          failed = true;
+          throw failure;
         } finally {
           doing.delete(slot);
           stepsDone += 1;
@@ -745,6 +762,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       // With several steps at once what the server holds now is the one account that cannot be older than another.
       if (merging) latest = validateResults(object(functionOutput(final)).results, sections);
       applyReview(final);
+      reconciled = true;
       if (atOnce < parallel) setNotice(slowedText(parallel, atOnce));
       if (latest.some((result) => result.status === 'error')) {
         // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
@@ -770,6 +788,15 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         setError(`${stated}${advice}`);
       }
     } finally {
+      // A run that ended without its final reading (it was stopped, or a step failed) is read once more when steps ran at the same time. It is only a try: the page keeps
+      // what it knows when the server does not answer, and the next load of the review reads it again.
+      if (merging && answered && !reconciled) {
+        try {
+          applyReview(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs: RECONCILE_TIMEOUT_MS }));
+        } catch {
+          // See above.
+        }
+      }
       operation.current = false;
       setRunning(false);
       setBusy('');

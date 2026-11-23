@@ -19,22 +19,29 @@ describe('the steps of a run', () => {
     expect(idsOf(planSteps(sections, everything(sections), { ...plain, parallel: 2 }))).toEqual([['i70'], ['i02'], ['i71'], ['i01', 'i03', 'i04'], ['i72']]);
   });
 
-  it('say which of them prepare the questions, need them, use them, read the findings or run live queries', () => {
-    const wide = [section('s1', ['i02', 'i70', 'i71', 'i72', 'i76', 'i47', 'i53'], ['i02', 'i71', 'i47'])];
-    const steps = planSteps(wide, everything(wide), { ...plain, parallel: 1 });
+  it('say which of them prepare the questions, need them, use them, read the findings, time queries or run live queries', () => {
+    const wide = [section('s1', ['i02', 'i70', 'i71', 'i72', 'i76', 'i47', 'i53', 'i07', 'i74'], ['i02', 'i71', 'i47', 'i07', 'i74'])];
+    const steps = planSteps(wide, everything(wide), { ...plain, parallel: 2 });
     const byFirst = (id: string) => steps.find((step) => step.batch[0].id === id) as StepTask;
     expect([byFirst('i70').gate, byFirst('i70').needsQuestions]).toEqual([true, false]);
     expect([byFirst('i71').needsQuestions, byFirst('i71').heavy, byFirst('i71').gate]).toEqual([true, true, false]);
     expect(steps.find((step) => step.batch.some((checked) => checked.id === 'i72'))?.needsQuestions).toBe(true);
     expect(steps.find((step) => step.batch.some((checked) => checked.id === 'i76'))?.usesQuestions).toBe(true);
     expect(steps.find((step) => step.batch.some((checked) => checked.id === 'i53'))?.last).toBe(true);
-    expect(byFirst('i02')).toMatchObject({ gate: false, needsQuestions: false, usesQuestions: false, last: false, heavy: true });
+    expect([byFirst('i07').timed, byFirst('i74').timed, byFirst('i74').needsQuestions, byFirst('i07').last]).toEqual([true, true, true, false]);
+    expect(byFirst('i02')).toMatchObject({ gate: false, needsQuestions: false, usesQuestions: false, last: false, timed: false, heavy: true });
   });
 
-  it('put the steps that read the findings so far after every other step, whatever the order of the checklist', () => {
-    const before = [section('s1', ['i47']), section('s2', ['i01']), section('s3', ['i02'])];
-    expect(idsOf(planSteps(before, everything(before), { ...plain, parallel: 3 }))).toEqual([['i01'], ['i02'], ['i47']]);
-    expect(idsOf(planSteps(before, everything(before), { ...plain, parallel: 1 })), 'one at a time keeps the order of the checklist').toEqual([['i47'], ['i01'], ['i02']]);
+  it('put the steps that time queries, and then those that read the findings so far, after every other step, whatever the order of the checklist', () => {
+    const before = [section('s1', ['i47']), section('s2', ['i07']), section('s3', ['i01']), section('s4', ['i02'])];
+    expect(idsOf(planSteps(before, everything(before), { ...plain, parallel: 3 }))).toEqual([['i01'], ['i02'], ['i07'], ['i47']]);
+    expect(idsOf(planSteps(before, everything(before), { ...plain, parallel: 1 })), 'one at a time keeps the order of the checklist').toEqual([['i47'], ['i07'], ['i01'], ['i02']]);
+  });
+
+  it('mark no step as one that must run alone when they run one at a time: the order of the checklist is all there is', () => {
+    const wide = [section('s1', ['i47', 'i07', 'i74', 'i53'], ['i47', 'i07', 'i74'])];
+    const steps = planSteps(wide, everything(wide), { ...plain, parallel: 1 });
+    expect(steps.map((step) => [step.last, step.timed])).toEqual(steps.map(() => [false, false]));
   });
 
   it('leave out the checks that are not asked for, and a section that has none left', () => {
@@ -60,7 +67,7 @@ describe('how many steps run at the same time', () => {
 /** Steps that end when the test says so, and that remember when they began and ended. */
 function drive(names: string[], flags: Partial<Record<string, Partial<StepTask>>> = {}) {
   const tasks: StepTask[] = names.map((name) => ({
-    batch: [item(name)], section: section('s1', [name]), alone: new Set<string>(), gate: false, needsQuestions: false, usesQuestions: false, last: false, heavy: false, ...flags[name],
+    batch: [item(name)], section: section('s1', [name]), alone: new Set<string>(), gate: false, needsQuestions: false, usesQuestions: false, last: false, timed: false, heavy: false, ...flags[name],
   }));
   const log: string[] = [];
   const ends = new Map<string, () => void>();
@@ -159,7 +166,7 @@ describe('running the steps', () => {
     expect(steps.started(), 'the one that needs the questions never ran').not.toContain('need');
   });
 
-  it('runs the steps that read the findings so far only when nothing else is left, and together', async () => {
+  it('runs the steps that read the findings so far only when nothing else is left, and one after the other', async () => {
     const steps = drive(['last1', 'a', 'last2', 'b'], { last1: { last: true }, last2: { last: true } });
     const done = runSteps(steps.tasks, { concurrency: () => 4, run: steps.run, stopped: () => false, prepared: () => true });
     await steps.settle();
@@ -167,9 +174,41 @@ describe('running the steps', () => {
     await steps.end('a');
     expect(steps.started(), 'one step is still running').toEqual(['a', 'b']);
     await steps.end('b');
-    expect(steps.started()).toEqual(['a', 'b', 'last1', 'last2']);
+    expect(steps.started(), 'the first of them goes alone').toEqual(['a', 'b', 'last1']);
     await steps.end('last1');
+    expect(steps.started(), 'the second reads what the first saved').toEqual(['a', 'b', 'last1', 'last2']);
     await steps.end('last2');
+    await done;
+    expect(steps.most()).toBe(2);
+  });
+
+  it('runs the steps that time queries alone, after the others and before those that read the findings so far', async () => {
+    const steps = drive(['last', 'timed1', 'a', 'timed2', 'b'], { last: { last: true }, timed1: { timed: true }, timed2: { timed: true } });
+    const done = runSteps(steps.tasks, { concurrency: () => 4, run: steps.run, stopped: () => false, prepared: () => true });
+    await steps.settle();
+    expect(steps.started()).toEqual(['a', 'b']);
+    await steps.end('a');
+    await steps.end('b');
+    expect(steps.started(), 'nothing else runs with a step that times queries').toEqual(['a', 'b', 'timed1']);
+    await steps.end('timed1');
+    expect(steps.started()).toEqual(['a', 'b', 'timed1', 'timed2']);
+    await steps.end('timed2');
+    expect(steps.started()).toEqual(['a', 'b', 'timed1', 'timed2', 'last']);
+    await steps.end('last');
+    await done;
+    expect(steps.most()).toBe(2);
+  });
+
+  it('waits for the questions before a step that times queries and needs them, and still runs it alone', async () => {
+    const steps = drive(['timed', 'gate', 'a'], { timed: { timed: true, needsQuestions: true }, gate: { gate: true } });
+    const done = runSteps(steps.tasks, { concurrency: () => 4, run: steps.run, stopped: () => false, prepared: () => true });
+    await steps.settle();
+    expect(steps.started()).toEqual(['gate', 'a']);
+    await steps.end('gate');
+    expect(steps.started(), 'a is still running').toEqual(['gate', 'a']);
+    await steps.end('a');
+    expect(steps.started()).toEqual(['gate', 'a', 'timed']);
+    await steps.end('timed');
     await done;
   });
 

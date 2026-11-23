@@ -4,6 +4,8 @@ import { NEEDS_QUESTIONS, planSection, type Finding, type Item, type Section } f
 export const USES_QUESTIONS = /^i(40|45|46|47|49|50|51|52|76)$/;
 /** Checks that read the findings of the review so far (the server's FINDINGS_ITEMS): they go last, so that what they read does not depend on which steps happened to be done. */
 export const READS_FINDINGS = /^i(47|53)$/;
+/** Checks that time the queries they run (how long a query takes is what they judge): they run when no other step does, so that the queries of other steps do not slow what they measure. */
+export const TIMES_QUERIES = /^i(07|74)$/;
 /** The check that prepares the validation questions. */
 export const PREPARES_QUESTIONS = 'i70';
 
@@ -31,8 +33,10 @@ export interface StepTask {
   needsQuestions: boolean;
   /** It holds a check that uses the questions when they exist (the Data Agent tests, i76). */
   usesQuestions: boolean;
-  /** It reads the findings of the review so far, so it goes after every other step. */
+  /** It reads the findings of the review so far, so it goes after every other step, and one at a time. Only when steps run at the same time: one at a time they follow the checklist. */
   last: boolean;
+  /** It holds a check that times queries, so it runs when no other step does. Only when steps run at the same time, like `last`. */
+  timed: boolean;
   /** It holds a check that runs live queries: the long steps. */
   heavy: boolean;
 }
@@ -40,11 +44,13 @@ export interface StepTask {
 /**
  * The steps a run takes, in the order a person reads the checklist (section by section: the questions first, then the checks that failed before one per step,
  * then the others in shared steps; see `planSection`). With several steps at a time the long ones are started first, so that the run does not end with one
- * long step that nothing else overlaps; the steps that must wait for others never start before them, whatever the order.
+ * long step that nothing else overlaps; the steps that must wait for others never start before them, whatever the order, and the steps that must run alone
+ * (the ones that time queries, then the ones that read the findings so far) come at the end. One step at a time they are exactly the order of the checklist.
  */
 export function planSteps(
   sections: Section[], targets: ReadonlySet<string>, options: { failedBefore: (itemId: string) => boolean; retrying: boolean; onlyFailed: boolean; parallel: number },
 ): StepTask[] {
+  const together = options.parallel > 1;
   const tasks: StepTask[] = [];
   for (const section of sections) {
     const items = section.items.filter((item) => targets.has(item.id));
@@ -55,13 +61,14 @@ export function planSteps(
         gate: batch.some((item) => item.id === PREPARES_QUESTIONS),
         needsQuestions: batch.some((item) => NEEDS_QUESTIONS.test(item.id)),
         usesQuestions: batch.some((item) => USES_QUESTIONS.test(item.id)),
-        last: batch.some((item) => READS_FINDINGS.test(item.id)),
+        last: together && batch.some((item) => READS_FINDINGS.test(item.id)),
+        timed: together && batch.some((item) => TIMES_QUERIES.test(item.id)),
         heavy: batch.some((item) => item.heavy === true),
       });
     }
   }
-  if (options.parallel <= 1) return tasks;
-  const rank = (task: StepTask) => (task.gate ? 0 : task.last ? 3 : task.heavy ? 1 : 2);
+  if (!together) return tasks;
+  const rank = (task: StepTask) => (task.gate ? 0 : task.last ? 4 : task.timed ? 3 : task.heavy ? 1 : 2);
   // A stable sort: within a kind of step the order of the checklist stays.
   return tasks.map((task, index) => ({ task, index })).sort((a, b) => rank(a.task) - rank(b.task) || a.index - b.index).map(({ task }) => task);
 }
@@ -69,8 +76,9 @@ export function planSteps(
 /**
  * Runs the steps with at most `concurrency()` of them at the same time (read again whenever a step ends, so that it can be lowered while the run goes on).
  * A step that holds a check which needs the validation questions starts only after the step that prepares them has ended, and is left out when they do not
- * exist then; a step that reads the findings so far starts only when nothing else is left to do. A step that fails stops the others from being started; the ones
- * that are running end first, and the first failure is thrown.
+ * exist then; a step that times queries starts only when nothing else is left to do or running; a step that reads the findings so far starts only when, in addition,
+ * the steps that time queries are done, and then one at a time. A step that fails stops the others from being started; the ones that are running end first,
+ * and the first failure is thrown.
  */
 export async function runSteps(tasks: StepTask[], options: {
   concurrency: () => number;
@@ -84,8 +92,9 @@ export async function runSteps(tasks: StepTask[], options: {
   let failure: { error: unknown } | undefined;
   const waitingForQuestions = () => pending.some((task) => task.gate) || [...running.keys()].some((task) => task.gate);
   const eligible = (task: StepTask) => {
-    if (task.last) return pending.every((other) => other.last) && [...running.keys()].every((other) => other.last);
-    if (task.needsQuestions || task.usesQuestions) return !waitingForQuestions();
+    if ((task.needsQuestions || task.usesQuestions) && waitingForQuestions()) return false;
+    if (task.last) return running.size === 0 && pending.every((other) => other === task || other.last);
+    if (task.timed) return running.size === 0 && pending.every((other) => other === task || other.timed || other.last);
     return true;
   };
   const limit = () => {

@@ -291,8 +291,10 @@ interface StepState {
 interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean; throttled?: number }
 /** The steps of each review that are running in this process: a step that begins while another one runs writes its trace under a name of its own (see stepTrace.ts). */
 const runningSteps = new Map<string, number>();
-/** What the loop of the agent says when the model deployment had no tokens left for a run, and when every repeat of it was used up. */
-const RATE_LIMITED = /the model deployment is rate limited|rate limit exceeded/i;
+/** The steps of each review that are renewing the reading of the verified answers in this process: they take turns (see `renewService`). */
+const renewals = new Map<string, Promise<void>>();
+/** What the loop of the agent says when the model deployment had no tokens left for a run, when every repeat of it was used up, and when Foundry itself answered a request with HTTP 429. */
+const RATE_LIMITED = /the model deployment is rate limited|rate limit exceeded|\bHTTP 429\b/i;
 
 /** The platform ends an invocation at 250 s and the page stops waiting at 245 s: a step answers before either, so one that is stuck can still say where. */
 const STEP_DEADLINE_MS = 230_000;
@@ -446,13 +448,20 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     return await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
   };
   // A first reading of the verified answers that Power BI refused (it blocks a caller that asks too often, for a minute or two) is asked again by a step that needs them, so that one
-  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow.
-  const renewService = async (): Promise<void> => {
-    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow. Steps of one review that run at
+  // the same time take turns: the stored copy is replaced as a whole, so two of them writing it at once would leave it incomplete, and a step that comes second finds the reading
+  // of the first and takes it instead of asking Power BI again.
+  const renewNow = async (): Promise<void> => {
+    const stored = await readArtifactOptional(ctx, id, COPILOT_SERVICE_ARTIFACT).then((text) => (text === undefined ? undefined : decodeServiceCopilot(JSON.parse(text)))).catch(() => undefined);
+    if (stored?.state === 'read') {
+      model.service = stored;
+      note(`the verified answers, which could not be read when the model was loaded, were read by another step (${stored.verifiedAnswers.length})`);
+      return;
+    }
     const again = await readServiceCopilotAfterBlock(() => new PowerBiQueries({
       workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
       getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
-    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service.reason });
+    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service?.reason });
     if (again.state !== 'read') {
       const until = blockedUntil(again.reason);
       note(`the verified answers could still not be read: ${until === undefined ? (again.reason ?? 'Power BI did not answer') : `Power BI blocks the export until ${new Date(until).toISOString().slice(11, 19)} UTC`}`.slice(0, 220), true);
@@ -461,6 +470,16 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     model.service = again;
     note(`the verified answers, which could not be read when the model was loaded, were read now (${again.verifiedAnswers.length})`);
     await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(again)).catch(() => console.error('Could not save the verified answers that were read again.'));
+  };
+  const renewService = async (): Promise<void> => {
+    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+    const turn = (renewals.get(id) ?? Promise.resolve()).then(renewNow, renewNow);
+    renewals.set(id, turn);
+    try {
+      await turn;
+    } finally {
+      if (renewals.get(id) === turn) renewals.delete(id);
+    }
   };
   const [, reportScan, git] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
@@ -621,8 +640,10 @@ export async function saveReviewFindings(ctx: StoreContext, id: string, payload:
   const calls = dataCalls(() => undefined);
   return await observeData(calls.observer, async () => {
     const run = await loadRun(ctx, id);
-    const inScope = new Set(scoped(run.dataAgentUrl, run.scope).flatMap((section) => section.items.map((item) => item.id)));
-    if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+    // Every check of the review is accepted, whichever kinds it runs now: verdicts that a step handed back before the choice was narrowed are still the agent's work, and are
+    // kept (hidden, like those of any other check that is left out) instead of being refused together with the ones that stay.
+    const known = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
+    if (verdicts.some((verdict) => !known.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
     const saved = await saveVerdicts(ctx, id, verdicts, { notAfter: producedAt });
     // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
     const trace = Object.keys(diagnostics).length
@@ -673,6 +694,9 @@ export async function summarizeReview(ctx: StoreContext, id: string): Promise<st
     findings: new Map(completed), skipped: skippedNote(run),
   });
   if (!summary.trim()) throw new Error('The agent returned an empty summary. Retry summary generation.');
+  // The summary tells what was checked: when the choice of checks changed meanwhile (in another tab) it is the summary of another review, and it is not kept.
+  const after = await loadRun(ctx, id);
+  if (scopeText(scopeTiers(after.scope)) !== scopeText(scopeTiers(run.scope))) throw new Error('The checks to run changed while the summary was written. Write the summary again.');
   await writeArtifact(ctx, id, 'summary', summary);
   await ctx.getDataClient().ReviewRun.update({ id }, { status: 'complete' });
   return summary;
