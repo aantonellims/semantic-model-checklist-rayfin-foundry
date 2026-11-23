@@ -9,8 +9,11 @@ export const TIMES_QUERIES = /^i(07|74)$/;
 /** The check that prepares the validation questions. */
 export const PREPARES_QUESTIONS = 'i70';
 
-/** How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. */
-export const DEFAULT_PARALLEL = 2;
+/**
+ * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is one, the order of the checklist as it
+ * always was: several steps ask Power BI and the model deployment several times as often, which has not been measured on a live deployment yet (see validation.md).
+ */
+export const DEFAULT_PARALLEL = 1;
 export const MAX_PARALLEL = 4;
 export const PARALLEL_KEY = 'smc.review.parallel';
 

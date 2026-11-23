@@ -253,7 +253,29 @@ async function capacityRefusedPath(world) {
 // ---------------------------------------------------------------------------------------------------------------------------------------------- Review
 export async function reviewPhase(world) {
   const { page, view, report, step, target, options, state } = world;
-  report.startPhase('2. Review: the 61 checks');
+  report.startPhase('2. Review: the checks');
+
+  // What a person may choose before the checks run, when the journey is asked to: which kinds of check to leave out, and how many steps to run at the same time.
+  if (options.skip?.length || options.parallel) {
+    const wanted = [options.skip?.length ? `without the ${options.skip.join(' and ')} checks` : '', options.parallel ? `${options.parallel} steps at the same time` : ''].filter(Boolean).join(', ');
+    await step(`Choose what to run: ${wanted}`, async (entry) => {
+      const before = (await view.reviewNumbers()).total;
+      for (const kind of options.skip ?? []) {
+        const box = page.getByRole('checkbox', { name: kind === 'nice' ? /^Nice to have/ : /^Important/ });
+        await box.click();
+        await waitFor(async () => !(await box.isChecked()) && await box.isEnabled(), { timeout: 60_000, label: `the ${kind} checks to be left out` });
+      }
+      if (options.parallel) {
+        const choice = page.getByRole('combobox', { name: 'Steps at the same time' });
+        await choice.selectOption(String(options.parallel));
+        expect((await choice.inputValue()) === String(options.parallel), `the page runs ${options.parallel} steps at the same time`);
+      }
+      const after = (await view.reviewNumbers()).total;
+      entry.detail = `${before} checks before, ${after} to run${options.parallel ? `, ${options.parallel} steps at the same time` : ''}`;
+      expect(!options.skip?.length || after < before, `the checks that were left out are no longer part of the review (${before} before, ${after} now)`);
+      report.metric('Review: checks to run', `${after} of ${before}`);
+    }, { fatal: true });
+  }
 
   await step('Run the whole checklist: the agents assess every check', async (entry) => {
     const started = Date.now();
@@ -291,6 +313,9 @@ export async function reviewPhase(world) {
     state.reviewRows = await view.reviewRows();
     entry.detail = `${numbers.assessed}/${numbers.total} assessed in ${Math.round((Date.now() - started) / 60000)} min: pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}, error ${numbers.error}${retries ? `, ${retries} retry` : ''}`;
     for (const [key, value] of Object.entries({ 'Review: checks assessed': `${numbers.assessed} of ${numbers.total}`, 'Review: pass / warn / fail / n/a / error': `${numbers.pass} / ${numbers.warn} / ${numbers.fail} / ${numbers.na} / ${numbers.error}`, 'Review: duration': `${Math.round((Date.now() - started) / 60000)} min`, 'Review: retries': retries })) report.metric(key, value);
+    const atOnce = await page.getByRole('combobox', { name: 'Steps at the same time' }).inputValue().catch(() => undefined);
+    if (atOnce) report.metric('Review: steps at the same time', atOnce);
+    report.metric('Review: duration in seconds', `${Math.round((Date.now() - started) / 1000)}`);
     entry.screenshot = await view.fullShot('04-review-done');
     expect(numbers.assessed === numbers.total, `all ${numbers.total} checks are assessed (${numbers.assessed} are)`);
     expect(numbers.error === 0, `no check ended in an execution error (${numbers.error} did: ${state.reviewRows.filter((row) => row.status === 'error').map((row) => row.id).join(', ')})`);

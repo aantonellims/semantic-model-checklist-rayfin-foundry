@@ -39,7 +39,7 @@ export function RunOptions({ scope, counts, parallel, disabled, onScope, onParal
         ))}
       </fieldset>
       <div className="flex items-center gap-2">
-        <label htmlFor={parallelId} title="Each step is one conversation with a Foundry agent. Running several at the same time makes the review sooner and uses more of the model quota: about 250 thousand tokens a minute for each.">Steps at the same time</label>
+        <label htmlFor={parallelId} title="Each step is one conversation with a Foundry agent. Running several at the same time should make the review sooner, but it uses more of the model quota (roughly 150 to 250 thousand tokens a minute for each) and asks Power BI more often, which blocks an account that asks too often. One step at a time is the order of the checklist.">Steps at the same time</label>
         <select id={parallelId} className={`${field} w-auto`} value={parallel} disabled={disabled} onChange={(event) => onParallel(Number(event.target.value))}>
           {Array.from({ length: MAX_PARALLEL }, (_, index) => index + 1).map((steps) => <option key={steps} value={steps}>{steps}</option>)}
         </select>

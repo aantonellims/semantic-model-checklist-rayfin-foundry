@@ -32,6 +32,8 @@ What it does
   --account <user>        the account to choose when the Microsoft sign-in of the portal asks which one (Approve, with --cdp)
   --out <folder>          where the report goes (default reports/e2e/<time>-<model>)
   --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
+  --parallel <n>          review: how many backend steps the page runs at the same time, 1 to 4 (default: what the browser kept; the page starts with 1)
+  --skip <kinds>          review: leave these kinds of check out of the review before it runs: important, nice, or important,nice (the showstoppers always run)
   --min-questions <n>     how many answerable questions the assistant must have written for Evaluate to count as working (default 20; a tiny model supports fewer)
   --wait <minutes>        start by waiting up to that long for the model's capacity to answer (local rig only; default: do not wait)
 
@@ -40,6 +42,8 @@ Exit code: 0 when every step passed, 1 when a step failed, 2 when the environmen
 
 const NUMBERS = { proposals: 3, 'review-minutes': 60, 'evaluate-minutes': 45, 'min-questions': 20, wait: 0, 'quick-wins-minutes': 90 };
 const PHASES = ['review', 'improve', 'evaluate', 'approve'];
+/** The kinds of check that a review can leave out: the showstoppers always run. */
+const SKIPPABLE = ['important', 'nice'];
 const DEFAULT_PHASES = ['review', 'improve', 'evaluate'];
 
 export function parseE2eArgs(argv) {
@@ -56,6 +60,15 @@ export function parseE2eArgs(argv) {
       const number = Number(value);
       if (!Number.isInteger(number) || number < 1) throw new Error(`--${key} must be a whole number of at least 1 (got "${value}").`);
       options[key.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = number;
+    } else if (key === 'parallel') {
+      const number = Number(value);
+      if (!Number.isInteger(number) || number < 1 || number > 4) throw new Error(`--parallel must be a whole number from 1 to 4 (got "${value}").`);
+      options.parallel = number;
+    } else if (key === 'skip') {
+      const kinds = value.split(',').map((entry) => entry.trim()).filter(Boolean);
+      const unknown = kinds.filter((entry) => !SKIPPABLE.includes(entry));
+      if (!kinds.length || unknown.length) throw new Error(`--skip takes a list of ${SKIPPABLE.join(', ')} (got "${value}"): the showstoppers always run.`);
+      options.skip = SKIPPABLE.filter((kind) => kinds.includes(kind));
     } else if (key === 'phases') {
       const list = value.split(',').map((entry) => entry.trim()).filter(Boolean);
       const unknown = list.filter((entry) => !PHASES.includes(entry));
@@ -76,6 +89,7 @@ export function parseE2eArgs(argv) {
   if (options.apply !== undefined && !options.phases.includes('improve') && !options.phases.includes('approve')) throw new Error('--apply belongs to the improve and approve phases, which --phases leaves out.');
   if (options.keepApplied && (options.apply === undefined || !options.phases.includes('improve'))) throw new Error('--keep-applied belongs to the apply of the improve phase: it needs --apply "<the model\'s exact name>" and improve in --phases.');
   if (options.keepQuestions && !options.phases.includes('evaluate')) throw new Error('--keep-questions belongs to the evaluate phase, which --phases leaves out.');
+  if ((options.parallel !== undefined || options.skip !== undefined) && !options.phases.includes('review')) throw new Error('--parallel and --skip belong to the review phase, which --phases leaves out.');
   // The approval turns the two Copilot settings of the model on and then puts them back: that is a write to the model, to be asked for as the apply of Improve is.
   if (options.phases.includes('approve') && options.apply === undefined) throw new Error(`--phases with approve needs --apply "${options.model}": the approval changes the model's two Copilot settings (and puts them back), so name the model again, and use a copy you own.`);
   // The plan of the Improve page and the sign-offs of the approval are made of the findings of a Review; a rig that starts with the journey has none to resume.

@@ -57,8 +57,8 @@ describe('the steps of a run', () => {
 });
 
 describe('how many steps run at the same time', () => {
-  it('is what the browser kept, from one to four, and two when it kept nothing usable', () => {
-    expect([DEFAULT_PARALLEL, MAX_PARALLEL]).toEqual([2, 4]);
+  it('is what the browser kept, from one to four, and one when it kept nothing usable', () => {
+    expect([DEFAULT_PARALLEL, MAX_PARALLEL]).toEqual([1, 4]);
     expect(['1', '2', '3', '4', ' 3 ', 4, 1].map(parallelFrom)).toEqual([1, 2, 3, 4, 3, 4, 1]);
     for (const stored of [null, undefined, '', '0', '5', '-1', '2.5', 'many', 2.5, 0, 9, Number.NaN, {}]) expect(parallelFrom(stored), String(stored)).toBe(DEFAULT_PARALLEL);
   });
