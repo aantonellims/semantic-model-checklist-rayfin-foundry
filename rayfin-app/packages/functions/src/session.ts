@@ -26,7 +26,15 @@ export interface Session {
  */
 export const SESSION_LIMITS = { idleMs: 300_000, tokens: 55_000, steps: 6 } as const;
 
-export const sessionArtifact = (agent: AgentKey) => `session-${agent}`;
+/**
+ * Steps that run at the same time each have a lane (the page numbers them from 1 and runs one step at a time in each), and every lane keeps its own conversation for each agent,
+ * so that two steps never go on in the same one. A request that names no lane (0, or anything that is not a whole number from 1 to the most) asks for no conversation to go on in.
+ */
+export const MAX_LANES = 8;
+/** The lane a request names: a whole number from 1 to the most. `true` is lane 1 (a page of the version that asked with a flag, still open in a tab). Anything else asks for none. */
+export const laneOf = (value: unknown): number => (value === true ? 1 : typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_LANES ? value : 0);
+
+export const sessionArtifact = (agent: AgentKey, lane = 1) => `session-${agent}-${lane}`;
 
 const CONVERSATION_ID = /^[A-Za-z0-9_-]{8,200}$/;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -61,18 +69,18 @@ export function sessionUnusable(session: Session | undefined, now: number, stamp
  * while this one does, and a step that is cut off leaves it marked. A record that cannot be read (two steps wrote it at the same moment) is replaced, since a write starts from
  * whatever is stored. Undefined when the session could not be marked: the step then has a conversation of its own.
  */
-export async function claimSession(ctx: StoreContext, runId: string, agent: AgentKey, now = Date.now(), stamp?: string): Promise<{ earlier?: Session; why?: string } | undefined> {
+export async function claimSession(ctx: StoreContext, runId: string, agent: AgentKey, now = Date.now(), stamp?: string, lane = 1): Promise<{ earlier?: Session; why?: string } | undefined> {
   let stored: Session | undefined;
   let unreadable = false;
   try {
-    stored = parseSession(await readArtifactOptional(ctx, runId, sessionArtifact(agent)));
+    stored = parseSession(await readArtifactOptional(ctx, runId, sessionArtifact(agent, lane)));
   } catch {
     unreadable = true;
   }
   const why = unreadable ? 'the record could not be read' : sessionUnusable(stored, now, stamp);
   try {
     const claim: Session = why || !stored ? { conversationId: '', at: now, steps: 0, tokens: 0, busy: true } : { ...stored, busy: true };
-    await writeArtifact(ctx, runId, sessionArtifact(agent), JSON.stringify(claim), { tries: 1, quiet: true });
+    await writeArtifact(ctx, runId, sessionArtifact(agent, lane), JSON.stringify(claim), { tries: 1, quiet: true });
     return why || !stored ? { why } : { earlier: stored };
   } catch {
     return undefined;
@@ -81,10 +89,10 @@ export async function claimSession(ctx: StoreContext, runId: string, agent: Agen
 
 /** Gives the session back after a step: with the conversation it ended in when it can be gone on in, or emptied when it cannot. */
 export async function releaseSession(
-  ctx: StoreContext, runId: string, agent: AgentKey, next: { conversationId: string; steps: number; tokens: number; stamp?: string } | undefined, now = Date.now(),
+  ctx: StoreContext, runId: string, agent: AgentKey, next: { conversationId: string; steps: number; tokens: number; stamp?: string } | undefined, now = Date.now(), lane = 1,
 ): Promise<void> {
   const session: Session = next && CONVERSATION_ID.test(next.conversationId)
     ? { conversationId: next.conversationId, at: now, steps: next.steps, tokens: Math.max(0, Math.round(next.tokens)), busy: false, ...(next.stamp ? { stamp: next.stamp } : {}) }
     : { conversationId: '', at: now, steps: 0, tokens: 0, busy: false };
-  await writeArtifact(ctx, runId, sessionArtifact(agent), JSON.stringify(session), { tries: 1, quiet: true });
+  await writeArtifact(ctx, runId, sessionArtifact(agent, lane), JSON.stringify(session), { tries: 1, quiet: true });
 }

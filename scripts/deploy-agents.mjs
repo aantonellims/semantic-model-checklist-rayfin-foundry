@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureTenant, isMain } from './lib/cli.mjs';
+import { effortOf, reasoningProblem, rememberedEffort } from './lib/model.mjs';
+import { modelRefused } from './lib/agent-probe.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nativeRoot = path.join(root, 'infra', 'foundry-native');
@@ -28,7 +30,7 @@ function nativeMcpTools(agent) {
 
 export function parseNativeArgs(args) {
   const options = { environment: 'smchecklist', azd: process.env.AZD_EXECUTABLE || 'azd' };
-  const values = new Set(['environment', 'azd', 'azd-path', 'agent']);
+  const values = new Set(['environment', 'azd', 'azd-path', 'agent', 'reasoning-effort']);
   const flags = new Set(['render-only', 'skip-skills', 'republish', 'help']);
   for (let i = 0; i < args.length; i++) {
     const key = args[i].slice(2);
@@ -45,6 +47,10 @@ export function parseNativeArgs(args) {
   if (options.azdPath !== undefined) options.azd = options.azdPath;
   if (!/^[a-z0-9]{3,20}$/.test(options.environment)) throw new Error('Invalid deployment environment name.');
   if (options.agent && !manifest.agents.some((agent) => [agent.key, agent.name].includes(options.agent))) throw new Error(`Unknown native agent: ${options.agent}`);
+  if (options.reasoningEffort !== undefined) {
+    const problem = reasoningProblem(options.reasoningEffort);
+    if (problem) throw new Error(problem);
+  }
   return options;
 }
 
@@ -78,7 +84,9 @@ export function validateSkillPackage(name, directory) {
   return hash.digest('hex');
 }
 
-export function buildNativeProject(skillVersions) {
+// `reasoningEffort` is how much the model thinks before it answers; without one (or with "default") the definition says nothing about it, and is the one that was always published.
+export function buildNativeProject(skillVersions, { reasoningEffort } = {}) {
+  const effort = effortOf(reasoningEffort);
   const groups = JSON.parse(fs.readFileSync(path.join(root, 'infra', 'agents', 'tools.json'), 'utf8'));
   const services = { 'ai-project': { host: 'azure.ai.project', endpoint: '${FOUNDRY_PROJECT_ENDPOINT}' } };
   const definitions = {};
@@ -92,7 +100,7 @@ export function buildNativeProject(skillVersions) {
       .join('\n\n')
       .replace(/`load_skill` \/ `read_skill_reference` \(load `powerbi-modeling` for modelling rules\)/g, 'attached versioned Power BI Skills');
     definitions[agent.name] = {
-      kind: 'prompt', name: agent.name, model: '${AZURE_AI_MODEL_DEPLOYMENT_NAME}', description: agent.description,
+      kind: 'prompt', name: agent.name, model: '${AZURE_AI_MODEL_DEPLOYMENT_NAME}', ...(effort ? { reasoning: { effort } } : {}), description: agent.description,
       harness: { type: 'microsoft_copilot_preview' }, skills, instructions,
       tools: [
         { type: 'microsoft_copilot_toolset_preview', defaultConfig: { enabled: false }, configs: [] },
@@ -108,7 +116,9 @@ export function buildNativeProject(skillVersions) {
   return { definitions, config: { name: 'semantic-model-checklist-native', infra: { provider: 'microsoft.foundry' }, services } };
 }
 
-export function verifyNativeDefinition(definition, agent, skillVersions, modelDeployment) {
+// `options.reasoningEffort`, when given, is what the published agent must carry too ("default" or nothing: no reasoning setting at all), so that an agent that kept the
+// effort of an earlier run, or that the service did not keep the effort for, is not reported as the one that was asked for.
+export function verifyNativeDefinition(definition, agent, skillVersions, modelDeployment, options = {}) {
   if (definition?.kind !== 'prompt' || definition.harness?.type !== 'microsoft_copilot_preview') {
     throw new Error(`Published ${agent.name} is missing the requested Copilot harness.`);
   }
@@ -116,6 +126,13 @@ export function verifyNativeDefinition(definition, agent, skillVersions, modelDe
   // stayed on the deployment of an earlier model would otherwise be reported as unchanged when the environment is moved to another model.
   if (modelDeployment !== undefined && definition.model !== modelDeployment) {
     throw new Error(`Published ${agent.name} runs on ${definition.model ?? 'no model deployment'}, not on ${modelDeployment}.`);
+  }
+  if ('reasoningEffort' in options) {
+    const wanted = effortOf(options.reasoningEffort);
+    const published = definition.reasoning?.effort ?? undefined;
+    if (published !== wanted) {
+      throw new Error(`Published ${agent.name} has ${published ? `the reasoning effort "${published}"` : 'no reasoning effort'}, not ${wanted ? `"${wanted}"` : 'the model\'s own'}${wanted && !published ? ' (the service did not keep it)' : ''}.`);
+    }
   }
   const expected = new Map(agent.skills.map((name) => [name, String(skillVersions[name]?.version)]));
   if (!Array.isArray(definition.skills) || definition.skills.length !== expected.size
@@ -247,7 +264,7 @@ export function prepareAzd(command, profileDir) {
 export function deployNative(args = process.argv.slice(2)) {
   const options = parseNativeArgs(args);
   if (options.help) {
-    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd-path <executable>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --azd-path   azd 1.37+, if the one on PATH is older (--azd is the same option under its earlier name)\n  --republish  publish every selected agent again even when its rendered definition is unchanged');
+    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd-path <executable>] [--reasoning-effort <level>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --azd-path          azd 1.37+, if the one on PATH is older (--azd is the same option under its earlier name)\n  --reasoning-effort  how much the model thinks before it answers: default (the model\'s own), none, minimal, low, medium, high or xhigh; written into every agent, and kept by the reruns\n  --republish         publish every selected agent again even when its rendered definition is unchanged');
     return;
   }
   const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');
@@ -257,6 +274,8 @@ export function deployNative(args = process.argv.slice(2)) {
   const nativeState = state.native ?? { skills: {}, agents: {} };
   nativeState.skills ??= {};
   nativeState.agents ??= {};
+  // What the agents are published with: the choice of this run, else what the agents of this environment carry, else the model's own.
+  const reasoningEffort = rememberedEffort(options.reasoningEffort, nativeState.reasoningEffort);
   const nativeEnvironment = `${options.environment}-native`;
   const deploy = !options.renderOnly;
   const save = () => {
@@ -334,13 +353,46 @@ export function deployNative(args = process.argv.slice(2)) {
     }
     save();
   }
-  const rendered = buildNativeProject(nativeState.skills);
+  const rendered = buildNativeProject(nativeState.skills, { reasoningEffort });
   fs.mkdirSync(path.join(project, 'agents'), { recursive: true });
   for (const [name, definition] of Object.entries(rendered.definitions)) {
     fs.writeFileSync(path.join(project, 'agents', `${name}.json`), JSON.stringify(definition, null, 2));
   }
   fs.writeFileSync(path.join(project, 'azure.yaml'), JSON.stringify(rendered.config, null, 2));
+  // The service takes any model deployment and any reasoning effort for an agent, and only a run of the agent finds out that the model cannot be used with the harness ("400 Unsupported
+  // parameter: 'reasoning.effort' is not supported with this model", which every check of every review would end in). The first agent that a run publishes is therefore asked for a trivial
+  // answer before the others are touched. When the model refuses a parameter: with an effort, that agent is published again without it and asked again, to tell a model that does not take
+  // the effort from a model that cannot be used with the agents at all; either way the run stops, and the other agents are left as they were.
+  const ask = (agent) => {
+    const probe = spawnSync(process.execPath, [path.join(root, 'scripts', 'probe-agent.mjs'), '--endpoint', state.azure.projectEndpoint, '--agent', agent.name], { encoding: 'utf8', timeout: 240_000, env: process.env });
+    try { return JSON.parse((probe.stdout || '').trim().split(/\r?\n/).pop() || '{}'); } catch { return { ok: false, message: String(probe.stderr || probe.stdout || 'no answer').slice(0, 200) }; }
+  };
+  const checkModel = (agent) => {
+    const level = effortOf(reasoningEffort);
+    const deployment = state.azure.modelDeploymentName;
+    const answer = ask(agent);
+    if (answer.ok) { console.log(`${agent.name} answered: the model deployment works with the agents${level ? ` and takes the reasoning effort "${level}"` : ''}.`); return; }
+    if (!modelRefused(answer.message)) {
+      console.warn(`Could not check that the model deployment works with the agents (${String(answer.message ?? 'no answer').slice(0, 160)}). Start a review soon: if every check fails at once with "Unsupported parameter", the model cannot be used with them${level ? ' (or not with the reasoning effort: run this again with --reasoning-effort default)' : ''}.`);
+      return;
+    }
+    if (level) {
+      const plain = buildNativeProject(nativeState.skills, { reasoningEffort: undefined });
+      fs.writeFileSync(path.join(project, 'agents', `${agent.name}.json`), JSON.stringify(plain.definitions[agent.name], null, 2));
+      publishWithRetry(() => command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false));
+      const restored = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
+      verifyNativeDefinition(restored.versions?.latest?.definition, agent, nativeState.skills, deployment, { reasoningEffort: undefined });
+      nativeState.agents[agent.key] = { name: agent.name, published: restored, definitionHash: definitionHash(plain.definitions[agent.name]) };
+      save();
+      if (ask(agent).ok) {
+        throw new Error(`The model deployment ${deployment} does not take the reasoning effort "${level}" with the agents (${String(answer.message).slice(0, 200)}). ${agent.name} was published again without it and answers, and the other agents were left as they were. Run this again with --reasoning-effort default, or with a level that the model takes.`);
+      }
+    }
+    throw new Error(`The model deployment ${deployment} cannot be used with these agents (${String(answer.message).slice(0, 200)}): ${agent.name}, the first agent that was published on it, fails${level ? ' with and without the reasoning effort' : ''}, and every check of a review would. The other agents were left as they were. Choose another model with --model (gpt-6.1-terra is the one the journeys of the validation notes ran on) and run this again; that publishes ${agent.name} again.`);
+  };
   if (deploy) {
+    console.log(`Reasoning effort of the agents: ${effortOf(reasoningEffort) ?? 'the model\'s own (default)'}.`);
+    let asked = false;
     for (const agent of manifest.agents.filter((agent) => !options.agent || [agent.key, agent.name].includes(options.agent))) {
       const hash = definitionHash(rendered.definitions[agent.name]);
       if (!options.republish && nativeState.agents[agent.key]?.definitionHash === hash) {
@@ -348,7 +400,7 @@ export function deployNative(args = process.argv.slice(2)) {
         // after checking that what is published still has the harness, the pinned Skills and the MCP policy.
         try {
           const current = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
-          verifyNativeDefinition(current.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName);
+          verifyNativeDefinition(current.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName, { reasoningEffort });
           console.log(`${agent.name}: unchanged (version ${current.versions?.latest?.version}), not published again.`);
           continue;
         } catch { /* it is missing or no longer matches (another model deployment included): publish it again below */ }
@@ -356,10 +408,13 @@ export function deployNative(args = process.argv.slice(2)) {
       console.log(`Deploying ${agent.name} with Copilot harness and ${agent.skills.length} native Skills...`);
       publishWithRetry(() => command(['deploy', agent.name, '--environment', nativeEnvironment, '--no-prompt'], false));
       const published = json(['ai', 'agent', 'show', agent.name, '--environment', nativeEnvironment]);
-      verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName);
+      verifyNativeDefinition(published.versions?.latest?.definition, agent, nativeState.skills, state.azure.modelDeploymentName, { reasoningEffort });
       nativeState.agents[agent.key] = { name: agent.name, published, definitionHash: hash };
       save();
+      if (!asked) { asked = true; checkModel(agent); }
     }
+    // Recorded only when every selected agent carries it, so that a rerun that was cut short does not claim an effort that some agents never got.
+    if (!options.agent) { nativeState.reasoningEffort = reasoningEffort; save(); }
   }
   console.log(deploy ? 'Native Skills and selected harness agents deployed.' : 'Native configuration rendered without cloud writes.');
 }

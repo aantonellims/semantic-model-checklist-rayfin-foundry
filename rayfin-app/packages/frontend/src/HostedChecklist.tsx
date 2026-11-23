@@ -633,15 +633,16 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         if (!Array.isArray(answer.results)) return object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
         return answer;
       };
-      // One call per batch, each with a fresh token so long reviews keep working after the first token expires. The quick checks of a first attempt go on in the conversation
-      // of the earlier steps when the person asked for it and the steps run one at a time: a retry or a step that is repeated after a silence has a conversation of its own.
-      const callStep = async (batch: Item[], slot: string, goOn = false) => {
+      // One call per batch, each with a fresh token so long reviews keep working after the first token expires. The quick checks of a first attempt go on in the conversation of
+      // the earlier steps of their lane when the person asked for it (`lane` is the number of the place of the step among those that run at the same time, from 1; 0 asks for no
+      // conversation to go on in): a retry or a step that is repeated after a silence has a conversation of its own.
+      const callStep = async (batch: Item[], slot: string, lane = 0) => {
         // The step is sent with the Rayfin session as it is now and the server cannot renew it: a session that would end during the step is renewed first.
         await renewSessionBeforeLongCall(client.auth);
         // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
         const exportsDefinitions = !!run.dataAgentUrl || batch.some((item) => item.id === REPORT_SCAN_ITEM);
         const answer = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
-          runId: run.id, itemIds: batch.map((item) => item.id), userToken, session: goOn && reuse && parallel === 1,
+          runId: run.id, itemIds: batch.map((item) => item.id), userToken, session: reuse ? lane : 0,
         }, { timeoutMs: 245_000 }))));
         // What the step used is counted before anything else is done with its answer: a step whose results are handed back still spent it.
         addUsage(used, usageFrom(answer.usage));
@@ -732,23 +733,23 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           }
         }
       };
-      const check = async (batch: Item[], title: string, activity: string, slot: string, suffix = '', goOn = false) => {
+      const check = async (batch: Item[], title: string, activity: string, slot: string, suffix = '', lane = 0) => {
         say(slot, `${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
         const startedAt = recoveryTiming.now();
         const before = new Map(batch.map((item) => [item.id, latest.find((result) => result.itemId === item.id)?.updatedAt]));
         try {
-          await callStep(batch, slot, goOn);
+          await callStep(batch, slot, lane);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
           await recoverLostStep(batch, title, startedAt, before, slot);
         }
       };
       // One backend step, and the single retry of each check of it that did not finish.
-      const runStep = async ({ batch, section, alone }: StepTask) => {
+      const runStep = async ({ batch, section, alone }: StepTask, lane: number) => {
         const slot = batch.map((item) => item.id).join('+');
         try {
           if (halted()) return;
-          await check(batch, section.title, 'Foundry agent checking', slot, '', !onlyFailed && !options.retrying);
+          await check(batch, section.title, 'Foundry agent checking', slot, '', !onlyFailed && !options.retrying ? lane : 0);
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that

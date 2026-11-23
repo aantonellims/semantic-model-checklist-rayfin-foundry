@@ -4,6 +4,7 @@ import { createHmac } from 'node:crypto';
 import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
+import { laneOf } from '../dist/session.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
 import { hostedState, foundryStatus, itemDetails, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, setReviewScope, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
@@ -367,8 +368,8 @@ test('a step that Foundry answered with HTTP 429 before it served it says so too
   assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the request was repeated, and the check has its verdict');
 });
 
-const sessionOf = (rows, agent = 'model') => {
-  const text = rows.AgentArtifact.filter((row) => row.name === `session-${agent}`).sort((a, b) => a.part - b.part).map((row) => row.content).join('');
+const sessionOf = (rows, agent = 'model', lane = 1) => {
+  const text = rows.AgentArtifact.filter((row) => row.name === `session-${agent}-${lane}`).sort((a, b) => a.part - b.part).map((row) => row.content).join('');
   return text ? JSON.parse(text) : undefined;
 };
 const conversationsStarted = () => requests.filter(({ target }) => target.includes('/conversations?')).length;
@@ -423,7 +424,7 @@ test('a session that is busy, old, full or of another agent is not gone on in, a
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   output = [verdict('i01', 'warn')];
   await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
-  const saved = () => rows.AgentArtifact.filter((row) => row.name === 'session-model');
+  const saved = () => rows.AgentArtifact.filter((row) => row.name === 'session-model-1');
   const stored = sessionOf(rows);
   const reasons = [
     [{ busy: true }, /in use, or a step was cut off/],
@@ -477,27 +478,67 @@ test('a step that did not finish all its checks, or failed, does not leave a con
   assert.equal(sessionOf(rows).busy, false);
 });
 
-test('a step that runs next to another step of the same review never goes on in a conversation, and says nothing of it', async () => {
+test('steps that run at the same time go on in conversations of their own lane, and two steps of one lane never share one', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   const inner = globalThis.fetch;
   let release;
-  const held = new Promise((resolve) => { release = resolve; });
+  let held = new Promise((resolve) => { release = resolve; });
   globalThis.fetch = async (target, init) => {
     if (String(target).includes('/responses?')) await held;
     return inner(target, init);
   };
   const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
-  output = [verdict('i01', 'warn')];
-  const first = runReviewItems(ctx, run.id, ['i01'], token, { session: true });
-  await until(() => sessionOf(rows)?.busy === true);
+  // Two steps at the same time, each in a lane of its own: neither sees the other's conversation, and both keep theirs.
   output = [verdict('i01', 'warn'), verdict('i04', 'warn')];
-  const second = runReviewItems(ctx, run.id, ['i04'], token, { session: true });
-  await until(() => rows.AgentArtifact.some((row) => row.name === 'step-trace-i04'));
+  const first = runReviewItems(ctx, run.id, ['i01'], token, { session: 1 });
+  await until(() => sessionOf(rows, 'model', 1)?.busy === true);
+  const second = runReviewItems(ctx, run.id, ['i04'], token, { session: 2 });
+  await until(() => sessionOf(rows, 'model', 2)?.busy === true);
   release();
   await Promise.all([first, second]);
-  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i04')).events.join('\n');
-  assert.doesNotMatch(events, /conversation: /, 'the step that began second has a conversation of its own');
+  const [one, two] = [sessionOf(rows, 'model', 1), sessionOf(rows, 'model', 2)];
+  assert.deepEqual([one.busy, two.busy, one.steps, two.steps], [false, false, 1, 1]);
+  assert.notEqual(one.conversationId, two.conversationId, 'a conversation of each lane');
+  assert.equal(conversationsStarted(), 2);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.concat(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i04')).events).join('\n'), /conversation \(lane 2\): a new one, kept for the next step/);
+
+  // The next step of each lane goes on in the conversation of that lane.
+  held = Promise.resolve();
+  requests.length = 0;
+  output = [verdict('i05', 'warn'), verdict('i06', 'warn')];
+  await Promise.all([runReviewItems(ctx, run.id, ['i05'], token, { session: 2 }), runReviewItems(ctx, run.id, ['i06'], token, { session: 1 })]);
+  assert.equal(conversationsStarted(), 0, 'both go on');
+  assert.deepEqual(firstInputs().map((body) => body.conversation).sort(), [one.conversationId, two.conversationId].sort());
+  assert.deepEqual([sessionOf(rows, 'model', 1).steps, sessionOf(rows, 'model', 2).steps], [2, 2]);
+  assert.equal(sessionOf(rows, 'model', 1).conversationId, one.conversationId);
+  assert.equal(sessionOf(rows, 'model', 2).conversationId, two.conversationId);
+
+  // Two steps that are given the same lane at the same time (a page that went wrong): the one that comes second finds the conversation in use, and has one of its own.
+  held = new Promise((resolve) => { release = resolve; });
+  requests.length = 0;
+  output = [verdict('i05', 'warn'), verdict('i06', 'warn')];
+  const third = runReviewItems(ctx, run.id, ['i05'], token, { session: 1 });
+  await until(() => sessionOf(rows, 'model', 1)?.busy === true);
+  const fourth = runReviewItems(ctx, run.id, ['i06'], token, { session: 1 });
+  await until(() => rows.AgentArtifact.some((row) => row.name === 'step-trace-i06'));
+  release();
+  await Promise.all([third, fourth]);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i06')).events.join('\n');
+  assert.match(events, /the earlier one was not used: in use, or a step was cut off/, 'the step that began second has a conversation of its own');
+});
+
+test('only a whole lane number from 1 to 8 asks for a conversation to go on in, and an older page that sends a flag is lane 1', async () => {
+  assert.deepEqual([1, 2, 8, true].map(laneOf), [1, 2, 8, 1]);
+  assert.deepEqual([0, 9, -1, 1.5, '1', '2', null, undefined, false, {}, NaN].map(laneOf), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  for (const unusable of [0, 9, 1.5, '1', false]) await runReviewItems(ctx, run.id, ['i01'], token, { session: unusable });
+  assert.equal(rows.AgentArtifact.some((row) => /^session-/.test(row.name)), false, 'nothing is read or written for a request that names no lane');
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  assert.ok(sessionOf(rows, 'model', 1), 'the flag of the earlier page is lane 1');
+  assert.equal(sessionOf(rows, 'model', 2), undefined);
 });
 
 test('a step that Foundry cannot go on in the earlier conversation for starts a new one from the whole task, and keeps that', async () => {

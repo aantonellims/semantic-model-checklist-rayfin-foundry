@@ -97,7 +97,7 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     await act(async () => { solo.open(); });
     await screen.findByText(done);
     expect(requested()).toEqual([['i01', 'i02', 'i03'], ['i02']]);
-    expect(api.runReviewItems.invoke).toHaveBeenNthCalledWith(2, { runId: run.id, itemIds: ['i02'], userToken: tokenPattern, session: false }, { timeoutMs: 245_000 });
+    expect(api.runReviewItems.invoke).toHaveBeenNthCalledWith(2, { runId: run.id, itemIds: ['i02'], userToken: tokenPattern, session: 0 }, { timeoutMs: 245_000 });
     expect(screen.getByText('3 / 3 checks assessed')).toBeVisible();
     expect(screen.getByText('pass: 3')).toBeVisible();
     expect(screen.getByText('error: 0')).toBeVisible();

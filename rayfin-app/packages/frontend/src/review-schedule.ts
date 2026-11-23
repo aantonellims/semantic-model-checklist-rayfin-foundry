@@ -10,15 +10,16 @@ export const TIMES_QUERIES = /^i(07|74)$/;
 export const PREPARES_QUESTIONS = 'i70';
 
 /**
- * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is one, the order of the checklist as it
- * always was: several steps ask Power BI and the model deployment several times as often, which has not been measured on a live deployment yet (see validation.md).
+ * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is two: on a live deployment a review of 61 checks took
+ * 12 minutes with two steps at the same time against 22 with one, with the same verdicts within the spread between two runs, no execution error and no refused call on a model
+ * deployment of 600 (see validation.md). More steps ask Power BI and the model deployment more often: a person who sees an account blocked chooses one.
  */
-export const DEFAULT_PARALLEL = 1;
+export const DEFAULT_PARALLEL = 2;
 export const MAX_PARALLEL = 4;
 export const PARALLEL_KEY = 'smc.review.parallel';
 /**
- * Whether the quick checks of one agent go on in one conversation, step after step (see the server's session.ts). Off unless the person turns it on: it was measured against the
- * deployed agents but not on a live model, where the checks run queries (see validation.md). It only applies when the steps run one at a time.
+ * Whether the quick checks of one agent go on in one conversation, step after step (see the server's session.ts). Steps that run at the same time are in lanes, and each lane goes on
+ * in conversations of its own. See validation.md for what was measured.
  */
 export const REUSE_KEY = 'smc.review.reuse-conversations';
 
@@ -93,13 +94,15 @@ export function planSteps(
  */
 export async function runSteps(tasks: StepTask[], options: {
   concurrency: () => number;
-  run: (task: StepTask) => Promise<void>;
+  /** `lane` is the number, from 1, of the place the step takes among those that run at the same time: the lowest that no running step holds (see the server's session.ts). */
+  run: (task: StepTask, lane: number) => Promise<void>;
   stopped: () => boolean;
   /** Whether the validation questions exist now. */
   prepared: () => boolean;
 }): Promise<void> {
   const pending = [...tasks];
   const running = new Map<StepTask, Promise<void>>();
+  const lanes = new Map<StepTask, number>();
   let failure: { error: unknown } | undefined;
   const waitingForQuestions = () => pending.some((task) => task.gate) || [...running.keys()].some((task) => task.gate);
   const eligible = (task: StepTask) => {
@@ -112,6 +115,12 @@ export async function runSteps(tasks: StepTask[], options: {
     const value = Math.floor(options.concurrency());
     return Number.isFinite(value) && value >= 1 ? value : 1;
   };
+  const freeLane = () => {
+    const held = new Set(lanes.values());
+    let lane = 1;
+    while (held.has(lane)) lane += 1;
+    return lane;
+  };
   for (;;) {
     while (!failure && !options.stopped() && running.size < limit()) {
       const index = pending.findIndex(eligible);
@@ -119,7 +128,9 @@ export async function runSteps(tasks: StepTask[], options: {
       const [task] = pending.splice(index, 1);
       // The checks that need the questions are left out when the step that prepares them did not give any; the run says so at its end, with the checks that failed.
       if (task.needsQuestions && !options.prepared()) continue;
-      const started = options.run(task).catch((error: unknown) => { failure ??= { error }; }).finally(() => { running.delete(task); });
+      const lane = freeLane();
+      lanes.set(task, lane);
+      const started = options.run(task, lane).catch((error: unknown) => { failure ??= { error }; }).finally(() => { running.delete(task); lanes.delete(task); });
       running.set(task, started);
     }
     if (!running.size) break;

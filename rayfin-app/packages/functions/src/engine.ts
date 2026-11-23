@@ -253,7 +253,7 @@ export function continuationPrompt(section: Section, dataAgentUrl?: string, prep
 Checklist section: "${section.title}"
 ${sectionBlocks(section, dataAgentUrl, prepForAi, extra)}Assess every item below and call record_item_result once per item id. The only statuses are pass, warn, fail and not_applicable.
 ${itemLines(section).join('\n')}
-When all items are recorded, reply with the single word DONE.`;
+None of these items is recorded yet: the DONE you gave for an earlier step does not cover them. Call record_item_result for every item above, and only when all of them are recorded reply with the single word DONE.`;
 }
 
 /**

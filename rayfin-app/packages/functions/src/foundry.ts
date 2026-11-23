@@ -594,7 +594,18 @@ async function runCopilotAgent(client: FoundryClient, options: {
       toolCalls.push(...items.filter((item) => item.type === 'function_call' && item.name && handled.has(item.call_id)).map((item) => `harness:${item.name}`));
       const calls = items.filter((item) => item.type === 'function_call' && item.name && item.call_id && !handled.has(item.call_id));
       const approvals = items.filter((item) => item.type === 'mcp_approval_request' && item.id);
-      if (!calls.length && !approvals.length) return finished(outputText(items), round, true);
+      if (!calls.length && !approvals.length) {
+        // A conversation that is gone on in can answer a new step with the closing word of the earlier ones (DONE) and do nothing: no tool was asked for, so nothing was recorded.
+        // That is the conversation's failing, not the checks', so the step starts over in a new conversation from the whole task, as it does when the conversation cannot be gone on in.
+        if (round === 1 && options.conversationId !== undefined && options.restartInput && deadline - Date.now() > MIN_RESTART_MS) {
+          progress('restart: the agent answered the conversation of the earlier step without doing the work, starting a new one', true);
+          toolCalls.push('restart:conversation-unusable');
+          conversationId = await startConversation();
+          input = options.restartInput();
+          continue;
+        }
+        return finished(outputText(items), round, true);
+      }
       if (calls.length) progress(`round ${round}: running ${calls.map((call) => String(call.name)).join(', ')}`);
       const outputs = await Promise.all(calls.map(async (call) => {
         const name = String(call.name);

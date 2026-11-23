@@ -5,7 +5,7 @@ import { continuationPrompt, reviewPrompt, reviewSection, VERDICT_RULES } from '
 import { DAX_METADATA_REFERENCE } from '../dist/foundryGuidance.js';
 import { runAgent, AGENT_NAMES } from '../dist/foundry.js';
 import { resourceDir } from '../dist/resources.js';
-import { SESSION_LIMITS, claimSession, parseSession, releaseSession, sessionArtifact, sessionUnusable } from '../dist/session.js';
+import { MAX_LANES, SESSION_LIMITS, claimSession, laneOf, parseSession, releaseSession, sessionArtifact, sessionUnusable } from '../dist/session.js';
 import { testStore } from './helpers/store.mjs';
 
 const originalFetch = globalThis.fetch;
@@ -65,6 +65,41 @@ test('a conversation that cannot be gone on in is replaced by a new one that get
     assert.equal(result.failures.size, 0);
     assert.ok(events.some(([event, unusual]) => /could not be gone on in \(.*\), starting a new one/.test(event) && unusual === true));
   }
+});
+
+test('a conversation that is gone on in and answers with no tool call, so does none of the work, is replaced by a new one that gets the whole task', async () => {
+  const posts = [];
+  const events = [];
+  let answered = 0;
+  globalThis.fetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    posts.push({ url: String(url), body });
+    if (String(url).includes('/conversations?')) return reply({ id: 'conv_new' });
+    if (body.conversation === 'conv_earlier') return reply({ id: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'DONE' }] }] });
+    return reply({ id: 'response', status: 'completed', output: ++answered === 1 ? [tool('record_item_result', verdict('i01'), 'a'), tool('record_item_result', verdict('i04'), 'b')] : [] });
+  };
+  const result = await run({ session: { conversationId: 'conv_earlier' }, onProgress: (event, unusual) => events.push([event, unusual]) });
+  const asked = posts.filter((entry) => entry.url.includes('/responses?'));
+  assert.deepEqual(asked.map((entry) => entry.body.conversation), ['conv_earlier', 'conv_new', 'conv_new']);
+  assert.match(asked[0].body.input, /^Next step of this review/);
+  assert.ok(asked[1].body.input.includes(VERDICT_RULES) && asked[1].body.input.includes('Files of the model definition'), 'a new conversation knows nothing, so it is told everything');
+  assert.deepEqual(result.conversations, { i01: 'conv_new', i04: 'conv_new' });
+  assert.deepEqual([...result.findings.keys()], ['i01', 'i04']);
+  assert.equal(result.failures.size, 0);
+  assert.ok(events.some(([event, unusual]) => /answered the conversation of the earlier step without doing the work, starting a new one/.test(event) && unusual === true));
+});
+
+test('a new conversation that answers with no tool call is not replaced: it is the step\'s failure, as it always was', async () => {
+  const posts = [];
+  globalThis.fetch = async (url, init) => {
+    posts.push({ url: String(url), body: init.body ? JSON.parse(init.body) : undefined });
+    if (String(url).includes('/conversations?')) return reply({ id: 'conv_new' });
+    return reply({ id: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'DONE' }] }] });
+  };
+  const result = await run({ session: {} });
+  assert.equal(posts.filter((entry) => entry.url.includes('/responses?')).length, 1);
+  assert.equal(posts.filter((entry) => entry.url.includes('/conversations?')).length, 1);
+  assert.deepEqual([...result.failures.keys()].sort(), ['i01', 'i04']);
 });
 
 test('a step that keeps its conversation hands the results back and reads the closing answer, so the conversation can be gone on in', async () => {
@@ -266,6 +301,26 @@ test('the claim and the release carry the copy of the model that the conversatio
   await releaseSession(ctx, 'run', 'model', { conversationId: 'conv_0123456789abcdef', steps: 2, tokens: 2_000, stamp: 'copy-1' }, 1_200_000);
   assert.deepEqual(await claimSession(ctx, 'run', 'model', 1_260_000, 'copy-2'), { why: 'the model changed since' });
   assert.equal(JSON.parse(text()).conversationId, '', 'the conversation is dropped, and a new one is claimed');
+});
+
+test('each lane keeps a conversation of its own for each agent, so that steps that run at the same time never share one', async () => {
+  const { ctx, rows } = testStore();
+  assert.deepEqual([sessionArtifact('model'), sessionArtifact('model', 1), sessionArtifact('model', 3), sessionArtifact('dax', 2)], ['session-model-1', 'session-model-1', 'session-model-3', 'session-dax-2']);
+  assert.deepEqual([1, 8].map(laneOf), [1, 8]);
+  assert.deepEqual([0, 9, 2.5, '1', null].map(laneOf), [0, 0, 0, 0, 0]);
+  assert.equal(MAX_LANES, 8);
+  const text = (lane) => rows.AgentArtifact.filter((row) => row.name === sessionArtifact('model', lane)).map((row) => row.content).join('');
+  await claimSession(ctx, 'run', 'model', 1_000_000, undefined, 1);
+  await claimSession(ctx, 'run', 'model', 1_000_000, undefined, 2);
+  await releaseSession(ctx, 'run', 'model', { conversationId: 'conv_lane_one_0123456', steps: 1, tokens: 10 }, 1_100_000, 1);
+  await releaseSession(ctx, 'run', 'model', { conversationId: 'conv_lane_two_0123456', steps: 1, tokens: 20 }, 1_100_000, 2);
+  assert.equal(JSON.parse(text(1)).conversationId, 'conv_lane_one_0123456');
+  assert.equal(JSON.parse(text(2)).conversationId, 'conv_lane_two_0123456');
+  assert.equal((await claimSession(ctx, 'run', 'model', 1_160_000, undefined, 2)).earlier.conversationId, 'conv_lane_two_0123456');
+  assert.equal(JSON.parse(text(2)).busy, true, 'lane 2 is in use');
+  assert.equal(JSON.parse(text(1)).busy, false, 'lane 1 is not');
+  assert.equal((await claimSession(ctx, 'run', 'model', 1_160_000, undefined, 1)).earlier.conversationId, 'conv_lane_one_0123456', 'a step of another lane is not held up by it');
+  assert.equal(await claimSession(ctx, 'run', 'model', 1_160_000, undefined, 3).then((claim) => claim.why), 'none yet', 'a lane that has no conversation yet starts one');
 });
 
 test('a record that cannot be read is replaced, so the reuse does not stay off for the rest of the run', async () => {

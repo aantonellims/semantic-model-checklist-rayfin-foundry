@@ -54,7 +54,7 @@ export type AppFunctionsSchema = {
     output: string;
   };
   runReviewItems: {
-    input: { runId: string; itemIds: string[]; userToken: string; session: boolean };
+    input: { runId: string; itemIds: string[]; userToken: string; session: number };
     output: string;
   };
   saveReviewFindings: {

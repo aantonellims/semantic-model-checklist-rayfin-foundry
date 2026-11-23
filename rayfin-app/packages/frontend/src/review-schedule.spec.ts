@@ -57,8 +57,8 @@ describe('the steps of a run', () => {
 });
 
 describe('how many steps run at the same time', () => {
-  it('is what the browser kept, from one to four, and one when it kept nothing usable', () => {
-    expect([DEFAULT_PARALLEL, MAX_PARALLEL]).toEqual([1, 4]);
+  it('is what the browser kept, from one to four, and two when it kept nothing usable', () => {
+    expect([DEFAULT_PARALLEL, MAX_PARALLEL]).toEqual([2, 4]);
     expect(['1', '2', '3', '4', ' 3 ', 4, 1].map(parallelFrom)).toEqual([1, 2, 3, 4, 3, 4, 1]);
     for (const stored of [null, undefined, '', '0', '5', '-1', '2.5', 'many', 2.5, 0, 9, Number.NaN, {}]) expect(parallelFrom(stored), String(stored)).toBe(DEFAULT_PARALLEL);
   });
@@ -72,11 +72,13 @@ function drive(names: string[], flags: Partial<Record<string, Partial<StepTask>>
   const log: string[] = [];
   const ends = new Map<string, () => void>();
   const failures = new Map<string, unknown>();
+  const lanes: Record<string, number> = {};
   let running = 0;
   let most = 0;
-  const run = async (task: StepTask) => {
+  const run = async (task: StepTask, lane: number) => {
     const name = task.batch[0].id;
     log.push(`start ${name}`);
+    lanes[name] = lane;
     running += 1;
     most = Math.max(most, running);
     await new Promise<void>((resolve) => ends.set(name, resolve));
@@ -86,13 +88,31 @@ function drive(names: string[], flags: Partial<Record<string, Partial<StepTask>>
   };
   const settle = async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); };
   return {
-    tasks, log, run, settle, failures, most: () => most,
+    tasks, log, run, settle, failures, lanes, most: () => most,
     end: async (name: string) => { ends.get(name)?.(); ends.delete(name); await settle(); },
     started: () => log.filter((line) => line.startsWith('start')).map((line) => line.slice(6)),
   };
 }
 
 describe('running the steps', () => {
+  it('gives each running step the lowest lane that no running step holds, so that one at a time is always lane 1', async () => {
+    const steps = drive(['a', 'b', 'c', 'd', 'e']);
+    const done = runSteps(steps.tasks, { concurrency: () => 3, run: steps.run, stopped: () => false, prepared: () => true });
+    await steps.settle();
+    expect(steps.lanes).toEqual({ a: 1, b: 2, c: 3 });
+    await steps.end('b');
+    expect(steps.lanes.d, 'the lane that was left is taken, not the ones that are still held').toBe(2);
+    await steps.end('a');
+    expect(steps.lanes.e).toBe(1);
+    for (const name of ['c', 'd', 'e']) await steps.end(name);
+    await done;
+    const alone = drive(['x', 'y', 'z']);
+    const sequential = runSteps(alone.tasks, { concurrency: () => 1, run: alone.run, stopped: () => false, prepared: () => true });
+    for (const name of ['x', 'y', 'z']) { await alone.settle(); await alone.end(name); }
+    await sequential;
+    expect(alone.lanes).toEqual({ x: 1, y: 1, z: 1 });
+  });
+
   it('never runs more than the number that is asked for, and starts the next one as soon as one ends', async () => {
     const steps = drive(['a', 'b', 'c', 'd', 'e']);
     const done = runSteps(steps.tasks, { concurrency: () => 2, run: steps.run, stopped: () => false, prepared: () => true });

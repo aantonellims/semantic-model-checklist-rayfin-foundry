@@ -167,7 +167,7 @@ describe('Foundry-backed Fabric checklist', () => {
     await openSavedReview();
     fireEvent.click(screen.getByRole('button', { name: 'Resume remaining checks' }));
     await screen.findByText('Done. Open a finding or the full report.');
-    expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i02'], userToken: tokenPattern, session: false }, { timeoutMs: 245_000 });
+    expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i02'], userToken: tokenPattern, session: 0 }, { timeoutMs: 245_000 });
   });
 
   it('allows summary recovery without rerunning all completed checks', async () => {
@@ -664,7 +664,7 @@ describe('the pages of a loaded review', () => {
     await showPage('Improve');
     act(() => improvePage().rerunItems(['i01']));
     expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
-    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern, session: false }, { timeoutMs: 245_000 }));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern, session: 0 }, { timeoutMs: 245_000 }));
     expect(await screen.findByText('Done. Open a finding or the full report.')).toBeVisible();
   });
 
@@ -1086,7 +1086,7 @@ describe('leaving a page that is busy', () => {
     expect(api.runReviewItems.invoke).not.toHaveBeenCalled();
     fireEvent.click(leave());
     expect(tab('Review')).toHaveAttribute('aria-selected', 'true');
-    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern, session: false }, { timeoutMs: 245_000 }));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: run.id, itemIds: ['i01'], userToken: tokenPattern, session: 0 }, { timeoutMs: 245_000 }));
   });
 
   it('forgets what a page asked for when the person stays, and does not do it later on another request to leave', async () => {

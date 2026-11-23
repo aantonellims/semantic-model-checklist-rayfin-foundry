@@ -252,12 +252,12 @@ async function capacityRefusedPath(world) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- Review
 export async function reviewPhase(world) {
-  const { page, view, report, step, target, options, state } = world;
+  const { page, view, report, step, target, options, state, out } = world;
   report.startPhase('2. Review: the checks');
 
   // What a person may choose before the checks run, when the journey is asked to: which kinds of check to leave out, how many steps to run at the same time, and whether the quick checks go on in one conversation.
-  if (options.skip?.length || options.parallel || options.reuse) {
-    const wanted = [options.skip?.length ? `without the ${options.skip.join(' and ')} checks` : '', options.parallel ? `${options.parallel} steps at the same time` : '', options.reuse ? 'reusing conversations' : ''].filter(Boolean).join(', ');
+  if (options.skip?.length || options.parallel || options.reuse !== undefined) {
+    const wanted = [options.skip?.length ? `without the ${options.skip.join(' and ')} checks` : '', options.parallel ? `${options.parallel} steps at the same time` : '', options.reuse === undefined ? '' : options.reuse ? 'reusing conversations' : 'not reusing conversations'].filter(Boolean).join(', ');
     await step(`Choose what to run: ${wanted}`, async (entry) => {
       const before = (await view.reviewNumbers()).total;
       for (const kind of options.skip ?? []) {
@@ -265,23 +265,20 @@ export async function reviewPhase(world) {
         await box.click();
         await waitFor(async () => !(await box.isChecked()) && await box.isEnabled(), { timeout: 60_000, label: `the ${kind} checks to be left out` });
       }
-      if (options.parallel || options.reuse) {
-        // The conversations are only reused when the steps run one at a time, and the browser keeps the choice of an earlier run: with the reuse alone, the choice is set to one.
-        const steps = options.parallel ?? 1;
+      if (options.parallel) {
         const choice = page.getByRole('combobox', { name: 'Steps at the same time' });
-        await choice.selectOption(String(steps));
-        expect((await choice.inputValue()) === String(steps), `the page runs ${steps} steps at the same time`);
+        await choice.selectOption(String(options.parallel));
+        expect((await choice.inputValue()) === String(options.parallel), `the page runs ${options.parallel} steps at the same time`);
       }
-      if (options.reuse) {
+      if (options.reuse !== undefined) {
         const box = page.getByRole('checkbox', { name: /^Reuse conversations/ });
-        if (!(await box.isChecked())) await box.click();
-        expect(await box.isChecked(), 'the quick checks of an agent go on in one conversation');
+        if ((await box.isChecked()) !== options.reuse) await box.click();
+        expect((await box.isChecked()) === options.reuse, `the box "Reuse conversations" is ${options.reuse ? 'on' : 'off'}`);
       }
       const after = (await view.reviewNumbers()).total;
-      entry.detail = `${before} checks before, ${after} to run${options.parallel ? `, ${options.parallel} steps at the same time` : ''}${options.reuse ? ', reusing conversations' : ''}`;
+      entry.detail = `${before} checks before, ${after} to run${options.parallel ? `, ${options.parallel} steps at the same time` : ''}${options.reuse === undefined ? '' : options.reuse ? ', reusing conversations' : ', not reusing conversations'}`;
       expect(!options.skip?.length || after < before, `the checks that were left out are no longer part of the review (${before} before, ${after} now)`);
       report.metric('Review: checks to run', `${after} of ${before}`);
-      if (options.reuse) report.metric('Review: reusing conversations', 'yes');
     }, { fatal: true });
   }
 
@@ -319,10 +316,14 @@ export async function reviewPhase(world) {
     const numbers = await view.reviewNumbers();
     state.review = numbers;
     state.reviewRows = await view.reviewRows();
+    // The verdict of every check, next to the report: two runs of the same model are compared check by check from these files.
+    fs.writeFileSync(path.join(out, 'verdicts.json'), JSON.stringify(state.reviewRows.map((row) => ({ id: row.id, status: row.status, critical: Boolean(row.critical), headline: row.headline })), null, 1));
     entry.detail = `${numbers.assessed}/${numbers.total} assessed in ${Math.round((Date.now() - started) / 60000)} min: pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}, error ${numbers.error}${retries ? `, ${retries} retry` : ''}`;
     for (const [key, value] of Object.entries({ 'Review: checks assessed': `${numbers.assessed} of ${numbers.total}`, 'Review: pass / warn / fail / n/a / error': `${numbers.pass} / ${numbers.warn} / ${numbers.fail} / ${numbers.na} / ${numbers.error}`, 'Review: duration': `${Math.round((Date.now() - started) / 60000)} min`, 'Review: retries': retries })) report.metric(key, value);
     const atOnce = await page.getByRole('combobox', { name: 'Steps at the same time' }).inputValue().catch(() => undefined);
     if (atOnce) report.metric('Review: steps at the same time', atOnce);
+    const reusing = await page.getByRole('checkbox', { name: /^Reuse conversations/ }).isChecked().catch(() => undefined);
+    if (reusing !== undefined) report.metric('Review: reusing conversations', reusing ? 'yes' : 'no');
     report.metric('Review: duration in seconds', `${Math.round((Date.now() - started) / 1000)}`);
     // What the model deployment counted for the run, as the page says it under the status line (it adds the steps up): the one figure that compares two runs of the kit.
     const used = await page.getByText(/^The model deployment counted /).first().innerText({ timeout: 5_000 }).catch(() => undefined);

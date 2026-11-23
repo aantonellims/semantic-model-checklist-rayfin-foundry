@@ -97,20 +97,18 @@ describe('steps at the same time', () => {
     expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04']]);
   });
 
-  it('starts with one step at a time when the browser kept nothing, as the page always did', async () => {
+  it('starts with two steps at the same time when the browser kept nothing, and one is a choice', async () => {
     localStorage.removeItem(PARALLEL_KEY);
     store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
     const backend = held();
     await openSavedReview();
-    expect(screen.getByRole('combobox', { name: 'Steps at the same time' })).toHaveValue('1');
+    expect(screen.getByRole('combobox', { name: 'Steps at the same time' })).toHaveValue('2');
     press('Run full checklist');
-    await waitFor(() => expect(calls()).toBe(1));
-    expect(backend.started()).toEqual([['i01', 'i02', 'i03']]);
-    await act(async () => { backend.steps[0].end(); });
     await waitFor(() => expect(calls()).toBe(2));
-    await act(async () => { backend.steps[1].end(); });
+    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06']]);
+    await act(async () => { backend.steps[0].end(); });
     await waitFor(() => expect(calls()).toBe(3));
-    await act(async () => { backend.steps[2].end(); });
+    await act(async () => { backend.steps[1].end(); backend.steps[2].end(); });
     await screen.findByText(done);
     expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06'], ['i08']]);
   });
@@ -461,7 +459,7 @@ describe('reusing conversations', () => {
     await waitFor(() => expect(calls()).toBe(2));
     await act(async () => { backend.steps[1].end(); });
     await screen.findByText(done);
-    expect(sessionsAsked()).toEqual([false, false]);
+    expect(sessionsAsked()).toEqual([0, 0]);
   });
 
   it('asks the steps of a first attempt to go on in one conversation once it is turned on, and the browser keeps the choice', async () => {
@@ -478,25 +476,44 @@ describe('reusing conversations', () => {
     await waitFor(() => expect(calls()).toBe(2));
     await act(async () => { backend.steps[1].end(); });
     await screen.findByText(done);
-    expect(sessionsAsked()).toEqual([true, true]);
+    expect(sessionsAsked()).toEqual([1, 1]);
     fireEvent.click(checkbox());
     expect(localStorage.getItem(REUSE_KEY)).toBe('off');
   });
 
-  it('starts on when the browser kept it on, and is not asked for when steps run at the same time', async () => {
+  it('starts on when the browser kept it on, and gives each step that runs at the same time a lane of its own, the lowest one that no running step holds', async () => {
     localStorage.setItem(REUSE_KEY, 'on');
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
+    atOnce(2);
+    const backend = held();
+    await openSavedReview();
+    expect(checkbox(), 'it works with several steps at once: each has a conversation of its own').toBeEnabled();
+    expect(checkbox()).toBeChecked();
+    expect(screen.queryByText('(one step at a time only)')).toBeNull();
+    press('Run full checklist');
+    await waitFor(() => expect(calls()).toBe(2));
+    expect(sessionsAsked()).toEqual([1, 2]);
+    // The step of the second lane ends first: the next step takes that lane, not the one that is still held.
+    await act(async () => { backend.steps[1].end(); });
+    await waitFor(() => expect(calls()).toBe(3));
+    expect(sessionsAsked()).toEqual([1, 2, 2]);
+    await act(async () => { backend.steps[0].end(); backend.steps[2].end(); });
+    await screen.findByText(done);
+    expect(sessionsAsked()).toEqual([1, 2, 2]);
+  });
+
+  it('is not asked for when steps run at the same time and the box is off', async () => {
+    localStorage.setItem(REUSE_KEY, 'off');
     store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04'])];
     atOnce(2);
     const backend = held();
     await openSavedReview();
-    expect(checkbox(), 'with several steps at once there is no conversation to go on in').toBeDisabled();
     expect(checkbox()).not.toBeChecked();
-    expect(screen.getByText('(one step at a time only)')).toBeVisible();
     press('Run full checklist');
     await waitFor(() => expect(calls()).toBe(2));
     await act(async () => { backend.steps[0].end(); backend.steps[1].end(); });
     await screen.findByText(done);
-    expect(sessionsAsked()).toEqual([false, false]);
+    expect(sessionsAsked()).toEqual([0, 0]);
   });
 
   it('is not asked for when failed checks are retried: a retry has a conversation of its own', async () => {
@@ -510,7 +527,7 @@ describe('reusing conversations', () => {
     await waitFor(() => expect(calls()).toBe(1));
     await act(async () => { backend.steps[0].end(); });
     await screen.findByText(done);
-    expect(sessionsAsked()).toEqual([false]);
+    expect(sessionsAsked()).toEqual([0]);
   });
 });
 

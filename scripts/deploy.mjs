@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, explainFailure, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
-import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, deploymentNameFor, movesToAnotherDeployment, versionOf } from './lib/model.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, REASONING_EFFORTS, deploymentNameFor, movesToAnotherDeployment, reasoningProblem, versionOf } from './lib/model.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
 import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
 
@@ -39,7 +39,7 @@ export const PHASES = {
 };
 
 // Options that belong to one step only. Each step refuses the other's and says which script takes it; deploy.mjs accepts both.
-export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
+export const STEP_ONE_OPTIONS = ['location', 'model', 'model-version', 'model-capacity', 'reasoning-effort', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'what-if'];
 export const STEP_TWO_OPTIONS = ['capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token'];
 
 const OPTION_HELP = {
@@ -55,6 +55,7 @@ const OPTION_HELP = {
   location: ['--location <region>', 'Azure region (default "swedencentral").'],
   model: ['--model <name>', `Model to deploy (default "${DEFAULT_MODEL}"; "${FALLBACK_MODEL}" is the older one to use when the default has no quota). The versions of the models\nthe README names are known; another model needs --model-version <version>. --model-capacity sets the quota of the deployment in thousand\ntokens per minute (default ${DEFAULT_CAPACITY}, or what is free when that is less, ${MIN_CAPACITY} at least).`],
   'model-deployment': ['--model-deployment <name>', 'Name of the model deployment the agents use (default "checklist-<model>", for example "checklist-gpt-61-terra").'],
+  'reasoning-effort': ['--reasoning-effort <level>', `How much the model thinks before it answers: ${REASONING_EFFORTS.join(', ')}. "${DEFAULT_REASONING_EFFORT}" (the default) leaves it to the\nmodel, as in every validated journey. Any other level is written into all eight agents (a model that cannot use it with the agents, gpt-6.2-sol for one, is found out by the first agent's answer and the run stops), and a rerun without the option keeps the level that is deployed.`],
   'resource-group': ['--resource-group <name>', 'Azure resource group to create (default "rg-<environment>-foundry"). Teardown deletes all of it, so it must be one only this deployment uses.'],
   'foundry-name': ['--foundry-name <name>', 'Microsoft Foundry account (default "aif-<environment>-<suffix>"). It starts the endpoint address, so it must be unique across Azure.'],
   'foundry-project': ['--foundry-project <name>', 'Microsoft Foundry project (default "<environment>-project").'],
@@ -78,7 +79,7 @@ const HELP_LAYOUT = {
     sections: [
       ['Required', ['subscription']],
       ['Fabric target (one of; with none, the only active Fabric capacity you can use is picked, and with several a terminal asks which)', ['capacity-id', 'capacity-name', 'workspace-id']],
-      ['Options', ['workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
+      ['Options', ['workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'reasoning-effort', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'grant-admin-consent', 'rayfin-login', 'skip-preflight', 'what-if']],
     ],
   },
   provision: {
@@ -86,7 +87,7 @@ const HELP_LAYOUT = {
     about: 'Step 1 of 2. Provisions everything outside Fabric: the Azure resource group with the Microsoft Foundry account, project and model\ndeployment, the Microsoft Entra service principal, and the Foundry Skills, Power BI MCP connection and the Copilot-harness agents\n(infra/foundry-native/agents.json lists them). It records what step 2 needs in infra/.deployment/<environment>/state.json.\nStep 2 (scripts/deploy-rayfin.mjs) then creates and deploys the Fabric app.',
     sections: [
       ['Required', ['subscription']],
-      ['Options', ['environment', 'location', 'model', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
+      ['Options', ['environment', 'location', 'model', 'reasoning-effort', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path', 'skip-azure', 'skip-agents', 'skip-preflight', 'what-if']],
     ],
   },
   rayfin: {
@@ -126,7 +127,7 @@ export function parseArgs(argv, phase = 'all') {
   const options = { environment: DEFAULT_ENVIRONMENT, location: 'swedencentral', model: DEFAULT_MODEL, modelCapacity: String(DEFAULT_CAPACITY), modelCapacityAuto: true, workspaceName: 'Semantic Model Checklist' };
   // --use-azure-cli-token is accepted because it was the way to ask for what is now the default.
   const flags = new Set(['skip-azure', 'skip-agents', 'skip-rayfin', 'skip-signin', 'skip-smoke', 'skip-preflight', 'grant-admin-consent', 'rayfin-login', 'use-azure-cli-token', 'what-if', 'help']);
-  const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
+  const values = new Set(['subscription', 'capacity-id', 'capacity-name', 'workspace-id', 'workspace-name', 'item-name', 'model-writes', 'environment', 'location', 'model', 'model-version', 'model-capacity', 'reasoning-effort', 'model-deployment', 'resource-group', 'foundry-name', 'foundry-project', 'service-principal', 'azd-path']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
@@ -139,7 +140,7 @@ export function parseArgs(argv, phase = 'all') {
       const value = argv[++i];
       if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${arg}`);
       // The value of a switch that lets the app write to a model is never guessed at: anything but the two words is refused before any work is done.
-      const problem = key === 'model-writes' ? modelWritesProblem(value) : undefined;
+      const problem = key === 'model-writes' ? modelWritesProblem(value) : key === 'reasoning-effort' ? reasoningProblem(value) : undefined;
       if (problem) throw new Error(problem);
       if (key === 'model-capacity') options.modelCapacityAuto = false;
       options[camel] = value;
@@ -206,6 +207,14 @@ export function applyRecordedNames(options, state) {
 
 // The names that were chosen with an option, to be kept for the reruns.
 export const chosenNames = (options) => Object.fromEntries(['resourceGroup', 'foundryName', 'foundryProject', 'modelDeployment'].filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
+
+// What scripts/deploy-agents.mjs is given: the environment, and the choices of this run that it could not take from the state step 1 recorded. The reasoning effort is only passed
+// when it was asked for: without it the agents keep the effort they have.
+export const agentArguments = (options) => [
+  '--environment', options.environment,
+  ...(options.azdPath ? ['--azd', options.azdPath] : []),
+  ...(options.reasoningEffort ? ['--reasoning-effort', options.reasoningEffort] : []),
+];
 
 // A rerun keeps the capacity that is deployed (it may have been lowered to the quota that was free), unless --model-capacity says another, or the run adds another model.
 export const rememberedCapacity = (options, state) => (options.modelCapacityAuto && state.azure?.modelCapacity && !movesToAnotherDeployment(options, state) ? String(state.azure.modelCapacity) : options.modelCapacity);
@@ -876,11 +885,10 @@ export async function runDeployment(argv, phase = 'all') {
   if (!options.skipAgents) {
     assertTenant();
     step('Deploying versioned native Skills, authenticated MCP and Microsoft Copilot harness agents');
-    await guarded(() => exec(process.execPath, [
-      path.join(root, 'scripts', 'deploy-agents.mjs'), '--environment', options.environment,
-      ...(options.azdPath ? ['--azd', options.azdPath] : []),
-    ], { capture: false }));
+    await guarded(() => exec(process.execPath, [path.join(root, 'scripts', 'deploy-agents.mjs'), ...agentArguments(options)], { capture: false }));
     state.native = loadState(options.environment).native;
+  } else if (options.reasoningEffort) {
+    log(`\nWARNING: --reasoning-effort ${options.reasoningEffort} was not applied: it is written into the agents, which --skip-agents skipped.`);
   }
   if (!options.skipRayfin) {
     if (phase === 'rayfin') {

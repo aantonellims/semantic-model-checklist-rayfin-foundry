@@ -172,6 +172,11 @@ const PARAMETER_PROBLEMS = [
   [{ mode: 'deploy', subscription_id: '' }, 'deploy needs subscription_id'],
   [{ tenant_id: 'a b' }, 'tenant_id'],
   [{ location: 'Sweden Central' }, 'location'],
+  [{ model: 'gpt 6' }, 'model must'],
+  [{ model: 'gpt-6.1-terra; rm -rf' }, 'model must'],
+  [{ model_version: '2026 10 26' }, 'model_version'],
+  [{ reasoning_effort: 'extreme' }, 'reasoning_effort'],
+  [{ reasoning_effort: 'Low' }, 'reasoning_effort'],
   [{ model_capacity: '0' }, 'model_capacity'],
   [{ model_capacity: 'lots' }, 'model_capacity'],
   [{ model_writes: 'maybe' }, 'model_writes'],
@@ -213,7 +218,8 @@ test('the options the notebook passes are the options the scripts accept, and th
   const commands = inNotebook(`
 defaults = {name: globals()[name] for name in PARAMETER_NAMES}
 full = read_parameters({**defaults, "mode": "deploy", "subscription_id": "${GUID}", "tenant_id": "contoso.onmicrosoft.com", "environment": "contoso",
-                        "location": "westeurope", "model_capacity": 300, "fabric_capacity_name": "My Capacity", "workspace_name": "My Checklist Workspace", "model_writes": "enabled", "grant_admin_consent": True})
+                        "location": "westeurope", "model": "gpt-6.2-sol", "model_version": "2026-11-17", "reasoning_effort": "low", "model_capacity": 300, "fabric_capacity_name": "My Capacity",
+                        "workspace_name": "My Checklist Workspace", "model_writes": "enabled", "grant_admin_consent": True})
 blank = read_parameters(defaults)
 scripts = ("preflight", "provision", "deploy-rayfin", "deploy-agents")
 result = {"full": {name: script_command(name, full) for name in scripts}, "blank": {name: script_command(name, blank) for name in scripts},
@@ -227,8 +233,12 @@ result = {"full": {name: script_command(name, full) for name in scripts}, "blank
 
   const preflight = parseArgs(argv(full.preflight, 'preflight'));
   assert.deepEqual([preflight.subscription, preflight.environment, preflight.location, preflight.modelCapacity, preflight.capacityName], [GUID, 'contoso', 'westeurope', '300', 'My Capacity']);
+  assert.deepEqual([preflight.model, preflight.modelVersion], ['gpt-6.2-sol', '2026-11-17'], 'the checks look at the quota of the model that is chosen');
   const provision = parseArgs(argv(full.provision, 'provision'), 'provision');
   assert.deepEqual([provision.subscription, provision.environment, provision.location, provision.modelCapacity], [GUID, 'contoso', 'westeurope', '300']);
+  assert.deepEqual([provision.model, provision.modelVersion, provision.reasoningEffort], ['gpt-6.2-sol', '2026-11-17', 'low']);
+  assert.equal(parseNativeArgs(argv(full['deploy-agents'], 'deploy-agents')).reasoningEffort, 'low', 'update-agents applies the effort too');
+  assert.ok(!argv(full.preflight, 'preflight').includes('--reasoning-effort') && !argv(full['deploy-rayfin'], 'deploy-rayfin').includes('--reasoning-effort'), 'only the steps that publish the agents take the effort');
   const rayfin = parseArgs(argv(full['deploy-rayfin'], 'deploy-rayfin'), 'rayfin');
   assert.deepEqual([rayfin.subscription, rayfin.environment, rayfin.capacityName, rayfin.modelWrites, rayfin.grantAdminConsent], [GUID, 'contoso', 'My Capacity', 'enabled', true]);
   assert.equal(rayfin.workspaceName, 'My Checklist Workspace', 'the workspace that the app is deployed into is the one that the parameter names');

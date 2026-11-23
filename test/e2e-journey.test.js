@@ -107,10 +107,12 @@ test('the Review phase can be told how many steps to run at the same time and wh
   assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--parallel', '2']), /belong to the review phase/);
   assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--skip', 'nice']), /belong to the review phase/);
   assert.equal(parseE2eArgs(base).reuse, undefined, 'the page decides unless it is told');
-  assert.equal(parseE2eArgs([...base, '--reuse']).reuse, true);
-  assert.equal(parseE2eArgs([...base, '--reuse', '--parallel', '1']).parallel, 1);
-  assert.throws(() => parseE2eArgs([...base, '--reuse', '--parallel', '2']), /--reuse goes with one step at a time/);
-  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--reuse']), /belong to the review phase/);
+  assert.equal(parseE2eArgs([...base, '--reuse', 'on']).reuse, true);
+  assert.equal(parseE2eArgs([...base, '--reuse', 'off']).reuse, false, 'off is a choice too: the page may start with the box on');
+  assert.equal(parseE2eArgs([...base, '--reuse', 'on', '--parallel', '3']).parallel, 3, 'each of the steps at the same time has conversations of its own');
+  for (const value of ['yes', 'true', '1', 'ON', '']) assert.throws(() => parseE2eArgs([...base, '--reuse', value]), /--reuse (must be "on" or "off"|needs a value)/, JSON.stringify(value));
+  assert.throws(() => parseE2eArgs([...base, '--reuse']), /--reuse needs a value/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--reuse', 'off']), /belong to the review phase/);
 });
 
 test('the portal address of a model’s settings is the page the portal itself opens from "Open settings page", not the model page that "details" leads to', () => {

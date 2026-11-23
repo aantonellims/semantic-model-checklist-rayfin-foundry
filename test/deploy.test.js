@@ -10,10 +10,10 @@ import {
   buildSignInAppPayload, planSignInAppUpdate, userSignInDisplayName, adminConsentUrl, signInInstructions, SIGNIN_SCOPES, SIGNIN_REDIRECT_PATHS, POWER_BI_RESOURCE_APP_ID,
   grantTenantConsent, helpText, nextStepAfterProvision, PHASES, STEP_ONE_OPTIONS, STEP_TWO_OPTIONS, appConnection, recordWorkspace,
   applyRecordedNames, askForCapacity, azureParameters, chosenNames, ensureOwnResourceGroup, graphRequest, resolveWorkspace, tenantGuardedGraph,
-  DEFAULT_MODEL_WRITES, MODEL_WRITES_VALUES, modelWritesProblem, modelWritesSummary, resolveModelWrites, rememberedCapacity, fittedCapacity, azureRecord,
+  DEFAULT_MODEL_WRITES, MODEL_WRITES_VALUES, modelWritesProblem, modelWritesSummary, resolveModelWrites, rememberedCapacity, fittedCapacity, azureRecord, agentArguments,
 } from '../scripts/deploy.mjs';
 import { nameProblems } from '../scripts/lib/names.mjs';
-import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, deploymentNameFor, movesToAnotherDeployment } from '../scripts/lib/model.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, REASONING_EFFORTS, deploymentNameFor, effortOf, movesToAnotherDeployment, reasoningProblem, rememberedEffort } from '../scripts/lib/model.mjs';
 
 test('tenant-wide consent is opt-in, targets only the sign-in app and the Power BI service, and is idempotent', () => {
   assert.equal(parseArgs([]).grantAdminConsent, undefined);
@@ -55,6 +55,27 @@ test('the model defaults are the shared ones, a known model needs no version, an
   assert.equal(parseArgs(['--model', 'unknown-model']).modelVersion, undefined);
   const typed = parseArgs(['--model-capacity', '300']);
   assert.deepEqual([typed.modelCapacity, typed.modelCapacityAuto], ['300', false]);
+});
+
+test('--reasoning-effort is a choice of step 1 that takes only the known levels, is kept by the reruns, and reaches the agents only when it was asked for', () => {
+  assert.equal(parseArgs([]).reasoningEffort, undefined, 'not given: the effort that is deployed, or else the model\'s own, applies later');
+  assert.equal(DEFAULT_REASONING_EFFORT, 'default');
+  for (const phase of ['all', 'provision']) {
+    for (const level of REASONING_EFFORTS) assert.equal(parseArgs(['--reasoning-effort', level], phase).reasoningEffort, level, `${phase} ${level}`);
+  }
+  for (const value of ['', 'Low', 'LOW', 'extreme', 'low,high', '1']) {
+    assert.throws(() => parseArgs(['--reasoning-effort', value]), (error) => error.message === `--reasoning-effort must be one of ${REASONING_EFFORTS.join(', ')} (it was "${value}").`, JSON.stringify(value));
+  }
+  assert.throws(() => parseArgs(['--reasoning-effort', 'low'], 'rayfin'), /--reasoning-effort is not an option of scripts\/deploy-rayfin\.mjs \(step 2\)[^]*step 1, scripts\/provision\.mjs/);
+  assert.ok(STEP_ONE_OPTIONS.includes('reasoning-effort') && !STEP_TWO_OPTIONS.includes('reasoning-effort'));
+  assert.equal(reasoningProblem('medium'), undefined);
+  assert.deepEqual(['default', undefined, '', 'low', 'xhigh'].map(effortOf), [undefined, undefined, undefined, 'low', 'xhigh'], 'the model\'s own effort writes nothing into an agent');
+  assert.equal(rememberedEffort('high', 'low'), 'high', 'the option wins');
+  assert.equal(rememberedEffort(undefined, 'low'), 'low', 'a rerun keeps what is deployed');
+  assert.deepEqual([rememberedEffort(undefined, undefined), rememberedEffort(undefined, 'weird')], ['default', 'default'], 'nothing recorded, or a value that is not a level: the model\'s own');
+  // What deploy-agents.mjs is given: the effort only when it was asked for, so that an agent that has one keeps it through a rerun that does not mention it.
+  assert.deepEqual(agentArguments({ environment: 'team1' }), ['--environment', 'team1']);
+  assert.deepEqual(agentArguments({ environment: 'team1', azdPath: 'C:\\tools\\azd.exe', reasoningEffort: 'low' }), ['--environment', 'team1', '--azd', 'C:\\tools\\azd.exe', '--reasoning-effort', 'low']);
 });
 
 test('infra/main.bicep deploys the model and the capacity that the scripts deploy by default', () => {
@@ -1233,7 +1254,7 @@ function optionsInSource() {
 const SHARED_OPTIONS = ['environment', 'help', 'skip-preflight', 'subscription'];
 
 // The options a script takes: the ones parseArgs does not refuse for its phase. A value option is probed with a word it accepts ("enabled" for the one that takes only two words).
-const PROBE_VALUES = { 'model-writes': 'enabled' };
+const PROBE_VALUES = { 'model-writes': 'enabled', 'reasoning-effort': 'low' };
 function acceptedBy(phase) {
   const { flags, values } = optionsInSource();
   const accepts = (argv) => {

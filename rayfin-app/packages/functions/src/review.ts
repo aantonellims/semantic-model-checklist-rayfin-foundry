@@ -27,7 +27,7 @@ import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
 import { withRoute } from './routes.js';
 import { describeUsage, type TokenUsage } from './usage.js';
-import { claimSession, releaseSession } from './session.js';
+import { claimSession, laneOf, releaseSession } from './session.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -288,8 +288,8 @@ interface StepState {
   concurrent?: boolean;
   /** How many times the model deployment turned a run of this step away for lack of tokens. */
   throttled?: number;
-  /** The page asked for the quick checks of this step to go on in the conversation of the earlier steps (it only does when it runs one step at a time). */
-  session?: boolean;
+  /** The lane of the page (from 1) whose conversation the quick checks of this step go on in, or 0 when the page did not ask for one (see session.ts). */
+  session?: number;
 }
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
 interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean; throttled?: number; usage?: TokenUsage }
@@ -332,8 +332,8 @@ function dataCalls(note: (event: string, unusual?: boolean) => void, expired?: (
   return { observer, stats, summary: () => (said() ? `database calls: ${stats.repeated} repeated, ${stats.slow} slow, the slowest ${Math.round(stats.slowestMs / 1000)}s` : undefined) };
 }
 
-export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number; session?: boolean } = {}): Promise<string> {
-  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS, session: options.session === true };
+export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number; session?: number } = {}): Promise<string> {
+  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS, session: laneOf(options.session) };
   const calls = dataCalls((event, unusual) => step.trace?.note(event, unusual), () => Date.now() - step.startedAt > step.deadlineMs - NO_RETRY_LAST_MS);
   return observeData(calls.observer, async () => {
     step.concurrent = (runningSteps.get(id) ?? 0) > 0;
@@ -486,21 +486,23 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
       if (renewals.get(id) === turn) renewals.delete(id);
     }
   };
-  // The quick checks of a step go on in the conversation that the quick checks of the earlier steps of this agent left, when the page asks for it (it does when it runs one step at a time).
-  // A step of heavy checks, one that starts the question set and one that runs while another step of this review runs here are a conversation of their own, as they always were.
+  // The quick checks of a step go on in the conversation that the quick checks of the earlier steps of this agent in the same lane left, when the page asks for it. A step of heavy
+  // checks and one that starts the question set are a conversation of their own, as they always were. Steps that run at the same time are in lanes of their own, so they never share one.
   const agentKey = agentForSection(targets[0].id);
   const quick = !itemIds.includes('i70') && targets[0].items.filter((item) => itemIds.includes(item.id)).every((item) => item.heavy !== true);
-  const claiming = step.session === true && quick && !step.concurrent;
+  const lane = step.session ?? 0;
+  const claiming = lane > 0 && quick;
   const [, reportScan, git, , claimed] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
-    scanReports(), readGit(), renewService(), claiming ? claimSession(ctx, id, agentKey, undefined, snapshot.stamp) : undefined,
+    scanReports(), readGit(), renewService(), claiming ? claimSession(ctx, id, agentKey, undefined, snapshot.stamp, lane) : undefined,
   ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
   if (claiming) {
+    const where = lane > 1 ? ` (lane ${lane})` : '';
     note(claimed?.earlier
-      ? `conversation: going on in the one of the earlier steps (step ${claimed.earlier.steps + 1}, about ${Math.round(claimed.earlier.tokens / 1000)}K tokens in it)`
-      : claimed ? `conversation: a new one, kept for the next step (the earlier one was not used: ${claimed.why})` : 'conversation: its own, the earlier conversation could not be read or marked');
+      ? `conversation${where}: going on in the one of the earlier steps (step ${claimed.earlier.steps + 1}, about ${Math.round(claimed.earlier.tokens / 1000)}K tokens in it)`
+      : claimed ? `conversation${where}: a new one, kept for the next step (the earlier one was not used: ${claimed.why})` : `conversation${where}: its own, the earlier conversation could not be read or marked`);
   }
   let result: Awaited<ReturnType<typeof reviewSection>>;
   try {
@@ -517,7 +519,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     })();
   } catch (error) {
     // A step that failed leaves a conversation that may be half way through a response: it is not gone on in.
-    if (claimed) await within(5_000, releaseSession(ctx, id, agentKey, undefined).catch(() => undefined), undefined);
+    if (claimed) await within(5_000, releaseSession(ctx, id, agentKey, undefined, undefined, lane).catch(() => undefined), undefined);
     throw error;
   }
   note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
@@ -554,7 +556,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     // A step that could not go on in the earlier conversation (and so started another) counts from its own start.
     const same = claimed.earlier !== undefined && claimed.earlier.conversationId === conversationId;
     const held = usage ? usage.input - usage.cached + usage.output : 0;
-    await releaseSession(ctx, id, agentKey, clean ? { conversationId, steps: (same ? claimed.earlier?.steps ?? 0 : 0) + 1, tokens: (same ? claimed.earlier?.tokens ?? 0 : 0) + held, stamp: snapshot.stamp } : undefined)
+    await releaseSession(ctx, id, agentKey, clean ? { conversationId, steps: (same ? claimed.earlier?.steps ?? 0 : 0) + 1, tokens: (same ? claimed.earlier?.tokens ?? 0 : 0) + held, stamp: snapshot.stamp } : undefined, undefined, lane)
       .catch(() => console.error('Could not save the conversation of this step for the next one.'));
   };
   let kept: string[] = [];
