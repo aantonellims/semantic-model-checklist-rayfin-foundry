@@ -282,8 +282,8 @@ test('the dimension tables are found from the relationships between tables, what
     ] }) } : {}),
   }));
   const manyToOne = tmdl('relationship r1', '\tfromColumn: Log.LineID', '\ttoColumn: Lines.LineID', '');
-  // The keys are hidden in the model and excluded from the AI schema, as a lean schema has them: the evaluation's view has no relationship left, and the dimension is found all the same.
-  assert.deepEqual(buildAiContext(keyed(manyToOne), info).relationships, []);
+  // The keys are hidden in the model and excluded from the AI schema, as a lean schema has them: the evaluation's view keeps the relationship, by the names of its tables, and the dimension is found all the same.
+  assert.deepEqual(buildAiContext(keyed(manyToOne), info).relationships, [{ from: 'Log', to: 'Lines', active: true, crossFilter: '', keysHidden: true }]);
   assert.match(describeAiFacts(keyed(manyToOne), info, ['i11']), /1 dimension table in scope .*With a default label column \(isDefaultLabel\): Lines \(Name\)\. Without one: none\./);
   assert.match(describeAiFacts(keyed(manyToOne, false), info, ['i11']), /Lines \(Name\)/);
   // From the one side, written with its cardinalities, the one side is the dimension; one-to-one gives two, many-to-many none.

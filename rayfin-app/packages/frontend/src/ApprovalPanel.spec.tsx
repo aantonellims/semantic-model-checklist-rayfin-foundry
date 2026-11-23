@@ -77,6 +77,7 @@ describe('the evaluation in the final approval', () => {
     setup({ evaluation: { ...evaluation, ackRequired: false } });
     expect(screen.getByText('Evaluation:')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'I accept this evaluation result' })).toBeNull();
+    expect(screen.queryByText(/accept this result/)).toBeNull();
     expectActions(true);
   });
 
