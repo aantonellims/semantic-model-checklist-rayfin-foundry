@@ -150,7 +150,7 @@ async function buildState(ctx: StoreContext, runId: string, options: { finishedO
   const blocked = modelWrites(ctx).enabled ? modelRisksOf(current, files).blocked : [];
   const writes = blocked.length ? { enabled: false, reason: `${blocked[0]} Export the change for your pipeline instead.` } : modelWrites(ctx);
   const plan: PlanItem[] = [];
-  for (const section of scoped(run.dataAgentUrl)) {
+  for (const section of scoped(run.dataAgentUrl, run.scope)) {
     for (const item of section.items) {
       const finding = byItem.get(item.id);
       if (!finding?.route || !['warn', 'fail', 'manual'].includes(finding.status)) continue;
@@ -206,7 +206,7 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   const startedAt = Date.now();
   // The three reads do not depend on each other: asked one after another, a database that answers slowly would use up the time of the agent before it starts.
   const [{ run, files, info }, rows, context] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId)]);
-  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+  const item = scoped(run.dataAgentUrl, run.scope).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   const stored = rows.find((candidate) => candidate.itemId === itemId);
   const finding = stored && withRoute(stored);
   if (!item || !finding?.route) throw new Error('Run this check and wait for a warning or a failure before asking for a proposal.');
@@ -250,7 +250,7 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
 export async function previewSharedProposal(ctx: StoreContext, runId: string, itemId: string): Promise<string> {
   const [snapshot, firstRows, firstContext, firstProposals] = await Promise.all([loadSnapshot(ctx, runId), findings(ctx, runId), readContext(ctx, runId), listProposals(ctx, runId)]);
   let { run, files } = snapshot;
-  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+  const item = scoped(run.dataAgentUrl, run.scope).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   let row = firstRows.find((candidate) => candidate.itemId === itemId);
   let finding = row && withRoute(row);
   let context = firstContext;

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCKED_CAP, CLOSE_BLOCKERS, CLOSE_TITLE, CONFIRMED_CAP, EVALUATION_CAP, NICE_TO_HAVE, POINTS, REQUIRED, SHOWSTOPPER_WHY, STRONGLY_RECOMMENDED, VERDICT_TITLES, assessReadiness, recommendedWhy, tierOf, verdictTitle } from '../dist/readiness.js';
 import { loadChecklist } from '../dist/core/checklist.js';
-import { checklist, scoped } from '../dist/runs.js';
+import { checklist, scoped, scopeText, scopeTiers, skippedCounts } from '../dist/runs.js';
 import { resourceDir } from '../dist/resources.js';
 
 after(() => rmSync(resourceDir(), { recursive: true, force: true }));
@@ -349,6 +349,86 @@ test('the verdicts have a title each, and the readiness is plain data that survi
   assert.deepEqual(Object.keys(assess({}, { evaluation: evaluated(1) })).sort(), keys, 'and one that is neither says nothing');
   assert.deepEqual(Object.keys(readiness.tiers), ['showstopper', 'important', 'nice']);
   assert.ok(readiness.showstoppers.every((entry) => typeof entry.gain === 'number'));
+});
+
+test('a kind of check that the review left out by choice is not scored: what was checked is read out of what could be, and the review is no longer ready', () => {
+  // `small` without its two nice-to-have checks: two showstoppers (30 points), four important checks (15) and nothing else to earn.
+  const kept = [{ items: small[0].items.filter((entry) => !['i03', 'i04'].includes(entry.id)) }];
+  const without = (overrides = {}, extra = {}) => assessReadiness({
+    sections: kept, signoffs: [], skipped: { nice: 2 }, findings: kept[0].items.map(({ id }) => ({ itemId: id, status: overrides[id] ?? 'pass' })), ...extra,
+  });
+  const perfect = without({}, { evaluation: evaluated(1) });
+  assert.deepEqual(points(perfect), [30, 50, 15, 0]);
+  assert.deepEqual([perfect.score, perfect.band, perfect.verdict], [100, 'high', 'conditional'], 'a perfect score out of what was checked; but something was not looked at, so it is not "ready"');
+  assert.deepEqual(perfect.tiers.nice, { tier: 'nice', total: 0, applicable: 0, passed: 0, warned: 0, failed: 0, notAssessed: 0, points: 0, max: 0, skipped: 2 });
+  assert.match(perfect.caveats[0], /^2 checks were skipped by choice \(nice to have\), so the score covers only the checks that ran\. Include them again to complete the review\.$/);
+
+  // The 5 points of the nice-to-have checks are not handed out and not held against the model: what was earned is read out of the 95 that could be.
+  const mixed = without({ i02: 'warn', i05: 'fail' }, { evaluation: evaluated(0.8) });
+  assert.deepEqual(points(mixed), [30, 40, 9.4, 0]);
+  assert.equal(mixed.score, 84, '(30 + 40 + 9.4) x 100 / 95 = 83.6');
+  const same = assess({ i02: 'warn', i05: 'fail' }, { evaluation: evaluated(0.8) });
+  assert.equal(same.score, 84, 'which is what the review of every check says when the nice-to-have checks pass (30 + 40 + 9.4 + 5)');
+
+  // What a fix is worth is told on the same scale.
+  const failing = without({ i01: 'fail' }, { evaluation: evaluated(0.9) });
+  assert.deepEqual([failing.verdict, failing.score, failing.cap, failing.potential], ['blocked', 79, undefined, 95], '(15 + 15 + 45) x 100 / 95 = 78.9, under the cap');
+  assert.equal(failing.showstoppers.find((entry) => entry.itemId === 'i01').gain, 15.8, '15 points of 95, read out of 100');
+
+  // Before an evaluation counts the checks are scored out of what they can earn: 45, not 50, and the caps and the band follow.
+  const checks = without({});
+  assert.deepEqual([checks.checksOnly, checks.checksMax, checks.score, checks.band], [true, 45, 45, 'high']);
+  const wideKept = [{ items: wide[0].items.filter((entry) => !['i03', 'i04'].includes(entry.id)) }];
+  const held = assessReadiness({
+    sections: wideKept, signoffs: [], skipped: { nice: 2 }, findings: wideKept[0].items.map(({ id }) => ({ itemId: id, status: id === 'i57' ? 'fail' : 'pass' })),
+  });
+  assert.deepEqual([held.checksMax, held.cap, held.score, held.band], [45, { at: 35, reason: 'blocked' }, 35, 'medium'], '79 of 100 is 35 of 45: the checks earned 39 of 45, which would read as High next to "Not ready yet"');
+});
+
+test('a review that leaves out only some of the checks of a kind scores the others as usual, and says how many it skipped', () => {
+  const partial = [{ items: small[0].items.filter((entry) => entry.id !== 'i04') }];
+  const readiness = assessReadiness({
+    sections: partial, signoffs: [], skipped: { nice: 1 }, evaluation: evaluated(1),
+    findings: partial[0].items.map(({ id }) => ({ itemId: id, status: id === 'i03' ? 'warn' : 'pass' })),
+  });
+  assert.deepEqual([readiness.tiers.nice.total, readiness.tiers.nice.skipped, readiness.tiers.nice.max, readiness.tiers.nice.points], [1, 1, 5, 2.5], 'the kind is still worth its 5 points, over the check that ran');
+  assert.deepEqual([readiness.score, readiness.verdict], [98, 'conditional']);
+  assert.match(readiness.caveats[0], /^1 check was skipped by choice \(nice to have\), so the score covers only the checks that ran\. Include it again/);
+  // A kind that was not left out says nothing about it, and so does a count that is not usable.
+  for (const skipped of [undefined, {}, { nice: 0 }, { important: -3 }, { nice: Number.NaN }]) {
+    const none = assessReadiness({ sections: small, signoffs: [], skipped, findings: results(), evaluation: evaluated(1) });
+    assert.deepEqual([none.verdict, none.score, none.tiers.nice.skipped, none.caveats], ['ready', 100, undefined, []], JSON.stringify(skipped));
+  }
+  // Both kinds can be left out: only the showstoppers are scored, out of their 30 points.
+  const core = [{ items: small[0].items.filter((entry) => ['i01', 'i17'].includes(entry.id)) }];
+  const only = assessReadiness({ sections: core, signoffs: [], skipped: { important: 4, nice: 2 }, findings: core[0].items.map(({ id }) => ({ itemId: id, status: 'pass' })) });
+  assert.deepEqual([only.checksMax, only.score, only.verdict], [30, 30, 'conditional']);
+  assert.match(only.caveats[0], /^6 checks were skipped by choice \(important and nice to have\)/);
+});
+
+test('the scope of a review: the showstoppers always run, nothing stored is every kind, and the checks that are left out are counted by kind', () => {
+  const every = ['showstopper', 'important', 'nice'];
+  for (const stored of [undefined, null, '', '  ', 'showstopper,important,nice', 'nice, important', 42]) assert.deepEqual([...scopeTiers(stored)], every, `${JSON.stringify(stored)} runs every kind`);
+  assert.deepEqual([...scopeTiers('important')], ['showstopper', 'important'], 'the showstoppers are never left out');
+  assert.deepEqual([...scopeTiers('nice')], ['showstopper', 'nice']);
+  assert.deepEqual([...scopeTiers('bogus')], ['showstopper'], 'a name that is not a kind runs nothing more');
+  assert.deepEqual([scopeText(scopeTiers(undefined)), scopeText(new Set(every))], ['', ''], 'every kind is stored as nothing');
+  assert.equal(scopeText(new Set(['nice', 'showstopper'])), 'showstopper,nice', 'in the order of the kinds');
+
+  const ids = (sections) => sections.flatMap((section) => section.items);
+  assert.equal(ids(scoped('')).length, 61);
+  assert.equal(ids(scoped('', undefined)).length, 61);
+  const lean = scoped('', 'showstopper,important');
+  assert.deepEqual([ids(lean).length, ids(lean).some((entry) => entry.tier === 'nice')], [43, false]);
+  assert.ok(lean.every((section) => section.items.length > 0), 'a section that has nothing left is not shown');
+  assert.deepEqual([ids(scoped('', 'showstopper')).length, ids(scoped('', 'showstopper')).every((entry) => entry.tier === 'showstopper')], [8, true], 'without a Data Agent, the eight showstoppers that apply to a model');
+  assert.deepEqual([ids(scoped('https://agent', 'showstopper')).length, ids(scoped('https://agent')).length], [10, 79], 'with a Data Agent: its showstoppers too');
+
+  assert.deepEqual([skippedCounts(''), skippedCounts('', ''), skippedCounts('', 'showstopper,important,nice')], [{}, {}, {}]);
+  assert.deepEqual(skippedCounts('', 'showstopper,important'), { nice: 18 });
+  assert.deepEqual(skippedCounts('', 'showstopper,nice'), { important: 35 });
+  assert.deepEqual(skippedCounts('', 'showstopper'), { important: 35, nice: 18 });
+  assert.deepEqual(skippedCounts('https://agent', 'showstopper'), { important: 41, nice: 28 }, 'the Data Agent checks count when the review has a Data Agent');
 });
 
 const guide = fileURLToPath(new URL('../../../../docs/readiness.md', import.meta.url));

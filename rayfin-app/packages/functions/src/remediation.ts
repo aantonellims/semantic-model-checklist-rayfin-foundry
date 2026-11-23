@@ -3,7 +3,7 @@ import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
 import { percentText, TIER_LABELS, verdictTitle, type Readiness, type ShowstopperState } from './readiness.js';
-import { findings, loadRun, scoped } from './runs.js';
+import { findings, loadRun, scoped, skippedCounts } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import { requiredUserAuth, validateUserToken, type UserIdentity } from './userAuth.js';
@@ -70,7 +70,7 @@ export async function approvalSummary(
   const current = signoffs.map((row) => ({ ...row, done: row.done && row.statusAtSignoff === statusOf.get(row.itemId) }));
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
   return {
-    ...evaluateGate({ sections: scoped(run.dataAgentUrl), findings: results, signoffs: current, evaluation }),
+    ...evaluateGate({ sections: scoped(run.dataAgentUrl, run.scope), findings: results, signoffs: current, evaluation, skipped: skippedCounts(run.dataAgentUrl, run.scope) }),
     evaluation, settingsUrl: settingsUrl(workspaceId, modelId), copilotSettingsUrl: copilotSettingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
   };
 }
@@ -106,7 +106,7 @@ const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB
 
 /** How a tier stands, in a few words: "14 of 36 pass, 8 warn". When some warnings or failures counted what is already in place, it says how far along they are. */
 function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string {
-  if (!tier.applicable) return tier.total ? 'none applies' : 'none';
+  if (!tier.applicable) return tier.total ? 'none applies' : tier.skipped ? `skipped by choice (${tier.skipped} ${tier.skipped === 1 ? 'check' : 'checks'})` : 'none';
   const parts = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])];
   const counted = tier.counted && tier.inPlace !== undefined ? ` (${tier.counted} counted what is in place: ${tier.inPlace} % on average)` : '';
   return `${parts.join(', ')}${counted}`;
@@ -206,7 +206,7 @@ export async function invalidateStaleSignoff(ctx: StoreContext, runId: string, i
 export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean): Promise<string> {
   if (typeof itemId !== 'string' || typeof done !== 'boolean') throw new Error('Provide a checklist item and whether it is done.');
   const run = await loadRun(ctx, runId);
-  if (!scoped(run.dataAgentUrl).some((section) => section.items.some((item) => item.id === itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+  if (!scoped(run.dataAgentUrl, run.scope).some((section) => section.items.some((item) => item.id === itemId))) throw new Error('Unknown or out-of-scope checklist item.');
   const finding = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
   if (!finding || !ACTIONABLE_STATUSES.has(finding.status)) {
     throw new Error('Only warnings, failures and manual checks can be marked done. Re-run checks that could not finish.');

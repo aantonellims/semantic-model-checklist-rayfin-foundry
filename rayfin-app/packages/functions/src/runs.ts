@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { loadChecklist } from './core/checklist.js';
 import { HEAVY_ITEMS } from './foundryGuidance.js';
 import type { Item, Section } from './engine.js';
-import { recommendedWhy, tierOf } from './readiness.js';
+import { recommendedWhy, tierOf, TIERS, type Tier } from './readiness.js';
 import { resourceDir } from './resources.js';
 import { withRetry } from './resilience.js';
 import type { StoreContext } from './store.js';
@@ -50,12 +50,50 @@ export const checklist = (): Section[] => {
   }));
 };
 /** Data Agent checks are only in scope when the review was started with a Data Agent. */
-export const scoped = (url: string) => checklist().filter((section) => section.scope !== 'dataagent' || !!url);
+const withoutDataAgent = (url: string) => checklist().filter((section) => section.scope !== 'dataagent' || !!url);
+
+/**
+ * The kinds of check a review can leave out. A showstopper decides whether the model can be enabled for Copilot, so it is never left out: the other two kinds
+ * (see readiness.ts) are the ones a person may skip to get the review sooner.
+ */
+export const SKIPPABLE_TIERS: readonly Tier[] = ['important', 'nice'];
+
+/**
+ * The kinds of check a review runs, from what its run stores (the list of kinds, as `scopeText` writes it). A review that stores nothing runs every kind, and
+ * the showstoppers are always run, whatever is stored.
+ */
+export function scopeTiers(stored: unknown): Set<Tier> {
+  const named = typeof stored === 'string' && stored.trim() ? new Set(stored.split(',').map((part) => part.trim())) : undefined;
+  return new Set(TIERS.filter((tier) => tier === 'showstopper' || !named || named.has(tier)));
+}
+
+/** What a run stores for a scope: nothing when every kind is run, otherwise the kinds that are, in the order of `TIERS`. */
+export const scopeText = (tiers: ReadonlySet<Tier>): string => (TIERS.every((tier) => tiers.has(tier)) ? '' : TIERS.filter((tier) => tiers.has(tier)).join(','));
+
+/** The checks that are in scope for a review: those of the Data Agent only when it was started with one, and those of the kinds that the review runs. */
+export function scoped(url: string, scope?: unknown): Section[] {
+  const sections = withoutDataAgent(url);
+  const tiers = scopeTiers(scope);
+  if (tiers.size === TIERS.length) return sections;
+  return sections.map((section) => ({ ...section, items: section.items.filter((item) => tiers.has(tierOf(item))) })).filter((section) => section.items.length > 0);
+}
+
+/** How many checks of each kind the review leaves out (what is in scope without the scope, less what is in scope with it). */
+export function skippedCounts(url: string, scope?: unknown): Partial<Record<Tier, number>> {
+  const tiers = scopeTiers(scope);
+  if (tiers.size === TIERS.length) return {};
+  const counts: Partial<Record<Tier, number>> = {};
+  for (const item of withoutDataAgent(url).flatMap((section) => section.items)) {
+    const tier = tierOf(item);
+    if (!tiers.has(tier)) counts[tier] = (counts[tier] ?? 0) + 1;
+  }
+  return counts;
+}
 
 export async function loadRun(ctx: StoreContext, id: string) {
   // Rayfin 1.36.2 findById() selects only the primary key, so fields are always selected explicitly.
   const rows = await withRetry('load the review', () => ctx.getDataClient().ReviewRun.select([
-    'id', 'modelUrl', 'dataAgentUrl', 'agentModel', 'displayName', 'status', 'createdAt',
+    'id', 'modelUrl', 'dataAgentUrl', 'agentModel', 'displayName', 'status', 'createdAt', 'scope',
   ]).where({ id: { eq: id } }).first(1).execute());
   const run = rows[0];
   if (!run || ['preparing', 'error'].includes(run.status)) throw new Error('Load the semantic model successfully before running checks.');

@@ -4,7 +4,8 @@ import { writeArtifact, type StoreContext } from './store.js';
 /**
  * What the latest step of a review was doing, kept in the database while it runs. A step that disappears (a call the platform
  * dropped, a host that restarted) never writes an error of its own, so this heartbeat is the only record of where it stopped
- * and when it was last alive. It holds item ids, stage names and timings, never model content.
+ * and when it was last alive. It holds item ids, stage names and timings, never model content. A step that runs next to another
+ * step of the same review (the page can run several at a time) keeps its heartbeat under its own name, `step-trace-<items>`.
  */
 export const STEP_TRACE_ARTIFACT = 'step-trace';
 const HEARTBEAT_MS = 10_000;
@@ -32,7 +33,7 @@ export interface StepTrace {
   finish(outcome: string, options?: { problem?: boolean }): Promise<void>;
 }
 
-export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string[], options: { heartbeatMs?: number; lateMs?: number; opening?: string[]; writeMs?: number } = {}): StepTrace {
+export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string[], options: { heartbeatMs?: number; lateMs?: number; opening?: string[]; writeMs?: number; concurrent?: boolean } = {}): StepTrace {
   const started = Date.now();
   const events: string[] = [];
   let state: 'running' | 'finished' = 'running';
@@ -48,6 +49,11 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
     ...(failed ? { writesFailed: failed, lastWriteFailure: lastFailure } : {}),
   });
   const snapshot = () => JSON.stringify(describe());
+  // Ids come from the caller and are only checked later in the step, so the name is made from their letters and digits alone.
+  const keptName = `${STEP_TRACE_ARTIFACT}-${itemIds.map((id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 8)).join('-')}`.slice(0, 120);
+  // A step that runs next to another step of the same review writes its heartbeat under its own name: two steps that rewrote one record (it is deleted and
+  // written again each time) would leave a mixture of the two.
+  const liveName = options.concurrent ? keptName : STEP_TRACE_ARTIFACT;
   const fail = (reason: string) => {
     failed++;
     lastFailure = reason.replace(/\s+/g, ' ').slice(0, 140);
@@ -55,7 +61,7 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
   const writeOnce = async () => {
     // The bound abandons the request without cancelling it; a late finish only rewrites the same record.
     const waited = options.writeMs ?? WRITE_MS;
-    const answered = await within(waited, writeArtifact(ctx, runId, STEP_TRACE_ARTIFACT, snapshot(), { tries: 1, quiet: true }).then(
+    const answered = await within(waited, writeArtifact(ctx, runId, liveName, snapshot(), { tries: 1, quiet: true }).then(
       () => true,
       (error: unknown) => { fail(error instanceof Error ? error.message : 'write failed'); return true; },
     ), false);
@@ -92,8 +98,6 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
     void write();
   }, beat);
   timer.unref();
-  // Ids come from the caller and are only checked later in the step, so the name is made from their letters and digits alone.
-  const keptName = `${STEP_TRACE_ARTIFACT}-${itemIds.map((id) => String(id).replace(/[^A-Za-z0-9]/g, '').slice(0, 8)).join('-')}`.slice(0, 120);
   return {
     note,
     describe,
@@ -106,7 +110,7 @@ export function startStepTrace(ctx: StoreContext, runId: string, itemIds: string
       const keep = finishing.problem === true || unusualEvent;
       await within(FINAL_WRITE_MS, (async () => {
         await write();
-        if (keep) await writeArtifact(ctx, runId, keptName, snapshot(), { tries: 1, quiet: true }).catch(() => undefined);
+        if (keep && liveName !== keptName) await writeArtifact(ctx, runId, keptName, snapshot(), { tries: 1, quiet: true }).catch(() => undefined);
       })(), undefined);
     },
   };

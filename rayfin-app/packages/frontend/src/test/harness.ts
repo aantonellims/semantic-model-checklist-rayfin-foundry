@@ -3,7 +3,8 @@ import { createElement, useEffect } from 'react';
 import { vi } from 'vitest';
 import type { AuthSettings, UserAccount } from '@/auth';
 import type { PageProps } from '@/page-contracts';
-import type { Approval, Choice, EvaluationGate, Finding, Readiness, Route, Run, Section, SettingKey, Signoffs, Tier, TierSummary } from '@/review-data';
+import { PARALLEL_KEY } from '@/review-schedule';
+import { TIERS, tierOf, type Approval, type Choice, type EvaluationGate, type Finding, type Readiness, type ReviewScope, type Route, type Run, type Section, type SettingKey, type Signoffs, type Tier, type TierSummary } from '@/review-data';
 
 // Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
 configure({ asyncUtilTimeout: 5_000 });
@@ -18,6 +19,7 @@ export const api = {
   listDataAgents: { invoke: vi.fn() },
   prepareReview: { invoke: vi.fn() },
   reviewState: { invoke: vi.fn() },
+  setReviewScope: { invoke: vi.fn() },
   runReviewItems: { invoke: vi.fn() },
   saveReviewFindings: { invoke: vi.fn() },
   summarizeReview: { invoke: vi.fn() },
@@ -103,6 +105,10 @@ export type Saved = {
   evaluation?: EvaluationGate;
   /** The readiness the approval reports; none when the server does not report it (the page then falls back to the plain gate, which asks for every item to be marked done). */
   readiness?: Readiness;
+  /** The scope the server reports; none for a server that does not (the page then runs every kind of check). */
+  scope?: ReviewScope;
+  /** Every check of the checklist, those that the scope leaves out too: what `setReviewScope` chooses from. */
+  allSections?: Section[];
 };
 const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
 export const store: { saved: Saved; tokens: number; user?: UserAccount; /** The reviews of other models the fake server offers next to the last one; none unless a spec sets them. */ earlier: Run[] } = {
@@ -136,6 +142,7 @@ export function gate(saved: Saved): Approval {
 }
 export const reviewJson = (saved: Saved) => ({
   sections: saved.sections, run: saved.run, results: saved.results, questionsReady: saved.questionsReady, signoffs: saved.signoffs, approval: gate(saved),
+  ...(saved.scope ? { scope: saved.scope } : {}),
 });
 /** Sets what the fake backend returns, replacing `saved` so each test starts from its own copy. */
 export function seed(update: Partial<Saved> = {}) {
@@ -200,6 +207,8 @@ export function resetHarness() {
   store.earlier = [];
   pages.improve = undefined;
   pages.evaluate = undefined;
+  // The specs that were written for a review that runs one step after another keep running that way; the ones about steps at the same time choose it themselves.
+  localStorage.setItem(PARALLEL_KEY, '1');
   seed();
   getClient.mockResolvedValue({ functions: api });
   createUserAuth.mockReturnValue(userAuth);
@@ -221,6 +230,18 @@ export function resetHarness() {
     return reviewJson(store.saved);
   });
   api.reviewState.invoke.mockImplementation(async () => reviewJson(store.saved));
+  // The kinds of check that are named are run, and the showstoppers always are; what is left out is counted, as the server does.
+  api.setReviewScope.invoke.mockImplementation(async ({ scope }: { scope: string }) => {
+    const named = scope.split(',').filter(Boolean);
+    const tiers = TIERS.filter((tier) => tier === 'showstopper' || named.includes(tier));
+    const all = store.saved.allSections ?? store.saved.sections;
+    const sections = all.map((section) => ({ ...section, items: section.items.filter((item) => tiers.includes(tierOf(item))) })).filter((section) => section.items.length > 0);
+    const kept = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
+    const skipped: Partial<Record<Tier, number>> = {};
+    for (const item of all.flatMap((section) => section.items)) if (!kept.has(item.id)) skipped[tierOf(item)] = (skipped[tierOf(item)] ?? 0) + 1;
+    store.saved = { ...store.saved, allSections: all, sections, scope: { tiers, skipped }, results: store.saved.results.filter((result) => kept.has(result.itemId)) };
+    return reviewJson(store.saved);
+  });
   api.runReviewItems.invoke.mockImplementation(async ({ itemIds }: { itemIds: string[] }) => {
     const updated = new Map(store.saved.results.map((result) => [result.itemId, result]));
     for (const id of itemIds) updated.set(id, finding(id));

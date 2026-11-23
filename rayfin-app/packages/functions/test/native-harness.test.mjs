@@ -1,6 +1,6 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runAgent, nativeMcpApproval, existingAgents, AGENT_NAMES } from '../dist/foundry.js';
+import { runAgent, nativeMcpApproval, existingAgents, pollWait, AGENT_NAMES } from '../dist/foundry.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -8,6 +8,12 @@ const client = { endpoint: 'https://test.services.ai.azure.com/api/projects/test
 const reply = (body) => new Response(JSON.stringify(body));
 const complete = (output) => ({ id: 'response', status: 'completed', output });
 const message = { type: 'message', content: [{ type: 'output_text', text: 'Finished.' }] };
+
+test('a response that is still running is looked at again soon at first, and at most every two seconds after that', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 40].map(pollWait), [500, 750, 1000, 1250, 1500, 1750, 2000, 2000]);
+  assert.ok(pollWait(0) < 1_500, 'the first look comes sooner than the 1.5 s it used to wait');
+  assert.ok(pollWait(1_000) <= 2_000, 'a long turn never goes longer than two seconds without a look');
+});
 
 test('native harness requests use an explicit isolated conversation and never previous_response_id or agent_reference', async () => {
   const calls = [];

@@ -49,6 +49,10 @@ export type AppFunctionsSchema = {
     input: { runId: string };
     output: string;
   };
+  setReviewScope: {
+    input: { runId: string; scope: string };
+    output: string;
+  };
   runReviewItems: {
     input: { runId: string; itemIds: string[]; userToken: string };
     output: string;

@@ -5,7 +5,7 @@ import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
-import { hostedState, foundryStatus, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { hostedState, foundryStatus, itemDetails, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, setReviewScope, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
 import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
@@ -292,6 +292,61 @@ test('a step leaves a trace of where it was; a caller that does not own the run 
   assert.equal(failed.state, 'finished');
   assert.match(failed.events.at(-1), /failed: Your Microsoft account does not have access/);
   assert.ok(traceRows().length <= 2, 'one small record per run, not one per step');
+});
+
+test('a step that begins while another step of the same review runs keeps its trace under its own name, so that two steps never rewrite one record', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await held;
+    return inner(target, init);
+  };
+  const names = () => new Set(rows.AgentArtifact.filter((row) => /^step-trace/.test(row.name)).map((row) => row.name));
+  const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
+  output = [verdict('i01', 'warn')];
+  const first = runReviewItems(ctx, run.id, ['i01'], token);
+  await until(() => names().has('step-trace'));
+  output = [verdict('i01', 'warn'), verdict('i02', 'warn')];
+  const second = runReviewItems(ctx, run.id, ['i02'], token);
+  await until(() => names().has('step-trace-i02'));
+  assert.deepEqual([...names()].sort(), ['step-trace', 'step-trace-i02']);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).items, ['i01'], 'the first step keeps the shared record');
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i02')).items, ['i02'], 'the step that began next to it writes its own');
+  release();
+  await Promise.all([first, second]);
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).state, 'finished');
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i02')).state, 'finished');
+
+  // Once nothing else runs, a step is alone again and goes back to the shared record.
+  globalThis.fetch = inner;
+  output = [verdict('i03', 'warn')];
+  await runReviewItems(ctx, run.id, ['i03'], token);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).items, ['i03']);
+});
+
+test('a step says that the model deployment turned a run away for lack of tokens, so that the page runs fewer steps at once', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  const calm = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal('throttled' in calm, false, 'a step that was served says nothing about it');
+
+  const inner = globalThis.fetch;
+  let turnedAway = false;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && !turnedAway) {
+      turnedAway = true;
+      return new Response(JSON.stringify({ id: 'response', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'Rate limit exceeded' }, output: [] }));
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token));
+  assert.equal(answer.throttled, 1);
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the run was repeated, and the check has its verdict');
 });
 
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
@@ -891,6 +946,73 @@ test('a complete summary requires all in-scope items and zero execution errors',
   await summarizeReview(ctx, run.id);
   assert.equal(rows.ReviewRun[0].status, 'complete');
   assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /All recorded assessments/);
+});
+
+const itemsOf = (state) => state.sections.flatMap((section) => section.items);
+
+test('a review can leave out the nice-to-have checks: they are not shown, scored or accepted, and including them again brings their results back', async () => {
+  const { ctx, rows } = testStore();
+  const prepared = JSON.parse(await prepareReview(ctx, url, '', token));
+  const { run } = prepared;
+  assert.deepEqual([itemsOf(prepared).length, prepared.scope], [61, { tiers: ['showstopper', 'important', 'nice'], skipped: {} }], 'a review runs every check unless it was given another scope');
+
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token);
+
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  assert.deepEqual(narrowed.scope, { tiers: ['showstopper', 'important'], skipped: { nice: 18 } }, 'the showstoppers always run');
+  assert.equal(itemsOf(narrowed).length, 43);
+  assert.deepEqual(narrowed.results.map((result) => result.itemId), ['i01'], 'the result of a check that is left out is not shown');
+  assert.ok(rows.ReviewFinding.some((row) => row.itemId === 'i04'), 'but it is kept');
+  assert.equal(rows.ReviewRun[0].scope, 'showstopper,important');
+  const { readiness } = narrowed.approval;
+  assert.deepEqual([readiness.tiers.nice.total, readiness.tiers.nice.skipped, readiness.tiers.nice.max, readiness.missing], [0, 18, 0, 42], 'the nice-to-have checks are not scored, and not missing either');
+  assert.match(readiness.caveats[0], /^18 checks were skipped by choice \(nice to have\)/);
+  assert.equal(JSON.parse(await reviewState(ctx, run.id)).scope.skipped.nice, 18, 'the scope is part of the review, so a reload keeps it');
+
+  await assert.rejects(runReviewItems(ctx, run.id, ['i04'], token), /out-of-scope/);
+  await assert.rejects(itemDetails(ctx, run.id, 'i04'), /Run this checklist item/);
+  await assert.rejects(setItemSignoff(ctx, run.id, 'i04', true), /out-of-scope/);
+
+  const widened = JSON.parse(await setReviewScope(ctx, run.id, 'important,nice'));
+  assert.deepEqual([widened.scope.skipped, itemsOf(widened).length, widened.results.map((result) => result.itemId).sort()], [{}, 61, ['i01', 'i04']], 'the result of the check is back');
+  assert.equal(rows.ReviewRun[0].scope, '', 'every kind is the same as no scope');
+  assert.equal(widened.approval.readiness.tiers.nice.skipped, undefined);
+  assert.equal(JSON.parse(await setReviewScope(ctx, run.id, 'important,nice')).scope.tiers.length, 3, 'saying the same again changes nothing');
+
+  await assert.rejects(setReviewScope(ctx, run.id, 'important,optional'), /Unknown kind of check: optional/);
+  await assert.rejects(setReviewScope(ctx, run.id, 'x'.repeat(65)), /Choose which kinds of check to run/);
+  const mandatory = JSON.parse(await setReviewScope(ctx, run.id, ''));
+  assert.deepEqual([mandatory.scope.tiers, itemsOf(mandatory).length], [['showstopper'], 8], 'nothing chosen is only what decides whether the model can be enabled');
+});
+
+test('the summary and the report of a review that left checks out follow what is in scope and say so, and a summary written for another scope is written again', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  const finding = (itemId, status) => ({
+    id: `${run.id}-${itemId}`, owner_id: 'test-owner', runId: run.id, itemId, status,
+    headline: 'Verified', evidence: '- **Fact:** Verified from the definition.', recommendation: '', fixable: false, updatedAt: new Date(),
+  });
+  for (const item of itemsOf(narrowed)) rows.ReviewFinding.push(finding(item.id, 'pass'));
+  // A check that was left out and had failed to finish must not hold the summary back, nor be counted in the report.
+  rows.ReviewFinding.push(finding('i04', 'error'));
+  output = [{ type: 'message', content: [{ type: 'output_text', text: '### Verdict\nEverything that was checked was reviewed.' }] }];
+  await summarizeReview(ctx, run.id);
+  assert.match(lastPrompt(), /the reviewer chose to skip some checks \(18 nice to have checks\).*never present them as missing/s);
+  assert.equal(rows.ReviewRun[0].status, 'complete');
+  const report = JSON.parse(await reviewReport(ctx, run.id));
+  assert.match(report.markdown, /Nice to have checks \| skipped by choice \(18 checks\) \| 0 of 0/);
+  assert.match(report.markdown, /18 checks were skipped by choice \(nice to have\)/);
+  assert.doesNotMatch(report.markdown, /Execution errors: [1-9]/);
+
+  // The summary says what was left out; once the scope changes it no longer describes the review.
+  await setReviewScope(ctx, run.id, 'important,nice');
+  assert.equal(rows.ReviewRun[0].status, 'partial');
+  assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /Partial review[\s\S]*of 61 checks have results/);
+  await assert.rejects(summarizeReview(ctx, run.id), /Retry the failed checks|Run all checklist items/);
 });
 
 test('actionable findings carry the route of the change they ask for; a stale fixable flag on a user setting becomes a draft', async () => {

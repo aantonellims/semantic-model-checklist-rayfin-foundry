@@ -208,6 +208,33 @@ describe('the readiness card', () => {
     expect(card.queryByText(/From the checks alone/)).toBeNull();
   });
 
+  it('names a kind of check that was left out instead of showing a bar for it, and says that the score covers only what was checked', () => {
+    const base = readinessOf();
+    const { card } = setup(readinessOf({
+      score: 38, band: 'medium', checksOnly: true, checksMax: 45,
+      tiers: { ...base.tiers, nice: { ...base.tiers.nice, total: 0, applicable: 0, passed: 0, warned: 0, failed: 0, points: 0, max: 0, skipped: 18 } },
+      caveats: ['18 checks were skipped by choice (nice to have), so the score covers only the checks that ran. Include them again to complete the review.'],
+    }));
+    const parts = within(card.getByRole('list', { name: 'Where the score comes from' }));
+    expect(parts.getAllByRole('listitem').map((row) => row.textContent)[3]).toBe('Nice to have Skipped by choice (18 checks)');
+    expect(parts.queryByRole('progressbar', { name: /Nice to have/ })).toBeNull();
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('Readiness score: 38 of 45');
+    expect(within(card.getByRole('group', { name: 'Worth a look' })).getByText(/18 checks were skipped by choice/)).toBeVisible();
+    expect(card.getByText('How is the score worked out?').closest('details')).toHaveTextContent('Checks that you chose to skip are not scored: when a whole kind is skipped, its points are left out');
+  });
+
+  it('says how many checks of a kind were skipped when the others of the kind were checked, and keeps the explanation to itself when nothing was', () => {
+    const base = readinessOf();
+    const { card } = setup(readinessOf({ tiers: { ...base.tiers, important: { ...base.tiers.important, skipped: 4 } } }));
+    expect(within(card.getByRole('list', { name: 'Where the score comes from' })).getAllByRole('listitem')[2]).toHaveTextContent('6 of 10 pass, 2 warn, 2 fail · 4 skipped by choice');
+    expect(within(card.getByRole('list', { name: 'Where the score comes from' })).getByRole('progressbar', { name: 'Important checks: 10.5 of 15 points' })).toBeVisible();
+  });
+
+  it('does not talk about skipped checks when none were', () => {
+    const { card } = setup(readinessOf());
+    expect(card.getByText('How is the score worked out?').closest('details')).not.toHaveTextContent('skip');
+  });
+
   it('explains how the score is worked out', () => {
     const { card } = setup(readinessOf());
     const how = card.getByText('How is the score worked out?').closest('details') as HTMLElement;

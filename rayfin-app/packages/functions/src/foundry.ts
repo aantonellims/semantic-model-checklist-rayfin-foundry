@@ -406,6 +406,11 @@ function isRateLimited(error: unknown): boolean {
 
 /** A healthy harness turn takes seconds, but one that digests large tool results can take 40 s or more; the preview occasionally keeps a response open forever. */
 const STALL_MS = 55_000;
+/**
+ * How long to wait before looking again at a response that is still running. A turn takes 7 to 30 s and every look costs a request of its own (about a second), so the
+ * wait before noticing that a turn has ended is half a look on average: the first looks are close together, and a long turn is not asked about every instant.
+ */
+export const pollWait = (poll: number): number => Math.min(500 + poll * 250, 2_000);
 /** A restart needs a fresh conversation start-up plus at least one round, so do not begin one with less time left. */
 const MIN_RESTART_MS = 40_000;
 
@@ -428,7 +433,7 @@ async function settleResponse(client: FoundryClient, base: string, submitted: Re
         ? new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.')
         : new StalledResponseError('The agent response stalled and was cancelled.');
     }
-    await sleep(options.pollMs ?? Math.min(1_500 + poll * 500, 4_000), undefined, { signal });
+    await sleep(options.pollMs ?? pollWait(poll), undefined, { signal });
     response = await nativeRequest(client, 'GET', `${base}/responses/${encodeURIComponent(id)}?api-version=v1`, signal, { attempts: 2, timeoutMs: 10_000 });
   }
   return response;

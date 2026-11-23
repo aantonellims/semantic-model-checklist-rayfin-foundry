@@ -46,8 +46,8 @@ the 79 checks is in the *Tier* column of [the task coverage](task-coverage.md#it
 | **Finish the review** | A check has no result yet, or could not finish. The score is provisional. | Available |
 | **Almost ready** | A showstopper fails and you have not marked it done, **but** every check has a result, the latest evaluation of the current model scored 80 % or more and no more than two showstoppers stand in the way. The card says how the model did on its test questions, which showstoppers are left and what fixing them is worth. | Available |
 | **Not ready yet** | A showstopper fails and you have not marked it done, and the evaluation is missing, out of date or below 80 %, or more than two showstoppers fail. | Available |
-| **Can be enabled, with caveats** | No showstopper stops you, but something is worth a look: a showstopper has a warning, one is cleared only because you marked it done, the evaluation is missing, out of date or below 80 %, or the score is below 80. The caveats are listed. | Available |
-| **Ready to enable** | Every showstopper passes (or does not apply), the evaluation of the current model scored 80 % or more, and the score is 80 or more. | Available |
+| **Can be enabled, with caveats** | No showstopper stops you, but something is worth a look: a showstopper has a warning, one is cleared only because you marked it done, the evaluation is missing, out of date or below 80 %, checks were skipped by choice, or the score is below 80. The caveats are listed. | Available |
+| **Ready to enable** | Every showstopper passes (or does not apply), the evaluation of the current model scored 80 % or more, no check was skipped by choice, and the score is 80 or more. | Available |
 
 *Almost ready* is a way of saying *Not ready yet* that does not hide what is good (the server calls both `blocked`): the approval stays available in both. A model whose test questions are
 answered correctly nine times in ten, and that has one showstopper left, is not in the same place as one that has not been tested and has four, and the card says so. Before the model has been
@@ -242,6 +242,25 @@ types, explicit measures, the default summarization, duplicate measures, what th
 measures, the DAX that decides correct totals and time intelligence, and the checks that run realistic questions. They are 15 points of the score. Fix them in the order
 that helps most; the Improve tab prepares the changes the app can propose.
 
+## Checks that are left out
+
+A review can leave out the important checks, the nice-to-have checks or both (**Checks to run** on the Review page): that is the way to a shorter review when the time matters more than the
+last points. The showstoppers cannot be left out, because they decide whether the model can be enabled, and the final approval does not depend on anything else. A check that is left
+out is not part of the review: it is not run, not shown, not scored and not in the executive summary, which says that some checks were skipped. What was saved for it stays, and comes back
+when the kind is run again.
+
+The score is read out of what was checked, so that leaving checks out neither rewards nor punishes the model:
+
+- **A kind of check that is left out entirely is worth no points.** The 100 points are the checks (30 for the showstoppers, 15 for the important checks, 5 for the nice-to-have ones) and the
+  evaluation (50). Without the nice-to-have checks the checks can earn 45, and what was earned is read out of 95 and shown out of 100: a model that earns 79.4 of those 95 scores 84, as it
+  would have if the five points had been earned in the same proportion. Before an evaluation counts, the score is shown out of 45 instead of 50, and the caps (a showstopper that fails
+  keeps the score out of the high band, 79 of 100 being 35 of 45) and the bands follow.
+- **Some checks of a kind left out** (a review that skipped part of a kind, which the page does not offer today) are scored over the checks of the kind that ran, as when a check does not apply.
+- **The review is never "Ready to enable".** The card lists the skipped checks as a caveat ("18 checks were skipped by choice (nice to have), so the score covers only the checks that ran"),
+  and the verdict is *Can be enabled, with caveats*: something was not looked at, so "nothing is left to say" would not be true.
+
+Skipping is a choice about what to look at, not a judgement of the checks: a check that is left out is not "passed". Run the full review before you rely on the score of a model.
+
 ## What this does not tell you
 
 The readiness comes from the checklist and from the evaluation, so it says nothing about what neither looks at: **who may see which rows** (row-level and
@@ -255,5 +274,6 @@ The tiers, the points and the verdicts are in [`rayfin-app/packages/functions/sr
 server with the findings, your sign-offs and the evaluation, so the page and the final approval always agree. The final approval is never refused for a failing
 showstopper or a missing evaluation: the server only gives advice (`approval.ts`) and checks who you are. The two decisions of this edition (the names and descriptions are required, a star schema is only strongly recommended)
 are two short lists in that file, matched by the words of each row like the nice-to-have checks, so the checklist file itself stays as Microsoft publishes it. Tests pin the
-lists of showstoppers, strongly recommended and nice-to-have checks and this page. See
+lists of showstoppers, strongly recommended and nice-to-have checks and this page. The kinds of check that a review runs are kept with the review (`ReviewRun.scope`, read by `scoped` and `skippedCounts` in
+[`runs.ts`](../rayfin-app/packages/functions/src/runs.ts) and changed by `setReviewScope`), and `assessReadiness` is told how many checks of each kind were left out. See
 [Final approval](architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval) for how the approval is recorded.

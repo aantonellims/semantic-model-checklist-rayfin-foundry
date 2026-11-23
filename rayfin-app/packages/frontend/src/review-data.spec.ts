@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, sectionsFrom, signoffsFrom, tierOf,
+  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, sectionsFrom, signoffsFrom, tierOf,
   type Readiness,
 } from '@/review-data';
 
@@ -455,6 +455,27 @@ describe('findings that counted what is in place', () => {
   });
 });
 
+describe('the scope of a review, when the server tells it', () => {
+  it('is read as the kinds of check that run and how many checks of each kind were left out', () => {
+    expect(scopeFrom({ tiers: ['showstopper', 'important'], skipped: { nice: 18 } })).toEqual({ tiers: ['showstopper', 'important'], skipped: { nice: 18 } });
+    expect(scopeFrom({ tiers: ['showstopper', 'important', 'nice'], skipped: {} })).toEqual(EVERY_KIND);
+  });
+
+  it('always runs the showstoppers, whatever the server says', () => {
+    expect(scopeFrom({ tiers: [], skipped: {} }).tiers).toEqual(['showstopper']);
+    expect(scopeFrom({ tiers: ['nice'], skipped: {} }).tiers).toEqual(['showstopper', 'nice']);
+  });
+
+  it('runs every kind when the server tells nothing usable, as with an older deployment', () => {
+    for (const odd of [undefined, null, 'all', 3, [], {}, { tiers: 'important' }, { skipped: { nice: 2 } }]) expect(scopeFrom(odd), JSON.stringify(odd)).toEqual(EVERY_KIND);
+  });
+
+  it('ignores a count that cannot be used, and a kind it does not know', () => {
+    expect(scopeFrom({ tiers: ['important', 'optional'], skipped: { nice: 2.5, important: -1, showstopper: 'many', other: 4 } })).toEqual({ tiers: ['showstopper', 'important'], skipped: {} });
+    expect(scopeFrom({ tiers: ['important'], skipped: 7 }).skipped).toEqual({});
+  });
+});
+
 describe('the readiness', () => {
   const rawTier = (tier: string, over: Record<string, unknown> = {}) => ({ tier, total: 4, applicable: 4, passed: 3, warned: 1, failed: 0, notAssessed: 0, points: 10.5, max: 15, ...over });
   const rawReadiness = (over: Record<string, unknown> = {}) => ({
@@ -492,6 +513,21 @@ describe('the readiness', () => {
   it('is absent when the server does not report one, as with an older deployment', () => {
     expect(approvalFrom(approval()).readiness).toBeUndefined();
     expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('says how many checks of a kind the review left out, and that the checks can earn less when a whole kind was', () => {
+    const left = approvalFrom(approval({ readiness: rawReadiness({
+      checksOnly: true, checksMax: 45,
+      tiers: { showstopper: rawTier('showstopper', { max: 30, points: 30 }), important: rawTier('important'), nice: rawTier('nice', { total: 0, applicable: 0, passed: 0, warned: 0, points: 0, max: 0, skipped: 18 }) },
+    }) })).readiness;
+    expect(left?.tiers.nice).toEqual({ tier: 'nice', total: 0, applicable: 0, passed: 0, warned: 0, failed: 0, notAssessed: 0, points: 0, max: 0, skipped: 18 });
+    expect(left?.tiers.important, 'a kind that was not left out says nothing about it').not.toHaveProperty('skipped');
+    expect([left?.checksOnly, left?.checksMax]).toEqual([true, 45]);
+    const odd = approvalFrom(approval({ readiness: rawReadiness({ tiers: {
+      showstopper: rawTier('showstopper', { skipped: -2 }), important: rawTier('important', { skipped: 'some' }), nice: rawTier('nice', { skipped: 1.5 }),
+    } }) })).readiness;
+    expect(odd, 'a count that cannot be used does not take the card with it').toBeDefined();
+    for (const tier of ['showstopper', 'important', 'nice'] as const) expect(odd?.tiers[tier]).not.toHaveProperty('skipped');
   });
 
   it('says how many checks of a tier counted what is in place and how far along they are, and leaves a tier that did not say so alone', () => {

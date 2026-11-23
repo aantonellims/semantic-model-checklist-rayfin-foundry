@@ -19,13 +19,15 @@ import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { ReadinessCard } from '@/ReadinessCard';
 import { RemediationSummary } from '@/Remediation';
 import { RouteBadge } from '@/RouteBadge';
+import { RunOptions } from '@/RunOptions';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, planSection, runFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, validateResults,
-  type Approval, type Finding, type Fix, type FoundryHealth, type Item, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
+  type Approval, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
+import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, runSteps, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
@@ -71,6 +73,18 @@ function download(content: BlobPart, type: string, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
+/** What the browser kept of how many steps to run at the same time (a browser that keeps nothing, or something that is not a number, gives the default). */
+function storedParallel(): number {
+  try {
+    return parallelFrom(localStorage.getItem(PARALLEL_KEY));
+  } catch {
+    return parallelFrom(undefined);
+  }
+}
+
+/** What the page says at the end of a run that went on with fewer steps at the same time than it was asked to, because the model deployment ran out of capacity. */
+const slowedText = (from: number, to: number) => `The model deployment ran out of capacity for a moment, so the checks ran ${to === 1 ? 'one step' : `${to} steps`} at a time instead of ${from}. To run more at the same time, raise the capacity of the model deployment (see Model quota in the README).`;
+
 export default function HostedChecklist({ signInHint }: { signInHint?: string }) {
   const [client, setClient] = useState<Client>();
   const [sections, setSections] = useState<Section[]>([]);
@@ -87,6 +101,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [changing, setChanging] = useState(false);
   const [loaded, setLoaded] = useState<{ modelUrl: string; dataAgentUrl: string }>();
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  // Which kinds of check the review runs (the server keeps it with the review), and how many steps the page runs at the same time (the browser keeps it).
+  const [scope, setScope] = useState<ReviewScope>(EVERY_KIND);
+  const [parallel, setParallel] = useState(storedParallel);
   const [busy, setBusy] = useState('Loading app...');
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<{ item: Item; html: string }>();
@@ -232,7 +249,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     if (page === 'review' && before.page !== 'review' && before.runId === runId) cameBackToReview();
   }, [page, runId]);
 
-  const applyReview = useCallback((value: unknown) => {
+  const applyReview = useCallback((value: unknown, known?: Finding[]) => {
     const state = object(functionOutput(value));
     const next = runFrom(state.run);
     const nextSections = sectionsFrom(state.sections);
@@ -241,8 +258,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     const nextApproval = state.approval === undefined || state.approval === null ? undefined : approvalFrom(state.approval);
     setRun(next);
     setSections(nextSections);
-    setResults(nextResults);
+    // Steps that run at the same time are answered in the order they end: `known` holds what the page has made of the answers so far, never older than any of them.
+    setResults(known ?? nextResults);
     setSignoffs(nextSignoffs);
+    setScope(scopeFrom(state.scope));
     // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
     putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(state.questionsReady === true);
@@ -505,6 +524,32 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       let prepared = questionsReady;
       // Checks the recovery of a lost step has already repeated on their own in this run.
       const repeated = new Set<string>();
+      // How many steps run at the same time. It is lowered for the rest of the run when the model deployment turns a run away for lack of tokens.
+      let atOnce = parallel;
+      const merging = parallel > 1;
+      // What the page makes of an answer of the server: the checks it holds, and whether the validation questions exist. With several steps at once the answers
+      // come in the order the steps end, so each check keeps the newest verdict and the questions, once they exist, stay.
+      const take = (state: Record<string, unknown>) => {
+        const reply = validateResults(state.results, sections);
+        latest = merging ? mergeFindings(latest, reply) : reply;
+        prepared = merging ? prepared || state.questionsReady === true : state.questionsReady === true;
+        applyReview(state, merging ? latest : undefined);
+      };
+      // What each step that is running says it is doing: with one step the page says that, with several it says them all.
+      const doing = new Map<string, string>();
+      let stepCount = 0;
+      let stepsDone = 0;
+      const showWork = () => {
+        if (!doing.size) return;
+        const texts = [...doing.values()];
+        // With several steps the section is left out of what each says, so that the line stays short: "i01, i02, i03 · i02 on its own · ...".
+        const label = (text: string) => /^Foundry agent (?:re-)?checking .*: (.*?)(?:\.\.\.)?$/.exec(text)?.[1] ?? text.replace(/\.\.\.$/, '');
+        setBusy(texts.length === 1 ? texts[0] : `Foundry agents checking ${texts.length} steps at the same time (${stepsDone} of ${stepCount} done): ${texts.map(label).join(' · ')}...`);
+      };
+      const say = (slot: string, text: string) => {
+        doing.set(slot, text);
+        showWork();
+      };
       // A capacity that refuses requests fails every step that follows, after minutes of work: it is asked first, and the run does not start when it says no.
       // The probe does not use the database, so it answers when the database is what the capacity refuses.
       setBusy('Asking Fabric whether its capacity takes requests...');
@@ -518,9 +563,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const flushed = await savePending(run.id, setBusy);
         if (flushed.saved.length) {
           const state = flushed.state ?? object(functionOutput(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }))));
-          latest = validateResults(state.results, sections);
-          prepared = state.questionsReady === true;
-          applyReview(state);
+          take(state);
           for (const itemId of flushed.saved) targets.delete(itemId);
         }
         if (flushed.failure) {
@@ -530,7 +573,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       }
       // A step whose database refused its writes hands the verdicts back, signed by the server. The page saves them with its own session, so the checks are not run again:
       // it keeps them in this tab from the moment they arrive, and asks again, with growing waits, while the database does not accept them.
-      const settle = async (handed: Record<string, unknown>, batch: Item[]) => {
+      const settle = async (handed: Record<string, unknown>, batch: Item[], slot: string) => {
         let answer = handed;
         if (handed.unsaved !== undefined) {
           const { payload, seal } = object(handed.unsaved);
@@ -543,7 +586,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             setPendingVersion((version) => version + 1);
           }
           const outcome = await saveHandedBack((timeoutMs) => client.functions.saveReviewFindings.invoke({ runId: run.id, payload: entry.payload, seal: entry.seal }, { timeoutMs }), {
-            names, announce: setBusy, stopped: () => stopRequested.current,
+            names, announce: (text) => say(slot, text), stopped: () => stopRequested.current,
           });
           if (!outcome.ok) {
             // A session that ended is reported as such, and remembered, so that reconnecting carries on with the checks whose results were not saved.
@@ -563,7 +606,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         return answer;
       };
       // One call per batch, each with a fresh token so long reviews keep working after the first token expires.
-      const callStep = async (batch: Item[]) => {
+      const callStep = async (batch: Item[], slot: string) => {
         // The step is sent with the Rayfin session as it is now and the server cannot renew it: a session that would end during the step is renewed first.
         await renewSessionBeforeLongCall(client.auth);
         // Exporting a definition needs the item read/write permission: that of the Data Agent, and those of the reports that the report-measure check (i14) scans.
@@ -571,10 +614,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const answer = object(functionOutput(await withToken({ dataAgent: exportsDefinitions }, (userToken) => client.functions.runReviewItems.invoke({
           runId: run.id, itemIds: batch.map((item) => item.id), userToken,
         }, { timeoutMs: 245_000 }))));
-        const response = await settle(answer, batch);
-        latest = validateResults(response.results, sections);
-        prepared = response.questionsReady === true;
-        applyReview(response);
+        // The model deployment turned a run of this step away for lack of tokens: the steps that start from now on are fewer at the same time.
+        if (typeof answer.throttled === 'number' && answer.throttled > 0 && atOnce > 1) atOnce -= 1;
+        const response = await settle(answer, batch, slot);
+        take(response);
         // Fabric refused the queries of the step because its capacity is over its limits: what the step could not check is an error to run again, and every step that
         // follows would be refused the same way, so the run ends here.
         if (answer.capacityLimited === true) {
@@ -586,7 +629,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       // only what is missing, one check per step, and once. A second silence ends the run with a message that says how to carry on.
       // `before` holds the stamp of each check's saved verdict when the step was sent: a verdict the step saved has another one, whatever it said
       // before (a check that is run again already has a verdict, and so may one that failed earlier).
-      const recoverLostStep = async (batch: Item[], title: string, startedAt: number, before: Map<string, string | undefined>) => {
+      const recoverLostStep = async (batch: Item[], title: string, startedAt: number, before: Map<string, string | undefined>, slot: string) => {
         const names = batch.map((item) => item.id).join(', ');
         const rowOf = (item: Item) => latest.find((result) => result.itemId === item.id);
         // Without stamps (a server that sends none) a verdict counts as saved by the step once it is not an execution error.
@@ -602,16 +645,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         const elapsed = () => recoveryTiming.now() - startedAt;
         const readSaved = async (timeoutMs = 60_000) => {
           const state = object(functionOutput(await client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
-          latest = validateResults(state.results, sections);
-          prepared = state.questionsReady === true;
-          applyReview(state);
+          take(state);
         };
-        setBusy(`The server did not answer for ${names}. Checking what it saved...`);
+        say(slot, `The server did not answer for ${names}. Checking what it saved...`);
         await new Promise((resolve) => setTimeout(resolve, LOST_STEP_PAUSE_MS));
         // The page could not read what a step that never answered saved. Fabric can say why, for certain, when its capacity is the reason: the probe answers without the database.
         const silence = async (failure: unknown): Promise<Error> => {
           if (isSessionLost(failure)) return failure instanceof Error ? failure : new Error(SESSION_ENDED);
-          setBusy(`The server did not answer for ${names}. Asking Fabric whether its capacity is over its limits...`);
+          say(slot, `The server did not answer for ${names}. Asking Fabric whether its capacity is over its limits...`);
           if (isCapacityLimit(failure) || (await probeCapacity())?.state === 'limited') {
             return new CapacityLimitError(`The server did not answer for ${names}, and Fabric says why. ${CAPACITY_LIMIT_TEXT} Everything checked before is saved, and the step may have saved some of its own checks too. When the capacity has recovered, reload the app and choose Resume last review: it shows what was saved.`);
           }
@@ -624,7 +665,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         }
         let lastReadFailed: unknown;
         while (stillRunning().length && elapsed() < recoveryTiming.stepCeilingMs) {
-          setBusy(`The server did not answer for ${names}. Waiting for the step to finish on the server...`);
+          say(slot, `The server did not answer for ${names}. Waiting for the step to finish on the server...`);
           await new Promise((resolve) => setTimeout(resolve, Math.min(recoveryTiming.pollMs, recoveryTiming.stepCeilingMs - elapsed())));
           if (stopped()) return;
           try {
@@ -647,10 +688,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         for (const item of toRepeat()) {
           if (stopped()) return;
           if (dependent(item) && !prepared) continue;
-          setBusy(`Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
+          say(slot, `Foundry agent checking ${title}: ${item.id} again, on its own, after a step that did not answer...`);
           repeated.add(item.id);
           try {
-            await callStep([item]);
+            await callStep([item], slot);
           } catch (again) {
             if (!isStepLost(again)) throw again;
             const why = (await probeCapacity())?.state === 'limited' ? ` ${CAPACITY_LIMIT_TEXT}` : '';
@@ -658,43 +699,53 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           }
         }
       };
-      const check = async (batch: Item[], title: string, activity: string, suffix = '') => {
-        setBusy(`${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
+      const check = async (batch: Item[], title: string, activity: string, slot: string, suffix = '') => {
+        say(slot, `${activity} ${title}: ${batch.map((item) => item.id).join(', ')}${suffix}...`);
         const startedAt = recoveryTiming.now();
         const before = new Map(batch.map((item) => [item.id, latest.find((result) => result.itemId === item.id)?.updatedAt]));
         try {
-          await callStep(batch);
+          await callStep(batch, slot);
         } catch (failure) {
           if (!isStepLost(failure)) throw failure;
-          await recoverLostStep(batch, title, startedAt, before);
+          await recoverLostStep(batch, title, startedAt, before, slot);
         }
       };
-      for (const section of sections) {
-        const items = section.items.filter((item) => targets.has(item.id));
-        const { batches, alone } = planSection(items, { failedBefore, retrying: options.retrying === true, onlyFailed });
-        for (const batch of batches) {
+      // One backend step, and the single retry of each check of it that did not finish.
+      const runStep = async ({ batch, section, alone }: StepTask) => {
+        const slot = batch.map((item) => item.id).join('+');
+        try {
           if (stopped()) return;
-          if (batch.some(dependent) && !prepared) continue;
-          await check(batch, section.title, 'Foundry agent checking');
+          await check(batch, section.title, 'Foundry agent checking', slot);
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
           // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
-          if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) continue;
+          if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) return;
           for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
             if (stopped()) return;
             if (dependent(item) && !prepared) continue;
-            await check([item], section.title, 'Foundry agent re-checking', ' on its own');
+            await check([item], section.title, 'Foundry agent re-checking', slot, ' on its own');
           }
+        } finally {
+          doing.delete(slot);
+          stepsDone += 1;
+          showWork();
         }
-      }
+      };
+      const steps = planSteps(sections, targets, { failedBefore, retrying: options.retrying === true, onlyFailed, parallel });
+      stepCount = steps.length;
+      await runSteps(steps, { concurrency: () => atOnce, run: runStep, stopped: () => stopRequested.current, prepared: () => prepared });
       if (stopped()) return;
       const complete = sections.every((section) => section.items.every((item) => latest.some((result) => result.itemId === item.id && result.status !== 'error')));
       if (complete) {
         setBusy('Writing the executive summary...');
         await client.functions.summarizeReview.invoke({ runId: run.id }, { timeoutMs: 180_000 });
       }
-      applyReview(await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs })));
+      const final = await readWithRetry((timeoutMs) => client.functions.reviewState.invoke({ runId: run.id }, { timeoutMs }));
+      // With several steps at once what the server holds now is the one account that cannot be older than another.
+      if (merging) latest = validateResults(object(functionOutput(final)).results, sections);
+      applyReview(final);
+      if (atOnce < parallel) setNotice(slowedText(parallel, atOnce));
       if (latest.some((result) => result.status === 'error')) {
         // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
         setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
@@ -729,6 +780,38 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   function reconnectAndResume() {
     if (run) rememberInterruptedReview(run.id);
     reloadApp();
+  }
+
+  /** Changes which kinds of check the review runs. The server keeps it with the review and answers with the review as it is now. */
+  async function changeScope(tiers: Tier[]) {
+    if (!client || !run || busy || running || operation.current) return;
+    operation.current = true;
+    setBusy('Changing the checks to run...');
+    setError('');
+    setNotice('');
+    setDetail(undefined);
+    setFix(undefined);
+    setReport(undefined);
+    try {
+      applyReview(await client.functions.setReviewScope.invoke({ runId: run.id, scope: tiers.join(',') }, { timeoutMs: READ_TIMEOUT_MS }));
+      setSelected(new Set());
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      operation.current = false;
+      setBusy('');
+    }
+  }
+
+  /** How many steps to run at the same time is kept in the browser, so that it is the same the next time. */
+  function chooseParallel(steps: number) {
+    const chosen = parallelFrom(steps);
+    setParallel(chosen);
+    try {
+      localStorage.setItem(PARALLEL_KEY, String(chosen));
+    } catch {
+      // A browser that keeps nothing keeps the choice for this visit only.
+    }
   }
 
   async function generateSummary() {
@@ -918,6 +1001,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   }
 
   const total = sections.reduce((count, section) => count + section.items.length, 0);
+  // How many checks there are of each kind, the ones the review leaves out included.
+  const kindCounts = Object.fromEntries(TIERS.map((tier) => [tier, sections.reduce((count, section) => count + section.items.filter((item) => tierOf(item) === tier).length, 0) + (scope.skipped[tier] ?? 0)])) as Record<Tier, number>;
   const assessed = results.filter((result) => result.status !== 'error');
   const missing = sections.flatMap((section) => section.items.map((item) => item.id)).filter((id) => !assessed.some((result) => result.itemId === id));
   const failed = results.filter((result) => result.status === 'error').map((result) => result.itemId);
@@ -1055,6 +1140,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               setReload((value) => value + 1);
             }}><RotateCw className="size-4" aria-hidden />Reload app</button>
           </div>
+          {!!run && <RunOptions scope={scope} counts={kindCounts} parallel={parallel} disabled={!canRun || running} onScope={(tiers) => void changeScope(tiers)} onParallel={chooseParallel} />}
           <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm text-slate-600">
             {!!busy && <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />}
             {busy || notice || (error ? 'The last operation did not complete.' : run?.status === 'complete' ? 'Done. Open a finding or the full report.' : run ? 'Ready.' : 'Choose a semantic model above to get started.')}
