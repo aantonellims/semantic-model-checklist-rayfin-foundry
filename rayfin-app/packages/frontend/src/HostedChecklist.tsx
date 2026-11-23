@@ -27,7 +27,7 @@ import {
   NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
   type Approval, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
-import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, type StepTask } from '@/review-schedule';
+import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, storedParallel, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
 import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
 import { StatusBadge } from '@/status';
@@ -72,15 +72,6 @@ function download(content: BlobPart, type: string, name: string) {
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
-}
-
-/** What the browser kept of how many steps to run at the same time (a browser that keeps nothing, or something that is not a number, gives the default). */
-function storedParallel(): number {
-  try {
-    return parallelFrom(localStorage.getItem(PARALLEL_KEY));
-  } catch {
-    return parallelFrom(undefined);
-  }
 }
 
 /** What the browser kept of whether the quick checks go on in one conversation (a browser that keeps nothing gives off). */

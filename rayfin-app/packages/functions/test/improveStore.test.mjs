@@ -98,6 +98,42 @@ test('a review holds a bounded number of proposals', async () => {
   assert.equal((await listProposals(ctx, run)).length, MAX_PROPOSALS);
 });
 
+test('proposals that are saved at the same time are all kept: nothing is shared between them', async () => {
+  const { ctx } = testStore();
+  const items = Array.from({ length: 8 }, (_, index) => `i${String(index).padStart(2, '0')}`);
+  // Every call to the database lets the others run, as it does when several requests are answered at once.
+  const data = ctx.getDataClient();
+  for (const table of Object.values(data)) {
+    for (const method of ['create', 'delete']) {
+      const original = table[method];
+      table[method] = async (...args) => { await new Promise((resolve) => setImmediate(resolve)); return original(...args); };
+    }
+  }
+  await Promise.all(items.map((itemId) => saveProposal(ctx, run, proposal(itemId, { summary: `Fix of ${itemId}` }))));
+  const listed = await listProposals(ctx, run);
+  assert.deepEqual(listed.map((entry) => entry.itemId).sort(), items);
+  assert.ok(listed.every((entry) => entry.summary === `Fix of ${entry.itemId}`));
+});
+
+test('a proposal that is still being written is left out of the list, and the others are listed', async () => {
+  const { ctx, rows } = testStore();
+  await saveProposal(ctx, run, proposal('i08'));
+  const partial = `improve-proposal-${proposalId(run, 'i09')}`;
+  for (const part of [0, 2]) rows.AgentArtifact.push({ id: `partial-${part}`, owner_id: 'test-owner', referenceId: run, name: partial, part, content: '{"id"' });
+  assert.deepEqual((await listProposals(ctx, run)).map((entry) => entry.itemId), ['i08']);
+});
+
+test('proposals of a review that were listed in the index of an earlier version are still listed, and a name the index kept for a proposal that is gone is not', async () => {
+  const { ctx, rows } = testStore();
+  await saveProposal(ctx, run, proposal('i08'));
+  await writeArtifact(ctx, run, 'improve-index', JSON.stringify([{ id: proposalId(run, 'i08'), itemId: 'i08' }, { id: proposalId(run, 'i99'), itemId: 'i99' }]));
+  await saveProposal(ctx, run, proposal('i09'));
+  assert.deepEqual((await listProposals(ctx, run)).map((entry) => entry.itemId).sort(), ['i08', 'i09']);
+  await deleteProposals(ctx, run, [proposalId(run, 'i08')]);
+  assert.deepEqual((await listProposals(ctx, run)).map((entry) => entry.itemId), ['i09']);
+  assert.ok(rows.AgentArtifact.some((row) => row.name === 'improve-index'), 'the old index is left alone: nothing reads it');
+});
+
 test('the first backup of a review is pristine and the oldest others are pruned beyond the limit', async () => {
   const { ctx, rows } = testStore();
   const first = await saveBackup(ctx, run, backup({ packed: 'first', createdAt: new Date('2026-11-01T00:00:00Z'), reason: 'before-apply' }));

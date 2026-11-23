@@ -30,7 +30,8 @@ export function testStore() {
     first(limit) { this.limit = limit; return this; }
     after(cursor) { this.offset = Number(cursor); return this; }
     items() {
-      const selected = rows[this.table].filter((row) => Object.entries(this.filter).every(([key, condition]) => row[key] === condition.eq));
+      const matches = (value, condition) => (condition.startsWith !== undefined ? typeof value === 'string' && value.startsWith(condition.startsWith) : value === condition.eq);
+      const selected = rows[this.table].filter((row) => Object.entries(this.filter).every(([key, condition]) => matches(row[key], condition)));
       if (this.order) {
         const [key, direction] = Object.entries(this.order)[0];
         selected.sort((a, b) => (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0) * (direction === 'desc' ? -1 : 1));
@@ -93,7 +94,8 @@ export function slowDatabase(ctx) {
       // A paginated read goes through `execute`, so this is the one place every read passes.
       const original = query.execute.bind(query);
       query.execute = async () => {
-        asked.push(`${table}${query.filter?.name?.eq ? `:${query.filter.name.eq}` : ''}`);
+        const name = query.filter?.name;
+        asked.push(`${table}${name?.eq ? `:${name.eq}` : name?.startsWith ? `:${name.startsWith}*` : ''}`);
         await new Promise((resolve) => waiting.push(resolve));
         return original();
       };

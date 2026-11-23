@@ -104,7 +104,9 @@ test('the Review phase can be told how many steps to run at the same time and wh
   assert.deepEqual(parseE2eArgs([...base, '--skip', 'nice,important']).skip, ['important', 'nice'], 'in the order of the kinds, whatever the order given');
   for (const value of ['showstopper', 'important,optional', '']) assert.throws(() => parseE2eArgs([...base, '--skip', value]), /--skip takes a list of important, nice/, value);
   assert.deepEqual(parseE2eArgs([...base, '--phases', 'review,improve', '--parallel', '3', '--skip', 'nice']).phases, ['review', 'improve']);
-  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--parallel', '2']), /belong to the review phase/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--parallel', '2']), /--parallel belongs to the review and improve phases/);
+  assert.equal(parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3000', '--parallel', '3']).parallel, 3, 'the proposals of the quick wins follow it too');
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3000', '--skip', 'nice']), /belong to the review phase/);
   assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--skip', 'nice']), /belong to the review phase/);
   assert.equal(parseE2eArgs(base).reuse, undefined, 'the page decides unless it is told');
   assert.equal(parseE2eArgs([...base, '--reuse', 'on']).reuse, true);

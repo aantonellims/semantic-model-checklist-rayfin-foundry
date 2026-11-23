@@ -25,14 +25,14 @@ What it does
   --phases <list>         review,improve,evaluate,approve (default: the first three). Improve works on the findings of a Review: without review it needs --url of a rig or an app that already holds one.
                           approve is the final approval for Copilot: it reads the readiness card, checks that nothing locks the approval (what is open is advice), turns the two Copilot settings on in the portal and puts them back, so it needs --apply
   --proposals <n>         findings the agent proposes a change for on the Improve page (default 3)
-  --quick-wins            instead of --proposals: use the page's "Propose all quick wins" (the agent works through every quick win, one after another); --quick-wins-minutes <n> limits the wait (default 90)
+  --quick-wins            instead of --proposals: use the page's "Propose all quick wins" (the agent works through every quick win, as many at the same time as --parallel says, three at most); --quick-wins-minutes <n> limits the wait (default 90)
   --keep-questions        evaluate: run the questions that an earlier run left on this review instead of writing a new set (the same questions before and after a change to the model)
   --apply "<model name>"  also back up, apply, check, re-run and restore (Improve), and approve then put back the Copilot settings (Approve): writes to the model, so give its exact name (use a copy you own)
   --keep-applied          with --apply: leave the changes of the apply in the model instead of restoring the first backup (the backup stays in the app; use it on a copy you want to show improved)
   --account <user>        the account to choose when the Microsoft sign-in of the portal asks which one (Approve, with --cdp)
   --out <folder>          where the report goes (default reports/e2e/<time>-<model>)
   --review-minutes <n>    how long to wait for the Review (default 60); --evaluate-minutes <n> for Evaluate (default 45)
-  --parallel <n>          review: how many backend steps the page runs at the same time, 1 to 4 (default: what the browser kept)
+  --parallel <n>          review and improve: how many backend steps the page runs at the same time, 1 to 4 (default: what the browser kept); "Propose all quick wins" prepares that many proposals at the same time, three at most
   --skip <kinds>          review: leave these kinds of check out of the review before it runs: important, nice, or important,nice (the showstoppers always run)
   --reuse <on|off>        review: turn the "Reuse conversations" box on or off before the review runs (the quick checks of an agent go on in one conversation; steps that run at the same time each have a conversation of their own); default: what the browser kept
   --min-questions <n>     how many answerable questions the assistant must have written for Evaluate to count as working (default 20; a tiny model supports fewer)
@@ -93,7 +93,8 @@ export function parseE2eArgs(argv) {
   if (options.apply !== undefined && !options.phases.includes('improve') && !options.phases.includes('approve')) throw new Error('--apply belongs to the improve and approve phases, which --phases leaves out.');
   if (options.keepApplied && (options.apply === undefined || !options.phases.includes('improve'))) throw new Error('--keep-applied belongs to the apply of the improve phase: it needs --apply "<the model\'s exact name>" and improve in --phases.');
   if (options.keepQuestions && !options.phases.includes('evaluate')) throw new Error('--keep-questions belongs to the evaluate phase, which --phases leaves out.');
-  if ((options.parallel !== undefined || options.skip !== undefined || options.reuse !== undefined) && !options.phases.includes('review')) throw new Error('--parallel, --skip and --reuse belong to the review phase, which --phases leaves out.');
+  if ((options.skip !== undefined || options.reuse !== undefined) && !options.phases.includes('review')) throw new Error('--skip and --reuse belong to the review phase, which --phases leaves out.');
+  if (options.parallel !== undefined && !options.phases.includes('review') && !options.phases.includes('improve')) throw new Error('--parallel belongs to the review and improve phases, which --phases leaves out.');
   // The approval turns the two Copilot settings of the model on and then puts them back: that is a write to the model, to be asked for as the apply of Improve is.
   if (options.phases.includes('approve') && options.apply === undefined) throw new Error(`--phases with approve needs --apply "${options.model}": the approval changes the model's two Copilot settings (and puts them back), so name the model again, and use a copy you own.`);
   // The plan of the Improve page and the sign-offs of the approval are made of the findings of a Review; a rig that starts with the journey has none to resume.

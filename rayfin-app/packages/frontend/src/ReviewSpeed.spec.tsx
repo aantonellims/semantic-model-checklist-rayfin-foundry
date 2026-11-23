@@ -97,20 +97,20 @@ describe('steps at the same time', () => {
     expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04']]);
   });
 
-  it('starts with two steps at the same time when the browser kept nothing, and one is a choice', async () => {
+  it('starts with three steps at the same time when the browser kept nothing, and one is a choice', async () => {
     localStorage.removeItem(PARALLEL_KEY);
-    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08'])];
+    store.saved.sections = [sectionOf('s1', ['i01', 'i02', 'i03', 'i04', 'i05', 'i06', 'i08', 'i09', 'i10', 'i11'])];
     const backend = held();
     await openSavedReview();
-    expect(screen.getByRole('combobox', { name: 'Steps at the same time' })).toHaveValue('2');
+    expect(screen.getByRole('combobox', { name: 'Steps at the same time' })).toHaveValue('3');
     press('Run full checklist');
-    await waitFor(() => expect(calls()).toBe(2));
-    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06']]);
-    await act(async () => { backend.steps[0].end(); });
     await waitFor(() => expect(calls()).toBe(3));
-    await act(async () => { backend.steps[1].end(); backend.steps[2].end(); });
+    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06'], ['i08', 'i09', 'i10']]);
+    await act(async () => { backend.steps[0].end(); });
+    await waitFor(() => expect(calls()).toBe(4));
+    await act(async () => { backend.steps[1].end(); backend.steps[2].end(); backend.steps[3].end(); });
     await screen.findByText(done);
-    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06'], ['i08']]);
+    expect(backend.started()).toEqual([['i01', 'i02', 'i03'], ['i04', 'i05', 'i06'], ['i08', 'i09', 'i10'], ['i11']]);
   });
 
   it('waits for the questions before it starts the checks that need them, and keeps going with the others meanwhile', async () => {

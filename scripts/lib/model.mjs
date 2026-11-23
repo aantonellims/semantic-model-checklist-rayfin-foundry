@@ -21,14 +21,15 @@ export const MIN_CAPACITY = 300;
 // The version of a model that is named without one, or undefined when it is not one of the models above.
 export const versionOf = (model) => MODEL_VERSIONS[model];
 
-// How much the model thinks before it answers (the reasoning effort). "default" leaves it to the model, which is what every journey of the validation notes ran with; any other
-// level is written into the definition of every agent, and the service says whether the model accepts it (the models differ in the levels they take).
+// How much the model thinks before it answers (the reasoning effort). "default" leaves it to the model; any other level is written into the definition of every agent, and the service says
+// whether the model accepts it (the models differ in the levels they take, and a few do not take one at all).
 export const DEFAULT_REASONING_EFFORT = 'default';
 export const REASONING_EFFORTS = [DEFAULT_REASONING_EFFORT, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
-// What a run publishes when it is not asked for an effort and the environment has none recorded. "default" keeps to the model's own, which is what every validated journey ran with;
-// "low" would make the economical setting of docs/deployment.md#which-model-and-which-effort the default of every new publication (and the notebook's blank value and the docs would say so).
-export const UNASKED_REASONING_EFFORT = DEFAULT_REASONING_EFFORT;
+// What a run publishes when it is not asked for an effort and the environment has none recorded: "low". Measured on the two demo models (docs/validation.md): the same verdicts as the model's own
+// effort within the spread between two runs, about a third faster and a quarter cheaper, and the Improve and Evaluate agents were as good. A model that takes no effort says so when the first
+// agent is published (the run stops and names --reasoning-effort default).
+export const UNASKED_REASONING_EFFORT = 'low';
 
 // Why a reasoning effort cannot be used, or undefined when it can.
 export const reasoningProblem = (value) => (REASONING_EFFORTS.includes(value) ? undefined : `--reasoning-effort must be one of ${REASONING_EFFORTS.join(', ')} (it was "${String(value).slice(0, 40)}").`);

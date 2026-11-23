@@ -838,9 +838,9 @@ test('the improvement plan is read in two rounds of database calls however many 
   const { slow, asked, answerRound } = slowDatabase(ctx);
 
   const state = improveState(slow, runId);
-  // Round one: the review, the stored model, the findings, the list of proposals, the backups, the change log, the operation, the answers of the user and the reports that were read.
+  // Round one: the review, the stored model, the findings, the list of proposals (the stored names that start like a proposal), the backups, the change log, the operation, the answers of the user and the reports that were read.
   await answerRound(9);
-  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-index', 'AgentArtifact:improve-operation', 'AgentArtifact:improve-report-usage', 'AgentArtifact:model-definition']);
+  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-operation', 'AgentArtifact:improve-proposal-*', 'AgentArtifact:improve-report-usage', 'AgentArtifact:model-definition']);
   // Round two: the three proposals the list names, all at once.
   await answerRound(3);
   const body = JSON.parse(await state).state;

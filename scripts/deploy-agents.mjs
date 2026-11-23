@@ -264,7 +264,7 @@ export function prepareAzd(command, profileDir) {
 export function deployNative(args = process.argv.slice(2)) {
   const options = parseNativeArgs(args);
   if (options.help) {
-    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd-path <executable>] [--reasoning-effort <level>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --azd-path          azd 1.37+, if the one on PATH is older (--azd is the same option under its earlier name)\n  --reasoning-effort  how much the model thinks before it answers: default (the model\'s own), none, minimal, low, medium, high or xhigh; written into every agent, and kept by the reruns\n  --republish         publish every selected agent again even when its rendered definition is unchanged');
+    console.log('Usage: node scripts/deploy-agents.mjs [--environment <name>] [--azd-path <executable>] [--reasoning-effort <level>] [--agent <key/name>] [--skip-skills] [--republish] [--render-only]\n  --azd-path          azd 1.37+, if the one on PATH is older (--azd is the same option under its earlier name)\n  --reasoning-effort  how much the model thinks before it answers: low (the default), default (the model\'s own), none, minimal, medium, high or xhigh; written into every agent, and kept by the reruns\n  --republish         publish every selected agent again even when its rendered definition is unchanged');
     return;
   }
   const stateFile = path.join(root, 'infra', '.deployment', options.environment, 'state.json');
@@ -274,7 +274,7 @@ export function deployNative(args = process.argv.slice(2)) {
   const nativeState = state.native ?? { skills: {}, agents: {} };
   nativeState.skills ??= {};
   nativeState.agents ??= {};
-  // What the agents are published with: the choice of this run, else what the agents of this environment carry, else the model's own.
+  // What the agents are published with: the choice of this run, else what the agents of this environment carry, else the default ("low").
   const reasoningEffort = rememberedEffort(options.reasoningEffort, nativeState.reasoningEffort);
   const nativeEnvironment = `${options.environment}-native`;
   const deploy = !options.renderOnly;

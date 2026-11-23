@@ -10,11 +10,13 @@ export const TIMES_QUERIES = /^i(07|74)$/;
 export const PREPARES_QUESTIONS = 'i70';
 
 /**
- * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is two: on a live deployment a review of 61 checks took
- * 12 minutes with two steps at the same time against 22 with one, with the same verdicts within the spread between two runs, no execution error and no refused call on a model
- * deployment of 600 (see validation.md). More steps ask Power BI and the model deployment more often: a person who sees an account blocked chooses one.
+ * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is three: on a live deployment of 600 a review of 61 checks took
+ * about 5.5 minutes with three steps at the same time (the agents at the reasoning effort low) against 22 minutes with one at the model's own effort, with the same verdicts within the spread
+ * between two runs, no execution error and no refused call, on both demo models (see validation.md). More steps ask Power BI and the model deployment more often, and a deployment that
+ * runs out of tokens makes the page run one step fewer by itself: a person who sees an account blocked, or a small deployment, chooses fewer. "Propose all quick wins" on the Improve page
+ * prepares as many proposals at the same time (see `MAX_PROPOSAL_LANES`).
  */
-export const DEFAULT_PARALLEL = 2;
+export const DEFAULT_PARALLEL = 3;
 export const MAX_PARALLEL = 4;
 export const PARALLEL_KEY = 'smc.review.parallel';
 /**
@@ -30,6 +32,15 @@ export const reuseFrom = (stored: unknown): boolean => stored === true || stored
 export function parallelFrom(stored: unknown): number {
   const value = typeof stored === 'string' && /^\d+$/.test(stored.trim()) ? Number(stored.trim()) : typeof stored === 'number' ? stored : NaN;
   return Number.isInteger(value) && value >= 1 && value <= MAX_PARALLEL ? value : DEFAULT_PARALLEL;
+}
+
+/** What the browser kept of how many steps to run at the same time (a browser that keeps nothing, or something that is not a number, gives the default). */
+export function storedParallel(): number {
+  try {
+    return parallelFrom(localStorage.getItem(PARALLEL_KEY));
+  } catch {
+    return parallelFrom(undefined);
+  }
 }
 
 /** One backend step of a review, with what the schedule needs to know about it. */
