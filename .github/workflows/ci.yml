@@ -4,23 +4,44 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request makes the run of the earlier one pointless; it would only use minutes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # GitHub counts a Windows minute twice and a macOS minute ten times against the 2,000 minutes a month of a private repository on a free plan, and the whole matrix below
+  # is about a hundred and thirty of those minutes: a handful of pushes a day used the allowance up and every job after that was refused ("The job was not started because recent
+  # account payments have failed or your spending limit needs to be increased"). A pull request therefore runs the scripts' tests on Linux with Node.js 24 only; the whole matrix
+  # (Node.js 20, 22 and 24 on Linux and Windows, macOS on 24) runs on main and on request (Actions > CI > Run workflow).
+  plan:
+    name: Plan the matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","node":24}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"ubuntu-latest","node":20},{"os":"ubuntu-latest","node":22},{"os":"ubuntu-latest","node":24},{"os":"windows-latest","node":20},{"os":"windows-latest","node":22},{"os":"windows-latest","node":24},{"os":"macos-latest","node":24}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   scripts:
     name: Deployment scripts (Node ${{ matrix.node }}, ${{ matrix.os }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        # The versions and systems the README names: Node.js 20, 22 and 24 on Windows (where the deployment was run) and Linux, and macOS on 24.
-        os: [ubuntu-latest, windows-latest]
-        node: [20, 22, 24]
-        include:
-          - os: macos-latest
-            node: 24
+      # The versions and systems the README names: Node.js 20, 22 and 24 on Windows (where the deployment was run) and Linux, and macOS on 24 (see the plan above for pull requests).
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
