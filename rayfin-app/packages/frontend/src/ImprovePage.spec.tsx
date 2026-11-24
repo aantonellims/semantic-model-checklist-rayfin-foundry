@@ -17,6 +17,8 @@ import type { PageProps } from '@/page-contracts';
 vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn(), READ_PAUSES_MS: [0, 0] }));
 
 const unauthorized = () => Object.assign(new Error('HTTP Error 401'), { status: 401 });
+/** What the server says when the model deployment turns a proposal away for lack of tokens (functions/src/foundry.ts). */
+const RATE_LIMIT_TEXT = 'The model deployment is out of capacity for the moment (rate limit exceeded). Completed results are saved; run the check again in a minute. If it keeps happening, the owner of the app can raise the capacity of the model deployment (see "Model quota" in the README).';
 const timedOut = () => new Error('Request timed out after 245000ms');
 const blockedProposal = (): ProposalPayload => proposal({
   id: 'p-blocked', itemId: 'i18', title: 'Change a data source', risk: 'blocked', summary: 'Points a table at another source.',
@@ -70,12 +72,13 @@ const typeName = (value: string) => fireEvent.change(within(screen.getByRole('di
 
 const downloads: { blob: Blob; name: string }[] = [];
 const readBlob = (blob: Blob) => new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(blob); });
-const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs, slowLoadMs: improveTiming.slowLoadMs };
+const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs, slowLoadMs: improveTiming.slowLoadMs, throttleMs: improveTiming.throttleMs };
 
 beforeEach(() => {
   improveTiming.pollMs = 1;
   improveTiming.retryMs = 1;
   improveTiming.recoverMs = 1;
+  improveTiming.throttleMs = 1;
   // One step at a time unless a spec says otherwise: "Propose all quick wins" then asks for one proposal after another.
   localStorage.setItem(PARALLEL_KEY, '1');
   forgetAllProposals();
@@ -97,6 +100,7 @@ afterEach(() => {
   improveTiming.retryMs = original.retryMs;
   improveTiming.recoverMs = original.recoverMs;
   improveTiming.slowLoadMs = original.slowLoadMs;
+  improveTiming.throttleMs = original.throttleMs;
   forgetAllProposals();
   forgetAllDrafts();
   vi.restoreAllMocks();
@@ -795,6 +799,51 @@ describe('step 2: the plan', () => {
       expect(await screen.findByText('2 proposals are ready. Stopped as you asked: the rest were not started.')).toBeVisible();
       expect(backend.named('improvePropose')).toHaveLength(2);
       expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeEnabled();
+    });
+
+    it('stops when the deployment still turns a proposal away at one at a time, and does not suggest fewer steps then', async () => {
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = (name, input) => { if (name === 'improvePropose' && input.itemId === 'i17') throw new Error(RATE_LIMIT_TEXT); };
+      });
+      click('Propose all quick wins');
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('Stopped at "Columns have clear names": The model deployment is out of capacity for the moment (rate limit exceeded).');
+      expect(alert).not.toHaveTextContent('choose fewer steps at the same time');
+      expect(backend.named('improvePropose').filter((call) => call.input.itemId === 'i17')).toHaveLength(2);
+    });
+
+    it('steps down by one and asks again for the proposal that the model deployment turned away, and says so', async () => {
+      localStorage.setItem(PARALLEL_KEY, '3');
+      let turnedAway = false;
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = (name, input) => { if (name === 'improvePropose' && input.itemId === 'i17' && !turnedAway) { turnedAway = true; throw new Error(RATE_LIMIT_TEXT); } };
+      });
+      click('Propose all quick wins');
+      expect(await screen.findByText(/4 proposals are ready below\./)).toBeVisible();
+      expect(screen.getByText(/the proposals were prepared 2 at a time instead of 3\. To prepare more at the same time, raise the capacity of the model deployment/)).toBeVisible();
+      expect(screen.queryByRole('alert')).toBeNull();
+      const asked = backend.named('improvePropose').map((call) => call.input.itemId).sort();
+      expect(asked).toEqual(['i16', 'i17', 'i17', 'i30', 'i40']);
+      for (const title of ['Measures have descriptions', 'Columns have clear names', 'AI instructions are set', 'The Data Agent has instructions']) expect(screen.getByRole('button', { name: `View the proposal for ${title}` })).toBeEnabled();
+    });
+
+    it('asks again, one at a time, for a proposal that was turned away on the last lane that was running', async () => {
+      let turnedAway = false;
+      const slow = hold();
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = async (name, input) => {
+          if (name !== 'improvePropose' || input.itemId !== 'i17' || turnedAway) return;
+          turnedAway = true;
+          await slow.promise;
+          throw new Error(RATE_LIMIT_TEXT);
+        };
+      });
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose').length).toBeGreaterThanOrEqual(4));
+      await act(async () => slow.release());
+      expect(await screen.findByText(/4 proposals are ready below\./)).toBeVisible();
+      expect(screen.getByText(/the proposals were prepared one at a time instead of 2/)).toBeVisible();
+      expect(backend.named('improvePropose').filter((call) => call.input.itemId === 'i17')).toHaveLength(2);
     });
 
     it('prepares as many as the Review page runs steps at the same time, and never more than three', async () => {

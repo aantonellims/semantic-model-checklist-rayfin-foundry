@@ -142,6 +142,15 @@ test('the page words a block of the account by Power BI as the server does, and 
   assert.notEqual(tag(server), /export const CAPACITY_TAG = '([^']+)';/.exec(read(server))?.[1], 'the two refusals are told apart');
 });
 
+test('the Improve page recognises by its own pattern the words in which the server says that the model deployment turned a proposal away', () => {
+  const server = read(`${functions}/src/foundry.ts`);
+  const message = /throw new Error\('(The model deployment is out of capacity for the moment[^']*)'\)/.exec(server)?.[1];
+  assert.ok(message, 'the server says that the model deployment is out of capacity');
+  const pattern = /const MODEL_RATE_LIMIT = \/(.+)\/i;/.exec(read('rayfin-app/packages/frontend/src/improve/use-improve.ts'))?.[1];
+  assert.ok(pattern, 'the page names the words it looks for');
+  assert.ok(new RegExp(pattern, 'i').test(message), 'the page knows the words of the server');
+});
+
 // The counts that the guides state in words, so that a guide cannot keep saying "five agents" when the manifest lists more, or "six secrets" when the app declares seven.
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen'];
 function statedCounts(markdown, noun) {

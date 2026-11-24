@@ -51,8 +51,15 @@ const LOST_OPERATION = 'The server stopped answering. The operation may still be
 const NOT_REPORTED = 'The server did not report how the operation is going. Look at the change log before you try again.';
 const LOST_START = 'The server did not answer in time, so it is not clear whether this started. Close this window and look at the Apply bar: if an operation is waiting there, choose Continue. Otherwise try again.';
 const STILL_RUNNING = 'Something else is still running. Try again when it finishes.';
+/**
+ * What the server says when the model deployment turned a proposal away for lack of tokens (functions/src/foundry.ts; a test keeps the two in step). A proposal that was
+ * turned away has no result to repeat and nothing was saved for it: it is asked for again, with one proposal fewer at the same time.
+ */
+const MODEL_RATE_LIMIT = /out of capacity for the moment \(rate limit exceeded\)/i;
 /** Said after proposals that were prepared at the same time stopped at a failure: each one asks the model deployment for tokens, so fewer at the same time is the first thing to try. */
 const FEWER_AT_ONCE = ' If the model deployment is the limit, choose fewer steps at the same time under Checks to run on the Review page: the proposals are prepared that many at a time.';
+/** Said when the quick wins went on with fewer proposals at the same time than they started with. */
+const slowedText = (from: number, to: number) => ` The model deployment ran out of capacity for a moment, so the proposals were prepared ${to === 1 ? 'one' : to} at a time instead of ${from}. To prepare more at the same time, raise the capacity of the model deployment (see Model quota in the README).`;
 const REVIEW_NOT_READ = 'The model changed, but this page could not read the refreshed review. Reload the app to see it.';
 /** What the page says while the agent reads the model to suggest business context; it also tells the page that this is the action that is running. */
 const SUGGESTING = 'Reading the model to suggest business context...';
@@ -279,8 +286,9 @@ export function useImprove(props: PageProps) {
   /**
    * Works through the quick wins. With one step at a time on the Review page they are asked for one after another; with more, up to `MAX_PROPOSAL_LANES`
    * are prepared at the same time. Proposals that overlap do not share anything on the server (each one is stored under its own name), so what has to be
-   * kept in order here is the list on the page: it is read again after each proposal, one read at a time. The first failure stops the quick wins that
-   * have not started; the ones that are being prepared carry on and are kept.
+   * kept in order here is the list on the page: it is read again after each proposal, one read at a time. When the model deployment turns a proposal
+   * away for lack of tokens, one proposal fewer is prepared at the same time from then on (down to one) and that proposal is asked for again, as the
+   * Review page does with its steps. Any other failure stops the quick wins that have not started; the ones that are being prepared carry on and are kept.
    */
   function proposeAll(items: { itemId: string; title: string }[]) {
     return act('plan', 'The agent is working through the quick wins. Each one takes a few minutes...', async () => {
@@ -288,8 +296,11 @@ export function useImprove(props: PageProps) {
       setStopping(false);
       const lanes = Math.max(1, Math.min(MAX_PROPOSAL_LANES, storedParallel(), items.length));
       const together = lanes > 1;
+      // How many may be prepared at the same time now: lanes with a higher number end when their proposal does.
+      let allowed = lanes;
+      const queue = [...items];
+      const begun = new Set<string>();
       const running = new Map<string, string>();
-      let started = 0;
       let made = 0;
       let latestTitle = '';
       let failed: { title: string; failure: unknown } | undefined;
@@ -297,28 +308,41 @@ export function useImprove(props: PageProps) {
       const show = () => {
         if (!alive.current) return;
         setWorking([...running.keys()]);
-        setProgress({ index: started, total: items.length, title: [...running.values()].at(-1) ?? latestTitle, done: made, alongside: Math.max(0, running.size - 1) });
+        setProgress({ index: begun.size, total: items.length, title: [...running.values()].at(-1) ?? latestTitle, done: made, alongside: Math.max(0, running.size - 1) });
       };
-      const lane = async () => {
-        while (!stopRequested.current && alive.current && !failed && started < items.length) {
-          const item = items[started++];
+      const lane = async (number: number) => {
+        while (!stopRequested.current && alive.current && !failed && queue.length && number < allowed) {
+          const item = queue.shift() as { itemId: string; title: string };
+          begun.add(item.itemId);
           latestTitle = item.title;
           running.set(item.itemId, item.title);
           show();
+          let turnedAway = false;
           try {
-            await proposeItem(item.itemId, item.title, items.length - started, !together);
+            await proposeItem(item.itemId, item.title, queue.length, !together);
             made += 1;
             if (together) reading = reading.then(syncState);
           } catch (failure) {
-            failed ??= { title: item.title, failure };
+            if (allowed > 1 && MODEL_RATE_LIMIT.test(describe(failure))) {
+              allowed -= 1;
+              queue.unshift(item);
+              turnedAway = true;
+            } else {
+              failed ??= { title: item.title, failure };
+            }
           } finally {
             running.delete(item.itemId);
             show();
           }
+          if (turnedAway) await improveTiming.pause(improveTiming.throttleMs);
         }
       };
       try {
-        await Promise.all(Array.from({ length: lanes }, lane));
+        // A round ends when the lanes that are left find nothing to start. A proposal that was turned away by the last lane that was running goes back to the queue after the
+        // others ended, so the next round (with the lanes that are allowed now) takes it.
+        do {
+          await Promise.all(Array.from({ length: allowed }, (_, number) => lane(number)));
+        } while (queue.length && !stopRequested.current && alive.current && !failed);
         await reading;
       } finally {
         if (alive.current) {
@@ -328,9 +352,10 @@ export function useImprove(props: PageProps) {
       }
       if (failed) {
         rememberIfLost(failed.failure);
-        throw new Error(`${proposalsAre(made)} ready. Stopped at "${failed.title}": ${describe(failed.failure)}${together ? FEWER_AT_ONCE : ''}`);
+        throw new Error(`${proposalsAre(made)} ready. Stopped at "${failed.title}": ${describe(failed.failure)}${together && !MODEL_RATE_LIMIT.test(describe(failed.failure)) ? FEWER_AT_ONCE : ''}`);
       }
-      say('plan', stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`);
+      const slowed = allowed < lanes ? slowedText(lanes, allowed) : '';
+      say('plan', `${stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`}${slowed}`);
     }, 'proposing');
   }
 
