@@ -10,9 +10,9 @@ export const TIMES_QUERIES = /^i(07|74)$/;
 export const PREPARES_QUESTIONS = 'i70';
 
 /**
- * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is three: on a live deployment of 600 a review of 61 checks took
- * about 5.5 minutes with three steps at the same time (the agents at the reasoning effort low) against 22 minutes with one at the model's own effort, with the same verdicts within the spread
- * between two runs, no execution error and no refused call, on both demo models (see validation.md). More steps ask Power BI and the model deployment more often, and a deployment that
+ * How many backend steps the page runs at the same time unless the person chooses otherwise, and the most it allows. The default is three: on a live deployment a review of 61 checks of a demo model took
+ * about 10 minutes with three steps at the same time (the agents at the model's own reasoning effort; about 6 minutes at the effort low) against 22 to 25 minutes with one step, with the same verdicts
+ * within the spread between two runs and no execution error, on both demo models (see validation.md). More steps ask Power BI and the model deployment more often, and a deployment that
  * runs out of tokens makes the page run one step fewer by itself: a person who sees an account blocked, or a small deployment, chooses fewer. "Propose all quick wins" on the Improve page
  * prepares as many proposals at the same time (see `MAX_PROPOSAL_LANES`).
  */

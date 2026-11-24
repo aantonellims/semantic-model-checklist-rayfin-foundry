@@ -26,10 +26,11 @@ export const versionOf = (model) => MODEL_VERSIONS[model];
 export const DEFAULT_REASONING_EFFORT = 'default';
 export const REASONING_EFFORTS = [DEFAULT_REASONING_EFFORT, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
-// What a run publishes when it is not asked for an effort and the environment has none recorded: "low". Measured on the two demo models (docs/validation.md): the same verdicts as the model's own
-// effort within the spread between two runs, about a third faster and a quarter cheaper, and the Improve and Evaluate agents were as good. A model that takes no effort says so when the first
-// agent is published (the run stops and names --reasoning-effort default).
-export const UNASKED_REASONING_EFFORT = 'low';
+// What a run publishes when it is not asked for an effort and the environment has none recorded: the model's own ("default"), which every validation ran with and which read the most
+// checks as flaws in the measurements (docs/validation.md). "low" is an option: on the demo models a review took about 40 % less time and cost about 20 % less, with the same readiness card, and
+// the runs at "low" flagged fewer of the checks that call for judgement, which three runs at each effort could not separate from the spread between two runs. A level that the model does not take
+// with the agents is found out when the first agent is published (the run stops and names --reasoning-effort default).
+export const UNASKED_REASONING_EFFORT = DEFAULT_REASONING_EFFORT;
 
 // Why a reasoning effort cannot be used, or undefined when it can.
 export const reasoningProblem = (value) => (REASONING_EFFORTS.includes(value) ? undefined : `--reasoning-effort must be one of ${REASONING_EFFORTS.join(', ')} (it was "${String(value).slice(0, 40)}").`);

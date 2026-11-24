@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { activeTenant, az, azJson, azTsv, azureToken, ensureTenant, exec, explainFailure, fabric, GUID, isMain, loadState, log, odataString, recordedEnvironments, root, saveState, sleep, step, withAttempts } from './lib/cli.mjs';
 import { nameProblems } from './lib/names.mjs';
-import { DEFAULT_CAPACITY, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, REASONING_EFFORTS, UNASKED_REASONING_EFFORT, deploymentNameFor, movesToAnotherDeployment, reasoningProblem, versionOf } from './lib/model.mjs';
+import { DEFAULT_CAPACITY, DEFAULT_MODEL, FALLBACK_MODEL, MIN_CAPACITY, MODEL_VERSIONS, REASONING_EFFORTS, UNASKED_REASONING_EFFORT, deploymentNameFor, movesToAnotherDeployment, reasoningProblem, versionOf } from './lib/model.mjs';
 import { askChoice, canAsk } from './lib/prompt.mjs';
 import { describeCapacity, eligibleCapacities, findCapacityByName, formatChecks, listCapacities, ownsResourceGroup, pickCapacity, runPreflight } from './preflight.mjs';
 
@@ -55,7 +55,7 @@ const OPTION_HELP = {
   location: ['--location <region>', 'Azure region (default "swedencentral").'],
   model: ['--model <name>', `Model to deploy (default "${DEFAULT_MODEL}"; "${FALLBACK_MODEL}" is the older one to use when the default has no quota). The versions of the models\nthe README names are known; another model needs --model-version <version>. --model-capacity sets the quota of the deployment in thousand\ntokens per minute (default ${DEFAULT_CAPACITY}, or what is free when that is less, ${MIN_CAPACITY} at least).`],
   'model-deployment': ['--model-deployment <name>', 'Name of the model deployment the agents use (default "checklist-<model>", for example "checklist-gpt-61-terra").'],
-  'reasoning-effort': ['--reasoning-effort <level>', `How much the model thinks before it answers: ${REASONING_EFFORTS.join(', ')}. The default is "${UNASKED_REASONING_EFFORT}" (the economical level that was\nmeasured); "${DEFAULT_REASONING_EFFORT}" leaves it to the model. The level is written into all eight agents (a model that cannot use it with the agents, gpt-6.2-sol for one, is found out by the first agent's answer and the run stops), and a rerun without the option keeps the level that is deployed.`],
+  'reasoning-effort': ['--reasoning-effort <level>', `How much the model thinks before it answers: ${REASONING_EFFORTS.join(', ')}. The default is "${UNASKED_REASONING_EFFORT}", which leaves it to the model\n(the effort every validation ran with). "low" is an option that makes a review about 40 % quicker and 20 % cheaper on the demo models and that may be\nmore lenient on the checks that call for judgement (docs/deployment.md, "Which model and which effort"). The level is written into all eight agents (a model that\ncannot use it with the agents, gpt-6.2-sol for one, is found out by the first agent's answer and the run stops), and a rerun without the option keeps the level that is deployed.`],
   'resource-group': ['--resource-group <name>', 'Azure resource group to create (default "rg-<environment>-foundry"). Teardown deletes all of it, so it must be one only this deployment uses.'],
   'foundry-name': ['--foundry-name <name>', 'Microsoft Foundry account (default "aif-<environment>-<suffix>"). It starts the endpoint address, so it must be unique across Azure.'],
   'foundry-project': ['--foundry-project <name>', 'Microsoft Foundry project (default "<environment>-project").'],

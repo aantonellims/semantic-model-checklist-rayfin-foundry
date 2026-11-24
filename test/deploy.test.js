@@ -72,7 +72,8 @@ test('--reasoning-effort is a choice of step 1 that takes only the known levels,
   assert.deepEqual(['default', undefined, '', 'low', 'xhigh'].map(effortOf), [undefined, undefined, undefined, 'low', 'xhigh'], 'the model\'s own effort writes nothing into an agent');
   assert.equal(rememberedEffort('high', 'low'), 'high', 'the option wins');
   assert.equal(rememberedEffort(undefined, 'low'), 'low', 'a rerun keeps what is deployed');
-  assert.deepEqual([rememberedEffort(undefined, undefined), rememberedEffort(undefined, 'weird')], ['low', 'low'], 'nothing recorded, or a value that is not a level: the default, low');
+  assert.deepEqual([rememberedEffort(undefined, undefined), rememberedEffort(undefined, 'weird')], ['default', 'default'], 'nothing recorded, or a value that is not a level: the default, the model\'s own effort');
+  assert.equal(effortOf(rememberedEffort(undefined, undefined)), undefined, 'a deployment that is told nothing publishes the definitions that were always published, with no effort in them');
   assert.equal(rememberedEffort(undefined, 'default'), 'default', 'a rerun keeps the model\'s own effort that an earlier choice left');
   // What deploy-agents.mjs is given: the effort only when it was asked for, so that an agent that has one keeps it through a rerun that does not mention it.
   assert.deepEqual(agentArguments({ environment: 'team1' }), ['--environment', 'team1']);
