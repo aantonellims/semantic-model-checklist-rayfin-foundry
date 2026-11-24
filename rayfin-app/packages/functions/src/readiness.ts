@@ -138,6 +138,8 @@ export interface TierSummary {
   /** Only when some warnings or failures counted what is already in place (see progress.ts): how many did, and how far along they are on average, in whole percent. */
   counted?: number;
   inPlace?: number;
+  /** Only when the review left checks of this kind out by choice (see runs.ts): how many. A kind left out entirely has no checks (`total` 0), earns nothing and is worth nothing (`max` 0). */
+  skipped?: number;
 }
 export type ReadinessVerdict = 'incomplete' | 'blocked' | 'conditional' | 'ready';
 export type ReadinessBand = 'high' | 'medium' | 'low';
@@ -154,6 +156,7 @@ export interface Readiness {
   band: ReadinessBand;
   /** Only when true: no evaluation counts yet, so the score is what the checks earned, out of `checksMax`, and the band and the caps judge it against that. The evaluation adds the rest. */
   checksOnly?: true;
+  /** What the checks can earn: 50 when every kind of check was run, less when a whole kind was left out by choice (see `skipped` of the tiers). */
   checksMax?: number;
   /** The score was held at a cap instead of the points earned; it keeps the score out of the high band and nothing more. */
   cap?: ScoreCap;
@@ -181,6 +184,11 @@ export interface ReadinessInput {
   /** The sign-offs that still stand: a tick made against an older verdict has to be left out. */
   signoffs: { itemId: string; done: boolean }[];
   evaluation?: Pick<EvaluationGate, 'state' | 'score' | 'threshold'>;
+  /**
+   * How many checks of each kind the review left out by choice (`sections` holds the others). A kind that was left out entirely is not scored: the rest of the
+   * score is read out of what was checked, and the review can no longer be called ready, because something was not looked at.
+   */
+  skipped?: Partial<Record<Tier, number>>;
 }
 
 const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
@@ -253,43 +261,55 @@ export function assessReadiness(input: ReadinessInput): Readiness {
     earnedBy.set(item.id, earned);
     if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY, gain: 0 });
   }
+  const skipped = input.skipped ?? {};
   for (const tier of TIERS) {
     const summary = tiers[tier];
+    const left = Math.max(0, Math.floor(skipped[tier] ?? 0));
+    if (left) summary.skipped = left;
+    // A kind of check that was left out entirely earns nothing and is worth nothing: the score is read out of the kinds that were checked.
+    if (left && !summary.total) { summary.max = 0; summary.points = 0; continue; }
     summary.points = tenth(summary.max * (summary.applicable ? credit[tier] / summary.applicable : 1));
     if (inPlace[tier].checks) { summary.counted = inPlace[tier].checks; summary.inPlace = Math.round(inPlace[tier].percent / inPlace[tier].checks); }
   }
-  // Every showstopper that applies is worth the same share of the points: a pass earns all of it, so a failure that is put right gains what it did not earn yet.
-  const share = tiers.showstopper.applicable ? POINTS.foundation / tiers.showstopper.applicable : 0;
-  const stillToEarn = (itemId: string) => share * (1 - (earnedBy.get(itemId) ?? 0));
-  for (const entry of showstoppers) entry.gain = entry.state === 'not_applicable' ? 0 : tenth(stillToEarn(entry.itemId));
+  /** What the checks can earn: CHECKS_MAX, less a kind of check that was left out entirely. */
+  const checksMax = TIERS.reduce((sum, tier) => sum + tiers[tier].max, 0);
 
   const gate = input.evaluation ?? { state: 'none' as const, threshold: HIGH_AT / 100 };
   const counted = (gate.state === 'ok' || gate.state === 'low') && typeof gate.score === 'number';
   const evaluation = {
     state: gate.state, ...(typeof gate.score === 'number' ? { score: gate.score } : {}), counted, points: tenth(counted ? POINTS.tested * (gate.score as number) : 0), max: POINTS.tested,
   };
+  // Without an evaluation that counts, only the checks earn points (at most `checksMax`, 50 when every kind was checked) and the score is read out of that. The band judges it against what the checks can earn, so that a model is not
+  // called "Low" for not having been tested yet, and the caps keep their share of it (79 of 100 is 39 of 50), so that a model whose showstopper fails is not called "High" either.
+  const checksOnly = !counted;
+  // With the evaluation the score is out of 100: the checks and the evaluation. A kind of check that was left out is not worth points that nobody could earn, so what was earned is read out of what could be.
+  const factor = checksOnly ? 1 : (CHECKS_MAX + POINTS.tested) / (checksMax + POINTS.tested);
+  // Every showstopper that applies is worth the same share of the points: a pass earns all of it, so a failure that is put right gains what it did not earn yet.
+  const share = tiers.showstopper.applicable ? POINTS.foundation / tiers.showstopper.applicable : 0;
+  const stillToEarn = (itemId: string) => share * (1 - (earnedBy.get(itemId) ?? 0)) * factor;
+  for (const entry of showstoppers) entry.gain = entry.state === 'not_applicable' ? 0 : tenth(stillToEarn(entry.itemId));
 
   const blocking = showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.itemId);
   const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
   const warnings = showstoppers.filter((entry) => entry.state === 'warning').map((entry) => entry.itemId);
-  const raw = tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points;
+  const raw = (tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points) * factor;
   const whole = (value: number) => Math.min(Math.round(value), value < 100 ? 99 : 100);
   const rounded = whole(raw);
-  // Without an evaluation that counts, only the checks earn points (at most CHECKS_MAX of 100) and the score is read out of that. The band judges it against what the checks can earn, so that a model is not
-  // called "Low" for not having been tested yet, and the caps keep their share of it (79 of 100 is 39 of 50), so that a model whose showstopper fails is not called "High" either.
-  const checksOnly = !counted;
-  const scaled = (points: number) => (checksOnly ? Math.floor((points * CHECKS_MAX) / 100) : points);
+  const scaled = (points: number) => (checksOnly ? Math.floor((points * checksMax) / 100) : points);
   const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > scaled(at) ? { at: scaled(at), reason } : undefined);
   const cap = (blocking.length ? held('blocked', BLOCKED_CAP) : undefined)
     ?? (confirmed.length ? held('confirmed', CONFIRMED_CAP) : undefined)
     ?? (gate.state === 'low' ? held('evaluation', EVALUATION_CAP) : undefined);
   const score = cap ? cap.at : rounded;
-  const band = bandOf(checksOnly ? Math.min(100, Math.round((score / CHECKS_MAX) * 100)) : score);
+  const band = bandOf(checksOnly ? Math.min(100, Math.round((score / checksMax) * 100)) : score);
   // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
   const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
   const potential = blocking.length ? Math.min(whole(raw + blocking.reduce((sum, itemId) => sum + stillToEarn(itemId), 0)), stillHeld === undefined ? 100 : scaled(stillHeld)) : undefined;
 
   const caveats: string[] = [];
+  const skippedKinds = TIERS.filter((tier) => tiers[tier].skipped);
+  const skippedChecks = skippedKinds.reduce((sum, tier) => sum + (tiers[tier].skipped ?? 0), 0);
+  if (skippedChecks) caveats.push(`${skippedChecks} ${some(skippedChecks, 'check was', 'checks were')} skipped by choice (${skippedKinds.map((tier) => TIER_LABELS[tier].toLowerCase()).join(' and ')}), so the score covers only the checks that ran. Include ${some(skippedChecks, 'it', 'them')} again to complete the review.`);
   if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);
   if (confirmed.length) caveats.push(`${confirmed.length} ${some(confirmed.length, 'showstopper still reports a problem and is', 'showstoppers still report a problem and are')} cleared only because you marked ${some(confirmed.length, 'it', 'them')} done (${ids(confirmed)}). Run ${some(confirmed.length, 'it', 'them')} again to check.`);
   if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
@@ -304,7 +324,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const close = verdict === 'blocked' && gate.state === 'ok' && blocking.length <= CLOSE_BLOCKERS && !missing && !errored;
 
   return {
-    verdict, score, band, ...(checksOnly ? { checksOnly: true as const, checksMax: CHECKS_MAX } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    verdict, score, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
     tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats,
   };
 }

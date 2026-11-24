@@ -74,7 +74,12 @@ export type TierSummary = {
   tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number;
   /** Only when some warnings or failures counted what is already in place: how many did, and how far along they are on average, in whole percent. */
   counted?: number; inPlace?: number;
+  /** Only when the review left checks of this kind out by choice: how many. A kind that was left out entirely has no checks and is worth no points. */
+  skipped?: number;
 };
+/** Which kinds of check a review runs, and how many checks of each kind it leaves out (the showstoppers always run). */
+export type ReviewScope = { tiers: Tier[]; skipped: Partial<Record<Tier, number>> };
+export const EVERY_KIND: ReviewScope = { tiers: [...TIERS], skipped: {} };
 /**
  * The score was held at `at` instead of the points that were earned, which keeps it out of the high band and no lower: a showstopper stops the approval,
  * only the person's word clears one, or the last evaluation is below its threshold.
@@ -269,6 +274,20 @@ export function runFrom(value: unknown): Run {
   };
 }
 
+/** The scope the server reports for a review; a server that reports none (an older deployment) runs every kind, and anything that cannot be read is the same. */
+export function scopeFrom(value: unknown): ReviewScope {
+  if (!isObject(value) || !Array.isArray(value.tiers)) return EVERY_KIND;
+  const named = value.tiers as unknown[];
+  const skipped: Partial<Record<Tier, number>> = {};
+  if (isObject(value.skipped)) {
+    for (const tier of TIERS) {
+      const left = value.skipped[tier];
+      if (typeof left === 'number' && Number.isInteger(left) && left > 0) skipped[tier] = left;
+    }
+  }
+  return { tiers: TIERS.filter((tier) => tier === 'showstopper' || named.includes(tier)), skipped };
+}
+
 /** The reviews of other models that the server offers for resuming. An entry that cannot be read is left out (never the whole list), and a server that does not send the list offers none. */
 export const MAX_EARLIER_REVIEWS = 6;
 export function earlierRunsFrom(value: unknown): Run[] {
@@ -445,10 +464,12 @@ function tierSummaryFrom(value: unknown, tier: Tier): TierSummary {
   // How many checks counted what is in place only decorates the tier, so a value that is not usable is left out.
   const counted = Number.isInteger(summary.counted) && (summary.counted as number) > 0 ? (summary.counted as number) : 0;
   const inPlace = typeof summary.inPlace === 'number' && summary.inPlace >= 0 && summary.inPlace <= 100 ? Math.round(summary.inPlace) : undefined;
+  const skipped = Number.isInteger(summary.skipped) && (summary.skipped as number) > 0 ? (summary.skipped as number) : 0;
   return {
     tier, total: count(summary.total), applicable: count(summary.applicable), passed: count(summary.passed), warned: count(summary.warned),
     failed: count(summary.failed), notAssessed: count(summary.notAssessed), points: amount(summary.points), max: amount(summary.max),
     ...(counted && inPlace !== undefined ? { counted, inPlace } : {}),
+    ...(skipped ? { skipped } : {}),
   };
 }
 

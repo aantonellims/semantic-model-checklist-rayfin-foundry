@@ -139,7 +139,7 @@ export async function approvalPhase(world) {
     await step('A check that must be run again (the restore leaves it so) is run again with Retry failed checks, as the panel says', async (entry) => {
       const before = await view.reviewNumbers();
       if (!before.error) { entry.detail = 'no check is waiting for a re-run'; return; }
-      expect(/must be re-run/.test(await panel.innerText()), 'the panel says that the check must be re-run');
+      expect(/must be re-run|could not finish: run (it|them) again/.test(await panel.innerText()), 'the panel says that the checks must be run again');
       const began = Date.now();
       await page.getByRole('button', { name: /^Retry failed checks/ }).click();
       let numbers = before;
@@ -150,7 +150,7 @@ export async function approvalPhase(world) {
         return false;
       }, { timeout: 15 * 60_000, every: 5_000, label: 'the re-run to finish' });
       expect(numbers.assessed === numbers.total, `all ${numbers.total} checks have a result again (${numbers.assessed} have)`);
-      entry.detail = `${before.error} check re-run in ${Math.round((Date.now() - began) / 1000)} s: ${numbers.assessed}/${numbers.total} assessed, pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}`;
+      entry.detail = `${before.error} check${before.error === 1 ? '' : 's'} re-run in ${Math.round((Date.now() - began) / 1000)} s: ${numbers.assessed}/${numbers.total} assessed, pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}`;
       report.metric('Approval: checks re-run before the approval', before.error);
     });
 

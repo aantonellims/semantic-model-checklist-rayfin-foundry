@@ -12,6 +12,7 @@ import { improveTiming } from '@/improve/timing';
 import { useShellReports } from '@/improve/use-shell-reports';
 import type { PageProps } from '@/page-contracts';
 import { message } from '@/review-data';
+import { storedParallel } from '@/review-schedule';
 import { readWithRetry, seconds } from '@/save-handed-back';
 import { isSessionLost, isStepLost, READ_TIMEOUT_MS, rememberInterruptedReview, renewSessionBeforeLongCall, SAVE_TIMEOUT_MS } from '@/session-recovery';
 import { didNotAnswer, SLOW_DATABASE } from '@/slow-database';
@@ -25,8 +26,16 @@ export type Finished = {
 };
 export type Exported = Omit<ExportBundle, 'zip'>;
 export type Reloaded = { matched: Matched; message: string };
-export type Progress = { index: number; total: number; title: string };
+/**
+ * Where "Propose all quick wins" is: the proposal that was started last is the `index`th of `total`, `done` are ready, and `alongside` others are being prepared
+ * at the same time (several are when the person asked for more than one step at a time on the Review page).
+ */
+export type Progress = { index: number; total: number; title: string; done: number; alongside: number };
 type ByArea = Partial<Record<Area, string>>;
+
+/** The most proposals that "Propose all quick wins" prepares at the same time, whatever number of steps the Review page was asked to run at once. */
+export const MAX_PROPOSAL_LANES = 3;
+const NO_ITEMS: readonly string[] = [];
 
 /** What stops when the page is left, in the words the shell shows when the person tries to leave. */
 const BUSY_REASON = {
@@ -42,6 +51,15 @@ const LOST_OPERATION = 'The server stopped answering. The operation may still be
 const NOT_REPORTED = 'The server did not report how the operation is going. Look at the change log before you try again.';
 const LOST_START = 'The server did not answer in time, so it is not clear whether this started. Close this window and look at the Apply bar: if an operation is waiting there, choose Continue. Otherwise try again.';
 const STILL_RUNNING = 'Something else is still running. Try again when it finishes.';
+/**
+ * What the server says when the model deployment turned a proposal away for lack of tokens (functions/src/foundry.ts; a test keeps the two in step). A proposal that was
+ * turned away has no result to repeat and nothing was saved for it: it is asked for again, with one proposal fewer at the same time.
+ */
+const MODEL_RATE_LIMIT = /out of capacity for the moment \(rate limit exceeded\)/i;
+/** Said after proposals that were prepared at the same time stopped at a failure: each one asks the model deployment for tokens, so fewer at the same time is the first thing to try. */
+const FEWER_AT_ONCE = ' If the model deployment is the limit, choose fewer steps at the same time under Checks to run on the Review page: the proposals are prepared that many at a time.';
+/** Said when the quick wins went on with fewer proposals at the same time than they started with. */
+const slowedText = (from: number, to: number) => ` The model deployment ran out of capacity for a moment, so the proposals were prepared ${to === 1 ? 'one' : to} at a time instead of ${from}. To prepare more at the same time, raise the capacity of the model deployment (see Model quota in the README).`;
 const REVIEW_NOT_READ = 'The model changed, but this page could not read the refreshed review. Reload the app to see it.';
 /** What the page says while the agent reads the model to suggest business context; it also tells the page that this is the action that is running. */
 const SUGGESTING = 'Reading the model to suggest business context...';
@@ -94,7 +112,7 @@ export function useImprove(props: PageProps) {
   /** The proposal that was being prepared when the page was left, while the page looks for its result. */
   const [recovering, setRecovering] = useState<InFlight>();
   const [driving, setDriving] = useState(false);
-  const [working, setWorking] = useState('');
+  const [working, setWorking] = useState<readonly string[]>(NO_ITEMS);
   const [progress, setProgress] = useState<Progress>();
   const [stopping, setStopping] = useState(false);
   const [errors, setErrors] = useState<ByArea>({});
@@ -163,7 +181,7 @@ export function useImprove(props: PageProps) {
       }
       hold();
       setRecovering(entry);
-      setWorking(entry.itemId);
+      setWorking([entry.itemId]);
       try {
         const outcome = await lookForProposal({
           entry, active: () => active,
@@ -183,7 +201,7 @@ export function useImprove(props: PageProps) {
         release();
         if (active) {
           setRecovering(undefined);
-          setWorking('');
+          setWorking(NO_ITEMS);
         }
       }
     })();
@@ -218,7 +236,7 @@ export function useImprove(props: PageProps) {
       if (alive.current) {
         setBusy('');
         setActivity(undefined);
-        setWorking('');
+        setWorking(NO_ITEMS);
       }
     }
   }
@@ -234,16 +252,19 @@ export function useImprove(props: PageProps) {
 
   /**
    * Asks the agent for one proposal. It is remembered as in flight from the moment it is asked for, and forgotten when the call ends while the page
-   * is still open: a page that is left in between keeps it, because the server carries on without anyone to read the result.
+   * is still open: a page that is left in between keeps it, because the server carries on without anyone to read the result. The list it answers with
+   * is adopted unless `adopting` is off: when several proposals are asked for at once their answers can arrive in another order than they were made in,
+   * and the list of an older one must not replace the list of a newer one.
    */
-  async function proposeItem(itemId: string, title: string, queued: number): Promise<void> {
+  async function proposeItem(itemId: string, title: string, queued: number, adopting = true): Promise<void> {
     const before = known.current?.proposals.find((proposal) => proposal.itemId === itemId);
     const entry: InFlight = { itemId, title, queued, startedAt: Date.now(), ...(before ? { before: { id: before.id, createdAt: before.createdAt, revision: before.revision } } : {}) };
     startedProposal(runId, entry);
     try {
       await renewSessionBeforeLongCall(latest.current.client.auth);
       try {
-        adopt(proposedFrom(await latest.current.client.functions.improvePropose.invoke({ runId, itemId }, { timeoutMs: 245_000 })).state);
+        const reply = proposedFrom(await latest.current.client.functions.improvePropose.invoke({ runId, itemId }, { timeoutMs: 245_000 }));
+        if (adopting) adopt(reply.state);
       } catch (failure) {
         if (!isStepLost(failure)) throw failure;
         await syncState();
@@ -256,37 +277,85 @@ export function useImprove(props: PageProps) {
 
   function propose(itemId: string, title: string) {
     return act('plan', `The agent is working on "${title}". This can take a few minutes...`, async () => {
-      setWorking(itemId);
+      setWorking([itemId]);
       await proposeItem(itemId, title, 0);
       say('plan', `A proposal for "${title}" is ready below.`);
     }, 'proposing');
   }
 
+  /**
+   * Works through the quick wins. With one step at a time on the Review page they are asked for one after another; with more, up to `MAX_PROPOSAL_LANES`
+   * are prepared at the same time. Proposals that overlap do not share anything on the server (each one is stored under its own name), so what has to be
+   * kept in order here is the list on the page: it is read again after each proposal, one read at a time. When the model deployment turns a proposal
+   * away for lack of tokens, one proposal fewer is prepared at the same time from then on (down to one) and that proposal is asked for again, as the
+   * Review page does with its steps. Any other failure stops the quick wins that have not started; the ones that are being prepared carry on and are kept.
+   */
   function proposeAll(items: { itemId: string; title: string }[]) {
     return act('plan', 'The agent is working through the quick wins. Each one takes a few minutes...', async () => {
       stopRequested.current = false;
       setStopping(false);
+      const lanes = Math.max(1, Math.min(MAX_PROPOSAL_LANES, storedParallel(), items.length));
+      const together = lanes > 1;
+      // How many may be prepared at the same time now: lanes with a higher number end when their proposal does.
+      let allowed = lanes;
+      const queue = [...items];
+      const begun = new Set<string>();
+      const running = new Map<string, string>();
       let made = 0;
-      let title = '';
-      try {
-        for (const [index, item] of items.entries()) {
-          if (stopRequested.current || !alive.current) break;
-          title = item.title;
-          setProgress({ index: index + 1, total: items.length, title });
-          setWorking(item.itemId);
-          await proposeItem(item.itemId, item.title, items.length - index - 1);
-          made += 1;
+      let latestTitle = '';
+      let failed: { title: string; failure: unknown } | undefined;
+      let reading: Promise<void> = Promise.resolve();
+      const show = () => {
+        if (!alive.current) return;
+        setWorking([...running.keys()]);
+        setProgress({ index: begun.size, total: items.length, title: [...running.values()].at(-1) ?? latestTitle, done: made, alongside: Math.max(0, running.size - 1) });
+      };
+      const lane = async (number: number) => {
+        while (!stopRequested.current && alive.current && !failed && queue.length && number < allowed) {
+          const item = queue.shift() as { itemId: string; title: string };
+          begun.add(item.itemId);
+          latestTitle = item.title;
+          running.set(item.itemId, item.title);
+          show();
+          let turnedAway = false;
+          try {
+            await proposeItem(item.itemId, item.title, queue.length, !together);
+            made += 1;
+            if (together) reading = reading.then(syncState);
+          } catch (failure) {
+            if (allowed > 1 && MODEL_RATE_LIMIT.test(describe(failure))) {
+              allowed -= 1;
+              queue.unshift(item);
+              turnedAway = true;
+            } else {
+              failed ??= { title: item.title, failure };
+            }
+          } finally {
+            running.delete(item.itemId);
+            show();
+          }
+          if (turnedAway) await improveTiming.pause(improveTiming.throttleMs);
         }
-      } catch (failure) {
-        rememberIfLost(failure);
-        throw new Error(`${proposalsAre(made)} ready. Stopped at "${title}": ${describe(failure)}`);
+      };
+      try {
+        // A round ends when the lanes that are left find nothing to start. A proposal that was turned away by the last lane that was running goes back to the queue after the
+        // others ended, so the next round (with the lanes that are allowed now) takes it.
+        do {
+          await Promise.all(Array.from({ length: allowed }, (_, number) => lane(number)));
+        } while (queue.length && !stopRequested.current && alive.current && !failed);
+        await reading;
       } finally {
         if (alive.current) {
           setProgress(undefined);
           setStopping(false);
         }
       }
-      say('plan', stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`);
+      if (failed) {
+        rememberIfLost(failed.failure);
+        throw new Error(`${proposalsAre(made)} ready. Stopped at "${failed.title}": ${describe(failed.failure)}${together && !MODEL_RATE_LIMIT.test(describe(failed.failure)) ? FEWER_AT_ONCE : ''}`);
+      }
+      const slowed = allowed < lanes ? slowedText(lanes, allowed) : '';
+      say('plan', `${stopRequested.current && made < items.length ? `${proposalsAre(made)} ready. Stopped as you asked: the rest were not started.` : `${proposalsAre(made)} ready below.`}${slowed}`);
     }, 'proposing');
   }
 
@@ -565,6 +634,8 @@ export function useImprove(props: PageProps) {
 
   return {
     state, loading, busy, recovering, driving, working, progress, stopping, errors, notes, exported, finished, reloaded, contextSuggestion,
+    /** How many proposals "Propose all quick wins" prepares at the same time: the steps at the same time of the Review page, up to `MAX_PROPOSAL_LANES`. */
+    lanes: Math.min(MAX_PROPOSAL_LANES, storedParallel()),
     suggesting: busy === SUGGESTING,
     retryLoad, propose, proposeAll, stopProposing, saveContext, suggestContext, clearSuggestion, discard, exportChanges, createBackup, downloadBackup, reloadModel, checkReports,
     checking: busy === CHECKING_REPORTS,

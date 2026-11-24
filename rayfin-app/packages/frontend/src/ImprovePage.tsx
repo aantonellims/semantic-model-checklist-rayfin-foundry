@@ -125,7 +125,7 @@ function ImproveContent(props: PageProps) {
         canSuggest={signedIn && foundryReady} suggestBlock={suggestBlock} suggesting={improve.suggesting}
         suggestion={improve.contextSuggestion} suggestError={improve.errors.suggest} suggestNote={improve.notes.suggest}
         onSuggest={() => void improve.suggestContext()} onSuggestionUsed={improve.clearSuggestion} />
-      <PlanList plan={state.plan} proposals={state.proposals} sections={props.sections} checked={results.length > 0} rerun={checksToRunAgain(results)} working={improve.working} progress={improve.progress} stopping={improve.stopping}
+      <PlanList plan={state.plan} proposals={state.proposals} sections={props.sections} checked={results.length > 0} rerun={checksToRunAgain(results)} working={improve.working} progress={improve.progress} stopping={improve.stopping} lanes={improve.lanes}
         disabled={working || pendingOperation} canPropose={foundryReady} proposeBlock={foundryReady ? '' : NOT_READY} error={improve.errors.plan} note={improve.notes.plan} runId={run.id}
         onPropose={(item) => void improve.propose(item.itemId, checkTitle(item.title))}
         onProposeAll={(items) => void improve.proposeAll(items.map((item) => ({ itemId: item.itemId, title: checkTitle(item.title) })))}

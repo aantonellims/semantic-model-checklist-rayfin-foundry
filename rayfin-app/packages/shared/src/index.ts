@@ -6,6 +6,8 @@ export interface ReviewRunRecord {
   displayName: string;
   agentModel: string;
   status: string;
+  /** The kinds of check the review runs, as a list; empty or absent when it runs every kind. */
+  scope?: string | null;
   createdAt: Date;
 }
 export interface ReviewFindingRecord {

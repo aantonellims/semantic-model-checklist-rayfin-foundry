@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { withinDeadline } from './deadline.js';
 import { publicError } from './errors.js';
 import { LEARN_GROUNDING_POLICY } from './resources.generated.js';
+import { addUsage, noUsage, usageOf, type TokenUsage } from './usage.js';
 
 /** Native Copilot-harness agents deployed from infra/foundry-native. */
 export const AGENT_NAMES = {
@@ -31,6 +32,10 @@ export interface RunResult {
   rounds: number;
   toolCalls: string[];
   conversationId?: string;
+  /** The conversation ended on an answer of the agent that is owed nothing, so a later step can go on in it. False when it was left with tool results unanswered, or a closing round failed. */
+  reusable?: boolean;
+  /** What the model deployment counted for the completed responses of the run; absent when Foundry reported none. */
+  usage?: TokenUsage;
 }
 
 const ENDPOINT_PATTERN = /^https:\/\/([a-z0-9-]+)\.services\.ai\.azure\.com\/api\/projects\/([A-Za-z0-9_-]+)$/;
@@ -294,6 +299,18 @@ export async function runAgent(client: FoundryClient, options: {
   pollMs?: number;
   /** Native runtime only: told what the loop is doing (a round asked, answered, tools running), for the step trace; `unusual` marks a repeated request or a restart. */
   onProgress?: (event: string, unusual?: boolean) => void;
+  /**
+   * Told the tokens of every completed response as it arrives, so that a run that fails or is restarted still accounts for what it spent
+   * (the same tokens are summed in the usage of the result of a run that finishes).
+   */
+  onUsage?: (usage: TokenUsage) => void;
+  /** Native runtime only: a conversation of an earlier run to go on in: `input` is then what to say next in it, and `restartInput` (the whole task) is what a new conversation gets when that one is gone. */
+  conversationId?: string;
+  /**
+   * Native runtime only: asked once the step is done (`stopWhen`): true keeps its conversation to be gone on in later. A conversation that is owed tool results accepts no new
+   * input, so the results are handed back and the agent's closing answer is read (one more round) before the run ends.
+   */
+  keepOpen?: () => boolean;
   /** Native runtime only: how long a request may go unanswered before it is asked again, and how long one may take before it is reported. */
   requestMs?: number;
   slowRequestMs?: number;
@@ -305,6 +322,8 @@ export async function runAgent(client: FoundryClient, options: {
     const deadline = Date.now() + options.timeoutMs;
     const handlers = options.tools ?? {};
     const toolCalls: string[] = [];
+    const usage = noUsage();
+    const result = (text: string, round: number): RunResult => ({ text, rounds: round, toolCalls, ...(usage.responses ? { usage } : {}) });
     let previous: string | undefined;
     let input: unknown = options.input;
     const maxRounds = options.maxRounds ?? 60;
@@ -322,11 +341,16 @@ export async function runAgent(client: FoundryClient, options: {
       if (response.status !== 'completed') {
         throw new Error(`The Foundry agent run ${String(response.status)}: ${messageFrom({ error: response.error }, 0)}`);
       }
+      const used = usageOf(response);
+      if (used) {
+        addUsage(usage, used);
+        try { options.onUsage?.(used); } catch { /* accounting is best effort */ }
+      }
       previous = typeof response.id === 'string' ? response.id : undefined;
       if (!Array.isArray(response.output)) throw new Error('Foundry returned no agent output.');
       const items = response.output as OutputItem[];
       const calls = items.filter((item) => item.type === 'function_call' && item.call_id && item.name);
-      if (!calls.length) return { text: outputText(items), rounds: round, toolCalls };
+      if (!calls.length) return result(outputText(items), round);
       if (!previous) throw new Error('Foundry did not return a response id to continue the tool conversation.');
       input = await Promise.all(calls.map(async (call) => {
         const name = String(call.name);
@@ -347,7 +371,7 @@ export async function runAgent(client: FoundryClient, options: {
         }
         return { type: 'function_call_output', call_id: call.call_id, output: output.slice(0, 60_000) };
       }));
-      if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls };
+      if (options.stopWhen?.()) return result('DONE', round);
     }
     throw new Error('The agent used too many tool rounds without finishing. Run the check again.');
   });
@@ -406,8 +430,15 @@ function isRateLimited(error: unknown): boolean {
 
 /** A healthy harness turn takes seconds, but one that digests large tool results can take 40 s or more; the preview occasionally keeps a response open forever. */
 const STALL_MS = 55_000;
+/**
+ * How long to wait before looking again at a response that is still running. A turn takes 7 to 30 s and every look costs a request of its own (about a second), so the
+ * wait before noticing that a turn has ended is half a look on average: the first looks are close together, and a long turn is not asked about every instant.
+ */
+export const pollWait = (poll: number): number => Math.min(500 + poll * 250, 2_000);
 /** A restart needs a fresh conversation start-up plus at least one round, so do not begin one with less time left. */
 const MIN_RESTART_MS = 40_000;
+/** The rounds a step that keeps its conversation open may spend handing its results back before it ends anyway (see `keepOpen`). */
+const MAX_CLOSING_ROUNDS = 2;
 
 /**
  * Waits for a background response to reach a terminal state by polling short requests, so a stalled
@@ -428,7 +459,7 @@ async function settleResponse(client: FoundryClient, base: string, submitted: Re
         ? new Error('The agent did not finish within the time available for one step. Completed results are saved; run the check again.')
         : new StalledResponseError('The agent response stalled and was cancelled.');
     }
-    await sleep(options.pollMs ?? Math.min(1_500 + poll * 500, 4_000), undefined, { signal });
+    await sleep(options.pollMs ?? pollWait(poll), undefined, { signal });
     response = await nativeRequest(client, 'GET', `${base}/responses/${encodeURIComponent(id)}?api-version=v1`, signal, { attempts: 2, timeoutMs: 10_000 });
   }
   return response;
@@ -439,6 +470,11 @@ async function runCopilotAgent(client: FoundryClient, options: {
   /** Fresh conversations allowed after a stalled response; the replacement prompt comes from restartInput. */
   maxRestarts?: number; restartInput?: () => string; stallMs?: number; pollMs?: number; statusLine?: () => string;
   onProgress?: (event: string, unusual?: boolean) => void;
+  onUsage?: (usage: TokenUsage) => void;
+  /** A conversation of an earlier run to go on in: `input` is then what to say next in it, and `restartInput` (the whole task) is what a fresh conversation gets when that one is gone. */
+  conversationId?: string;
+  /** Asked once the step is done: whether its conversation is kept to be gone on in (see runAgent). */
+  keepOpen?: () => boolean;
   /** Tuning hooks for how long a request may go unanswered and when a slow one is reported. */
   requestMs?: number; slowRequestMs?: number;
   /** The first wait before a run that the model deployment rate limited is repeated. */
@@ -462,12 +498,18 @@ async function runCopilotAgent(client: FoundryClient, options: {
       if (typeof conversation.id !== 'string' || !conversation.id) throw new Error('The Copilot harness returned no conversation ID.');
       return conversation.id;
     };
-    let conversationId = await startConversation();
-    progress('conversation started');
+    let conversationId = options.conversationId ?? await startConversation();
+    progress(options.conversationId ? 'conversation continued' : 'conversation started');
+    // Set while the first request still goes to a conversation of an earlier run: if that conversation is gone, the step starts a fresh one from the whole task.
+    let continued = options.conversationId !== undefined;
     let restarts = 0;
     let throttles = 0;
+    // The rounds spent handing back the results of a step that is done and keeps its conversation open (see keepOpen).
+    let closing = 0;
     let input: unknown = options.input;
     const toolCalls: string[] = [];
+    const usage = noUsage();
+    const finished = (text: string, round: number, reusable: boolean): RunResult => ({ text, rounds: round, toolCalls, conversationId, reusable, ...(usage.responses ? { usage } : {}) });
     for (let round = 1; round <= (options.maxRounds ?? 60); round++) {
       const roundStarted = Date.now();
       let response: Record<string, unknown>;
@@ -478,7 +520,16 @@ async function runCopilotAgent(client: FoundryClient, options: {
         }, deadline, signal, requests(`round ${round}`));
         response = await settleResponse(client, base, submitted, deadline, signal, { stallMs: options.stallMs ?? STALL_MS, pollMs: options.pollMs });
         if (response.status === 'failed' && isRateLimited(response.error)) throw new ThrottledResponseError(messageFrom({ error: response.error }, 0));
+        // The first response of a conversation that is gone on in may end as a failure of its own (it is owed tool results, say), and so may a closing round: the handler below
+        // starts a new conversation for the first, and ends the step for the second.
+        if ((continued || closing > 0) && response.status !== 'completed') throw new Error(`The Copilot harness run ${String(response.status)}: ${messageFrom({ error: response.error }, 0)}`);
       } catch (error) {
+        // A closing round only leaves the conversation clean for the next step. When it fails the step has everything it came for, so it ends there, without keeping the conversation,
+        // instead of starting another one for a task that has nothing left in it.
+        if (closing > 0) {
+          progress(`the closing round failed (${publicError(error).slice(0, 100)}): the conversation is not kept`, true);
+          return finished('DONE', round, false);
+        }
         if (error instanceof ThrottledResponseError) {
           throttles++;
           const wait = Math.round((options.throttleMs ?? THROTTLE_WAIT_MS) * Math.min(throttles, MAX_THROTTLE_REPEATS) * (1 + Math.random() * 0.5));
@@ -491,11 +542,22 @@ async function runCopilotAgent(client: FoundryClient, options: {
           toolCalls.push('restart:rate-limited');
           await sleep(wait, undefined, { signal });
           conversationId = await startConversation();
+          continued = false;
           input = options.restartInput ? options.restartInput() : options.input;
           continue;
         }
         // The preview sometimes reports tool-call ids it never stored; like a stalled response, only a fresh conversation recovers.
         // So does a service that did not answer a request even when it was repeated.
+        if (continued && error instanceof Error && !signal.aborted && !(error instanceof RequestTimedOutError) && !(error instanceof StalledResponseError) && deadline - Date.now() > MIN_RESTART_MS) {
+          // The conversation of the earlier step could not be gone on in (it no longer exists, it is owed tool results, a response of it is still running): that is not a failure of this
+          // step, which starts over in a new conversation from the whole task. If that one fails the same way, the failure is the step's.
+          progress(`restart: the conversation of the earlier step could not be gone on in (${publicError(error).slice(0, 100)}), starting a new one`, true);
+          toolCalls.push('restart:conversation-unusable');
+          conversationId = await startConversation();
+          continued = false;
+          input = options.restartInput ? options.restartInput() : options.input;
+          continue;
+        }
         const silent = error instanceof RequestTimedOutError;
         const recoverable = silent || error instanceof StalledResponseError || (error instanceof Error && /unknown call ids/i.test(error.message));
         if (!recoverable) throw error;
@@ -508,10 +570,17 @@ async function runCopilotAgent(client: FoundryClient, options: {
         toolCalls.push('restart:stalled-response');
         if (process.env.SMC_TRACE) console.log(`  native round ${round}: ${reason} after ${((Date.now() - roundStarted) / 1000).toFixed(0)}s; restarting in a new conversation (${restarts})`);
         conversationId = await startConversation();
+        continued = false;
         input = options.restartInput ? options.restartInput() : options.input;
         continue;
       }
       if (response.status !== 'completed') throw new Error(`The Copilot harness run ${String(response.status)}: ${messageFrom({ error: response.error }, 0)}`);
+      continued = false;
+      const used = usageOf(response);
+      if (used) {
+        addUsage(usage, used);
+        try { options.onUsage?.(used); } catch { /* accounting is best effort */ }
+      }
       if (!Array.isArray(response.output)) throw new Error('The Copilot harness returned no output.');
       const asked = (response.output as OutputItem[]).filter((item) => ['function_call', 'mcp_approval_request', 'mcp_call'].includes(item.type ?? '') && item.name).map((item) => item.name);
       progress(`round ${round}: answered in ${Math.round((Date.now() - roundStarted) / 1000)}s${asked.length ? ` (${asked.join(', ')})` : ''}`);
@@ -525,7 +594,18 @@ async function runCopilotAgent(client: FoundryClient, options: {
       toolCalls.push(...items.filter((item) => item.type === 'function_call' && item.name && handled.has(item.call_id)).map((item) => `harness:${item.name}`));
       const calls = items.filter((item) => item.type === 'function_call' && item.name && item.call_id && !handled.has(item.call_id));
       const approvals = items.filter((item) => item.type === 'mcp_approval_request' && item.id);
-      if (!calls.length && !approvals.length) return { text: outputText(items), rounds: round, toolCalls, conversationId };
+      if (!calls.length && !approvals.length) {
+        // A conversation that is gone on in can answer a new step with the closing word of the earlier ones (DONE) and do nothing: no tool was asked for, so nothing was recorded.
+        // That is the conversation's failing, not the checks', so the step starts over in a new conversation from the whole task, as it does when the conversation cannot be gone on in.
+        if (round === 1 && options.conversationId !== undefined && options.restartInput && deadline - Date.now() > MIN_RESTART_MS) {
+          progress('restart: the agent answered the conversation of the earlier step without doing the work, starting a new one', true);
+          toolCalls.push('restart:conversation-unusable');
+          conversationId = await startConversation();
+          input = options.restartInput();
+          continue;
+        }
+        return finished(outputText(items), round, true);
+      }
       if (calls.length) progress(`round ${round}: running ${calls.map((call) => String(call.name)).join(', ')}`);
       const outputs = await Promise.all(calls.map(async (call) => {
         const name = String(call.name);
@@ -546,7 +626,11 @@ async function runCopilotAgent(client: FoundryClient, options: {
         return { type: 'function_call_output', call_id: call.call_id, output: output.slice(0, 60_000) };
       }));
       if (calls.length) progress(`round ${round}: tools finished`);
-      if (options.stopWhen?.()) return { text: 'DONE', rounds: round, toolCalls, conversationId };
+      if (options.stopWhen?.()) {
+        // A conversation that is gone on in later takes no new input while it is owed tool results (the harness says "Pending function calls require function_call_output"),
+        // so a step that keeps it open hands the results back and reads the agent's closing answer, one more round, instead of ending with them unanswered.
+        if (!options.keepOpen?.() || ++closing > MAX_CLOSING_ROUNDS) return finished('DONE', round, false);
+      }
       const status = options.statusLine?.();
       if (status) {
         if (process.env.SMC_TRACE) console.log(`  status line: ${status.slice(0, 120)}`);

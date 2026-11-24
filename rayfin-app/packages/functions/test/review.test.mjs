@@ -4,8 +4,9 @@ import { createHmac } from 'node:crypto';
 import { testStore, userToken } from './helpers/store.mjs';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
+import { laneOf } from '../dist/session.js';
 import { ownerId, readArtifact, writeArtifact } from '../dist/store.js';
-import { hostedState, foundryStatus, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
+import { hostedState, foundryStatus, itemDetails, loadSnapshot, prepareReview, runReviewItems, reviewState, saveReviewFindings, setReviewScope, STEP_TIMED_OUT, summarizeReview, reviewReport, previewReviewFix } from '../dist/review.js';
 import { sealVerdicts } from '../dist/verdicts.js';
 import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
@@ -292,6 +293,332 @@ test('a step leaves a trace of where it was; a caller that does not own the run 
   assert.equal(failed.state, 'finished');
   assert.match(failed.events.at(-1), /failed: Your Microsoft account does not have access/);
   assert.ok(traceRows().length <= 2, 'one small record per run, not one per step');
+});
+
+test('a step that begins while another step of the same review runs keeps its trace under its own name, so that two steps never rewrite one record', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await held;
+    return inner(target, init);
+  };
+  const names = () => new Set(rows.AgentArtifact.filter((row) => /^step-trace/.test(row.name)).map((row) => row.name));
+  const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
+  output = [verdict('i01', 'warn')];
+  const first = runReviewItems(ctx, run.id, ['i01'], token);
+  await until(() => names().has('step-trace'));
+  output = [verdict('i01', 'warn'), verdict('i02', 'warn')];
+  const second = runReviewItems(ctx, run.id, ['i02'], token);
+  await until(() => names().has('step-trace-i02'));
+  assert.deepEqual([...names()].sort(), ['step-trace', 'step-trace-i02']);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).items, ['i01'], 'the first step keeps the shared record');
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i02')).items, ['i02'], 'the step that began next to it writes its own');
+  release();
+  await Promise.all([first, second]);
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).state, 'finished');
+  assert.equal(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i02')).state, 'finished');
+
+  // Once nothing else runs, a step is alone again and goes back to the shared record.
+  globalThis.fetch = inner;
+  output = [verdict('i03', 'warn')];
+  await runReviewItems(ctx, run.id, ['i03'], token);
+  assert.deepEqual(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).items, ['i03']);
+});
+
+test('a step says that the model deployment turned a run away for lack of tokens, so that the page runs fewer steps at once', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  const calm = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token));
+  assert.equal('throttled' in calm, false, 'a step that was served says nothing about it');
+
+  const inner = globalThis.fetch;
+  let turnedAway = false;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && !turnedAway) {
+      turnedAway = true;
+      return new Response(JSON.stringify({ id: 'response', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'Rate limit exceeded' }, output: [] }));
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token));
+  assert.equal(answer.throttled, 1);
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the run was repeated, and the check has its verdict');
+});
+
+test('a step that Foundry answered with HTTP 429 before it served it says so too, so that the page runs fewer steps at once', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let refused = false;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && !refused) {
+      refused = true;
+      return new Response(JSON.stringify({ error: { code: 'TooManyRequests', message: 'Too many requests' } }), { status: 429, headers: { 'retry-after': '0' } });
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token));
+  assert.equal(answer.throttled, 1);
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn', 'the request was repeated, and the check has its verdict');
+});
+
+const sessionOf = (rows, agent = 'model', lane = 1) => {
+  const text = rows.AgentArtifact.filter((row) => row.name === `session-${agent}-${lane}`).sort((a, b) => a.part - b.part).map((row) => row.content).join('');
+  return text ? JSON.parse(text) : undefined;
+};
+const conversationsStarted = () => requests.filter(({ target }) => target.includes('/conversations?')).length;
+const firstInputs = () => requests.filter(({ target, init }) => target.includes('/responses?') && typeof JSON.parse(init.body).input === 'string').map(({ init }) => JSON.parse(init.body));
+
+test('quick steps that ask for it go on in one conversation, one after the other, and say so in their trace', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const first = sessionOf(rows);
+  assert.deepEqual([first.steps, first.busy, first.tokens >= 0], [1, false, true]);
+  assert.match(first.conversationId, /^conversation-\d+$/);
+  assert.equal(conversationsStarted(), 1);
+  assert.match(firstInputs()[0].input, /^Use the harness skill tool to load/, 'the first step is told everything');
+
+  requests.length = 0;
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(conversationsStarted(), 0, 'the second step starts no conversation');
+  const [second] = firstInputs();
+  assert.equal(second.conversation, first.conversationId);
+  assert.match(second.input, /^Next step of this review, in the same conversation/);
+  assert.doesNotMatch(second.input, /How to decide the status of each item/);
+  assert.deepEqual([sessionOf(rows).steps, sessionOf(rows).conversationId, sessionOf(rows).busy], [2, first.conversationId, false]);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n');
+  assert.match(events, /conversation: going on in the one of the earlier steps \(step 2, about \d+K tokens in it\)/);
+  assert.match(events, /conversation continued/);
+});
+
+test('a step that does not ask for it, and the checks that run live queries, keep a conversation of their own and leave the session as it was', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  assert.equal(sessionOf(rows), undefined, 'a step that does not ask for it writes and reads no session');
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const kept = sessionOf(rows);
+  for (const [ids, why] of [[['i02'], 'i02 runs live queries'], [['i70'], 'i70 prepares the questions']]) {
+    requests.length = 0;
+    output = ids.map((id) => verdict(id, 'warn'));
+    if (ids[0] === 'i70') output = [tool('record_validation_questions', { cases }), verdict('i70', 'pass')];
+    await runReviewItems(ctx, run.id, ids, token, { session: true });
+    assert.equal(conversationsStarted(), 1, `${why}: its own conversation`);
+    assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+    assert.deepEqual(sessionOf(rows), kept, `${why}: the session is as it was`);
+  }
+});
+
+test('a session that is busy, old, full or of another agent is not gone on in, and the step says why', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const saved = () => rows.AgentArtifact.filter((row) => row.name === 'session-model-1');
+  const stored = sessionOf(rows);
+  const reasons = [
+    [{ busy: true }, /in use, or a step was cut off/],
+    [{ at: Date.now() - 6 * 60_000 }, /idle 6 min, cache expired/],
+    [{ tokens: 60_000 }, /already 60K tokens/],
+    [{ steps: 6 }, /already 6 steps/],
+    [{ conversationId: '' }, /none yet/],
+  ];
+  for (const [change, why] of reasons) {
+    saved().forEach((row) => { row.content = JSON.stringify({ ...stored, ...change }); });
+    requests.length = 0;
+    output = [verdict('i04', 'warn')];
+    await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+    assert.equal(conversationsStarted(), 1, JSON.stringify(change));
+    assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+    assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), new RegExp(`conversation: a new one, kept for the next step \\(the earlier one was not used: ${why.source}`));
+    assert.deepEqual([sessionOf(rows).steps, sessionOf(rows).busy], [1, false], 'the new conversation is the session from now on');
+  }
+  // The agent of the Prep for AI configuration has a session of its own.
+  requests.length = 0;
+  output = [verdict('i23', 'warn')];
+  await runReviewItems(ctx, run.id, ['i23'], token, { session: true });
+  assert.equal(conversationsStarted(), 1);
+  assert.ok(sessionOf(rows, 'prepai'), 'it keeps its own');
+  assert.equal(sessionOf(rows).conversationId === sessionOf(rows, 'prepai').conversationId, false);
+});
+
+test('a step that did not finish all its checks, or failed, does not leave a conversation to go on in', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  assert.ok(sessionOf(rows).conversationId);
+  output = [];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(sessionOf(rows).conversationId, '', 'nothing was recorded: the conversation is not kept');
+  assert.equal(sessionOf(rows).busy, false);
+
+  // A step whose requests fail ends in execution errors, and the conversation that may be half way through a response is not kept either.
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.ok(sessionOf(rows).conversationId);
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) throw new Error('The connection was reset.');
+    return inner(target, init);
+  };
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i05'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i05').status, 'error');
+  assert.equal(sessionOf(rows).conversationId, '');
+  assert.equal(sessionOf(rows).busy, false);
+});
+
+test('steps that run at the same time go on in conversations of their own lane, and two steps of one lane never share one', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const inner = globalThis.fetch;
+  let release;
+  let held = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await held;
+    return inner(target, init);
+  };
+  const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
+  // Two steps at the same time, each in a lane of its own: neither sees the other's conversation, and both keep theirs.
+  output = [verdict('i01', 'warn'), verdict('i04', 'warn')];
+  const first = runReviewItems(ctx, run.id, ['i01'], token, { session: 1 });
+  await until(() => sessionOf(rows, 'model', 1)?.busy === true);
+  const second = runReviewItems(ctx, run.id, ['i04'], token, { session: 2 });
+  await until(() => sessionOf(rows, 'model', 2)?.busy === true);
+  release();
+  await Promise.all([first, second]);
+  const [one, two] = [sessionOf(rows, 'model', 1), sessionOf(rows, 'model', 2)];
+  assert.deepEqual([one.busy, two.busy, one.steps, two.steps], [false, false, 1, 1]);
+  assert.notEqual(one.conversationId, two.conversationId, 'a conversation of each lane');
+  assert.equal(conversationsStarted(), 2);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.concat(JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i04')).events).join('\n'), /conversation \(lane 2\): a new one, kept for the next step/);
+
+  // The next step of each lane goes on in the conversation of that lane.
+  held = Promise.resolve();
+  requests.length = 0;
+  output = [verdict('i05', 'warn'), verdict('i06', 'warn')];
+  await Promise.all([runReviewItems(ctx, run.id, ['i05'], token, { session: 2 }), runReviewItems(ctx, run.id, ['i06'], token, { session: 1 })]);
+  assert.equal(conversationsStarted(), 0, 'both go on');
+  assert.deepEqual(firstInputs().map((body) => body.conversation).sort(), [one.conversationId, two.conversationId].sort());
+  assert.deepEqual([sessionOf(rows, 'model', 1).steps, sessionOf(rows, 'model', 2).steps], [2, 2]);
+  assert.equal(sessionOf(rows, 'model', 1).conversationId, one.conversationId);
+  assert.equal(sessionOf(rows, 'model', 2).conversationId, two.conversationId);
+
+  // Two steps that are given the same lane at the same time (a page that went wrong): the one that comes second finds the conversation in use, and has one of its own.
+  held = new Promise((resolve) => { release = resolve; });
+  requests.length = 0;
+  output = [verdict('i05', 'warn'), verdict('i06', 'warn')];
+  const third = runReviewItems(ctx, run.id, ['i05'], token, { session: 1 });
+  await until(() => sessionOf(rows, 'model', 1)?.busy === true);
+  const fourth = runReviewItems(ctx, run.id, ['i06'], token, { session: 1 });
+  await until(() => rows.AgentArtifact.some((row) => row.name === 'step-trace-i06'));
+  release();
+  await Promise.all([third, fourth]);
+  const events = JSON.parse(await readArtifact(ctx, run.id, 'step-trace-i06')).events.join('\n');
+  assert.match(events, /the earlier one was not used: in use, or a step was cut off/, 'the step that began second has a conversation of its own');
+});
+
+test('only a whole lane number from 1 to 8 asks for a conversation to go on in, and an older page that sends a flag is lane 1', async () => {
+  assert.deepEqual([1, 2, 8, true].map(laneOf), [1, 2, 8, 1]);
+  assert.deepEqual([0, 9, -1, 1.5, '1', '2', null, undefined, false, {}, NaN].map(laneOf), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  for (const unusable of [0, 9, 1.5, '1', false]) await runReviewItems(ctx, run.id, ['i01'], token, { session: unusable });
+  assert.equal(rows.AgentArtifact.some((row) => /^session-/.test(row.name)), false, 'nothing is read or written for a request that names no lane');
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  assert.ok(sessionOf(rows, 'model', 1), 'the flag of the earlier page is lane 1');
+  assert.equal(sessionOf(rows, 'model', 2), undefined);
+});
+
+test('a step that Foundry cannot go on in the earlier conversation for starts a new one from the whole task, and keeps that', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const earlier = sessionOf(rows).conversationId;
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && JSON.parse(init.body).conversation === earlier) {
+      return new Response(JSON.stringify({ error: { code: 'not_found', message: `Conversation '${earlier}' not found.` } }), { status: 404 });
+    }
+    return inner(target, init);
+  };
+  output = [verdict('i04', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i04'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i04').status, 'warn');
+  const now = sessionOf(rows);
+  assert.notEqual(now.conversationId, earlier);
+  assert.equal(now.steps, 1, 'it counts from its own start');
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the conversation of the earlier step could not be gone on in/);
+});
+
+test('a step does not go on in a conversation that read a copy of the model that the review has since replaced', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  const first = sessionOf(rows);
+  assert.equal(first.stamp, (await loadSnapshot(ctx, run.id)).stamp, 'the session says which copy of the model its conversation read');
+  // An applied change or a reload stores a new copy of the model.
+  await writeArtifact(ctx, run.id, 'model-definition', await readArtifact(ctx, run.id, 'model-definition'));
+  assert.notEqual((await loadSnapshot(ctx, run.id)).stamp, first.stamp);
+  requests.length = 0;
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
+  assert.equal(conversationsStarted(), 1, 'the conversation holds files that were replaced, so a new one is started');
+  assert.doesNotMatch(firstInputs()[0].input, /^Next step of this review/);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the earlier one was not used: the model changed since/);
+  const now = sessionOf(rows);
+  assert.notEqual(now.conversationId, first.conversationId);
+  assert.equal(now.stamp, (await loadSnapshot(ctx, run.id)).stamp, 'the new conversation read the new copy');
+  // The step after that goes on in it.
+  requests.length = 0;
+  output = [verdict('i05', 'warn')];
+  await runReviewItems(ctx, run.id, ['i05'], token, { session: true });
+  assert.equal(conversationsStarted(), 0);
+  assert.equal(sessionOf(rows).conversationId, now.conversationId);
+});
+
+test('a step whose closing round fails keeps its verdicts, starts no conversation for them and leaves no conversation to go on in', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [verdict('i01', 'warn')];
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?') && typeof JSON.parse(init.body).input !== 'string') {
+      return new Response(JSON.stringify({ error: { code: 'bad_request', message: 'Unknown call ids: record_item_result' } }), { status: 400 });
+    }
+    return inner(target, init);
+  };
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i01').status, 'warn', 'the verdict was recorded before the closing round');
+  assert.equal(conversationsStarted(), 1, 'no conversation is started for a task that has nothing left in it');
+  assert.equal(sessionOf(rows).conversationId, '', 'a conversation whose results were not handed back is not kept');
+  assert.equal(sessionOf(rows).busy, false);
+  assert.match(JSON.parse(await readArtifact(ctx, run.id, 'step-trace')).events.join('\n'), /the closing round failed/);
+});
+
+test('a step whose verdicts the database refused still gives its conversation back for the next step', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  failing(ctx, { onFindingSelect: () => refuses('HTTP Error 401')() });
+  output = [verdict('i01', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
+  assert.match(answer.saveError, /HTTP Error 401/);
+  const kept = sessionOf(rows);
+  assert.match(kept.conversationId, /^conversation-\d+$/, 'the agent finished its work: it is the database that refused');
+  assert.deepEqual([kept.busy, kept.steps], [false, 1]);
 });
 
 test('a failed agent becomes an execution error that survives reload and cannot produce a complete summary', async () => {
@@ -893,6 +1220,111 @@ test('a complete summary requires all in-scope items and zero execution errors',
   assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /All recorded assessments/);
 });
 
+const itemsOf = (state) => state.sections.flatMap((section) => section.items);
+
+test('a review can leave out the nice-to-have checks: they are not shown, scored or accepted, and including them again brings their results back', async () => {
+  const { ctx, rows } = testStore();
+  const prepared = JSON.parse(await prepareReview(ctx, url, '', token));
+  const { run } = prepared;
+  assert.deepEqual([itemsOf(prepared).length, prepared.scope], [61, { tiers: ['showstopper', 'important', 'nice'], skipped: {} }], 'a review runs every check unless it was given another scope');
+
+  output = [verdict('i01', 'warn')];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  output = [verdict('i04', 'warn')];
+  await runReviewItems(ctx, run.id, ['i04'], token);
+
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  assert.deepEqual(narrowed.scope, { tiers: ['showstopper', 'important'], skipped: { nice: 18 } }, 'the showstoppers always run');
+  assert.equal(itemsOf(narrowed).length, 43);
+  assert.deepEqual(narrowed.results.map((result) => result.itemId), ['i01'], 'the result of a check that is left out is not shown');
+  assert.ok(rows.ReviewFinding.some((row) => row.itemId === 'i04'), 'but it is kept');
+  assert.equal(rows.ReviewRun[0].scope, 'showstopper,important');
+  const { readiness } = narrowed.approval;
+  assert.deepEqual([readiness.tiers.nice.total, readiness.tiers.nice.skipped, readiness.tiers.nice.max, readiness.missing], [0, 18, 0, 42], 'the nice-to-have checks are not scored, and not missing either');
+  assert.match(readiness.caveats[0], /^18 checks were skipped by choice \(nice to have\)/);
+  assert.equal(JSON.parse(await reviewState(ctx, run.id)).scope.skipped.nice, 18, 'the scope is part of the review, so a reload keeps it');
+
+  await assert.rejects(runReviewItems(ctx, run.id, ['i04'], token), /out-of-scope/);
+  await assert.rejects(itemDetails(ctx, run.id, 'i04'), /Run this checklist item/);
+  await assert.rejects(setItemSignoff(ctx, run.id, 'i04', true), /out-of-scope/);
+
+  const widened = JSON.parse(await setReviewScope(ctx, run.id, 'important,nice'));
+  assert.deepEqual([widened.scope.skipped, itemsOf(widened).length, widened.results.map((result) => result.itemId).sort()], [{}, 61, ['i01', 'i04']], 'the result of the check is back');
+  assert.equal(rows.ReviewRun[0].scope, '', 'every kind is the same as no scope');
+  assert.equal(widened.approval.readiness.tiers.nice.skipped, undefined);
+  assert.equal(JSON.parse(await setReviewScope(ctx, run.id, 'important,nice')).scope.tiers.length, 3, 'saying the same again changes nothing');
+
+  await assert.rejects(setReviewScope(ctx, run.id, 'important,optional'), /Unknown kind of check: optional/);
+  await assert.rejects(setReviewScope(ctx, run.id, 'x'.repeat(65)), /Choose which kinds of check to run/);
+  const mandatory = JSON.parse(await setReviewScope(ctx, run.id, ''));
+  assert.deepEqual([mandatory.scope.tiers, itemsOf(mandatory).length], [['showstopper'], 8], 'nothing chosen is only what decides whether the model can be enabled');
+});
+
+test('the summary and the report of a review that left checks out follow what is in scope and say so, and a summary written for another scope is written again', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  const finding = (itemId, status) => ({
+    id: `${run.id}-${itemId}`, owner_id: 'test-owner', runId: run.id, itemId, status,
+    headline: 'Verified', evidence: '- **Fact:** Verified from the definition.', recommendation: '', fixable: false, updatedAt: new Date(),
+  });
+  for (const item of itemsOf(narrowed)) rows.ReviewFinding.push(finding(item.id, 'pass'));
+  // A check that was left out and had failed to finish must not hold the summary back, nor be counted in the report.
+  rows.ReviewFinding.push(finding('i04', 'error'));
+  output = [{ type: 'message', content: [{ type: 'output_text', text: '### Verdict\nEverything that was checked was reviewed.' }] }];
+  await summarizeReview(ctx, run.id);
+  assert.match(lastPrompt(), /the reviewer chose to skip some checks \(18 nice to have checks\).*never present them as missing/s);
+  assert.equal(rows.ReviewRun[0].status, 'complete');
+  const report = JSON.parse(await reviewReport(ctx, run.id));
+  assert.match(report.markdown, /Nice to have checks \| skipped by choice \(18 checks\) \| 0 of 0/);
+  assert.match(report.markdown, /18 checks were skipped by choice \(nice to have\)/);
+  assert.doesNotMatch(report.markdown, /Execution errors: [1-9]/);
+
+  // The summary says what was left out; once the scope changes it no longer describes the review.
+  await setReviewScope(ctx, run.id, 'important,nice');
+  assert.equal(rows.ReviewRun[0].status, 'partial');
+  assert.match(JSON.parse(await reviewReport(ctx, run.id)).markdown, /Partial review[\s\S]*of 61 checks have results/);
+  await assert.rejects(summarizeReview(ctx, run.id), /Retry the failed checks|Run all checklist items/);
+});
+
+test('verdicts that a step handed back before the choice of checks was narrowed are saved with the ones that stay, and the one that is left out stays hidden', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const mine = (itemId) => ({ itemId, status: 'warn', headline: `Finding ${itemId}`, evidence: '- **Column:** A[ID]', recommendation: '- Fix it.', fixable: false });
+  // i01 is an important check and i04 a nice-to-have one, and the choice is narrowed while the page still holds what the step handed back.
+  const sealed = sealVerdicts(ctx, run.id, [mine('i01'), mine('i04')]);
+  await setReviewScope(ctx, run.id, 'important');
+  const answer = JSON.parse(await saveReviewFindings(ctx, run.id, sealed.payload, sealed.seal));
+  assert.deepEqual([...answer.saved].sort(), ['i01', 'i04'], 'neither verdict is refused because of the other');
+  assert.deepEqual(answer.results.map((result) => result.itemId), ['i01'], 'the one that is left out is not shown');
+  assert.ok(rows.ReviewFinding.some((row) => row.itemId === 'i04'), 'but it is kept for when the check is included again');
+  const unknown = sealVerdicts(ctx, run.id, [mine('i99')]);
+  await assert.rejects(saveReviewFindings(ctx, run.id, unknown.payload, unknown.seal), /out-of-scope/, 'a check that is not in this review at all is still refused');
+});
+
+test('a summary that was written while the checks to run changed is not kept as the summary of the review', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const narrowed = JSON.parse(await setReviewScope(ctx, run.id, 'important'));
+  for (const item of itemsOf(narrowed)) {
+    rows.ReviewFinding.push({
+      id: `${run.id}-${item.id}`, owner_id: 'test-owner', runId: run.id, itemId: item.id, status: 'pass',
+      headline: 'Verified', evidence: '- **Fact:** Verified from the definition.', recommendation: '', fixable: false, updatedAt: new Date(),
+    });
+  }
+  output = [{ type: 'message', content: [{ type: 'output_text', text: '### Verdict\nEverything that was checked was reviewed.' }] }];
+  const original = globalThis.fetch;
+  // Another tab includes the nice-to-have checks while the agent writes the summary.
+  globalThis.fetch = async (target, init) => {
+    if (String(target).includes('/responses?')) await setReviewScope(ctx, run.id, 'important,nice');
+    return original(target, init);
+  };
+  await assert.rejects(summarizeReview(ctx, run.id), /The checks to run changed while the summary was written/);
+  assert.notEqual(rows.ReviewRun[0].status, 'complete', 'the review is not complete: checks of the new scope have no result');
+  assert.equal(rows.ReviewRun[0].scope, '');
+  assert.ok(!rows.AgentArtifact.some((row) => row.name === 'summary'), 'no summary was stored');
+});
+
 test('actionable findings carry the route of the change they ask for; a stale fixable flag on a user setting becomes a draft', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
@@ -1030,6 +1462,30 @@ test('a block of two minutes on Power BI is not waited for by the page: the step
   await runReviewItems(ctx, run.id, ['i25'], token);
   assert.equal(exports(), 1, 'the next step uses what was kept and does not ask again');
   assert.match(lastPrompt(), /- Verified answers: 1 configured/);
+});
+
+test('steps of one review that run at the same time ask Power BI for the verified answers once, and leave the stored copy whole', async () => {
+  const { ctx } = testStore();
+  mcpBlockedUntil = Date.now() + 120_000;
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const first = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.equal(first.state, 'unavailable');
+  mcpBlockedUntil = undefined;
+  await writeArtifact(ctx, run.id, 'copilot-service', JSON.stringify({ ...first, reason: first.reason.replace(/until: .*? \(UTC\)/, `until: ${blockedWords(Date.now() - 60_000)} (UTC)`) }));
+  verifiedExport = JSON.stringify({
+    contractVersion: 1,
+    verifiedAnswers: [{ verifiedAnswerId: 'a1', daxQuery: 'EVALUATE ROW("v", [Total])', questions: ['What is the total?'], status: 'translated', error: null, filters: [] }],
+  });
+  const exports = () => requests.filter(({ init }) => /ExportVerifiedAnswers/.test(String(init.body))).length;
+  output = [verdict('i24', 'pass'), verdict('i25', 'pass')];
+  // Two steps that both need the answers begin together, as when the page runs two steps at a time.
+  const [one, two] = await Promise.all([runReviewItems(ctx, run.id, ['i24'], token), runReviewItems(ctx, run.id, ['i25'], token)]);
+  assert.deepEqual([JSON.parse(one).errors, JSON.parse(two).errors], [{}, {}]);
+  assert.equal(exports(), 1, 'the second step takes the reading of the first instead of asking Power BI again');
+  const kept = JSON.parse(await readArtifact(ctx, run.id, 'copilot-service'));
+  assert.deepEqual([kept.state, kept.verifiedAnswers.length], ['read', 1], 'the stored copy can be read, and says what Power BI said');
+  const traces = await Promise.all(['step-trace', 'step-trace-i24', 'step-trace-i25'].map((name) => readArtifact(ctx, run.id, name).catch(() => '')));
+  assert.match(traces.join('\n'), /were read by another step \(1\)/);
 });
 
 test('a block that ends within seconds is waited for while the model loads, and a block that is still on is not asked about by a step', async () => {

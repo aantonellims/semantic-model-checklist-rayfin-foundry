@@ -21,6 +21,26 @@ export const MIN_CAPACITY = 300;
 // The version of a model that is named without one, or undefined when it is not one of the models above.
 export const versionOf = (model) => MODEL_VERSIONS[model];
 
+// How much the model thinks before it answers (the reasoning effort). "default" leaves it to the model; any other level is written into the definition of every agent, and the service says
+// whether the model accepts it (the models differ in the levels they take, and a few do not take one at all).
+export const DEFAULT_REASONING_EFFORT = 'default';
+export const REASONING_EFFORTS = [DEFAULT_REASONING_EFFORT, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+// What a run publishes when it is not asked for an effort and the environment has none recorded: the model's own ("default"), which every validation ran with and which read the most
+// checks as flaws in the measurements (docs/validation.md). "low" is an option: on the demo models a review took about 40 % less time and cost about 20 % less, with the same readiness card, and
+// the runs at "low" flagged fewer of the checks that call for judgement, which three runs at each effort could not separate from the spread between two runs. A level that the model does not take
+// with the agents is found out when the first agent is published (the run stops and names --reasoning-effort default).
+export const UNASKED_REASONING_EFFORT = DEFAULT_REASONING_EFFORT;
+
+// Why a reasoning effort cannot be used, or undefined when it can.
+export const reasoningProblem = (value) => (REASONING_EFFORTS.includes(value) ? undefined : `--reasoning-effort must be one of ${REASONING_EFFORTS.join(', ')} (it was "${String(value).slice(0, 40)}").`);
+
+// The effort an agent definition carries: none for "default" (or for no choice), so that a definition without a choice is the one that was always published.
+export const effortOf = (value) => (value && value !== DEFAULT_REASONING_EFFORT ? value : undefined);
+
+// A rerun keeps the effort that is deployed unless another is asked for, so that an effort chosen once is not undone by a rerun that does not mention it.
+export const rememberedEffort = (asked, recorded) => asked ?? (REASONING_EFFORTS.includes(recorded) ? recorded : UNASKED_REASONING_EFFORT);
+
 // The name of the model deployment a run uses: the one that was chosen, else "checklist-<model without dots>", as infra/modules/foundry.bicep makes it.
 export const deploymentNameFor = ({ model, modelDeployment }) => modelDeployment ?? `checklist-${String(model).replace(/\./g, '')}`;
 

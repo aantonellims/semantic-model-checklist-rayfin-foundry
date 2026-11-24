@@ -249,6 +249,22 @@ test('the name under which a trace is kept is made of letters and digits only, h
   assert.equal(stored.state, 'finished');
 });
 
+test('a step that runs next to another step of its review writes its heartbeat under its own name and leaves the shared record alone', async () => {
+  const { ctx } = testStore();
+  const alone = startStepTrace(ctx, RUN, ['i01'], { heartbeatMs: 20 });
+  await until(() => read(ctx), 'the shared record');
+  const beside = startStepTrace(ctx, RUN, ['i02', 'i04'], { heartbeatMs: 20, concurrent: true });
+  const own = await until(() => readArtifact(ctx, RUN, 'step-trace-i02-i04').then((value) => JSON.parse(value)), 'the record of the second step');
+  assert.deepEqual(own.items, ['i02', 'i04']);
+  assert.equal(own.state, 'running');
+  assert.deepEqual((await read(ctx)).items, ['i01'], 'the first step is not overwritten');
+  await beside.finish('answered');
+  assert.equal(JSON.parse(await readArtifact(ctx, RUN, 'step-trace-i02-i04')).state, 'finished');
+  assert.deepEqual((await read(ctx)).items, ['i01'], 'the shared record is still the first step’s');
+  await alone.finish('answered');
+  assert.equal((await read(ctx)).state, 'finished');
+});
+
 test('the agent gets what is left of the invocation, never more than a step and never less than half a minute', () => {
   assert.equal(agentBudget(1_000, 1_000), 190_000);
   assert.equal(agentBudget(0, 5_000), 190_000);

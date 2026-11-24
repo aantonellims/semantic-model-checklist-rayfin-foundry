@@ -6,7 +6,7 @@ import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinit
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
 import { deterministicId, ownerId, readArtifact, readArtifactOptional, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
+import { agentForSection, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries, readServiceCopilotAfterBlock } from './powerbi.js';
@@ -20,11 +20,14 @@ import { failedVerdict, keptEvidence, openVerdicts, sealVerdicts, type Verdict }
 import { parseProgress, progressLine, progressView, serializeProgress } from './progress.js';
 import { boundWorkspaceName } from './workspaceName.js';
 import { publicError } from './errors.js';
-import { checklist, findings, loadRun, scoped } from './runs.js';
+import { checklist, findings, loadRun, scoped, scopeText, scopeTiers, skippedCounts } from './runs.js';
+import { TIERS, TIER_LABELS, type Tier } from './readiness.js';
 import { hasRunIdentity, invalidateStaleSignoff, remediationReport, remediationState, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { verifyModelAccess } from './approval.js';
 import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, validateUserToken } from './userAuth.js';
 import { withRoute } from './routes.js';
+import { describeUsage, type TokenUsage } from './usage.js';
+import { claimSession, laneOf, releaseSession } from './session.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -62,7 +65,7 @@ function decodeFiles(value: unknown): Map<string, string> {
 const configuredModel = (ctx: StoreContext) => requiredSecret(ctx, 'FOUNDRY_MODEL_DEPLOYMENT');
 
 export async function hostedState(ctx: StoreContext): Promise<string> {
-  const runs = await withRetry('find the last review', () => ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt'])
+  const runs = await withRetry('find the last review', () => ctx.getDataClient().ReviewRun.select(['id', 'displayName', 'modelUrl', 'dataAgentUrl', 'agentModel', 'status', 'createdAt', 'scope'])
     .orderBy({ createdAt: 'desc' }).first(SCANNED_REVIEWS).execute());
   const latest = runs[0];
   // The app offers the last review for resuming only when it can be continued: it finished loading and records who started it.
@@ -244,16 +247,58 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   for (const pending of [runRead, resultsRead, remediation]) pending.catch(() => undefined);
   const run = await runRead;
   const results = await resultsRead;
+  const sections = scoped(run.dataAgentUrl, run.scope);
+  // The findings of checks that the review leaves out stay in the database (running them again later brings them back) but are not part of what the page shows.
+  const inScope = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
     : [];
-  return JSON.stringify({ run, sections: scoped(run.dataAgentUrl), results: results.map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0, ...(await remediation) });
+  return JSON.stringify({
+    run, sections, scope: scopeView(run), results: results.filter((row) => inScope.has(row.itemId)).map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0, ...(await remediation),
+  });
+}
+
+/** What the page needs to say which checks a review runs: the kinds of check that it runs, and how many checks of each kind it leaves out. */
+function scopeView(run: { dataAgentUrl: string; scope?: string | null }) {
+  return { tiers: TIERS.filter((tier) => scopeTiers(run.scope).has(tier)), skipped: skippedCounts(run.dataAgentUrl, run.scope) };
+}
+
+/**
+ * Changes which kinds of check the review runs (the showstoppers always run). Checks of a kind that is left out keep their results in the database, but they are
+ * no longer part of the review: they are not shown, not scored and not asked for. The summary and the approval follow what is in scope, so a summary that was
+ * written for another scope is written again.
+ */
+export async function setReviewScope(ctx: StoreContext, id: string, scope: string): Promise<string> {
+  if (typeof scope !== 'string' || scope.length > 64) throw new Error('Choose which kinds of check to run.');
+  const named = scope.split(',').map((part) => part.trim()).filter(Boolean);
+  const unknown = named.find((part) => !(TIERS as readonly string[]).includes(part));
+  if (unknown) throw new Error(`Unknown kind of check: ${unknown.slice(0, 40)}.`);
+  const run = await loadRun(ctx, id);
+  const next = scopeText(new Set(['showstopper', ...named] as Tier[]));
+  if ((run.scope ?? '') !== next) {
+    await withRetry('change the checks to run', () => ctx.getDataClient().ReviewRun.update({ id }, { scope: next, ...(run.status === 'complete' ? { status: 'partial' } : {}) }), { kind: 'write' });
+  }
+  return await reviewState(ctx, id);
 }
 
 /** What one invocation shares with the function that wraps it: when it began and when it must answer, its trace once the caller is known to own the run, the verdicts once the agent has given them, and whether the step went wrong. */
-interface StepState { startedAt: number; deadlineMs: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean }
+interface StepState {
+  startedAt: number; deadlineMs: number; trace?: StepTrace; pending?: PendingVerdicts; problem?: boolean;
+  /** Another step of the same review was already running in this process when this one began. */
+  concurrent?: boolean;
+  /** How many times the model deployment turned a run of this step away for lack of tokens. */
+  throttled?: number;
+  /** The lane of the page (from 1) whose conversation the quick checks of this step go on in, or 0 when the page did not ask for one (see session.ts). */
+  session?: number;
+}
 /** The agent's work as it exists between the end of its run and the moment it is saved. */
-interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean }
+interface PendingVerdicts { verdicts: Verdict[]; errors: Record<string, string>; tools: string[]; capacityLimited?: boolean; throttled?: number; usage?: TokenUsage }
+/** The steps of each review that are running in this process: a step that begins while another one runs writes its trace under a name of its own (see stepTrace.ts). */
+const runningSteps = new Map<string, number>();
+/** The steps of each review that are renewing the reading of the verified answers in this process: they take turns (see `renewService`). */
+const renewals = new Map<string, Promise<void>>();
+/** What the loop of the agent says when the model deployment had no tokens left for a run, when every repeat of it was used up, and when Foundry itself answered a request with HTTP 429. */
+const RATE_LIMITED = /the model deployment is rate limited|rate limit exceeded|\bHTTP 429\b/i;
 
 /** The platform ends an invocation at 250 s and the page stops waiting at 245 s: a step answers before either, so one that is stuck can still say where. */
 const STEP_DEADLINE_MS = 230_000;
@@ -287,10 +332,12 @@ function dataCalls(note: (event: string, unusual?: boolean) => void, expired?: (
   return { observer, stats, summary: () => (said() ? `database calls: ${stats.repeated} repeated, ${stats.slow} slow, the slowest ${Math.round(stats.slowestMs / 1000)}s` : undefined) };
 }
 
-export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number } = {}): Promise<string> {
-  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS };
+export async function runReviewItems(ctx: StoreContext, id: string, itemIds: string[], userToken: string, options: { deadlineMs?: number; session?: number } = {}): Promise<string> {
+  const step: StepState = { startedAt: Date.now(), deadlineMs: options.deadlineMs ?? STEP_DEADLINE_MS, session: laneOf(options.session) };
   const calls = dataCalls((event, unusual) => step.trace?.note(event, unusual), () => Date.now() - step.startedAt > step.deadlineMs - NO_RETRY_LAST_MS);
   return observeData(calls.observer, async () => {
+    step.concurrent = (runningSteps.get(id) ?? 0) > 0;
+    runningSteps.set(id, (runningSteps.get(id) ?? 0) + 1);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<string>((resolve, reject) => {
       timer = setTimeout(() => {
@@ -320,6 +367,8 @@ export async function runReviewItems(ctx: StoreContext, id: string, itemIds: str
       throw error;
     } finally {
       clearTimeout(timer);
+      const left = (runningSteps.get(id) ?? 1) - 1;
+      if (left > 0) runningSteps.set(id, left); else runningSteps.delete(id);
     }
   });
 }
@@ -329,6 +378,8 @@ function unsavedAnswer(ctx: StoreContext, id: string, step: StepState, pending: 
   return JSON.stringify({
     unsaved: sealVerdicts(ctx, id, pending.verdicts, { ...step.trace?.describe(), saveError }), saveError, errors: pending.errors, tools: pending.tools,
     ...(pending.capacityLimited ? { capacityLimited: true } : {}),
+    ...(pending.throttled ? { throttled: pending.throttled } : {}),
+    ...(pending.usage ? { usage: pending.usage } : {}),
   });
 }
 
@@ -338,8 +389,13 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   }
   await requireRunIdentity(ctx, id, validateUserToken(userToken, requiredUserAuth(ctx)));
   // Only a caller that owns the run gets a trace, and the trace is the one place that shows where a step that disappeared stopped.
-  step.trace = startStepTrace(ctx, id, itemIds, { opening: [describeTokenWindow(ctx.accessToken)] });
+  step.trace = startStepTrace(ctx, id, itemIds, { opening: [describeTokenWindow(ctx.accessToken)], concurrent: step.concurrent });
   const note = (event: string, unusual?: boolean) => step.trace?.note(event, unusual);
+  // The loop of the agent tells when the model deployment turned a run away for lack of tokens: the page runs fewer steps at once when it did.
+  const progress = (event: string, unusual?: boolean) => {
+    if (RATE_LIMITED.test(event)) step.throttled = (step.throttled ?? 0) + 1;
+    note(event, unusual);
+  };
   // Fail fast, with a clear message, if the token is not genuine or the user has lost access to the model. The access check goes to Power BI and
   // the stored model comes from the database: neither waits for the other, and nothing of the model is used before the check has passed.
   const known = await loadRun(ctx, id);
@@ -348,7 +404,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   note('access confirmed');
   const { run, model, info, queries } = openModel(known, snapshot, userToken);
   note('model loaded');
-  const sections = scoped(run.dataAgentUrl);
+  const sections = scoped(run.dataAgentUrl, run.scope);
   const valid = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
   if (itemIds.some((item) => !valid.has(item))) throw new Error('Unknown or out-of-scope checklist item.');
   const targets = sections.filter((section) => section.items.some((item) => itemIds.includes(item.id)));
@@ -384,7 +440,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const dataAgentFiles = async (): Promise<{ url: string; files: Map<string, string> } | undefined> => run.dataAgentUrl
     ? { url: run.dataAgentUrl, files: decodeFiles(JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'data-agent-definition'), 'base64'))))) }
     : undefined;
-  const recorded = async () => (itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await saved()).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined);
+  const recorded = async () => (itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await saved()).filter((row) => valid.has(row.itemId)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined);
   const [questions, dataAgent, savedFindings] = await Promise.all([questionSet(), dataAgentFiles(), recorded()]);
   const data = ctx.getDataClient();
   // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the invocation.
@@ -397,13 +453,20 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     return await Promise.all(workspaces.map((workspace) => readGitConnection(userToken, workspace.id, workspace.label)));
   };
   // A first reading of the verified answers that Power BI refused (it blocks a caller that asks too often, for a minute or two) is asked again by a step that needs them, so that one
-  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow.
-  const renewService = async (): Promise<void> => {
-    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+  // refused request does not leave every one of those checks saying "could not be read". A reading that works is kept for the steps that follow. Steps of one review that run at
+  // the same time take turns: the stored copy is replaced as a whole, so two of them writing it at once would leave it incomplete, and a step that comes second finds the reading
+  // of the first and takes it instead of asking Power BI again.
+  const renewNow = async (): Promise<void> => {
+    const stored = await readArtifactOptional(ctx, id, COPILOT_SERVICE_ARTIFACT).then((text) => (text === undefined ? undefined : decodeServiceCopilot(JSON.parse(text)))).catch(() => undefined);
+    if (stored?.state === 'read') {
+      model.service = stored;
+      note(`the verified answers, which could not be read when the model was loaded, were read by another step (${stored.verifiedAnswers.length})`);
+      return;
+    }
     const again = await readServiceCopilotAfterBlock(() => new PowerBiQueries({
       workspaceId: model.workspaceId, modelId: model.modelId, modelName: info.displayName,
       getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
-    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service.reason });
+    }), { waitUpToMs: STEP_BLOCK_WAIT_MS, ms: 40_000, earlier: model.service?.reason });
     if (again.state !== 'read') {
       const until = blockedUntil(again.reason);
       note(`the verified answers could still not be read: ${until === undefined ? (again.reason ?? 'Power BI did not answer') : `Power BI blocks the export until ${new Date(until).toISOString().slice(11, 19)} UTC`}`.slice(0, 220), true);
@@ -413,23 +476,56 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     note(`the verified answers, which could not be read when the model was loaded, were read now (${again.verifiedAnswers.length})`);
     await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(again)).catch(() => console.error('Could not save the verified answers that were read again.'));
   };
-  const [, reportScan, git] = await Promise.all([
+  const renewService = async (): Promise<void> => {
+    if (model.service?.state !== 'unavailable' || !itemIds.some((item) => VERIFIED_ANSWER_ITEMS.has(item))) return;
+    const turn = (renewals.get(id) ?? Promise.resolve()).then(renewNow, renewNow);
+    renewals.set(id, turn);
+    try {
+      await turn;
+    } finally {
+      if (renewals.get(id) === turn) renewals.delete(id);
+    }
+  };
+  // The quick checks of a step go on in the conversation that the quick checks of the earlier steps of this agent in the same lane left, when the page asks for it. A step of heavy
+  // checks and one that starts the question set are a conversation of their own, as they always were. Steps that run at the same time are in lanes of their own, so they never share one.
+  const agentKey = agentForSection(targets[0].id);
+  const quick = !itemIds.includes('i70') && targets[0].items.filter((item) => itemIds.includes(item.id)).every((item) => item.heavy !== true);
+  const lane = step.session ?? 0;
+  const claiming = lane > 0 && quick;
+  const [, reportScan, git, , claimed] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
-    scanReports(), readGit(), renewService(),
+    scanReports(), readGit(), renewService(), claiming ? claimSession(ctx, id, agentKey, undefined, snapshot.stamp, lane) : undefined,
   ]);
   const budget = agentBudget(step.startedAt);
   note(`evidence ready; the agent starts with ${Math.round(budget / 1000)}s`);
-  const result = await (async () => {
-    try {
-      return await reviewSection(foundryClient(ctx), {
-        section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
-        timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: note,
-      });
-    } finally {
-      await queries.close();
-    }
-  })();
+  if (claiming) {
+    const where = lane > 1 ? ` (lane ${lane})` : '';
+    note(claimed?.earlier
+      ? `conversation${where}: going on in the one of the earlier steps (step ${claimed.earlier.steps + 1}, about ${Math.round(claimed.earlier.tokens / 1000)}K tokens in it)`
+      : claimed ? `conversation${where}: a new one, kept for the next step (the earlier one was not used: ${claimed.why})` : `conversation${where}: its own, the earlier conversation could not be read or marked`);
+  }
+  let result: Awaited<ReturnType<typeof reviewSection>>;
+  try {
+    result = await (async () => {
+      try {
+        return await reviewSection(foundryClient(ctx), {
+          section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
+          timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: progress,
+          ...(claimed ? { session: { conversationId: claimed.earlier?.conversationId } } : {}),
+        });
+      } finally {
+        await queries.close();
+      }
+    })();
+  } catch (error) {
+    // A step that failed leaves a conversation that may be half way through a response: it is not gone on in.
+    if (claimed) await within(5_000, releaseSession(ctx, id, agentKey, undefined, undefined, lane).catch(() => undefined), undefined);
+    throw error;
+  }
   note(`agent finished: ${result.findings.size} of ${itemIds.length} verdicts${result.failures.size ? `, ${result.failures.size} without one` : ''}`);
+  // What the model deployment counted for this step: the one place that shows what a step cost, and the page adds it up for the review.
+  const usage = result.usage.responses ? result.usage : undefined;
+  if (usage) note(`agent usage: ${describeUsage(usage)}`);
   if (result.capacityLimited) note('Fabric refused the requests of this step because the capacity is over its limits: the checks without a verdict are execution errors', true);
   const changed: { itemId: string; status: string }[] = [];
   if (result.questions) {
@@ -443,13 +539,26 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     changed.push(...outdated.map((previous) => ({ itemId: previous.itemId, status: 'error' })));
   }
   const verdicts = itemIds.map((itemId) => result.findings.get(itemId) ?? failedVerdict(itemId, result.failures.get(itemId)));
+  // A run that gave up for lack of tokens says so in the reason of its checks, whether or not the loop of the agent counted it.
+  const throttled = step.throttled ?? ([...result.failures.values()].some((reason) => RATE_LIMITED.test(reason)) ? 1 : 0);
   // The trace of a step with an execution error is kept: the next step replaces the record that shows what went wrong.
   step.problem = verdicts.some((verdict) => verdict.status === 'error');
   // From here the agent's work exists only in memory. If the database refuses it (a session that ended during a long step, a service
   // that did not answer), the verdicts travel back in the answer and the page saves them, so the checks are not run again. The question
   // set of i70 is saved on its own, so a step that prepares it keeps the plain failure.
-  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited };
+  const pending = result.questions ? undefined : { verdicts, errors: Object.fromEntries(result.failures), tools: result.toolCalls.slice(0, 40), capacityLimited: result.capacityLimited, throttled, usage };
   step.pending = pending;
+  // What the next quick step may go on in: the conversation this one ended in, when it finished every check it was given, left nothing owed to it and nothing half done.
+  const keepSession = async () => {
+    if (!claimed) return;
+    const conversationId = Object.values(result.conversations)[0];
+    const clean = conversationId !== undefined && result.reusable && result.failures.size === 0 && !result.capacityLimited;
+    // A step that could not go on in the earlier conversation (and so started another) counts from its own start.
+    const same = claimed.earlier !== undefined && claimed.earlier.conversationId === conversationId;
+    const held = usage ? usage.input - usage.cached + usage.output : 0;
+    await releaseSession(ctx, id, agentKey, clean ? { conversationId, steps: (same ? claimed.earlier?.steps ?? 0 : 0) + 1, tokens: (same ? claimed.earlier?.tokens ?? 0 : 0) + held, stamp: snapshot.stamp } : undefined, undefined, lane)
+      .catch(() => console.error('Could not save the conversation of this step for the next one.'));
+  };
   let kept: string[] = [];
   try {
     const saved = await saveVerdicts(ctx, id, verdicts);
@@ -459,6 +568,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     if (!pending) throw error;
     step.problem = true;
     note(`the verdicts were not saved: ${publicError(error)}`, true);
+    // The agent's work is whole and only the database refused it: the conversation is still given back, when the database lets it be.
+    await within(5_000, keepSession(), undefined);
     try {
       return unsavedAnswer(ctx, id, step, pending, error);
     } catch {
@@ -472,6 +583,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const spare = () => Math.max(2_000, step.startedAt + step.deadlineMs - TAIL_MARGIN_MS - Date.now());
   await within(spare(), Promise.all([
     withdrawStaleSignoffs(ctx, id, changed),
+    keepSession(),
     ...Object.entries(result.conversations).map(([itemId, conversationId]) => writeArtifact(ctx, id, `conversation-${itemId}`, JSON.stringify({ itemId, conversationId }))
       .catch(() => console.error('Could not save a conversation reference.'))),
   ]), undefined);
@@ -486,6 +598,10 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     ...(readBack.state ?? { stateUnavailable: true }), errors: Object.fromEntries(result.failures), kept, tools: result.toolCalls.slice(0, 40),
     // Said so that the page stops the run: every other step would be refused as well, and each would only keep the capacity busy longer.
     ...(result.capacityLimited ? { capacityLimited: true } : {}),
+    // Said so that the page runs fewer steps at once: the model deployment cannot serve as many conversations as the page started.
+    ...(throttled ? { throttled } : {}),
+    // Said so that the page can add up what the run used of the model deployment.
+    ...(usage ? { usage } : {}),
   });
 }
 
@@ -568,8 +684,10 @@ export async function saveReviewFindings(ctx: StoreContext, id: string, payload:
   const calls = dataCalls(() => undefined);
   return await observeData(calls.observer, async () => {
     const run = await loadRun(ctx, id);
-    const inScope = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
-    if (verdicts.some((verdict) => !inScope.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
+    // Every check of the review is accepted, whichever kinds it runs now: verdicts that a step handed back before the choice was narrowed are still the agent's work, and are
+    // kept (hidden, like those of any other check that is left out) instead of being refused together with the ones that stay.
+    const known = new Set(scoped(run.dataAgentUrl).flatMap((section) => section.items.map((item) => item.id)));
+    if (verdicts.some((verdict) => !known.has(verdict.itemId))) throw new Error('Unknown or out-of-scope checklist item.');
     const saved = await saveVerdicts(ctx, id, verdicts, { notAfter: producedAt });
     // The step could not write its own trace to the database it lost; what it knew about itself is left here, where it can be read.
     const trace = Object.keys(diagnostics).length
@@ -586,17 +704,27 @@ export async function saveReviewFindings(ctx: StoreContext, id: string, payload:
 
 export async function itemDetails(ctx: StoreContext, id: string, itemId: string): Promise<string> {
   const run = await loadRun(ctx, id);
-  const item = scoped(run.dataAgentUrl).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
+  const item = scoped(run.dataAgentUrl, run.scope).flatMap((section) => section.items).find((candidate) => candidate.id === itemId);
   const finding = (await findings(ctx, id)).find((candidate) => candidate.itemId === itemId);
   if (!item || !finding) throw new Error('Run this checklist item before opening its details.');
   return renderItemHtml(item, { ...finding, progressText: progressLine(finding.status, finding.progress) });
 }
 
+/** What the executive summary is told about the checks that the review left out by choice, so that it says so instead of presenting them as missing. */
+function skippedNote(run: { dataAgentUrl: string; scope?: string | null }): string | undefined {
+  const skipped = skippedCounts(run.dataAgentUrl, run.scope);
+  const kinds = TIERS.filter((tier) => skipped[tier]).map((tier) => `${skipped[tier]} ${TIER_LABELS[tier].toLowerCase()}`);
+  return kinds.length
+    ? `Scope: the reviewer chose to skip some checks (${kinds.join(' and ')} checks), so they are not in the table above. Say so in one short plain sentence at the end of the Verdict, and never present them as missing, failing or forgotten.`
+    : undefined;
+}
+
 export async function summarizeReview(ctx: StoreContext, id: string): Promise<string> {
   const run = await loadRun(ctx, id);
   const info = { displayName: run.displayName };
-  const sections = scoped(run.dataAgentUrl);
-  const rows = await findings(ctx, id);
+  const sections = scoped(run.dataAgentUrl, run.scope);
+  const inScope = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
+  const rows = (await findings(ctx, id)).filter((row) => inScope.has(row.itemId));
   if (sections.some((section) => section.items.some((item) => !rows.some((row) => row.itemId === item.id)))) {
     throw new Error('Run all checklist items before generating the executive summary.');
   }
@@ -607,9 +735,12 @@ export async function summarizeReview(ctx: StoreContext, id: string): Promise<st
   }]);
   const summary = await summarizeFindings(foundryClient(ctx), {
     sections, info, timeoutMs: SUMMARY_TIMEOUT_MS,
-    findings: new Map(completed),
+    findings: new Map(completed), skipped: skippedNote(run),
   });
   if (!summary.trim()) throw new Error('The agent returned an empty summary. Retry summary generation.');
+  // The summary tells what was checked: when the choice of checks changed meanwhile (in another tab) it is the summary of another review, and it is not kept.
+  const after = await loadRun(ctx, id);
+  if (scopeText(scopeTiers(after.scope)) !== scopeText(scopeTiers(run.scope))) throw new Error('The checks to run changed while the summary was written. Write the summary again.');
   await writeArtifact(ctx, id, 'summary', summary);
   await ctx.getDataClient().ReviewRun.update({ id }, { status: 'complete' });
   return summary;
@@ -617,13 +748,15 @@ export async function summarizeReview(ctx: StoreContext, id: string): Promise<st
 
 export async function reviewReport(ctx: StoreContext, id: string): Promise<string> {
   const run = await loadRun(ctx, id);
-  const rows = await findings(ctx, id);
-  const total = scoped(run.dataAgentUrl).reduce((sum, section) => sum + section.items.length, 0);
+  const sections = scoped(run.dataAgentUrl, run.scope);
+  const inScope = new Set(sections.flatMap((section) => section.items.map((item) => item.id)));
+  const rows = (await findings(ctx, id)).filter((row) => inScope.has(row.itemId));
+  const total = sections.reduce((sum, section) => sum + section.items.length, 0);
   const summary = run.status === 'complete'
     ? await readArtifact(ctx, id, 'summary')
     : `### Partial review\n${rows.length} of ${total} checks have results. The executive summary is not yet available.`;
   const report = {
-    sections: scoped(run.dataAgentUrl), results: Object.fromEntries(rows.map((row) => [row.itemId, { ...row, progressText: progressLine(row.status, row.progress) }])),
+    sections, results: Object.fromEntries(rows.map((row) => [row.itemId, { ...row, progressText: progressLine(row.status, row.progress) }])),
     info: { displayName: run.displayName }, summary,
   };
   const { renderReport } = await import('./core/reportMarkdown.js');

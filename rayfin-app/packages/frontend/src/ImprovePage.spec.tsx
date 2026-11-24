@@ -7,6 +7,7 @@ import { forgetAllProposals, leftProposal, PROPOSAL_WAIT_MS, startedProposal, ty
 import { improveTiming } from '@/improve/timing';
 import { useImprove } from '@/improve/use-improve';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
+import { PARALLEL_KEY } from '@/review-schedule';
 import {
   RUN, SCRIPTS, SUGGESTION, WORKSPACE_ID, MODEL_ID, MADE_AGAIN, backup, change, createBackend, draftProposal, operation, pageProps, planItem, proposal, reviewProposal, statePayload, type Backend, type ProposalPayload, type StatePayload,
 } from '@/test/fixtures-improve';
@@ -16,6 +17,8 @@ import type { PageProps } from '@/page-contracts';
 vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/session-recovery')>()), reloadApp: vi.fn(), READ_PAUSES_MS: [0, 0] }));
 
 const unauthorized = () => Object.assign(new Error('HTTP Error 401'), { status: 401 });
+/** What the server says when the model deployment turns a proposal away for lack of tokens (functions/src/foundry.ts). */
+const RATE_LIMIT_TEXT = 'The model deployment is out of capacity for the moment (rate limit exceeded). Completed results are saved; run the check again in a minute. If it keeps happening, the owner of the app can raise the capacity of the model deployment (see "Model quota" in the README).';
 const timedOut = () => new Error('Request timed out after 245000ms');
 const blockedProposal = (): ProposalPayload => proposal({
   id: 'p-blocked', itemId: 'i18', title: 'Change a data source', risk: 'blocked', summary: 'Points a table at another source.',
@@ -69,12 +72,15 @@ const typeName = (value: string) => fireEvent.change(within(screen.getByRole('di
 
 const downloads: { blob: Blob; name: string }[] = [];
 const readBlob = (blob: Blob) => new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(blob); });
-const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs, slowLoadMs: improveTiming.slowLoadMs };
+const original = { pollMs: improveTiming.pollMs, retryMs: improveTiming.retryMs, recoverMs: improveTiming.recoverMs, slowLoadMs: improveTiming.slowLoadMs, throttleMs: improveTiming.throttleMs };
 
 beforeEach(() => {
   improveTiming.pollMs = 1;
   improveTiming.retryMs = 1;
   improveTiming.recoverMs = 1;
+  improveTiming.throttleMs = 1;
+  // One step at a time unless a spec says otherwise: "Propose all quick wins" then asks for one proposal after another.
+  localStorage.setItem(PARALLEL_KEY, '1');
   forgetAllProposals();
   forgetAllDrafts();
   downloads.length = 0;
@@ -89,10 +95,12 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(PARALLEL_KEY);
   improveTiming.pollMs = original.pollMs;
   improveTiming.retryMs = original.retryMs;
   improveTiming.recoverMs = original.recoverMs;
   improveTiming.slowLoadMs = original.slowLoadMs;
+  improveTiming.throttleMs = original.throttleMs;
   forgetAllProposals();
   forgetAllDrafts();
   vi.restoreAllMocks();
@@ -721,6 +729,136 @@ describe('step 2: the plan', () => {
     expect(alert).toHaveTextContent('1 proposal is ready. Stopped at "Columns have clear names": The agent did not finish in time.');
     expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i16', 'i17']);
     expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeEnabled();
+  });
+
+  describe('with more than one step at the same time on the Review page', () => {
+    beforeEach(() => { localStorage.setItem(PARALLEL_KEY, '2'); });
+
+    it('prepares two proposals at the same time, starts the next one as soon as one is ready, and ends with every proposal listed', async () => {
+      const gates = [hold(), hold(), hold()];
+      const { backend } = await ready(withProposals(proposal()), {}, (made) => {
+        made.before = async (name) => { if (name === 'improvePropose') await gates[made.named('improvePropose').length - 1].promise; };
+      });
+      expect(screen.getByText('The agent can work through 3 items 2 at a time. You can stop after the current ones.')).toBeVisible();
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(2));
+      expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i17', 'i30']);
+      expect(await screen.findByText(/Proposal 2 of 3:/)).toBeVisible();
+      expect(screen.getByText(/and 1 more at the same time/)).toBeVisible();
+      expect(screen.getByRole('progressbar', { name: 'Quick wins done' })).toHaveAttribute('value', '0');
+      expect(screen.getAllByText('Working...')).toHaveLength(2);
+      expect(screen.getByRole('button', { name: 'Stop after the current ones' })).toBeEnabled();
+      await act(async () => gates[1].release());
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(3));
+      expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i17', 'i30', 'i40']);
+      expect(await screen.findByRole('button', { name: 'View the proposal for AI instructions are set' })).toBeEnabled();
+      expect(screen.getByRole('progressbar', { name: 'Quick wins done' })).toHaveAttribute('value', '1');
+      await act(async () => { gates[0].release(); gates[2].release(); });
+      expect(await screen.findByText('3 proposals are ready below.')).toBeVisible();
+      for (const title of ['Columns have clear names', 'AI instructions are set', 'The Data Agent has instructions']) expect(screen.getByRole('button', { name: `View the proposal for ${title}` })).toBeEnabled();
+      expect(screen.queryByRole('progressbar', { name: 'Quick wins done' })).toBeNull();
+    });
+
+    it('does not take the list that an answer carries, because an answer that comes late carries an older list: the list is read again', async () => {
+      const { backend } = await ready(withProposals(proposal()), {}, (made) => {
+        made.after.improvePropose = (answered) => ({ ...answered, state: { ...answered.state, proposals: [] } });
+      });
+      click('Propose all quick wins');
+      expect(await screen.findByText('3 proposals are ready below.')).toBeVisible();
+      expect(backend.named('improveState').length).toBeGreaterThan(1);
+      for (const title of ['Columns have clear names', 'AI instructions are set', 'The Data Agent has instructions']) expect(screen.getByRole('button', { name: `View the proposal for ${title}` })).toBeEnabled();
+    });
+
+    it('stops starting proposals at the first failure, lets the ones that are being prepared finish and keeps them, and says what went wrong', async () => {
+      const slow = hold();
+      const { backend } = await ready(withProposals(proposal()), {}, (made) => {
+        made.before = async (name, input) => {
+          if (name !== 'improvePropose') return;
+          if (input.itemId === 'i17') throw new Error('The agent did not finish in time.');
+          await slow.promise;
+        };
+      });
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(2));
+      await act(async () => slow.release());
+      expect(await screen.findByRole('alert')).toHaveTextContent('1 proposal is ready. Stopped at "Columns have clear names": The agent did not finish in time. If the model deployment is the limit, choose fewer steps at the same time under Checks to run on the Review page');
+      expect(backend.named('improvePropose').map((call) => call.input.itemId)).toEqual(['i17', 'i30']);
+      expect(screen.getByRole('button', { name: 'View the proposal for AI instructions are set' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Propose: Columns have clear names' })).toBeEnabled();
+    });
+
+    it('can be told to stop after the current ones: nothing else is started, and what was made is said', async () => {
+      const gate = hold();
+      const { backend } = await ready({}, {}, (made) => { made.before = async (name) => { if (name === 'improvePropose') await gate.promise; }; });
+      expect(screen.getByText('The agent can work through 4 items 2 at a time. You can stop after the current ones.')).toBeVisible();
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(2));
+      click('Stop after the current ones');
+      expect(screen.getByRole('button', { name: 'Stopping after the current ones...' })).toBeDisabled();
+      await act(async () => gate.release());
+      expect(await screen.findByText('2 proposals are ready. Stopped as you asked: the rest were not started.')).toBeVisible();
+      expect(backend.named('improvePropose')).toHaveLength(2);
+      expect(screen.getByRole('button', { name: 'Propose all quick wins' })).toBeEnabled();
+    });
+
+    it('stops when the deployment still turns a proposal away at one at a time, and does not suggest fewer steps then', async () => {
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = (name, input) => { if (name === 'improvePropose' && input.itemId === 'i17') throw new Error(RATE_LIMIT_TEXT); };
+      });
+      click('Propose all quick wins');
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('Stopped at "Columns have clear names": The model deployment is out of capacity for the moment (rate limit exceeded).');
+      expect(alert).not.toHaveTextContent('choose fewer steps at the same time');
+      expect(backend.named('improvePropose').filter((call) => call.input.itemId === 'i17')).toHaveLength(2);
+    });
+
+    it('steps down by one and asks again for the proposal that the model deployment turned away, and says so', async () => {
+      localStorage.setItem(PARALLEL_KEY, '3');
+      let turnedAway = false;
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = (name, input) => { if (name === 'improvePropose' && input.itemId === 'i17' && !turnedAway) { turnedAway = true; throw new Error(RATE_LIMIT_TEXT); } };
+      });
+      click('Propose all quick wins');
+      expect(await screen.findByText(/4 proposals are ready below\./)).toBeVisible();
+      expect(screen.getByText(/the proposals were prepared 2 at a time instead of 3\. To prepare more at the same time, raise the capacity of the model deployment/)).toBeVisible();
+      expect(screen.queryByRole('alert')).toBeNull();
+      const asked = backend.named('improvePropose').map((call) => call.input.itemId).sort();
+      expect(asked).toEqual(['i16', 'i17', 'i17', 'i30', 'i40']);
+      for (const title of ['Measures have descriptions', 'Columns have clear names', 'AI instructions are set', 'The Data Agent has instructions']) expect(screen.getByRole('button', { name: `View the proposal for ${title}` })).toBeEnabled();
+    });
+
+    it('asks again, one at a time, for a proposal that was turned away on the last lane that was running', async () => {
+      let turnedAway = false;
+      const slow = hold();
+      const { backend } = await ready({}, {}, (made) => {
+        made.before = async (name, input) => {
+          if (name !== 'improvePropose' || input.itemId !== 'i17' || turnedAway) return;
+          turnedAway = true;
+          await slow.promise;
+          throw new Error(RATE_LIMIT_TEXT);
+        };
+      });
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose').length).toBeGreaterThanOrEqual(4));
+      await act(async () => slow.release());
+      expect(await screen.findByText(/4 proposals are ready below\./)).toBeVisible();
+      expect(screen.getByText(/the proposals were prepared one at a time instead of 2/)).toBeVisible();
+      expect(backend.named('improvePropose').filter((call) => call.input.itemId === 'i17')).toHaveLength(2);
+    });
+
+    it('prepares as many as the Review page runs steps at the same time, and never more than three', async () => {
+      localStorage.setItem(PARALLEL_KEY, '4');
+      const gate = hold();
+      const { backend } = await ready({}, {}, (made) => { made.before = async (name) => { if (name === 'improvePropose') await gate.promise; }; });
+      expect(screen.getByText('The agent can work through 4 items 3 at a time. You can stop after the current ones.')).toBeVisible();
+      click('Propose all quick wins');
+      await waitFor(() => expect(backend.named('improvePropose')).toHaveLength(3));
+      await settled();
+      expect(backend.named('improvePropose')).toHaveLength(3);
+      await act(async () => gate.release());
+      expect(await screen.findByText('4 proposals are ready below.')).toBeVisible();
+      expect(backend.named('improvePropose')).toHaveLength(4);
+    });
   });
 
   it('turns off Propose and says why when the Foundry agents are not ready', async () => {

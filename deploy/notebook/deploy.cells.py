@@ -78,6 +78,9 @@ github_token_secret = ""        # a private repository without a zip: the Azure 
 # ---- What is deployed, and where ----------------------------------------------------------------------------------------------------------
 environment = "smchecklist"     # 3 to 20 lowercase letters or digits; every name the deployment creates starts from it
 location = "swedencentral"      # Azure region of the Foundry resources
+model = ""                      # blank: gpt-6.1-terra, which every validated journey ran on. Others (gpt-6.1-sol, gpt-5.4, or your own; gpt-6.2-sol does not run with the agents): docs/deployment.md, "Which model and which effort"
+model_version = ""              # blank: the version of the models that document names; any other model needs its version (az cognitiveservices model list --location <region>)
+reasoning_effort = ""           # blank: default, the model's own effort. Or low (a review about 40 % quicker and 20 % cheaper, and possibly more lenient on judgement checks: docs/deployment.md), none, minimal, medium, high or xhigh, written into all eight agents (the model must take it)
 model_capacity = ""             # blank: 600 thousand tokens per minute for the model deployment, or what is free when that is less (300 at least); a number sets it exactly
 fabric_capacity_name = ""       # blank: the only active Fabric capacity you can use (with several, the run stops and lists them); the demo models go on the capacity of the deployment
 workspace_name = ""             # blank: the workspace "Semantic Model Checklist" (created when it does not exist, used as it is when it does); name another one for a second environment
@@ -461,14 +464,18 @@ REACHABILITY = [
     ("Microsoft Graph", "https://graph.microsoft.com/"),
     ("Fabric API", "https://api.fabric.microsoft.com/"),
 ]
-PARAMETER_NAMES = ("mode", "environment", "repo", "ref", "github_token_secret", "subscription_id", "tenant_id", "location", "model_capacity",
+PARAMETER_NAMES = ("mode", "environment", "repo", "ref", "github_token_secret", "subscription_id", "tenant_id", "location", "model", "model_version", "reasoning_effort", "model_capacity",
                    "fabric_capacity_name", "workspace_name", "model_writes", "grant_admin_consent", "build_demo_models", "demo_workspace_name", "source_zip",
                    "sp_client_id_secret", "sp_client_secret_secret")
+REASONING_EFFORTS = ("default", "none", "minimal", "low", "medium", "high", "xhigh")
 # The options of the project's scripts that a parameter sets: (parameter, option, the scripts that take it). An empty parameter leaves the option out.
 VALUE_OPTIONS = [
     ("subscription_id", "--subscription", ("preflight", "provision", "deploy-rayfin")),
     ("environment", "--environment", ("preflight", "provision", "deploy-rayfin", "deploy-agents")),
     ("location", "--location", ("preflight", "provision")),
+    ("model", "--model", ("preflight", "provision")),
+    ("model_version", "--model-version", ("preflight", "provision")),
+    ("reasoning_effort", "--reasoning-effort", ("provision", "deploy-agents")),
     ("model_capacity", "--model-capacity", ("preflight", "provision")),
     ("fabric_capacity_name", "--capacity-name", ("preflight", "deploy-rayfin")),
     ("workspace_name", "--workspace-name", ("deploy-rayfin",)),
@@ -540,6 +547,12 @@ def read_parameters(values):
         problems.append("tenant_id must be a tenant GUID or a domain name")
     if not re.fullmatch(r"[a-z0-9]+", p["location"]):
         problems.append("location must be an Azure region name such as swedencentral")
+    if p["model"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", p["model"]):
+        problems.append("model must be blank or the name of a model, such as gpt-6.1-terra")
+    if p["model_version"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", p["model_version"]):
+        problems.append("model_version must be blank or the version of the model, such as 2026-10-26")
+    if p["reasoning_effort"] and p["reasoning_effort"] not in REASONING_EFFORTS:
+        problems.append(f'reasoning_effort must be blank or one of {", ".join(REASONING_EFFORTS)} (it is "{p["reasoning_effort"][:40]}")')
     if p["model_capacity"] and not re.fullmatch(r"[1-9][0-9]*", p["model_capacity"]):
         problems.append("model_capacity must be blank or a whole number greater than 0")
     if p["model_writes"] not in ("enabled", "disabled"):

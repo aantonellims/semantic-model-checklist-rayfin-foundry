@@ -6,7 +6,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import { testStore, slowDatabase, userToken, USER_OID } from './helpers/store.mjs';
 import { resourceDir } from '../dist/resources.js';
 import { deterministicId, readArtifact } from '../dist/store.js';
-import { prepareReview, reviewState } from '../dist/review.js';
+import { prepareReview, reviewState, setReviewScope } from '../dist/review.js';
 import {
   hooks, improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore, improveSaveContext,
   improveState, modelWrites, previewSharedProposal,
@@ -349,6 +349,25 @@ test('a changed finding invalidates a proposal and prevents exporting or applyin
   await assert.rejects(improveExport(ctx, runId, [`${made.proposalId}@${selected.revision}`], token), /model, finding, or business context changed/);
   await assert.rejects(improveApply(ctx, runId, [`${made.proposalId}@${selected.revision}`], 'Test model', token), /model, finding, or business context changed/);
   assert.equal(model.updates.length, 0);
+});
+
+test('a proposal for a check that the review leaves out is neither shown nor taken, and is back when the check is included again', async () => {
+  const { ctx, runId } = await reviewed();
+  const kept = await proposeEdit(ctx, runId, 'i09', [describe(), finish('Describes the measure')]);
+  const left = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const chosen = [selection(kept), selection(left)];
+  // i09 is a showstopper and i13 an important check: leaving the important ones out leaves only the first.
+  await setReviewScope(ctx, runId, '');
+  const narrowed = await stateOf(ctx, runId);
+  assert.deepEqual(narrowed.proposals.map((entry) => entry.itemId), ['i09']);
+  assert.deepEqual(narrowed.plan.map((entry) => entry.itemId), ['i09']);
+  const bundle = JSON.parse(await improveExport(ctx, runId, chosen, token)).export;
+  assert.deepEqual(bundle.included, [kept.proposalId]);
+  assert.deepEqual(bundle.skipped.map((entry) => [entry.proposalId, entry.reason]), [[left.proposalId, 'Its check is left out of this review.']]);
+  await assert.rejects(improveApply(ctx, runId, [selection(left)], 'Test model', token), /Its check is left out of this review\. Reload the page and choose again/);
+  assert.equal(model.updates.length, 0);
+  await setReviewScope(ctx, runId, 'important');
+  assert.deepEqual((await stateOf(ctx, runId)).proposals.map((entry) => entry.itemId).sort(), ['i09', 'i13'], 'what was made is still there');
 });
 
 test('changing business context invalidates the shared proposal before export or apply', async () => {
@@ -819,9 +838,9 @@ test('the improvement plan is read in two rounds of database calls however many 
   const { slow, asked, answerRound } = slowDatabase(ctx);
 
   const state = improveState(slow, runId);
-  // Round one: the review, the stored model, the findings, the list of proposals, the backups, the change log, the operation, the answers of the user and the reports that were read.
+  // Round one: the review, the stored model, the findings, the list of proposals (the stored names that start like a proposal), the backups, the change log, the operation, the answers of the user and the reports that were read.
   await answerRound(9);
-  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-index', 'AgentArtifact:improve-operation', 'AgentArtifact:improve-report-usage', 'AgentArtifact:model-definition']);
+  assert.deepEqual(asked.filter((entry) => entry.startsWith('AgentArtifact:')).sort(), ['AgentArtifact:improve-context', 'AgentArtifact:improve-operation', 'AgentArtifact:improve-proposal-*', 'AgentArtifact:improve-report-usage', 'AgentArtifact:model-definition']);
   // Round two: the three proposals the list names, all at once.
   await answerRound(3);
   const body = JSON.parse(await state).state;

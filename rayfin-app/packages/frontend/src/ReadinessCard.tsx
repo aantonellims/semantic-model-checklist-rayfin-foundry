@@ -62,15 +62,18 @@ const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
 
 /** "14 of 36 pass, 8 warn, 2 fail": how a tier stands, and how far along its open checks are when some of them counted what is already in place. */
 function tierResult(tier: TierSummary): string {
-  if (!tier.applicable) return tier.total ? 'None applies' : 'None in this review';
+  if (!tier.applicable) return tier.total ? 'None applies' : tier.skipped ? `Skipped by choice (${tier.skipped} ${tier.skipped === 1 ? 'check' : 'checks'})` : 'None in this review';
   const standing = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])].join(', ');
-  return tier.counted && tier.inPlace !== undefined ? `${standing} · ${tier.counted} counted what is in place: ${tier.inPlace} % on average` : standing;
+  const counted = tier.counted && tier.inPlace !== undefined ? `${standing} · ${tier.counted} counted what is in place: ${tier.inPlace} % on average` : standing;
+  return tier.skipped ? `${counted} · ${tier.skipped} skipped by choice` : counted;
 }
 
 const points = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 
 type PartProps = { name: string; result: string; earned: number; max: number; action?: ReactNode };
 function Part({ name, result, earned, max, action }: PartProps) {
+  // A kind of check that was left out has no points to earn: it is named, and has no bar.
+  if (max <= 0) return <li className="text-sm"><span className="font-semibold text-slate-900">{name}</span> <span className="text-slate-600">{result}</span></li>;
   const full = earned / max >= 0.8;
   return (
     <li className="space-y-1.5">
@@ -188,6 +191,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               A check that passes earns its whole share. A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it). A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise; a showstopper that still fails but that you marked done earns at least half, until a run confirms it. A check that does not apply is left out, and a check without a result earns nothing.
               An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper still fails, while one is cleared only by your word,
               or while the last evaluation is below its threshold: it is held at {HIGH_AT - 1} then, and never lower than the points that were earned. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
+              {Object.values(tiers).some((tier) => tier.skipped) && ' Checks that you chose to skip are not scored: when a whole kind is skipped, its points are left out and the score is read out of the points of the kinds that were checked.'}
             </p>
           </details>
         </div>

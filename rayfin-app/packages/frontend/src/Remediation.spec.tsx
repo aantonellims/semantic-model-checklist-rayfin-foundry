@@ -77,7 +77,7 @@ describe('remediation sign-off', () => {
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
     expect(screen.getByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
     fireEvent.click(screen.getAllByRole('button', { name: 'Re-run' })[1]);
-    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemIds: ['i03'], userToken: tokenPattern }, expect.anything()));
+    await waitFor(() => expect(api.runReviewItems.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemIds: ['i03'], userToken: tokenPattern, session: 0 }, expect.anything()));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
     expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
   });

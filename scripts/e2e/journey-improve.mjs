@@ -20,6 +20,8 @@ export async function improvePhase(world) {
   report.startPhase('3. Improve: plan, context, proposals, export' + (target.writable ? ', apply and restore' : ''));
   // The statuses before any change, for the comparison after the apply (the Review phase keeps them when it ran; otherwise the resumed review is read now).
   state.reviewRows ??= await view.reviewRows();
+  // The proposals of "Propose all quick wins" follow the steps at the same time of the Review page, which the browser keeps: --parallel sets them here too (a journey that starts from the Improve page has not been through the Review page).
+  if (options.parallel) await page.evaluate((steps) => localStorage.setItem('smc.review.parallel', String(steps)), options.parallel);
 
   await step('The Improve page opens with a plan, grouped by the sections of the Review', async (entry) => {
     await openImprove(world);
@@ -78,13 +80,16 @@ export async function improvePhase(world) {
     grounded: /How this answers the check/.test(cardText),
   });
   if (options.quickWins) {
-    await step('The agent works through all the quick wins, one after another, and every one ends with a proposal or the reason for none', async (entry) => {
+    await step('The agent works through all the quick wins, and every one ends with a proposal or the reason for none', async (entry) => {
       const began = Date.now();
       const all = page.getByRole('button', { name: /^Propose all quick wins/ });
       // A review that already has its proposals (an earlier journey made them and nothing was applied since) has none left to ask for: they are used as they are.
       if ((await all.count()) && await all.isEnabled()) {
+        // The line above the button says how many proposals are prepared at the same time: "... 3 at a time ..." or "... one after another ...".
+        const note = await page.getByText(/The agent can work through/).first().innerText();
+        report.metric('Improve: proposals at the same time', /(\d+) at a time/.exec(note)?.[1] ?? '1');
         await all.click();
-        const stop = page.getByRole('button', { name: /^Stop after this one/ });
+        const stop = page.getByRole('button', { name: /^Stop after (this one|the current ones)/ });
         await stop.waitFor({ timeout: 60_000 });
         await waitFor(async () => (await stop.count()) === 0, { timeout: options.quickWinsMinutes * 60_000, every: 10_000, label: 'the quick wins to be proposed' });
       } else {

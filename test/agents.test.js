@@ -111,6 +111,46 @@ test('an agent published on another model deployment is not reported as unchange
   assert.throws(() => verifyNativeDefinition({ ...published, model: undefined }, agent, skills, 'checklist-gpt-54'), /runs on no model deployment/);
 });
 
+test('the reasoning effort is written into every agent only when one was chosen, so that a definition without a choice is the one that was always published', () => {
+  const plain = buildNativeProject(skills).definitions;
+  for (const unset of [undefined, 'default', '']) {
+    const rendered = buildNativeProject(skills, { reasoningEffort: unset }).definitions;
+    for (const agent of manifest.agents) {
+      assert.equal('reasoning' in rendered[agent.name], false, `${agent.key}: no setting for ${JSON.stringify(unset)}`);
+      assert.equal(definitionHash(rendered[agent.name]), definitionHash(plain[agent.name]), `${agent.key}: the same hash, so nothing is published again`);
+    }
+  }
+  const chosen = buildNativeProject(skills, { reasoningEffort: 'low' }).definitions;
+  for (const agent of manifest.agents) {
+    assert.deepEqual(chosen[agent.name].reasoning, { effort: 'low' }, agent.key);
+    assert.notEqual(definitionHash(chosen[agent.name]), definitionHash(plain[agent.name]), `${agent.key}: another effort is another definition, which is published`);
+    assert.notEqual(definitionHash(chosen[agent.name]), definitionHash(buildNativeProject(skills, { reasoningEffort: 'high' }).definitions[agent.name]));
+    // Nothing else of the definition changes.
+    const { reasoning, ...rest } = chosen[agent.name];
+    assert.deepEqual(rest, plain[agent.name]);
+    assert.deepEqual(reasoning, { effort: 'low' });
+  }
+  assert.equal(parseNativeArgs(['--reasoning-effort', 'medium']).reasoningEffort, 'medium');
+  assert.equal(parseNativeArgs([]).reasoningEffort, undefined, 'without the option the recorded effort applies');
+  assert.throws(() => parseNativeArgs(['--reasoning-effort', 'extreme']), /--reasoning-effort must be one of default, none, minimal, low, medium, high, xhigh/);
+  assert.throws(() => parseNativeArgs(['--reasoning-effort']), /Missing value/);
+});
+
+test('what is published must carry the effort that was asked for: an agent that kept an old one, or that the service did not keep it for, is not reported as done', () => {
+  const agent = manifest.agents.find((agent) => agent.key === 'model');
+  const plain = buildNativeProject(skills).definitions[agent.name];
+  const low = buildNativeProject(skills, { reasoningEffort: 'low' }).definitions[agent.name];
+  // Not asked about: nothing is compared (the callers that only check the harness and the Skills).
+  verifyNativeDefinition(low, agent, skills, undefined);
+  verifyNativeDefinition(low, agent, skills, undefined, { reasoningEffort: 'low' });
+  verifyNativeDefinition(plain, agent, skills, undefined, { reasoningEffort: undefined });
+  verifyNativeDefinition(plain, agent, skills, undefined, { reasoningEffort: 'default' });
+  verifyNativeDefinition({ ...plain, reasoning: { effort: null } }, agent, skills, undefined, { reasoningEffort: 'default' });
+  assert.throws(() => verifyNativeDefinition(plain, agent, skills, undefined, { reasoningEffort: 'low' }), /has no reasoning effort, not "low" \(the service did not keep it\)/);
+  assert.throws(() => verifyNativeDefinition(low, agent, skills, undefined, { reasoningEffort: 'high' }), /has the reasoning effort "low", not "high"/);
+  assert.throws(() => verifyNativeDefinition(low, agent, skills, undefined, { reasoningEffort: 'default' }), /has the reasoning effort "low", not the model's own/);
+});
+
 test('the deployment selects its own azd environment before it publishes, because the extensions resolve the default one', () => {
   const source = fs.readFileSync(path.join(root, 'scripts', 'deploy-agents.mjs'), 'utf8');
   const created = source.indexOf("command(['env', 'new', nativeEnvironment");

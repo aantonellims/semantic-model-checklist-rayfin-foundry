@@ -15,8 +15,10 @@ type Props = {
   checked: boolean;
   /** How many checks have to be run again because a change from this page made their result out of date: an empty plan is not "nothing to do" then. */
   rerun: number;
-  /** The item the agent is working on right now. */
-  working: string; progress?: Progress; stopping: boolean;
+  /** The items the agent is working on right now. */
+  working: readonly string[]; progress?: Progress; stopping: boolean;
+  /** How many proposals "Propose all quick wins" prepares at the same time. */
+  lanes: number;
   /** Something is running (here or in the shell): actions that start work are off. */
   disabled: boolean; canPropose: boolean; proposeBlock: string;
   error?: string; note?: string; runId: string;
@@ -79,7 +81,7 @@ function RouteLegend() {
 }
 
 /** Step 2: the findings that need action, by the checklist section they belong to and with who can act on each, and the way to ask the agent about one of them or about all the quick ones. */
-export function PlanList({ plan, proposals, sections, checked, rerun, working, progress, stopping, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
+export function PlanList({ plan, proposals, sections, checked, rerun, working, progress, stopping, lanes, disabled, canPropose, proposeBlock, error, note, runId, onPropose, onProposeAll, onStop, onView, onOpenFinding, onGoToReview }: Props) {
   const headingId = useId();
   const groups = groupPlanBySection(plan, sections);
   const quick = plan.filter((item) => isQuickWin(item, proposals));
@@ -87,6 +89,7 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
   const blockers = plan.filter((item) => item.critical && item.status === 'fail').map((item) => item.itemId);
   const workable = plan.some((item) => item.proposable && QUICK_ROUTES.includes(item.route));
   const proposing = !!progress;
+  const together = Math.min(lanes, quick.length);
   const stopButton = useRef<HTMLButtonElement>(null);
   const allButton = useRef<HTMLButtonElement>(null);
   const was = useRef(false);
@@ -118,19 +121,19 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
         <div className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3">
           {proposing ? (
             <div role="status" aria-live="polite" className="min-w-[16rem] flex-1 space-y-2">
-              <p className="text-sm text-slate-900">Proposal {progress.index} of {progress.total}: <strong className="font-semibold">{checkTitle(progress.title)}</strong></p>
-              <progress aria-label="Quick wins done" className="meter" value={progress.index - 1} max={progress.total} />
+              <p className="text-sm text-slate-900">Proposal {progress.index} of {progress.total}: <strong className="font-semibold">{checkTitle(progress.title)}</strong>{progress.alongside > 0 ? ` and ${progress.alongside} more at the same time` : ''}</p>
+              <progress aria-label="Quick wins done" className="meter" value={progress.done} max={progress.total} />
             </div>
           ) : (
             <p className="min-w-[16rem] flex-1 text-sm leading-relaxed text-slate-600">
               <strong className="font-semibold text-slate-900">Quick wins.</strong>{' '}
               {quick.length
-                ? `The agent can work through ${quick.length === 1 ? '1 item' : `${quick.length} items`} one after another. You can stop after the current one.`
+                ? `The agent can work through ${quick.length === 1 ? '1 item' : `${quick.length} items`} ${together > 1 ? `${together} at a time` : 'one after another'}. You can stop after ${together > 1 ? 'the current ones' : 'the current one'}.`
                 : workable ? 'Every item the agent can work on already has an up-to-date proposal.' : 'The agent has nothing it can propose for these items. Open a finding to see what to do.'}
             </p>
           )}
           {proposing
-            ? <button ref={stopButton} type="button" className={stop} disabled={stopping} onClick={onStop}><Square className="size-3.5" aria-hidden />{stopping ? 'Stopping after this one...' : 'Stop after this one'}</button>
+            ? <button ref={stopButton} type="button" className={stop} disabled={stopping} onClick={onStop}><Square className="size-3.5" aria-hidden />{stopping ? `Stopping after ${lanes > 1 ? 'the current ones' : 'this one'}...` : `Stop after ${lanes > 1 ? 'the current ones' : 'this one'}`}</button>
             : <button ref={allButton} type="button" className={primary} disabled={disabled || !canPropose || !quick.length} onClick={() => onProposeAll(quick)}><Sparkles className="size-4" aria-hidden />Propose all quick wins</button>}
         </div>
       )}
@@ -146,7 +149,7 @@ export function PlanList({ plan, proposals, sections, checked, rerun, working, p
         <CheckGroup key={section.id} title={section.title} count={items.length}>
           <ul className="divide-y divide-slate-100">
             {items.map((item) => (
-              <Row key={item.itemId} item={item} proposal={proposalFor(item, proposals)} working={working === item.itemId} disabled={disabled} canPropose={canPropose}
+              <Row key={item.itemId} item={item} proposal={proposalFor(item, proposals)} working={working.includes(item.itemId)} disabled={disabled} canPropose={canPropose}
                 onPropose={() => onPropose(item)} onView={() => { const proposal = proposalFor(item, proposals); if (proposal) onView(proposal); }} onOpenFinding={() => onOpenFinding(item.itemId)} />
             ))}
           </ul>

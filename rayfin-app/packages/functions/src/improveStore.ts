@@ -105,7 +105,8 @@ export function contextText(context: ImproveContext): string {
 // ---- Proposals ----
 
 export const proposalId = (runId: string, itemId: string): string => deterministicId(`improve:${runId}:${itemId}`);
-const proposalArtifact = (id: string) => `improve-proposal-${id}`;
+const PROPOSAL_PREFIX = 'improve-proposal-';
+const proposalArtifact = (id: string) => `${PROPOSAL_PREFIX}${id}`;
 
 function parseOps(value: unknown): ChangeOp[] {
   if (!Array.isArray(value)) return [];
@@ -164,28 +165,35 @@ export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
   };
 }
 
-async function readIndex(ctx: StoreContext, runId: string): Promise<{ id: string; itemId: string }[]> {
-  const raw = await readOptional(ctx, runId, 'improve-index');
-  if (raw === undefined) return [];
-  try {
-    const value: unknown = JSON.parse(raw);
-    return Array.isArray(value) ? value.flatMap((entry) => isRecord(entry) && typeof entry.id === 'string' && typeof entry.itemId === 'string' ? [{ id: entry.id, itemId: entry.itemId }] : []).slice(0, MAX_PROPOSALS) : [];
-  } catch {
-    return [];
-  }
+/**
+ * The proposals of a review are the artifacts whose name starts with the prefix: each one is stored under a name of its own, and nothing else lists
+ * them. A list kept in one more artifact would be read and rewritten by every proposal that is saved, and proposals that are prepared at the same time
+ * (the Improve page asks for several together) would overwrite each other's entries, or leave two copies of a stored row that the list is rebuilt from.
+ */
+async function proposalIds(ctx: StoreContext, runId: string): Promise<string[]> {
+  const rows = await withRetry('list the proposals', () => ctx.getDataClient().AgentArtifact.select(['name'])
+    .where({ referenceId: { eq: runId }, name: { startsWith: PROPOSAL_PREFIX }, part: { eq: 0 } }).first(MAX_PROPOSALS * 2).execute());
+  return [...new Set(rows.map((row) => row.name.slice(PROPOSAL_PREFIX.length)))];
 }
 
-const writeIndex = async (ctx: StoreContext, runId: string, index: { id: string; itemId: string }[]) =>
-  await writeArtifact(ctx, runId, 'improve-index', JSON.stringify(index));
+/** A proposal that another call is still writing has some of its rows only: it is not there yet, and the next read has it. */
+async function readProposalText(ctx: StoreContext, runId: string, id: string): Promise<string | undefined> {
+  try {
+    return await readOptional(ctx, runId, proposalArtifact(id));
+  } catch (error) {
+    if (error instanceof Error && /artifact is incomplete/.test(error.message)) return undefined;
+    throw error;
+  }
+}
 
 /** How many proposals are read at once: enough that a database that answers slowly costs one wait for all of them, not one each, and few enough not to crowd it. */
 const READ_LANES = 8;
 
 export async function listProposals(ctx: StoreContext, runId: string): Promise<StoredProposal[]> {
-  const index = await readIndex(ctx, runId);
-  const stored = await pool(index, READ_LANES, ({ id }) => readOptional(ctx, runId, proposalArtifact(id)));
+  const ids = await proposalIds(ctx, runId);
+  const stored = await pool(ids, READ_LANES, (id) => readProposalText(ctx, runId, id));
   const found: StoredProposal[] = [];
-  index.forEach(({ id }, position) => {
+  ids.forEach((id, position) => {
     const raw = stored[position];
     if (raw === undefined) return;
     try {
@@ -199,17 +207,12 @@ export async function listProposals(ctx: StoreContext, runId: string): Promise<S
 }
 
 export async function saveProposal(ctx: StoreContext, runId: string, proposal: StoredProposal): Promise<void> {
-  const index = (await readIndex(ctx, runId)).filter((entry) => entry.id !== proposal.id);
-  if (index.length >= MAX_PROPOSALS) throw new Error('There are too many proposals for this review. Discard some first.');
+  const others = (await proposalIds(ctx, runId)).filter((id) => id !== proposal.id);
+  if (others.length >= MAX_PROPOSALS) throw new Error('There are too many proposals for this review. Discard some first.');
   await writeArtifact(ctx, runId, proposalArtifact(proposal.id), JSON.stringify(proposal));
-  await writeIndex(ctx, runId, [...index, { id: proposal.id, itemId: proposal.itemId }]);
 }
 
 export async function deleteProposals(ctx: StoreContext, runId: string, ids: string[]): Promise<void> {
-  const drop = new Set(ids);
-  const index = await readIndex(ctx, runId);
-  const kept = index.filter((entry) => !drop.has(entry.id));
-  if (kept.length !== index.length) await writeIndex(ctx, runId, kept.length ? kept : []);
   for (const id of ids) await deleteArtifact(ctx, runId, proposalArtifact(id));
 }
 

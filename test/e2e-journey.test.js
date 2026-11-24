@@ -94,6 +94,29 @@ test('the Improve phase can use the quick wins of the page, with a wait of its o
   assert.throws(() => parseE2eArgs([...base, '--quick-wins-minutes', '0']), /whole number of at least 1/);
 });
 
+test('the Review phase can be told how many steps to run at the same time and which kinds of check to leave out, and nothing else can', () => {
+  const defaults = parseE2eArgs(base);
+  assert.deepEqual([defaults.parallel, defaults.skip], [undefined, undefined], 'the page decides unless it is told');
+  assert.equal(parseE2eArgs([...base, '--parallel', '1']).parallel, 1);
+  assert.equal(parseE2eArgs([...base, '--parallel', '4']).parallel, 4);
+  for (const value of ['0', '5', 'x', '2.5']) assert.throws(() => parseE2eArgs([...base, '--parallel', value]), /--parallel must be a whole number from 1 to 4/, value);
+  assert.deepEqual(parseE2eArgs([...base, '--skip', 'nice']).skip, ['nice']);
+  assert.deepEqual(parseE2eArgs([...base, '--skip', 'nice,important']).skip, ['important', 'nice'], 'in the order of the kinds, whatever the order given');
+  for (const value of ['showstopper', 'important,optional', '']) assert.throws(() => parseE2eArgs([...base, '--skip', value]), /--skip takes a list of important, nice/, value);
+  assert.deepEqual(parseE2eArgs([...base, '--phases', 'review,improve', '--parallel', '3', '--skip', 'nice']).phases, ['review', 'improve']);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--parallel', '2']), /--parallel belongs to the review and improve phases/);
+  assert.equal(parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3000', '--parallel', '3']).parallel, 3, 'the proposals of the quick wins follow it too');
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'improve', '--url', 'http://127.0.0.1:3000', '--skip', 'nice']), /belong to the review phase/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--skip', 'nice']), /belong to the review phase/);
+  assert.equal(parseE2eArgs(base).reuse, undefined, 'the page decides unless it is told');
+  assert.equal(parseE2eArgs([...base, '--reuse', 'on']).reuse, true);
+  assert.equal(parseE2eArgs([...base, '--reuse', 'off']).reuse, false, 'off is a choice too: the page may start with the box on');
+  assert.equal(parseE2eArgs([...base, '--reuse', 'on', '--parallel', '3']).parallel, 3, 'each of the steps at the same time has conversations of its own');
+  for (const value of ['yes', 'true', '1', 'ON', '']) assert.throws(() => parseE2eArgs([...base, '--reuse', value]), /--reuse (must be "on" or "off"|needs a value)/, JSON.stringify(value));
+  assert.throws(() => parseE2eArgs([...base, '--reuse']), /--reuse needs a value/);
+  assert.throws(() => parseE2eArgs([...base, '--phases', 'evaluate', '--reuse', 'off']), /belong to the review phase/);
+});
+
 test('the portal address of a model’s settings is the page the portal itself opens from "Open settings page", not the model page that "details" leads to', () => {
   assert.equal(settingsPageUrl({ workspaceId: 'w-1', modelId: 'm-2' }), 'https://app.fabric.microsoft.com/groups/w-1/settings/datasets/m-2?experience=power-bi');
 });
