@@ -12,7 +12,7 @@ import { defaultEnvironment, envelope, parameterNames, preview, recordedEnvironm
 import { groupBy, judgeRerun, readScore, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const base = ['--workspace', 'LabDataAgent', '--model', 'ManufacturingOps'];
+const base = ['--workspace', 'SampleWorkspace', '--model', 'ManufacturingOps'];
 
 test('the journey needs a workspace and a model, and takes its options as documented', () => {
   assert.throws(() => parseE2eArgs([]), /--workspace and --model are required/);
