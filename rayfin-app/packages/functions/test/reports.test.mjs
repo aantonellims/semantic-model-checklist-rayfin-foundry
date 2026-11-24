@@ -16,7 +16,7 @@ const WORKSPACE = 'fa000004-0000-4000-8000-00000000b001';
 const json = (value) => JSON.stringify(value);
 const pbir = (modelId) => json({
   version: '4.0',
-  datasetReference: { byConnection: { connectionString: `Data Source=powerbi://api.powerbi.com/v1.0/myorg/LabDataAgent;initial catalog=ManufacturingOps;integrated security=ClaimsToken;semanticmodelid=${modelId.toUpperCase()}` } },
+  datasetReference: { byConnection: { connectionString: `Data Source=powerbi://api.powerbi.com/v1.0/myorg/SampleWorkspace;initial catalog=ManufacturingOps;integrated security=ClaimsToken;semanticmodelid=${modelId.toUpperCase()}` } },
 });
 const extension = (...entities) => json({
   $schema: 'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/reportExtension/1.0.0/schema.json', name: 'extension', entities,

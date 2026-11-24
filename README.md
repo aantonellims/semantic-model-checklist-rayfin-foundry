@@ -115,7 +115,7 @@ You deploy with a notebook, and need nothing on your computer. **[The detailed g
 
 To update, upload the new zip (or set `ref`) and run the notebook again with the same parameters; to remove a deployment, see [Update, move, remove](#update-move-remove).
 
-> **Status of the notebook.** It runs the same two scripts that the terminal route has validated end to end, and it was tried in Fabric, in a browser, in two rounds (2026-11-22). The first followed the five steps of this section, from the zip download to the app: the workspace, the import, the upload of the zip, the sign-in with a code (and the security prompt that the account needed, answered by a person), the check, a deployment of about 14 minutes on an F2 capacity, the approval of the sign-in, the app opened in Fabric and the demo models built from the notebook. The second, on an F32 capacity with the zip in the Files of a lakehouse, ran **every mode**: `selftest` as a job, `check`, a deployment again from a new session (the app item was updated in place), `update-agents` and the removal from a cell. The **whole app** was then run on that deployment, page by page: Review, Evaluate, Improve with its apply (read back from Fabric, and the exported ZIP applied with its own kit), the final approval in the Fabric portal, and the AI ready model. That round found a transient azd failure (a retry was added), a rerun in a new session that lowered the model deployment from 600 to 507 (fixed), a step of the journey kit that expected an old button (fixed), and a defect in the evaluation of the app: after Improve hid the foreign keys, Evaluate fell from 89 % to 60 % on the same 25 questions, because the assistant was no longer shown the relationships (the keys were only hidden, not removed; fixed, [#39](https://github.com/aantonellims/semantic-model-checklist-rayfin-foundry/pull/39), and 89 % again on a deployment). [What was tested, and what was not](docs/deploy-from-notebook.md#what-was-tested).
+> **Status of the notebook.** It runs the same two scripts that the terminal route has validated end to end. It was tried in Fabric, in a browser, in two rounds: from the zip download to the app, then **every mode** (`selftest`, `check`, a deployment again from a new session, `update-agents` and the removal), with the whole app run page by page on that deployment. [What was tested, and what was not](docs/deploy-from-notebook.md#what-was-tested).
 
 ### Or deploy from a terminal
 
@@ -285,7 +285,7 @@ You pay for the **Fabric capacity** (keep it running while people use the app; a
 limit, not a spending limit. The Foundry account is Entra-only, the service principal can only call the Foundry project, tokens of users
 are passed per call and never stored or logged, review records are isolated per user by row-level policies, and the agents' tools cannot write to a model:
 the code replays the edits an agent recorded, and writes only when the deployment enabled it (`--model-writes`), with the user's own token, after a verified backup.
-[docs/architecture.md](docs/architecture.md) lists every identity and what it can reach.
+[docs/architecture.md](docs/architecture.md) lists every identity and what it can reach, and [docs/data-handling.md](docs/data-handling.md) says what the app stores, what the agents receive, where it is processed and how to delete it.
 
 ## Documentation
 
@@ -297,6 +297,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | [docs/readiness.md](docs/readiness.md) | Copilot readiness: which checks are showstoppers, which are less mandatory, how the score and the verdict are worked out |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms and fixes |
 | [docs/architecture.md](docs/architecture.md) | Identities, agents and Skills, MCP, Prep for AI, routes, Improve and Evaluate, reliability |
+| [docs/data-handling.md](docs/data-handling.md) | What the app stores, what the agents receive, where it is processed, who can read it, how to delete it |
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
@@ -327,8 +328,8 @@ docs/                    guides; img/ holds the screenshots, architecture.svg an
 ## Develop and test
 
 ```powershell
-npm test                          # deployment scripts (Node's test runner, no dependencies)
-npm run install:app               # once: installs the Rayfin app's dependencies
+npm run install:app               # once: installs the Rayfin app's dependencies (a few minutes: it downloads about 750 packages)
+npm test                          # the tests of the deployment scripts (Node's test runner); a few of them load code of the app, so install it first
 npm run test:app                  # frontend and functions tests
 cd rayfin-app; npm run typecheck; npm run lint; npm run build
 node scripts/coverage.mjs         # regenerates docs/task-coverage.md (needs npm run functions:build first; a test fails when it is out of date)

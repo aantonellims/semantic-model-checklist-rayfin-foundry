@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (file) => readFileSync(join(root, file), 'utf8');
 const functions = 'rayfin-app/packages/functions';
 
-const DOCS = ['README.md', ...readdirSync(join(root, 'docs')).filter((name) => name.endsWith('.md')).map((name) => `docs/${name}`)];
+const DOCS = ['README.md', 'rayfin-app/README.md', ...readdirSync(join(root, 'docs')).filter((name) => name.endsWith('.md')).map((name) => `docs/${name}`)];
 
 // GitHub's heading ids: lower case, formatting and punctuation removed, spaces to hyphens, repeats numbered.
 function headingIds(markdown) {
@@ -65,7 +65,8 @@ test('the guides name only scripts that exist, and none of the names this reposi
   const missing = [];
   for (const doc of DOCS) {
     for (const match of read(doc).matchAll(/scripts[\\/]+([A-Za-z0-9._-]+\.mjs)/g)) {
-      if (!existsSync(join(root, 'scripts', match[1]))) missing.push(`${doc}: scripts/${match[1]}`);
+      // A script is named from the root of the repository, or from the folder of the document (rayfin-app/README.md names rayfin-app/scripts/...).
+      if (!existsSync(join(root, 'scripts', match[1])) && !existsSync(join(root, dirname(doc), 'scripts', match[1]))) missing.push(`${doc}: scripts/${match[1]}`);
     }
   }
   assert.deepEqual(missing, []);
@@ -250,10 +251,9 @@ test('the repository carries a license and normalises line endings, which keeps 
 test('what a customer follows or runs names none of the maintainers\' own environments: the guides, scripts, infrastructure and app code are neutral', () => {
   const git = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (git.status !== 0 || !existsSync(join(root, '.git'))) return;
-  // The engineering log (docs/validation.md) and the plans keep the names of the lab where things were tried; what a person runs or follows does not.
+  // Everything that is published is neutral, the engineering log (docs/validation.md) included: what a person runs or follows names no environment of the maintainers.
   const shipped = git.stdout.split('\0').filter((file) => file
-    && /^(README\.md|docs\/|scripts\/|infra\/|deploy\/|\.github\/|rayfin-app\/packages\/[^/]+\/src\/)/.test(file)
-    && !/^docs\/(validation|plan-[^/]*)\.md$/.test(file)
+    && /^(README\.md|docs\/|scripts\/|infra\/|deploy\/|\.github\/|rayfin-app\/README\.md|rayfin-app\/packages\/[^/]+\/src\/)/.test(file)
     && !/(^|\/)(test|tests)\//.test(file) && !/\.(spec|test)\.[a-z]+$/.test(file)
     && !/^infra\/foundry-native\/[^/]+\/skills\//.test(file)
     && /\.(md|mjs|js|ts|tsx|json|ya?ml|bicep|py|ps1|sh|ipynb|txt)$/.test(file));
