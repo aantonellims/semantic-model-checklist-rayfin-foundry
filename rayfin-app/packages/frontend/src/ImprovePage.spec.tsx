@@ -2083,6 +2083,15 @@ describe('after the pipeline has run', () => {
     click('Test the model with questions', card);
     expect(props.goTo).toHaveBeenCalledWith('evaluate');
   });
+  it('re-runs every check that is out of date after a reload, the ones an earlier apply left included, in one go', async () => {
+    const { props } = await ready({}, { results: [PASSING, OUT_OF_DATE] }, (made) => {
+      made.reloadAnswer = { matched: 'prep', message: 'The settings of Prep data for AI changed in Power BI.', items: ['i30'] };
+    });
+    click('Reload the model');
+    await screen.findByText('The review now reads what you saved in Prep data for AI.');
+    click('Re-run the affected checks', within(screen.getByRole('region', { name: 'After a change outside this page' })));
+    expect(props.rerunItems).toHaveBeenCalledWith(['i30', 'i16']);
+  });
   it('says when the live model has not changed yet', async () => {
     await ready({}, {}, (made) => { made.reloadAnswer = { matched: 'unchanged', message: 'The model is as it was.' }; });
     click('Reload the model');
