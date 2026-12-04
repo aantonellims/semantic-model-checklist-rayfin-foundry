@@ -1218,6 +1218,24 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 - The new headline guidance of `i01`: it applies to reviews made after the deployment.
 - macOS: the commits carry `[skip ci]`.
 
+### What each check is worth, the order of the rows, and a score with one decimal (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command: the smoke test found no problem, with its usual warning that the app itself was not asked.)*
+
+**What changed, and why.** Feedback on the change above: keeping the star schema as it is added a quarter of a point to a review at 38 of 50, the card still said 38, and nothing said where the missing points were. Every warning and failure now shows what it costs the score (**+0.5 pts**) and, once decided, what the decision added (**+0.5 pts counted**); the rows of each section are ordered by that cost; and the score has one decimal, which the band and the caps judge ([What each check is worth](readiness.md#what-each-check-is-worth-and-the-order-of-the-rows)). The star schema keeps its weight: when the structure gives wrong answers, the cost is in the key measures (`i57`).
+
+**Automated.** 1,525 functions tests, 1,599 frontend tests (36 files) and 566 repository tests passed, with type checking and lint clean.
+
+**From the live database, scored by the deployed code.** The findings, sign-offs and evaluations of the two reviews started at 13:55 were read from the app's database and scored with the deployed build, by the same steps as the server: a tick counts only against the verdict it was made on, and an evaluation counts only once it is complete (the one started on the AI ready review is still recorded as running, at 0 of 25 questions, so both are scored on the checks alone).
+
+- `ManufacturingOpsAIReady`, with the reviewer's two decisions (`i01` kept as it is, `i09` done): **38.3 of 50** (Medium), where the page built before this change said 38. The largest costs are the key measures `i57` (+4.3) and the verified answers `i25` (+2.1), then `i33` and `i38` (+0.5) and `i17` (+0.4); the star schema `i01` shows **+0.3 pts counted**.
+- `ManufacturingOps`, without a decision: **38 of 50**, with `i57` and `i17` at +2.8 each, `i09` at +0.8, then the important checks at +0.5.
+- The grey chips add up to 11.5 and 12.3 points, against 11.7 and 12.0 missing from the two scores: each is rounded to a tenth, which the guide now says.
+
+**Not verified.**
+
+- The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give, and the tabs already open were in use. The chips, the order of the rows and the decimal are covered by the frontend tests (`Remediation.spec.tsx`, `ReadinessCard.spec.tsx`), and the bundle that was deployed contains them.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

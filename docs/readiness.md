@@ -105,7 +105,7 @@ Three rules keep the number honest:
   correctly showed 59 % *Low*.)
 - While a showstopper that still fails counts as handled only because you marked it done or kept it as it is, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
   low evaluation is a caveat, but neither takes the score into High.
-- A score below the maximum is never rounded up to it (49.8 of 50 is shown as 49, 99.6 % as 99 %), and an evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
+- A score below the maximum is never rounded up to it: its decimal stops at 49.9 of 50 (or 99.9 %), and the whole number that pages built before the decimal show stops at 49 (or 99 %). An evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
 
 While a showstopper fails, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 30 points (5 points of 30 when six apply), and the
 score the model would have once they pass is shown. The showstoppers are listed with the ones that fail first.
@@ -141,7 +141,8 @@ and you decide again. Nothing here is required: the final approval never waits f
 Every warning and failure on the Review page shows what it costs the score, next to its verdict (**+0.5 pts**): what fixing it, marking it done or keeping it as it is
 would add. Once you decide, the chip turns green and says what your decision added (**+0.5 pts counted**); a showstopper that still fails says that the rest comes when a
 run confirms it. Within each section the rows are **ordered by what they cost the score**, from the most to the least, then by what they weigh, then in the order of the
-checklist; a decision never moves a row, so it stays under your pointer. The section header says so ("ordered by what each check costs the score").
+checklist; a decision never moves a row, so it stays under your pointer. The section header says so ("ordered by what each check costs the score"). Each figure is rounded to
+a tenth of a point, so the figures of a review add up to what the score is missing only to within a few tenths (12.3 against 12.0 on a review with 26 open findings).
 
 What a check weighs follows from its kind: the 30 points of the showstoppers are shared by the showstoppers that apply (about 4 to 5 points each), the 15 points of the
 important checks by about thirty of them (about 0.5 each), and the 5 points of the nice-to-have checks by the rest (about 0.3 each). That is deliberate: the star schema is
