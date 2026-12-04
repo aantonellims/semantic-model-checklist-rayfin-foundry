@@ -1,5 +1,5 @@
 import { requireGuid } from './fabricItems.js';
-import { assessReadiness, type Readiness, type ReadinessInput } from './readiness.js';
+import { assessReadiness, decisionOf, type Decision, type Readiness, type ReadinessInput } from './readiness.js';
 import { SIGN_IN_AGAIN } from './userAuth.js';
 
 /** Findings that ask the user to act: a verified problem or something only a person can confirm. */
@@ -18,25 +18,29 @@ export interface Gate {
   ready: boolean;
   reasons: string[];
   actionable: number;
+  /** Actionable items the person handled: marked done, or kept as they are. */
   done: number;
+  /** Of those, the ones kept as they are. */
+  kept: number;
   pendingItems: string[];
-  unverified: { itemId: string; status: string }[];
+  unverified: { itemId: string; status: string; decision: Decision }[];
   readiness: Readiness;
 }
 
 /**
  * The final approval is always available: it is the owner's decision. A showstopper that fails, a check without a result and an evaluation that is
- * missing, old or low are listed as advice (`reasons`), never as a lock. The items that need action lower the readiness score (see readiness.ts). A "done" tick is the user's own statement, not evidence, so items that
- * were ticked but whose latest automated result is still a warning or failure are reported as unverified.
+ * missing, old or low are listed as advice (`reasons`), never as a lock. The items that need action lower the readiness score (see readiness.ts). A "done" or "kept" tick is the user's own decision, not evidence, so items that
+ * were ticked but whose latest automated result is still a warning or failure are reported as unverified, with what the tick means.
  */
 export function evaluateGate(input: ReadinessInput): Gate {
   const ids = input.sections.flatMap((section) => section.items.map((item) => item.id));
   const byItem = new Map(input.findings.map((finding) => [finding.itemId, finding.status]));
-  const doneItems = new Set(input.signoffs.filter((signoff) => signoff.done).map((signoff) => signoff.itemId));
+  const decided = new Map(input.signoffs.filter((signoff) => signoff.done).map((signoff) => [signoff.itemId, decisionOf(signoff.decision)]));
   const actionable = ids.filter((id) => ACTIONABLE_STATUSES.has(byItem.get(id) ?? ''));
-  const pendingItems = actionable.filter((id) => !doneItems.has(id));
-  const unverified = actionable.filter((id) => doneItems.has(id) && ['warn', 'fail'].includes(byItem.get(id) ?? ''))
-    .map((itemId) => ({ itemId, status: byItem.get(itemId) as string }));
+  const pendingItems = actionable.filter((id) => !decided.has(id));
+  const unverified = actionable.filter((id) => decided.has(id) && ['warn', 'fail'].includes(byItem.get(id) ?? ''))
+    .map((itemId) => ({ itemId, status: byItem.get(itemId) as string, decision: decided.get(itemId) as Decision }));
+  const kept = actionable.filter((id) => decided.get(id) === 'kept').length;
   const readiness = assessReadiness(input);
   const { blocking, missing, errored } = readiness;
   const reasons: string[] = [];
@@ -50,7 +54,7 @@ export function evaluateGate(input: ReadinessInput): Gate {
   // Enabling a model for Copilot is the owner's decision and is never blocked: what is open is advice (`reasons`), shown next to the approval.
   return {
     ready: true, reasons, actionable: actionable.length,
-    done: actionable.length - pendingItems.length, pendingItems, unverified, readiness,
+    done: actionable.length - pendingItems.length, kept, pendingItems, unverified, readiness,
   };
 }
 

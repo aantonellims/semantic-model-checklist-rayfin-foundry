@@ -22,7 +22,7 @@ export const MEDIUM_AT = 60;
  * that: a model that answers 90 % of the test questions correctly is not "Low" because one fix is still open, and saying so would hide what is good.
  */
 export const BLOCKED_CAP = HIGH_AT - 1;
-/** A showstopper that still fails and was only marked done is the person's word, not evidence: it keeps the score out of the high band until a run confirms it. */
+/** A showstopper that still fails and counts as handled only by the person's decision (marked done, or kept as it is) is their word, not evidence: it keeps the score out of the high band until a run confirms it. */
 export const CONFIRMED_CAP = HIGH_AT - 1;
 /** A last evaluation below the threshold keeps the score out of the high band as well, so that "High" and "the evaluation is below the threshold" are never said together. */
 export const EVALUATION_CAP = HIGH_AT - 1;
@@ -82,7 +82,7 @@ export const REQUIRED: Readonly<Record<string, RegExp>> = {
 export const STRONGLY_RECOMMENDED: Readonly<Record<string, { published: RegExp; why: string }>> = {
   i01: {
     published: /star schema/i,
-    why: 'Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you.',
+    why: 'Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you. A model that is not a strict star schema but answers correctly is a warning at most; this check fails only when relationships give wrong or missing answers, such as filters that do not reach a fact table. When restructuring is not worth it, keep the model as it is: the check then counts as handled.',
   },
 };
 
@@ -118,8 +118,16 @@ export function tierOf(item: TierItem): Tier {
 }
 
 export type ShowstopperState = 'passed' | 'not_applicable' | 'warning' | 'failing' | 'confirmed' | 'not_assessed';
-/** `gain` is what the check would add to the score, in points, if it passed: what putting it right is worth. */
-export interface ShowstopperEntry { itemId: string; status: string; state: ShowstopperState; why: string; gain: number }
+/**
+ * What the person decided about a finding that asks for action: "done" (they fixed it, or checked it themselves) or "kept" (they reviewed it and keep the model
+ * as it is). Either way the check counts as handled: see `assessReadiness`.
+ */
+export type Decision = 'done' | 'kept';
+export const DECISIONS: readonly Decision[] = ['done', 'kept'];
+/** A tick saved before decisions existed has none, and meant "done". */
+export const decisionOf = (value: unknown): Decision => (value === 'kept' ? 'kept' : 'done');
+/** `gain` is what the check would add to the score, in points, if it passed: what putting it right is worth. `decision` is there when the person decided about a showstopper that still warns or fails. */
+export interface ShowstopperEntry { itemId: string; status: string; state: ShowstopperState; why: string; gain: number; decision?: Decision }
 export interface TierSummary {
   tier: Tier;
   /** Checks of this tier in the review. */
@@ -169,8 +177,13 @@ export interface Readiness {
   showstoppers: ShowstopperEntry[];
   /** Showstoppers that fail and were not marked done: they stop the approval. */
   blocking: string[];
-  /** Showstoppers that still fail and are cleared only because the person marked them done. */
+  /** Showstoppers that still fail and are cleared only because the person marked them done or kept them as they are. */
   confirmed: string[];
+  /**
+   * Only when the person decided about findings that still ask for action: how many were marked done, how many were kept as they are, and the points those
+   * decisions add to the score (on the scale of the score, one decimal), so that the page can say how much of the score is the person's word.
+   */
+  decisions?: { done: number; kept: number; points: number };
   /** Checks with no result yet, and checks that could not finish. */
   missing: number;
   errored: number;
@@ -181,8 +194,8 @@ export interface ReadinessInput {
   sections: { items: TierItem[] }[];
   /** `progress` is what a warning or a failure counted as already in place: the parts, or the text that holds them in the database (see progress.ts). */
   findings: { itemId: string; status: string; progress?: unknown }[];
-  /** The sign-offs that still stand: a tick made against an older verdict has to be left out. */
-  signoffs: { itemId: string; done: boolean }[];
+  /** The sign-offs that still stand: a tick made against an older verdict has to be left out. `decision` says what the tick means (absent: "done"). */
+  signoffs: { itemId: string; done: boolean; decision?: string | null }[];
   evaluation?: Pick<EvaluationGate, 'state' | 'score' | 'threshold'>;
   /**
    * How many checks of each kind the review left out by choice (`sections` holds the others). A kind that was left out entirely is not scored: the rest of the
@@ -207,12 +220,13 @@ const emptyTier = (tier: Tier, max: number): TierSummary => ({ tier, total: 0, a
 
 /**
  * Whether the model can be enabled for Copilot, and how confident the checks and the evaluation together make us (a guide, not a certificate).
- * A verdict is blocked while a showstopper fails (unless the person marked it done), incomplete while a check has no result, conditional when
+ * A verdict is blocked while a showstopper fails (unless the person marked it done or kept it as it is), incomplete while a check has no result, conditional when
  * something is still worth a look, and ready when nothing is. The checks earn 30 points for the showstoppers, 15 for the important checks and 5 for
  * the nice-to-have ones, and the evaluation of the model on questions the other 50. A pass earns the whole share of its check. A warning or a failure
  * that counted what is already in place earns that much (a warning between half and 95 %, a failure up to 45 %: see progress.ts); one that counted
- * nothing earns half for a warning and nothing for a failure, and a showstopper that still fails but was marked done earns at least half (the
- * person's word, until a run confirms it). The number is held below the high band while a showstopper stops
+ * nothing earns half for a warning and nothing for a failure. A warning or a failure that the person marked done, or reviewed and kept as it is, counts as
+ * handled and earns its whole share, except a showstopper that still fails: it earns at least half (the person's word, until a run confirms it) and keeps
+ * the score out of the high band. The number is held below the high band while a showstopper stops
  * the approval, is only cleared by a tick, or the last evaluation is below its threshold, and is never lowered further: what the evidence earned is shown.
  * A blocked model whose evaluation is good and that has few showstoppers left is `close`, and `potential` says what putting them right would be worth.
  */
@@ -220,8 +234,11 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const items = input.sections.flatMap((section) => section.items);
   const statusOf = new Map(input.findings.map((finding) => [finding.itemId, finding.status]));
   const progressOf = new Map(input.findings.map((finding) => [finding.itemId, parseProgress(finding.progress)]));
-  const done = new Set(input.signoffs.filter((signoff) => signoff.done).map((signoff) => signoff.itemId));
+  const decided = new Map(input.signoffs.filter((signoff) => signoff.done).map((signoff) => [signoff.itemId, decisionOf(signoff.decision)]));
   const credit = { showstopper: 0, important: 0, nice: 0 };
+  /** What the person's decisions added to each tier, in shares of a check: the difference between what a check earns and what its evidence alone earned. */
+  const byDecision = { showstopper: 0, important: 0, nice: 0 };
+  const decisionCount: Record<Decision, number> = { done: 0, kept: 0 };
   const inPlace = { showstopper: { checks: 0, percent: 0 }, important: { checks: 0, percent: 0 }, nice: { checks: 0, percent: 0 } };
   /** What each check earned of its share, 0 to 1. */
   const earnedBy = new Map<string, number>();
@@ -239,27 +256,33 @@ export function assessReadiness(input: ReadinessInput): Readiness {
     summary.total += 1;
     let state: ShowstopperState;
     let earned = 0;
+    let decision: Decision | undefined;
     if (status === 'not_applicable') state = 'not_applicable';
     else {
       summary.applicable += 1;
+      const open = status === 'warn' || status === 'fail' || status === 'manual';
+      decision = open ? decided.get(item.id) : undefined;
+      let evidence = 0;
       if (status === 'pass') { summary.passed += 1; earned = creditOf('pass'); state = 'passed'; }
       else if (status === 'fail') {
         summary.failed += 1;
-        state = done.has(item.id) ? 'confirmed' : 'failing';
-        earned = creditOf('fail', progress);
-        if (state === 'confirmed' && tier === 'showstopper') earned = Math.max(earned, 0.5);
+        state = decision ? 'confirmed' : 'failing';
+        evidence = creditOf('fail', progress);
+        // A showstopper that still fails is about wrong answers: the person's word earns it half at least, and the score stays out of the high band (CONFIRMED_CAP).
+        earned = !decision ? evidence : tier === 'showstopper' ? Math.max(evidence, 0.5) : 1;
       }
-      else if (status === 'warn' || status === 'manual') { summary.warned += 1; earned = creditOf(status, progress); state = 'warning'; }
+      else if (status === 'warn' || status === 'manual') { summary.warned += 1; evidence = creditOf(status, progress); earned = decision ? 1 : evidence; state = 'warning'; }
       else {
         summary.notAssessed += 1;
         if (status === undefined) missing += 1; else errored += 1;
         state = 'not_assessed';
       }
+      if (decision) { decisionCount[decision] += 1; byDecision[tier] += earned - evidence; }
       if (progress && (status === 'warn' || status === 'fail')) { inPlace[tier].checks += 1; inPlace[tier].percent += progressPercent(progress); }
     }
     credit[tier] += earned;
     earnedBy.set(item.id, earned);
-    if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY, gain: 0 });
+    if (tier === 'showstopper') showstoppers.push({ itemId: item.id, status: status ?? 'not run', state, why: SHOWSTOPPER_WHY[item.id] ?? GENERIC_SHOWSTOPPER_WHY, gain: 0, ...(decision ? { decision } : {}) });
   }
   const skipped = input.skipped ?? {};
   for (const tier of TIERS) {
@@ -291,9 +314,17 @@ export function assessReadiness(input: ReadinessInput): Readiness {
 
   const blocking = showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.itemId);
   const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
-  const warnings = showstoppers.filter((entry) => entry.state === 'warning').map((entry) => entry.itemId);
+  const confirmedDone = showstoppers.filter((entry) => entry.state === 'confirmed' && entry.decision !== 'kept').map((entry) => entry.itemId);
+  const confirmedKept = showstoppers.filter((entry) => entry.state === 'confirmed' && entry.decision === 'kept').map((entry) => entry.itemId);
+  // A warning that the person decided about was looked at: it is no longer "worth a look".
+  const warnings = showstoppers.filter((entry) => entry.state === 'warning' && !entry.decision).map((entry) => entry.itemId);
+  // What the decisions added to the points of each tier, on the scale of the score: the page says it, so that a person sees how much of the score is their word.
+  const decisionPoints = TIERS.reduce((sum, tier) => sum + (tiers[tier].applicable && tiers[tier].max ? (tiers[tier].max * byDecision[tier]) / tiers[tier].applicable : 0), 0) * factor;
+  const decisions = decisionCount.done + decisionCount.kept ? { done: decisionCount.done, kept: decisionCount.kept, points: tenth(decisionPoints) } : undefined;
   const raw = (tiers.showstopper.points + tiers.important.points + tiers.nice.points + evaluation.points) * factor;
-  const whole = (value: number) => Math.min(Math.round(value), value < 100 ? 99 : 100);
+  // A score below the maximum is never rounded up to it: out of 100, or out of `checksMax` while no evaluation counts (49.8 of 50 is 49, not 50).
+  const top = checksOnly ? checksMax : 100;
+  const whole = (value: number) => Math.min(Math.round(value), value < top ? top - 1 : top);
   const rounded = whole(raw);
   const scaled = (points: number) => (checksOnly ? Math.floor((points * checksMax) / 100) : points);
   const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > scaled(at) ? { at: scaled(at), reason } : undefined);
@@ -311,7 +342,8 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const skippedChecks = skippedKinds.reduce((sum, tier) => sum + (tiers[tier].skipped ?? 0), 0);
   if (skippedChecks) caveats.push(`${skippedChecks} ${some(skippedChecks, 'check was', 'checks were')} skipped by choice (${skippedKinds.map((tier) => TIER_LABELS[tier].toLowerCase()).join(' and ')}), so the score covers only the checks that ran. Include ${some(skippedChecks, 'it', 'them')} again to complete the review.`);
   if (warnings.length) caveats.push(`${warnings.length} ${some(warnings.length, 'showstopper has a warning', 'showstoppers have a warning')} (${ids(warnings)}). That does not stop you, but it is worth a look.`);
-  if (confirmed.length) caveats.push(`${confirmed.length} ${some(confirmed.length, 'showstopper still reports a problem and is', 'showstoppers still report a problem and are')} cleared only because you marked ${some(confirmed.length, 'it', 'them')} done (${ids(confirmed)}). Run ${some(confirmed.length, 'it', 'them')} again to check.`);
+  if (confirmedDone.length) caveats.push(`${confirmedDone.length} ${some(confirmedDone.length, 'showstopper still reports a problem and is', 'showstoppers still report a problem and are')} cleared only because you marked ${some(confirmedDone.length, 'it', 'them')} done (${ids(confirmedDone)}). Run ${some(confirmedDone.length, 'it', 'them')} again to check.`);
+  if (confirmedKept.length) caveats.push(`${confirmedKept.length} ${some(confirmedKept.length, 'showstopper still fails and was kept as it is', 'showstoppers still fail and were kept as they are')} by your decision (${ids(confirmedKept)}): ${some(confirmedKept.length, 'it counts', 'they count')} as handled, but the score stays below High while ${some(confirmedKept.length, 'it fails', 'they fail')}.`);
   if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
   else if (gate.state === 'stale') caveats.push(`The model changed since its last evaluation${typeof gate.score === 'number' ? ` (${percent(gate.score)})` : ''}, so that result does not count until you evaluate it again.`);
   else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
@@ -325,7 +357,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
 
   return {
     verdict, score, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
-    tiers, evaluation, showstoppers, blocking, confirmed, missing, errored, caveats,
+    tiers, evaluation, showstoppers, blocking, confirmed, ...(decisions ? { decisions } : {}), missing, errored, caveats,
   };
 }
 

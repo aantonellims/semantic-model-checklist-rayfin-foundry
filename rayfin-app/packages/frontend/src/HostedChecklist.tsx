@@ -25,7 +25,7 @@ import { SectionNav } from '@/SectionNav';
 import {
   ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
   NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
-  type Approval, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
+  type Approval, type Decision, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
 import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, storedParallel, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -933,23 +933,24 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
-  // Ticks are saved one after another so the server's answers arrive in the order they were made; each shows at once and is
+  // Decisions are saved one after another so the server's answers arrive in the order they were made; each shows at once and is
   // rolled back if saving fails. An item that is waiting its turn keeps the value the user chose while earlier answers arrive.
-  function toggleSignoff(itemId: string, done: boolean) {
+  function decide(itemId: string, decision: Decision | 'none') {
     if (!client || !run || unsaved.current.has(itemId)) return;
     const runId = run.id;
     const before = signoffs[itemId];
-    unsaved.current.set(itemId, { done, updatedAt: before?.updatedAt ?? '' });
+    const chosen: Signoff = { done: decision !== 'none', decision: decision === 'none' ? before?.decision ?? 'done' : decision, updatedAt: before?.updatedAt ?? '' };
+    unsaved.current.set(itemId, chosen);
     setPendingSignoffs(new Set(unsaved.current.keys()));
     setError('');
-    setSignoffs((previous) => ({ ...previous, [itemId]: { done, updatedAt: before?.updatedAt ?? '' } }));
+    setSignoffs((previous) => ({ ...previous, [itemId]: chosen }));
     const settle = () => {
       unsaved.current.delete(itemId);
       setPendingSignoffs(new Set(unsaved.current.keys()));
     };
     signoffQueue.current = signoffQueue.current.then(async () => {
       try {
-        const response = object(functionOutput(await client.functions.setItemSignoff.invoke({ runId, itemId, done }, { timeoutMs: 60_000 })));
+        const response = object(functionOutput(await client.functions.setItemDecision.invoke({ runId, itemId, decision }, { timeoutMs: 60_000 })));
         const confirmed = signoffsFrom(response.signoffs);
         const gate = approvalFrom(response.approval);
         settle();
@@ -1249,7 +1250,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               if (on) next.add(itemId); else next.delete(itemId);
               return next;
             })}
-            onOpen={(item) => void openDetails(item)} onRun={(ids) => void runItems(ids)} onSignoff={toggleSignoff} />
+            onOpen={(item) => void openDetails(item)} onRun={(ids) => void runItems(ids)} onSignoff={decide} />
         ))}
         {run && approval && !!results.length && (
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}

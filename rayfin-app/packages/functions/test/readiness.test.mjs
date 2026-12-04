@@ -207,7 +207,42 @@ test('a showstopper that fails blocks the verdict and keeps the score out of the
   assert.deepEqual([low.cap, low.score, low.band], [undefined, 58, 'low'], 'a score that is under the cap anyway is shown as it is');
 
   const others = assess({ i02: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i02', done: true }] });
-  assert.equal(others.tiers.important.points, 11.3, 'a tick on a check that is not a showstopper earns nothing: only results do');
+  assert.equal(others.tiers.important.points, 15, 'a tick on a check that is not a showstopper counts it as handled: it earns its whole share');
+  assert.deepEqual(others.decisions, { done: 1, kept: 0, points: 3.8 }, 'and the readiness says how much of the score is the person\'s word: 15 / 4 = 3.75 points');
+});
+
+test('a finding that the person keeps as it is counts as handled like one marked done, and only a showstopper that still fails keeps the score out of the high band', () => {
+  // An important check that fails and is kept as it is: the whole share, nothing worth a look, and the model can be ready.
+  const kept = assess({ i02: 'fail' }, { evaluation: evaluated(0.9), signoffs: [{ itemId: 'i02', done: true, decision: 'kept' }] });
+  assert.deepEqual(points(kept), [30, 45, 15, 5]);
+  assert.deepEqual([kept.verdict, kept.score, kept.band, kept.caveats, kept.cap], ['ready', 95, 'high', [], undefined]);
+  assert.deepEqual(kept.decisions, { done: 0, kept: 1, points: 3.8 });
+  const open = assess({ i02: 'fail' }, { evaluation: evaluated(0.9) });
+  assert.deepEqual([open.tiers.important.points, open.score, open.decisions], [11.3, 91, undefined], 'the same review without the decision');
+
+  // A showstopper that still fails and is kept: it counts as handled but earns half, the score stays below High, and the caveat says why.
+  const showstopper = assessWide({ i57: 'fail' }, { evaluation: evaluated(0.95), signoffs: [{ itemId: 'i57', done: true, decision: 'kept' }] });
+  assert.deepEqual([showstopper.verdict, showstopper.blocking, showstopper.confirmed, showstopper.cap, showstopper.score], ['conditional', [], ['i57'], { at: CONFIRMED_CAP, reason: 'confirmed' }, CONFIRMED_CAP]);
+  assert.deepEqual(showstopper.showstoppers.find((entry) => entry.itemId === 'i57'), { itemId: 'i57', status: 'fail', state: 'confirmed', why: SHOWSTOPPER_WHY.i57, gain: 3, decision: 'kept' });
+  assert.deepEqual(showstopper.caveats, ['1 showstopper still fails and was kept as it is by your decision (i57): it counts as handled, but the score stays below High while it fails.']);
+  assert.deepEqual(showstopper.decisions, { done: 0, kept: 1, points: 3 }, 'half of a showstopper share of six points');
+
+  // A showstopper that warns and is kept or marked done: the whole share, and it is no longer worth a look.
+  for (const decision of ['kept', 'done']) {
+    const warned = assessWide({ i17: 'warn' }, { evaluation: evaluated(0.95), signoffs: [{ itemId: 'i17', done: true, decision }] });
+    assert.equal(warned.tiers.showstopper.points, 30, decision);
+    assert.equal(warned.showstoppers.find((entry) => entry.itemId === 'i17').decision, decision);
+    assert.deepEqual([warned.verdict, warned.caveats], ['ready', []], `${decision}: a warning the person looked at is not worth a look any more`);
+  }
+  const undecided = assessWide({ i17: 'warn' }, { evaluation: evaluated(0.95) });
+  assert.match(undecided.caveats.join(' '), /1 showstopper has a warning \(i17\)/);
+  assert.equal(undecided.showstoppers.find((entry) => entry.itemId === 'i17').decision, undefined);
+
+  // A tick that no longer stands (the server leaves it out, done: false) and a tick on a check that passes or does not apply decide nothing.
+  const ignored = assess({ i05: 'not_applicable' }, { signoffs: [{ itemId: 'i02', done: false, decision: 'kept' }, { itemId: 'i06', done: true, decision: 'kept' }, { itemId: 'i05', done: true }] });
+  assert.equal(ignored.decisions, undefined);
+  // A tick saved before decisions existed meant "done".
+  assert.deepEqual(assess({ i02: 'warn' }, { signoffs: [{ itemId: 'i02', done: true, decision: null }] }).decisions, { done: 1, kept: 0, points: 1.9 });
 });
 
 test('a blocked model says what its showstoppers are worth, and is almost ready when its evaluation is good and few of them stand in the way', () => {

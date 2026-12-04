@@ -35,7 +35,13 @@ export type Fix = { summary: string; warnings: string[]; noFix: string; html: st
 /** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
 export type Grounding = { fixes: string; limit: string };
 
-export type Signoff = { done: boolean; updatedAt: string };
+/**
+ * What the person decided about a finding that asks for action: "done" (fixed, or checked) or "kept" (reviewed, and the model stays as it is).
+ * Either way the check counts as handled in the score (see functions/src/readiness.ts).
+ */
+export type Decision = 'done' | 'kept';
+/** `decision` says what `done` means; a tick saved before decisions existed meant "done". */
+export type Signoff = { done: boolean; updatedAt: string; decision: Decision };
 export type Signoffs = Record<string, Signoff>;
 export type SettingKey = 'approvedForCopilot' | 'copilotMcpAccess';
 export type SettingState = { state: 'not_requested' | 'requested' | 'attested' | 'failed'; method?: 'api' | 'manual'; at?: string; message?: string };
@@ -68,8 +74,8 @@ export const READINESS_TITLES: Record<ReadinessVerdict, string> = {
 /** What a blocked model whose evaluation is good, with few showstoppers left, is called: it still has to put them right, and it is not far from there. */
 export const CLOSE_TITLE = 'Almost ready';
 export const readinessTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : READINESS_TITLES[readiness.verdict]);
-/** `gain` is what the check would add to the score, in points, if it passed. */
-export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number };
+/** `gain` is what the check would add to the score, in points, if it passed. `decision` is there when the person decided about a showstopper that still warns or fails. */
+export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number; decision?: Decision };
 export type TierSummary = {
   tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number;
   /** Only when some warnings or failures counted what is already in place: how many did, and how far along they are on average, in whole percent. */
@@ -104,14 +110,17 @@ export type Readiness = {
   showstoppers: ShowstopperEntry[];
   /** Showstoppers that fail and were not marked done: they stop the approval. */
   blocking: string[];
-  /** Showstoppers that still fail and count as cleared only because the person marked them done. */
+  /** Showstoppers that still fail and count as cleared only because the person marked them done or kept them as they are. */
   confirmed: string[];
+  /** Only when the person decided about findings that still ask for action: how many were marked done or kept as they are, and the points that adds to the score. */
+  decisions?: { done: number; kept: number; points: number };
   missing: number; errored: number;
   caveats: string[];
 };
 export type Approval = {
-  ready: boolean; reasons: string[]; actionable: number; done: number; pendingItems: string[];
-  unverified: { itemId: string; status: string }[];
+  /** `done` counts the actionable items the person handled (marked done or kept as they are); `kept` the ones kept as they are. */
+  ready: boolean; reasons: string[]; actionable: number; done: number; kept: number; pendingItems: string[];
+  unverified: { itemId: string; status: string; decision: Decision }[];
   /** The model's page in the portal, where "Prep data for AI" opens from. */
   settingsUrl: string;
   /** The model's settings page in the portal, where "Approved for Copilot" and "Copilot and Microsoft's MCP tools" are. */
@@ -358,11 +367,13 @@ export function fixFrom(value: unknown): Fix {
   };
 }
 
+const decisionFrom = (value: unknown): Decision => (value === 'kept' ? 'kept' : 'done');
+
 export function signoffsFrom(value: unknown): Signoffs {
   if (value === undefined || value === null) return {};
   return Object.fromEntries(Object.entries(object(value)).map(([itemId, entry]) => {
     const signoff = object(entry);
-    return [itemId, { done: signoff.done === true, updatedAt: typeof signoff.updatedAt === 'string' ? signoff.updatedAt : '' }];
+    return [itemId, { done: signoff.done === true, updatedAt: typeof signoff.updatedAt === 'string' ? signoff.updatedAt : '', decision: decisionFrom(signoff.decision) }];
   }));
 }
 
@@ -501,14 +512,25 @@ export function readinessFrom(value: unknown): Readiness | undefined {
         const showstopper = object(entry);
         // A server that does not say what a showstopper is worth (an older deployment) leaves the page without that line, not without the card.
         const gain = showstopper.gain === undefined || showstopper.gain === null ? 0 : amount(showstopper.gain);
-        return { itemId: string(showstopper.itemId), status: string(showstopper.status), state: oneOf(showstopper.state, SHOWSTOPPER_STATES, 'showstopper state'), why: string(showstopper.why), gain };
+        const decision = showstopper.decision === 'kept' || showstopper.decision === 'done' ? { decision: showstopper.decision as Decision } : {};
+        return { itemId: string(showstopper.itemId), status: string(showstopper.status), state: oneOf(showstopper.state, SHOWSTOPPER_STATES, 'showstopper state'), why: string(showstopper.why), gain, ...decision };
       }),
       blocking: array(readiness.blocking).map(string), confirmed: array(readiness.confirmed).map(string),
+      ...decisionsFrom(readiness.decisions),
       missing: count(readiness.missing), errored: count(readiness.errored), caveats: array(readiness.caveats).map(string),
     };
   } catch {
     return undefined;
   }
+}
+
+/** What the decisions add to the score only decorates the card, so a value that cannot be used is left out. */
+function decisionsFrom(value: unknown): { decisions?: { done: number; kept: number; points: number } } {
+  if (!isObject(value)) return {};
+  const { done, kept, points } = value;
+  const counted = (entry: unknown) => (Number.isInteger(entry) && (entry as number) >= 0 ? (entry as number) : 0);
+  if (!counted(done) && !counted(kept)) return {};
+  return { decisions: { done: counted(done), kept: counted(kept), points: typeof points === 'number' && Number.isFinite(points) && points >= 0 ? points : 0 } };
 }
 
 export function approvalFrom(value: unknown): Approval {
@@ -520,10 +542,12 @@ export function approvalFrom(value: unknown): Approval {
     reasons: array(approval.reasons).map(string),
     actionable: count(approval.actionable),
     done: count(approval.done),
+    // An older deployment does not say how many were kept: none, then.
+    kept: Number.isInteger(approval.kept) && (approval.kept as number) >= 0 ? (approval.kept as number) : 0,
     pendingItems: array(approval.pendingItems).map(string),
     unverified: array(approval.unverified).map((entry) => {
       const item = object(entry);
-      return { itemId: string(item.itemId), status: string(item.status) };
+      return { itemId: string(item.itemId), status: string(item.status), decision: decisionFrom(item.decision) };
     }),
     settingsUrl: httpsLink(approval.settingsUrl),
     copilotSettingsUrl: httpsLink(approval.copilotSettingsUrl),

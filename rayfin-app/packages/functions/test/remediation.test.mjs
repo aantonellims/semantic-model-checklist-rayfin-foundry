@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { resourceDir } from '../dist/resources.js';
 import { findings, scoped } from '../dist/runs.js';
-import { applyCopilotApproval, approvalState, invalidateStaleSignoff, readinessReport, remediationReport, remediationState, saveRunIdentity, setItemSignoff } from '../dist/remediation.js';
+import { applyCopilotApproval, approvalState, invalidateStaleSignoff, readinessReport, remediationReport, remediationState, saveRunIdentity, setItemDecision, setItemSignoff } from '../dist/remediation.js';
 import { assessReadiness, percentText } from '../dist/readiness.js';
 import { evalAcknowledge } from '../dist/eval.js';
 import { reviewReport, reviewState } from '../dist/review.js';
@@ -64,7 +64,7 @@ test('only actionable findings can be marked done, and marking is idempotent per
   assert.equal(first.approval.done, 1);
   assert.equal(first.approval.actionable, 3);
   assert.deepEqual(first.approval.pendingItems, ['i02', 'i03']);
-  assert.deepEqual(first.approval.unverified, [{ itemId: 'i01', status: 'warn' }]);
+  assert.deepEqual(first.approval.unverified, [{ itemId: 'i01', status: 'warn', decision: 'done' }]);
   assert.equal(rows.ReviewSignoff.length, 1);
   assert.equal(rows.ReviewSignoff[0].owner_id, 'test-owner');
   assert.equal(rows.ReviewSignoff[0].statusAtSignoff, 'warn');
@@ -74,6 +74,41 @@ test('only actionable findings can be marked done, and marking is idempotent per
   assert.equal(undone.approval.done, 0);
   await setItemSignoff(ctx, runId, 'i01', true);
   assert.equal(rows.ReviewSignoff.length, 1);
+});
+
+test('a finding can be kept as it is: it counts as handled, the report says so, and the choice can be changed or taken back', async () => {
+  const { ctx, rows, runId } = await seed({ i01: 'fail', i02: 'warn', i57: 'fail' });
+  await assert.rejects(setItemDecision(ctx, runId, 'i01', 'maybe'), /Choose done, kept or none/);
+  await assert.rejects(setItemSignoff(ctx, runId, 'i01', true, 'later'), /done or kept as it is/);
+  await assert.rejects(setItemDecision(ctx, runId, 'i05', 'kept'), /can be marked done or kept as they are/);
+
+  const before = JSON.parse(await approvalState(ctx, runId));
+  const kept = JSON.parse(await setItemDecision(ctx, runId, 'i01', 'kept'));
+  assert.deepEqual([kept.signoffs.i01.done, kept.signoffs.i01.decision], [true, 'kept']);
+  assert.deepEqual([kept.approval.done, kept.approval.kept, kept.approval.actionable, kept.approval.pendingItems], [1, 1, 3, ['i02', 'i57']]);
+  assert.deepEqual(kept.approval.unverified, [{ itemId: 'i01', status: 'fail', decision: 'kept' }]);
+  assert.equal(rows.ReviewSignoff[0].decision, 'kept');
+  // 35 important checks apply: the star schema (i01) that fails earned nothing, and earns its whole share once it is kept (i02 still warns, so the tier is not full).
+  assert.deepEqual([before.readiness.tiers.important.points, kept.approval.readiness.tiers.important.points], [14.4, 14.8]);
+  assert.equal(before.readiness.decisions, undefined);
+  assert.deepEqual(kept.approval.readiness.decisions, { done: 0, kept: 1, points: 0.4 }, 'one share of 15 points over 35 checks');
+
+  await setItemDecision(ctx, runId, 'i57', 'kept');
+  await setItemDecision(ctx, runId, 'i02', 'done');
+  const report = JSON.parse(await reviewReport(ctx, runId));
+  assert.match(report.markdown, /3 of 3 actionable items handled by the reviewer: 1 marked done, 2 kept as they are\./);
+  assert.match(report.markdown, /\| i01 .* \| fail \| Kept as it is 20\d\d-\d\d-\d\d \|/);
+  assert.match(report.markdown, /\| i02 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
+  assert.match(report.markdown, /\| i57 .* \| fail \| Fails, kept as it is by the reviewer \|/);
+  assert.match(report.markdown, /Your decisions count as handled: 2 findings kept as they are and 1 finding marked done add [\d.]+ points to the score\./);
+  assert.match(report.markdown, /The score is held at 39 while a showstopper that still fails counts as handled only by the reviewer's decision\./);
+  assert.match(report.markdown, /_A done or keep mark is the reviewer's own decision/);
+
+  const none = JSON.parse(await setItemDecision(ctx, runId, 'i01', 'none'));
+  assert.deepEqual([none.signoffs.i01.done, none.approval.kept, none.approval.done], [false, 1, 2]);
+  const done = JSON.parse(await setItemDecision(ctx, runId, 'i01', 'done'));
+  assert.deepEqual([done.signoffs.i01.decision, done.approval.kept], ['done', 1]);
+  assert.equal(rows.ReviewSignoff.filter((row) => row.itemId === 'i01').length, 1, 'one row per item, whatever the decision');
 });
 
 test('review state carries the sign-offs and the approval gate so a reload restores them', async () => {
@@ -144,7 +179,7 @@ test('a showstopper that fails is advice and never blocks the approval, and a ti
   const marked = (await remediationState(ctx, runId)).approval;
   assert.equal(marked.ready, true);
   assert.deepEqual(marked.reasons, [], 'a tick clears the advice');
-  assert.deepEqual(marked.unverified, [{ itemId: 'i57', status: 'fail' }]);
+  assert.deepEqual(marked.unverified, [{ itemId: 'i57', status: 'fail', decision: 'done' }]);
 
   const finding = rows.ReviewFinding.find((row) => row.itemId === 'i57');
   finding.status = 'pass';
@@ -316,11 +351,12 @@ test('the exported report lists what was remediated, what is pending, the approv
   await setItemSignoff(ctx, runId, 'i57', true);
   const report = JSON.parse(await reviewReport(ctx, runId));
   assert.match(report.markdown, /## Remediation sign-off/);
-  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 48 of 50 from the checks alone \(high\)\.\*\*/);
-  assert.match(report.markdown, /\| Showstoppers \| 7 of 8 pass, 1 warn \| 28.1 of 30 \|/);
+  // The showstopper that warns was marked done: it counts as handled (its whole share), and it is no longer worth a look.
+  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 49 of 50 from the checks alone \(high\)\.\*\*\n\nYour decisions count as handled: 1 finding marked done adds 1\.9 points to the score\.\n/, '49.8 points: a score below the maximum is never rounded up to it');
+  assert.match(report.markdown, /\| Showstoppers \| 7 of 8 pass, 1 warn \| 30 of 30 \|/);
   assert.match(report.markdown, /\| Evaluation \| not evaluated \| 0 of 50 \|/);
-  assert.match(report.markdown, /\| i57 .* \| warn \| Warning: worth a look \|/);
-  assert.match(report.markdown, /- 1 showstopper has a warning \(i57\)/);
+  assert.match(report.markdown, /\| i57 .* \| warn \| Warning, marked done by the reviewer \(not re-verified\) \|/);
+  assert.doesNotMatch(report.markdown, /showstopper has a warning/);
   assert.match(report.html, /<h2>Copilot readiness<\/h2>/);
   assert.doesNotMatch(report.markdown, /written when the checks finished/, 'a partial review has no executive summary to set the readiness against');
   assert.match(report.markdown, /1 of 2 actionable items marked done/);

@@ -1661,20 +1661,20 @@ describe('the readiness on the Review page', () => {
   it('lists a showstopper that was marked done by its title, without the warning sign of the checklist source', async () => {
     store.saved.sections = [{ ...sections[0], items: [{ id: 'i01', text: '⚠️Use a star schema', critical: true, tier: 'showstopper' }] }];
     store.saved.results = [finding('i01', 'fail')];
-    store.saved.signoffs = { i01: { done: true, updatedAt: '2026-11-18T12:00:00.000Z' } };
+    store.saved.signoffs = { i01: { done: true, decision: 'done', updatedAt: '2026-11-18T12:00:00.000Z' } };
     store.saved.readiness = readiness({ verdict: 'conditional', confirmed: ['i01'], showstoppers: [{ itemId: 'i01', status: 'fail', state: 'confirmed', why: 'Because.', gain: 3.8 }] });
     await openSavedReview();
-    expect(approvalPanel().getByText('These showstoppers are marked done, but their latest automated check still reports a problem (this does not stop you):')).toBeVisible();
-    expect(approvalPanel().getByText('i01: Use a star schema (fail)')).toBeVisible();
+    expect(approvalPanel().getByText('These showstoppers still report a problem, and you marked them done or kept them as they are (this does not stop you):')).toBeVisible();
+    expect(approvalPanel().getByText('i01: Use a star schema (fail, marked done, not re-verified)')).toBeVisible();
   });
 
-  it('tells in the remediation summary that only a failing showstopper has to be marked done', async () => {
+  it('tells in the remediation summary that marking an item done or keeping it as it is counts as handled, and that none of it is needed', async () => {
     store.saved.results = [finding('i01', 'warn')];
     store.saved.readiness = readiness();
     await openSavedReview();
     const summary = within(screen.getByRole('region', { name: 'Remediation' }));
     expect(summary.getByText('Remediation: 0 of 1 actionable items marked done')).toBeVisible();
-    expect(summary.getByText(/Only a failing showstopper has to be marked done before the final approval/)).toBeVisible();
+    expect(summary.getByText(/both count as handled in the score\. Both are optional, and none is needed for the final approval\./)).toBeVisible();
   });
 });
 

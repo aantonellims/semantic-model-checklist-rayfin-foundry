@@ -13,7 +13,7 @@ vi.mock('@/session-recovery', async (importOriginal) => ({ ...(await importOrigi
 
 const tokenPattern = expect.stringMatching(/^test-token-\d+$/);
 const items = ['i01', 'i02', 'i03', 'i04', 'i05', 'i06'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
-const signedOff = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }]));
+const signedOff = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { done: true, decision: 'done' as const, updatedAt: '2026-10-31T12:00:00.000Z' }]));
 
 /** Saves a review whose checks have the given statuses and whose listed items are already marked done. */
 function seedReview(statuses: Record<string, string>, done: string[] = []) {
@@ -59,15 +59,43 @@ describe('remediation sign-off', () => {
     expect(screen.getByRole('progressbar', { name: 'Remediation progress' })).toHaveAttribute('max', '2');
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
-    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemId: 'i01', done: true }, expect.anything()));
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'done' }, expect.anything()));
     expect(await screen.findByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeChecked();
     expect(screen.getByRole('progressbar', { name: 'Remediation progress' })).toHaveAttribute('value', '1');
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
-    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', done: false }, expect.anything()));
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'none' }, expect.anything()));
     expect(await screen.findByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+  });
+
+  it('keeps a finding as it is: it counts as handled, done and keep exclude each other, and taking the choice back leaves the finding pending', async () => {
+    seedReview({ i01: 'fail', i02: 'pass', i03: 'warn' });
+    await openReview();
+    const keep = () => screen.getByRole('checkbox', { name: 'Keep i01 as it is' });
+    const done = () => screen.getByRole('checkbox', { name: 'Mark i01 done' });
+    expect(screen.queryByRole('checkbox', { name: 'Keep i02 as it is' })).toBeNull();
+    expect(keep().closest('[title]')).toHaveAttribute('title', expect.stringMatching(/^Tick when you have read this finding and decide to keep the model as it is/));
+
+    fireEvent.click(keep());
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'kept' }, expect.anything()));
+    expect(await screen.findByText('Remediation: 1 of 2 actionable items handled (0 marked done, 1 kept as it is)')).toBeVisible();
+    expect(keep()).toBeChecked();
+    expect(done()).not.toBeChecked();
+    expect(screen.queryByText('Not re-verified – re-run to confirm')).toBeNull();
+
+    fireEvent.click(done());
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'done' }, expect.anything()));
+    expect(await screen.findByText('Remediation: 1 of 2 actionable items marked done')).toBeVisible();
+    expect(done()).toBeChecked();
+    expect(keep()).not.toBeChecked();
+
+    fireEvent.click(done());
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'none' }, expect.anything()));
+    expect(await screen.findByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
+    expect(keep()).not.toBeChecked();
+    expect(done()).not.toBeChecked();
   });
 
   it('restores saved sign-offs and keeps them after a re-run of the item', async () => {
@@ -85,7 +113,7 @@ describe('remediation sign-off', () => {
   it('shows the change immediately, ignores a second click while saving, and rolls back with the error when saving fails', async () => {
     seedReview({ i01: 'warn', i02: 'pass', i03: 'manual' });
     let fail!: (reason: Error) => void;
-    api.setItemSignoff.invoke.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    api.setItemDecision.invoke.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
     await openReview();
     const box = screen.getByRole('checkbox', { name: 'Mark i01 done' });
     fireEvent.click(box);
@@ -93,10 +121,10 @@ describe('remediation sign-off', () => {
     expect(box).toHaveAttribute('aria-busy', 'true');
     fireEvent.click(box);
     expect(box).toBeChecked();
-    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenCalledTimes(1));
     await act(async () => fail(new Error('Only warnings, failures and manual checks can be marked done.')));
     expect(await screen.findByRole('alert')).toHaveTextContent('Only warnings, failures and manual checks can be marked done.');
-    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1);
+    expect(api.setItemDecision.invoke).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).toBeEnabled();
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toHaveAttribute('aria-busy');
@@ -106,9 +134,9 @@ describe('remediation sign-off', () => {
   it('keeps keyboard focus on the checkbox while its sign-off is saved', async () => {
     seedReview({ i01: 'warn', i03: 'manual' });
     let release!: () => void;
-    api.setItemSignoff.invoke.mockImplementationOnce(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+    api.setItemDecision.invoke.mockImplementationOnce(async ({ itemId, decision }: { itemId: string; decision: string }) => {
       await new Promise<void>((resolve) => { release = resolve; });
-      store.saved = { ...store.saved, signoffs: { [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+      store.saved = { ...store.saved, signoffs: { [itemId]: { done: decision !== 'none', decision: decision === 'kept' ? 'kept' as const : 'done' as const, updatedAt: '2026-10-31T12:00:00.000Z' } } };
       return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
     });
     await openReview();
@@ -125,29 +153,29 @@ describe('remediation sign-off', () => {
   it('saves quick successive ticks one at a time, in order, without losing a tick while an earlier answer arrives', async () => {
     seedReview({ i01: 'warn', i03: 'fail', i04: 'manual' });
     const turns: (() => void)[] = [];
-    api.setItemSignoff.invoke.mockImplementation(async ({ itemId, done }: { itemId: string; done: boolean }) => {
+    api.setItemDecision.invoke.mockImplementation(async ({ itemId, decision }: { itemId: string; decision: string }) => {
       await new Promise<void>((resolve) => { turns.push(resolve); });
-      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done: decision !== 'none', decision: decision === 'kept' ? 'kept' as const : 'done' as const, updatedAt: '2026-10-31T12:00:00.000Z' } } };
       return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
     });
     await openReview();
     for (const id of ['i01', 'i03', 'i04']) fireEvent.click(screen.getByRole('checkbox', { name: `Mark ${id} done` }));
     for (const id of ['i01', 'i03', 'i04']) expect(screen.getByRole('checkbox', { name: `Mark ${id} done` })).toBeChecked();
     await waitFor(() => expect(turns).toHaveLength(1));
-    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(1);
-    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', done: true }, expect.anything());
+    expect(api.setItemDecision.invoke).toHaveBeenCalledTimes(1);
+    expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'done' }, expect.anything());
 
     await act(async () => turns[0]());
     await waitFor(() => expect(turns).toHaveLength(2));
-    expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(2);
-    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i03', done: true }, expect.anything());
+    expect(api.setItemDecision.invoke).toHaveBeenCalledTimes(2);
+    expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i03', decision: 'done' }, expect.anything());
     expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Mark i04 done' })).toBeChecked();
     expect(screen.getByText('Remediation: 1 of 3 actionable items marked done')).toBeVisible();
 
     await act(async () => turns[1]());
     await waitFor(() => expect(turns).toHaveLength(3));
-    expect(api.setItemSignoff.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i04', done: true }, expect.anything());
+    expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i04', decision: 'done' }, expect.anything());
     await act(async () => turns[2]());
     expect(await screen.findByText('Remediation: 3 of 3 actionable items marked done')).toBeVisible();
     for (const id of ['i01', 'i03', 'i04']) {
@@ -158,12 +186,12 @@ describe('remediation sign-off', () => {
 
   it('rolls back only the tick that failed and still saves the ticks queued behind it', async () => {
     seedReview({ i01: 'warn', i03: 'manual' });
-    api.setItemSignoff.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
+    api.setItemDecision.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
     await openReview();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i03 done' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('The data service is unavailable.');
-    await waitFor(() => expect(api.setItemSignoff.invoke).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).not.toHaveAttribute('aria-busy'));
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'Mark i03 done' })).toBeChecked();
@@ -172,7 +200,7 @@ describe('remediation sign-off', () => {
 
   it('rolls an unticked item back to done when removing the sign-off fails', async () => {
     seedReview({ i01: 'warn', i03: 'manual' }, ['i01']);
-    api.setItemSignoff.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
+    api.setItemDecision.invoke.mockRejectedValueOnce(new Error('The data service is unavailable.'));
     await openReview();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Mark i01 done' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('The data service is unavailable.');
@@ -228,7 +256,7 @@ describe('final approval panel', () => {
     const panel = within(finalApproval());
     expect(panel.queryByText('Final approval is not available yet:')).toBeNull();
     expect(panel.getByText(/marked done, but their latest automated check still reports a problem/)).toBeVisible();
-    expect(panel.getByText('i01: Check i01 (warn)')).toBeVisible();
+    expect(panel.getByText('i01: Check i01 (warn, marked done, not re-verified)')).toBeVisible();
     expect(panel.queryByRole('checkbox')).toBeNull();
     const actions = [...panel.getAllByRole('button', { name: 'I enabled this setting' }), panel.getByRole('button', { name: 'Apply automatically (experimental)' })];
     for (const button of actions) expect(button).toBeEnabled();
@@ -641,8 +669,8 @@ describe('the evaluation in the final approval', () => {
 
   it('keeps the gate when a reply to a tick or to an approval does not mention the evaluation', async () => {
     const withoutEvaluation = () => Object.fromEntries(Object.entries(gate(store.saved)).filter(([key]) => key !== 'evaluation'));
-    api.setItemSignoff.invoke.mockImplementationOnce(async ({ itemId, done }: { itemId: string; done: boolean }) => {
-      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+    api.setItemDecision.invoke.mockImplementationOnce(async ({ itemId, decision }: { itemId: string; decision: string }) => {
+      store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done: decision !== 'none', decision: decision === 'kept' ? 'kept' as const : 'done' as const, updatedAt: '2026-10-31T12:00:00.000Z' } } };
       return { signoffs: store.saved.signoffs, approval: withoutEvaluation() };
     });
     seedReview({ i01: 'manual', i03: 'manual' }, ['i03']);

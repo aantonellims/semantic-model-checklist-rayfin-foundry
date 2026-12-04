@@ -27,6 +27,7 @@ export const api = {
   reviewReport: { invoke: vi.fn() },
   previewReviewFix: { invoke: vi.fn() },
   setItemSignoff: { invoke: vi.fn() },
+  setItemDecision: { invoke: vi.fn() },
   approvalState: { invoke: vi.fn() },
   applyCopilotApproval: { invoke: vi.fn() },
   evalAcknowledge: { invoke: vi.fn() },
@@ -123,7 +124,8 @@ export function gate(saved: Saved): Approval {
   const actionable = ids.filter((id) => ['warn', 'fail', 'manual'].includes(status.get(id) ?? ''));
   const pending = actionable.filter((id) => !done.has(id));
   const unverified = actionable.filter((id) => done.has(id) && ['warn', 'fail'].includes(status.get(id) ?? ''))
-    .map((itemId) => ({ itemId, status: status.get(itemId) ?? '' }));
+    .map((itemId) => ({ itemId, status: status.get(itemId) ?? '', decision: saved.signoffs[itemId].decision }));
+  const kept = actionable.filter((id) => done.has(id) && saved.signoffs[id].decision === 'kept').length;
   const notRun = ids.filter((id) => !status.has(id));
   const errors = ids.filter((id) => status.get(id) === 'error');
   const reasons: string[] = [];
@@ -133,7 +135,7 @@ export function gate(saved: Saved): Approval {
   if (saved.readiness?.blocking.length) reasons.push(`${saved.readiness.blocking.length} showstopper${saved.readiness.blocking.length === 1 ? ' still fails' : 's still fail'} (${saved.readiness.blocking.join(', ')}). Fix it, or mark it done once you have checked it yourself.`);
   else if (pending.length && !saved.readiness) reasons.push(`${pending.length} item${pending.length === 1 ? ' still needs' : 's still need'} to be marked done.`);
   return {
-    ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, pendingItems: pending, unverified,
+    ready: !reasons.length, reasons, actionable: actionable.length, done: actionable.length - pending.length, kept, pendingItems: pending, unverified,
     settingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`,
     copilotSettingsUrl: `https://app.fabric.microsoft.com/groups/${guid(1)}/settings/datasets/${guid(2)}?experience=power-bi`, settings: saved.settings,
     ...(saved.evaluation ? { evaluation: saved.evaluation } : {}),
@@ -259,7 +261,12 @@ export function resetHarness() {
   api.itemDetails.invoke.mockResolvedValue('<p>Finding evidence</p>');
   api.reviewReport.invoke.mockResolvedValue({ html: '<h1>Report</h1>', markdown: '# Report\nEvidence' });
   api.setItemSignoff.invoke.mockImplementation(async ({ itemId, done }: { itemId: string; done: boolean }) => {
-    store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, updatedAt: '2026-10-31T12:00:00.000Z' } } };
+    store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done, decision: 'done', updatedAt: '2026-10-31T12:00:00.000Z' } } };
+    return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
+  });
+  api.setItemDecision.invoke.mockImplementation(async ({ itemId, decision }: { itemId: string; decision: 'done' | 'kept' | 'none' }) => {
+    const kept = decision === 'kept' ? 'kept' : 'done';
+    store.saved = { ...store.saved, signoffs: { ...store.saved.signoffs, [itemId]: { done: decision !== 'none', decision: kept, updatedAt: '2026-10-31T12:00:00.000Z' } } };
     return { signoffs: store.saved.signoffs, approval: gate(store.saved) };
   });
   api.applyCopilotApproval.invoke.mockImplementation(async ({ setting, method }: { setting: SettingKey; method: string }) => {

@@ -1,6 +1,6 @@
 import { History, Play, RotateCw } from 'lucide-react';
 import { SignoffCell } from '@/Remediation';
-import { ACTIONABLE, checkTitle, keptAfterFailedRerun, tierOf, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, checkTitle, keptAfterFailedRerun, tierOf, type Decision, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
 import { ProgressChip } from '@/ProgressChip';
 import { StatusBadge } from '@/status';
@@ -15,10 +15,10 @@ type Props = {
   /** Items whose sign-off is still being saved. */
   pending: ReadonlySet<string>;
   busy: boolean; staleInputs: boolean; canRun: boolean;
-  onSelect: (itemId: string, on: boolean) => void; onOpen: (item: Item) => void; onRun: (itemIds: string[]) => void; onSignoff: (itemId: string, done: boolean) => void;
+  onSelect: (itemId: string, on: boolean) => void; onOpen: (item: Item) => void; onRun: (itemIds: string[]) => void; onSignoff: (itemId: string, decision: Decision | 'none') => void;
 };
 
-/** One section of the checklist: its checks, their verdicts, and the controls to run them and mark them done. */
+/** One section of the checklist: its checks, their verdicts, and the controls to run them and to mark them done or keep them as they are. */
 export function CheckSection({ section, results, selected, signoffs, unverified, pending, busy, staleInputs, canRun, onSelect, onOpen, onRun, onSignoff }: Props) {
   const assessedHere = assessedIn(section, results);
   return (
@@ -42,7 +42,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
               <th className="w-16 px-4 py-2.5">Select</th>
               <th className="px-3 py-2.5">Check</th>
               <th className="px-3 py-2.5">Finding</th>
-              <th className="w-36 px-3 py-2.5">Done</th>
+              <th className="w-36 px-3 py-2.5">Done / keep</th>
               <th className="w-28 px-3 py-2.5">Action</th>
             </tr>
           </thead>
@@ -82,8 +82,8 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                       : <span className="text-slate-400">Not run</span>}
                   </td>
                   <td className="px-3 py-3.5">
-                    <SignoffCell itemId={item.id} status={finding?.status} done={signoffs[item.id]?.done === true} unverified={unverified.has(item.id)}
-                      pending={pending.has(item.id)} disabled={busy || staleInputs} onChange={(done) => onSignoff(item.id, done)} />
+                    <SignoffCell itemId={item.id} status={finding?.status} decision={signoffs[item.id]?.done ? signoffs[item.id].decision : undefined} unverified={unverified.has(item.id)}
+                      pending={pending.has(item.id)} disabled={busy || staleInputs} onChange={(decision) => onSignoff(item.id, decision)} />
                   </td>
                   <td className="px-3 py-3.5">
                     <button type="button" className={`${button} ${compact}`} disabled={!canRun} onClick={() => onRun([item.id])}>

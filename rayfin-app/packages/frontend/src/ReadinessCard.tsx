@@ -56,7 +56,7 @@ function lead(readiness: Readiness): string {
 
 const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
   blocked: 'while a showstopper fails.',
-  confirmed: 'until the showstoppers you marked done are checked again.',
+  confirmed: 'while a showstopper that still fails counts as handled only by your decision.',
   evaluation: 'while the last evaluation is below its threshold.',
 };
 
@@ -94,6 +94,22 @@ const SHOWSTOPPER_LOOK: Record<ShowstopperState, { icon: LucideIcon; tone: strin
   confirmed: { icon: TriangleAlert, tone: 'text-amber-600', text: 'Fails, but you marked it done: not re-verified' },
   not_assessed: { icon: CircleDashed, tone: 'text-slate-500', text: 'No result yet' },
 };
+/** How a showstopper looks: a decision of the person changes what a warning or a failure says. */
+function lookOf(entry: ShowstopperEntry): { icon: LucideIcon; tone: string; text: string } {
+  const look = SHOWSTOPPER_LOOK[entry.state];
+  if (entry.decision === 'kept' && entry.state === 'confirmed') return { ...look, text: 'Fails, but you kept it as it is' };
+  if (entry.decision === 'kept' && entry.state === 'warning') return { ...look, tone: 'text-slate-500', text: 'Warning, kept as it is: counts as handled' };
+  if (entry.decision === 'done' && entry.state === 'warning') return { ...look, tone: 'text-slate-500', text: 'Warning, marked done: counts as handled' };
+  return look;
+}
+/** "Your decisions count as handled: 2 findings kept as they are and 1 marked done add 1.4 points to the score." */
+function decisionsText(decisions: NonNullable<Readiness['decisions']>): string {
+  const parts = [
+    ...(decisions.kept ? [`${plural(decisions.kept, 'finding')} kept as ${decisions.kept === 1 ? 'it is' : 'they are'}`] : []),
+    ...(decisions.done ? [`${plural(decisions.done, 'finding')} marked done`] : []),
+  ];
+  return `Your decisions count as handled: ${parts.join(' and ')} ${decisions.done + decisions.kept === 1 ? 'adds' : 'add'} ${points(decisions.points)} ${decisions.points === 1 ? 'point' : 'points'} to the score.`;
+}
 /** What to look at first: the showstoppers that stop the approval, then the ones that only wait for a check, then the ones that pass. */
 const ATTENTION: Record<ShowstopperState, number> = { failing: 0, confirmed: 1, not_assessed: 2, warning: 3, passed: 4, not_applicable: 5 };
 const byAttention = (a: ShowstopperEntry, b: ShowstopperEntry) => ATTENTION[a.state] - ATTENTION[b.state];
@@ -150,6 +166,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               <Part name="Important checks" result={tierResult(tiers.important)} earned={tiers.important.points} max={tiers.important.max} />
               <Part name="Nice to have" result={tierResult(tiers.nice)} earned={tiers.nice.points} max={tiers.nice.max} />
             </ul>
+            {readiness.decisions && <p className="text-xs leading-relaxed text-slate-600">{decisionsText(readiness.decisions)}</p>}
           </div>
           {!!readiness.caveats.length && (
             <div role="group" aria-label="Worth a look" className={`${callout.warn} flex-col`}>
@@ -162,7 +179,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               <h3 className="text-sm font-semibold text-slate-900">Showstoppers: what must be right</h3>
               <ul aria-label="Showstoppers" className="divide-y divide-slate-100">
                 {applicable.map((entry) => {
-                  const state = SHOWSTOPPER_LOOK[entry.state];
+                  const state = lookOf(entry);
                   const StateIcon = state.icon;
                   const open = entry.state === 'failing' || entry.state === 'warning' || entry.state === 'confirmed';
                   return (
@@ -188,8 +205,8 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
             <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How is the score worked out?</summary>
             <p className="mt-2 leading-relaxed">
               The score has 100 points in two halves: the checks earn up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones) and the evaluation of the model on questions earns the other 50. Until you evaluate, the score is shown out of 50 and judged against that, so a model is not called low for not having been tested.
-              A check that passes earns its whole share. A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it). A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise; a showstopper that still fails but that you marked done earns at least half, until a run confirms it. A check that does not apply is left out, and a check without a result earns nothing.
-              An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper still fails, while one is cleared only by your word,
+              A check that passes earns its whole share. A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it). A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise. A warning or a failure that you mark done, or keep as it is after reading it, counts as handled and earns its whole share, except a showstopper that still fails: it earns at least half, until a run confirms it. A check that does not apply is left out, and a check without a result earns nothing.
+              An evaluation made before the model changed earns nothing until you evaluate again. The score is never High while a showstopper still fails, while one counts as handled only by your decision,
               or while the last evaluation is below its threshold: it is held at {HIGH_AT - 1} then, and never lower than the points that were earned. High is {HIGH_AT} and above, medium {MEDIUM_AT} and above.
               {Object.values(tiers).some((tier) => tier.skipped) && ' Checks that you chose to skip are not scored: when a whole kind is skipped, its points are left out and the score is read out of the points of the kinds that were checked.'}
             </p>

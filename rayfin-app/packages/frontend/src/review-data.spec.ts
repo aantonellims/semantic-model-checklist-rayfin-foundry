@@ -39,7 +39,7 @@ describe('server data decoding', () => {
 
   it('decodes the approval contract, keeping optional setting fields only when present', () => {
     expect(approvalFrom(approval())).toEqual({
-      ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
+      ready: true, reasons: [], actionable: 2, done: 2, kept: 0, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn', decision: 'done' }],
       settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
       copilotSettingsUrl: 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi',
       settings: {
@@ -47,6 +47,13 @@ describe('server data decoding', () => {
         copilotMcpAccess: { state: 'requested', method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' },
       },
     });
+  });
+
+  it('reads which items were kept as they are, and treats a server that does not say as one where none was', () => {
+    const decided = approvalFrom(approval({ kept: 1, unverified: [{ itemId: 'i01', status: 'fail', decision: 'kept' }, { itemId: 'i02', status: 'warn', decision: 'done' }] }));
+    expect([decided.kept, decided.unverified]).toEqual([1, [{ itemId: 'i01', status: 'fail', decision: 'kept' }, { itemId: 'i02', status: 'warn', decision: 'done' }]]);
+    expect(approvalFrom(approval({ kept: -1 })).kept).toBe(0);
+    expect(approvalFrom(approval({ unverified: [{ itemId: 'i01', status: 'warn', decision: 'maybe' }] })).unverified[0].decision).toBe('done');
   });
 
   it('rejects an approval that does not follow the contract', () => {
@@ -68,8 +75,11 @@ describe('server data decoding', () => {
   it('decodes sign-offs and treats a missing map as empty', () => {
     expect(signoffsFrom(undefined)).toEqual({});
     expect(signoffsFrom(null)).toEqual({});
-    expect(signoffsFrom({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: 'yes' } }))
-      .toEqual({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: false, updatedAt: '' } });
+    expect(signoffsFrom({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: 'yes' }, i03: { done: true, decision: 'kept', updatedAt: '2026-10-31T12:00:00.000Z' } }))
+      .toEqual({
+        i01: { done: true, decision: 'done', updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: false, decision: 'done', updatedAt: '' },
+        i03: { done: true, decision: 'kept', updatedAt: '2026-10-31T12:00:00.000Z' },
+      });
     expect(() => signoffsFrom({ i01: 'done' })).toThrow(/invalid response/);
   });
 

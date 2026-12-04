@@ -81,6 +81,10 @@ export type AppFunctionsSchema = {
     input: { runId: string; itemId: string; done: boolean };
     output: string;
   };
+  setItemDecision: {
+    input: { runId: string; itemId: string; decision: string };
+    output: string;
+  };
   approvalState: {
     input: { runId: string };
     output: string;

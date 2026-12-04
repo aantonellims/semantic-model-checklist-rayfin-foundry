@@ -32,7 +32,7 @@ test('the approval gate is never blocked: open checks and failing showstoppers a
 
   const confirmed = evaluateGate({ sections, findings: [finding('i01', 'fail'), finding('i02', 'warn'), finding('i03', 'pass'), finding('i04', 'pass')], signoffs: [{ itemId: 'i01', done: true }] });
   assert.equal(confirmed.ready, true, 'a showstopper that the person marked done is ready as well');
-  assert.deepEqual(confirmed.unverified, [{ itemId: 'i01', status: 'fail' }]);
+  assert.deepEqual(confirmed.unverified, [{ itemId: 'i01', status: 'fail', decision: 'done' }]);
   assert.deepEqual(confirmed.readiness.confirmed, ['i01']);
 
   const others = evaluateGate({ sections, findings: [finding('i01', 'pass'), finding('i02', 'fail'), finding('i03', 'manual'), finding('i04', 'warn')], signoffs: [] });
