@@ -160,7 +160,7 @@ The top of the page says the same in four steps (*Choose what to fix*, *Read eac
 | **Safe** | Descriptions, hidden flags, formats, display folders, a new measure. Reports keep working (a format can change how a number looks). | Selected for you. Skim the exact changes, then apply them together. |
 | **Needs review** | A changed measure, a rename, a relationship, a data type, a sort-by column, a key. Numbers or reports that use these names can change. | Not selected. Read the exact changes, check which reports use the names, try it on a copy first if you can, then tick the box. |
 | **Blocked** | Roles, data sources, partitions and protected files. | Never applied. Make this change yourself, in Power BI or through your own review process. |
-| **Draft** | Text for a setting that only you can configure (AI instructions, the AI data schema, verified answers). | Follow the steps on the card: open *Prep data for AI* and paste the text. |
+| **Draft** | Text for a setting that only you can configure (AI instructions, the AI data schema, verified answers). | Follow the steps on the card: open *Prep data for AI* and paste the text. Then choose **Reload the model** on this page, so that the review reads what you saved, and **Re-run the affected checks**. |
 | **No automatic fix** | The agent looked and found no change of the kind the check asks for (the fix needs Power Query or the source, for example). | Open the finding: it says what only you can do. |
 
 **What Improve never does:** it never edits a report, never writes to a model without a backup and your typed confirmation, never changes roles, data sources or the AI settings of *Prep data for AI*, and never applies a change it graded *Blocked*.

@@ -113,7 +113,7 @@ describe('opening the page', () => {
     expect(screen.queryByRole('heading', { name: 'Plan' })).toBeNull();
     await screen.findByRole('heading', { name: 'Plan' });
     expect(backend.functions.improveState.invoke).toHaveBeenCalledWith({ runId: 'run-1' }, { timeoutMs: 90_000 });
-    for (const name of ['Improve the model', 'Tell the agent about your model', 'Plan', 'Review the proposals', 'Apply', 'Backups', 'After your pipeline has run', 'Change log']) {
+    for (const name of ['Improve the model', 'Tell the agent about your model', 'Plan', 'Review the proposals', 'Apply', 'Backups', 'After a change outside this page', 'Change log']) {
       if (name === 'Apply') expect(screen.queryByRole('region', { name })).toBeNull();
       else expect(screen.getByRole('heading', { name }), name).toBeVisible();
     }
@@ -1229,7 +1229,7 @@ describe('drafts', () => {
     expect(card.getByText('Prep data for AI > Add AI instructions')).toBeVisible();
     expect(card.getByRole('textbox', { name: 'Text to paste' })).toHaveValue('Revenue means net sales without VAT.\nFiscal year starts in July.');
     expect(card.getByRole('textbox', { name: 'Text to paste' })).toHaveAttribute('readonly');
-    expect(within(card.getByRole('heading', { name: 'Steps' }).parentElement!).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Open Prep data for AI', 'Choose Add AI instructions', 'Paste the text and select Apply']);
+    expect(within(card.getByRole('heading', { name: 'Steps' }).parentElement!).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Open Prep data for AI', 'Choose Add AI instructions', 'Paste the text and select Apply', expect.stringMatching(/^Back in this app, choose Reload the model on the Improve page/)]);
     expect(card.getByText('Check every sentence before you paste it.')).toBeVisible();
     expect(card.queryByRole('checkbox')).toBeNull();
     expect(card.queryByRole('button', { name: /exact changes/ })).toBeNull();
@@ -2055,25 +2055,39 @@ describe('after the pipeline has run', () => {
     expect(screen.getByText('Reloaded the live model')).toBeVisible();
     click('Test the model with questions');
     expect(props.goTo).toHaveBeenCalledWith('evaluate');
-    click('Open the Review page', within(screen.getByRole('region', { name: 'After your pipeline has run' })));
+    click('Open the Review page', within(screen.getByRole('region', { name: 'After a change outside this page' })));
     expect(props.goTo).toHaveBeenCalledWith('review');
   });
 
   it('says when the live model is different from what was exported, and what to do', async () => {
     await ready({}, {}, (made) => { made.reloadAnswer = { matched: 'different', message: 'Two files differ from the export.' }; });
     click('Reload the model');
-    expect(await screen.findByText('The live model is different from what you exported.')).toBeVisible();
+    expect(await screen.findByText('The live model is different from the one that was reviewed.')).toBeVisible();
     expect(screen.getByText('Two files differ from the export.')).toBeVisible();
     expect(screen.getByText(/Someone may have changed it in another way, or the pipeline applied something else/)).toBeVisible();
     expect(screen.getByText(/load the model again on the Review page to start a new review/)).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Test the model with questions' })).toBeNull();
   });
 
+  it('adopts a setting saved in Prep data for AI and runs the checks that read it again, on the Review page', async () => {
+    const { props } = await ready({}, {}, (made) => {
+      made.reloadAnswer = { matched: 'prep', message: 'The settings of Prep data for AI changed in Power BI (Copilot/Instructions/instructions.md). The review now reads them. 2 checks that read them need to be run again.', items: ['i30', 'i78'] };
+    });
+    click('Reload the model');
+    expect(await screen.findByText('The review now reads what you saved in Prep data for AI.')).toBeVisible();
+    expect(screen.getByText(/2 checks that read them need to be run again/)).toBeVisible();
+    const card = within(screen.getByRole('region', { name: 'After a change outside this page' }));
+    expect(card.queryByRole('button', { name: 'Open the Review page' })).toBeNull();
+    click('Re-run the affected checks', card);
+    expect(props.rerunItems).toHaveBeenCalledWith(['i30', 'i78']);
+    click('Test the model with questions', card);
+    expect(props.goTo).toHaveBeenCalledWith('evaluate');
+  });
   it('says when the live model has not changed yet', async () => {
     await ready({}, {}, (made) => { made.reloadAnswer = { matched: 'unchanged', message: 'The model is as it was.' }; });
     click('Reload the model');
     expect(await screen.findByText('The live model has not changed yet.')).toBeVisible();
-    expect(screen.getByText(/The pipeline may not have run, or it is still running/)).toBeVisible();
+    expect(screen.getByText(/A pipeline may not have run, or it is still running/)).toBeVisible();
   });
 
   it('shows a reload that failed, next to the button, and says when the refreshed review cannot be read', async () => {
@@ -2186,7 +2200,7 @@ describe('keyboard focus', () => {
 describe('structure and accessibility', () => {
   it('puts every block of the page in a named region, in reading order', async () => {
     await ready(withProposals(proposal()));
-    const names = ['Improve the model', 'Tell the agent about your model', 'Plan', 'Review the proposals', 'Apply', 'Backups', 'After your pipeline has run', 'Change log'];
+    const names = ['Improve the model', 'Tell the agent about your model', 'Plan', 'Review the proposals', 'Apply', 'Backups', 'After a change outside this page', 'Change log'];
     const regions = names.map((name) => screen.getByRole('region', { name }));
     for (let index = 1; index < regions.length; index++) {
       expect(regions[index - 1].compareDocumentPosition(regions[index]) & Node.DOCUMENT_POSITION_FOLLOWING, names[index]).toBeTruthy();

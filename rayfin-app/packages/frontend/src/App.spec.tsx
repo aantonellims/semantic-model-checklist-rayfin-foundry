@@ -1847,7 +1847,7 @@ describe('previews and drafts in the finding details', () => {
     const card = await within(dialog).findByRole('region', { name: 'Time periods' });
     expect(within(card).getByRole('textbox', { name: 'Text to paste' })).toHaveValue(draft.text);
     expect(within(card).getByText('AI instructions')).toBeVisible();
-    expect(within(card).getAllByRole('listitem').map((item) => item.textContent)).toEqual([...draft.steps, ...draft.warnings]);
+    expect(within(card).getAllByRole('listitem').map((item) => item.textContent)).toEqual([...draft.steps, expect.stringMatching(/^Back in this app, choose Reload the model on the Improve page/), ...draft.warnings]);
     const link = within(card).getByRole('link', { name: 'Open Prep data for AI' });
     expect(link).toHaveAttribute('href', gate(store.saved).settingsUrl);
     expect(link).toHaveAttribute('target', '_blank');

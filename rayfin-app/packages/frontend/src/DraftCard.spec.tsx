@@ -33,8 +33,14 @@ describe('the draft card', () => {
     expect(text).toHaveAttribute('readonly');
     const steps = within(card).getAllByRole('list').find((list) => list.tagName === 'OL');
     expect(steps).toBeDefined();
-    expect(within(steps as HTMLElement).getAllByRole('listitem').map((item) => item.textContent)).toEqual(draft().steps);
+    expect(within(steps as HTMLElement).getAllByRole('listitem').map((item) => item.textContent)).toEqual([...draft().steps, 'Back in this app, choose Reload the model on the Improve page: the review reads what you saved, and you can run the checks it lists again.']);
     expect(within(card).getByRole('heading', { level: 4, name: 'Steps' })).toBeVisible();
+  });
+
+  it('keeps only the steps of a Data Agent draft: the review does not read the instructions of the Data Agent again', () => {
+    render(<DraftCard draft={draft({ target: 'Data Agent instructions' })} settingsUrl={SETTINGS} dataAgentUrl={DATA_AGENT} />);
+    const steps = screen.getAllByRole('list').find((list) => list.tagName === 'OL') as HTMLElement;
+    expect(within(steps).getAllByRole('listitem').map((item) => item.textContent)).toEqual(draft().steps);
   });
 
   it('has no diff and nothing to download', () => {

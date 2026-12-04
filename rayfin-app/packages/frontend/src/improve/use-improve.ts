@@ -25,7 +25,7 @@ export type Finished = {
   needsAttention: boolean;
 };
 export type Exported = Omit<ExportBundle, 'zip'>;
-export type Reloaded = { matched: Matched; message: string };
+export type Reloaded = { matched: Matched; message: string; items: string[] };
 /**
  * Where "Propose all quick wins" is: the proposal that was started last is the `index`th of `total`, `done` are ready, and `alongside` others are being prepared
  * at the same time (several are when the person asked for more than one step at a time on the Review page).
@@ -449,7 +449,7 @@ export function useImprove(props: PageProps) {
       const answer = reloadFrom(await latest.current.withToken({}, (userToken) => latest.current.client.functions.improveReload.invoke({ runId, userToken }, { timeoutMs: 245_000 })));
       adopt(answer.state);
       if (alive.current) {
-        setReloaded({ matched: answer.matched, message: answer.message });
+        setReloaded({ matched: answer.matched, message: answer.message, items: answer.items });
         refreshReview(answer.review, 'reload');
       }
       // A live model that is not the one that was reviewed makes the evaluation out of date. This comes after the refreshed review, which can carry its own approval.

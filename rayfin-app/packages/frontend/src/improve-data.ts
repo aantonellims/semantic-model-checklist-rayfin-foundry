@@ -72,7 +72,8 @@ export type ImproveState = {
 export type ExportBundle = {
   filename: string; zip: string; summary: string; baseFingerprint: string; included: string[]; skipped: { proposalId: string; reason: string }[]; files: number;
 };
-export type Matched = 'expected' | 'different' | 'unchanged';
+/** What reading the live model again found: the change that was exported or applied, a change saved in Prep data for AI, something else, or nothing new. */
+export type Matched = 'expected' | 'prep' | 'different' | 'unchanged';
 
 export const MAX_BUSINESS_CHARS = 2000;
 
@@ -346,9 +347,13 @@ export function advanceFrom(value: unknown): { state: ImproveState; review: unkn
   return { state, review: body.review };
 }
 
-export function reloadFrom(value: unknown): { state: ImproveState; review: unknown; matched: Matched; message: string } {
+/** `items` are the checks that the reload made out of date: the page offers to run them again. */
+export function reloadFrom(value: unknown): { state: ImproveState; review: unknown; matched: Matched; message: string; items: string[] } {
   const { state, body } = improveEnvelopeFrom(value);
-  return { state, review: body.review, matched: pick(body.matched, ['expected', 'different', 'unchanged'], 'result'), message: optionalText(body.message, 2000) };
+  return {
+    state, review: body.review, matched: pick(body.matched, ['expected', 'prep', 'different', 'unchanged'], 'result'), message: optionalText(body.message, 2000),
+    items: body.items === undefined || body.items === null ? [] : entries(body.items, 100, ident),
+  };
 }
 
 export const ROUTE_TEXT: Record<Route, { chip: string; note: string; whyNot: string }> = {
