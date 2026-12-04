@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, gapsAdvice, gapsText, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
+  advanceFrom, affectedChecks, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, gapsAdvice, gapsText, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
   isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, namesOf, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, reportsCaution, safeFilename, scanGaps, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
@@ -377,6 +377,22 @@ describe('the rules the page applies', () => {
     expect(checksToRunAgain([{ status: 'pass', headline: 'Fine' }, { status: 'error', headline: 'The check could not run.' }])).toBe(0);
     expect(checksToRunAgain([left])).toBe(1);
     expect(checksToRunAgain([left, { status: 'pass', headline: 'Fine' }, left, { status: 'error', headline: 'The check could not run.' }])).toBe(2);
+  });
+
+  it('runs again, after a change of a measure, the open checks of measure values that name it, and only those', () => {
+    const fix = { itemId: 'i57', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'dax', risk: 'review' as const, object: '[Sales Previous Year], [Sales Year over Year]', note: '' }] };
+    const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+    const findings = [
+      finding('i57', 'fail', 'Sales Previous Year is blank for 2025.'),
+      finding('i69', 'fail', 'Year filters break `Sales Previous Year` and both year-over-year measures.'),
+      finding('i73', 'warn', 'The prior-year comparison is wrong: SALES PREVIOUS YEAR returns blank.'),
+      finding('i71', 'pass', 'Sales Previous Year returns plausible values.'),
+      finding('i74', 'warn', 'Total Sales took 2 seconds.'),
+      finding('i32', 'fail', 'Sales Previous Year overlaps with Sales Year over Year.'),
+    ];
+    expect(affectedChecks([fix], findings)).toEqual(['i57', 'i69', 'i73']);
+    const describe = { itemId: 'i09', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe' as const, object: '[Sales Previous Year]', note: '' }] };
+    expect(affectedChecks([describe], findings)).toEqual(['i09']);
   });
 
   it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {

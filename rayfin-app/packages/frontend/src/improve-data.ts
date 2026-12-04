@@ -489,6 +489,29 @@ export function checksToRunAgain(findings: readonly Pick<Finding, 'status' | 'he
   return findings.filter(isOutOfDateCheck).length;
 }
 
+/** The checks that judge what the measures return (the DAX best practices and the validation questions): a change of a measure can change their verdict. */
+const VALUE_CHECK = /^i(?:5[7-9]|6\d|7[0-7])$/;
+/** The kinds of change that change what a measure returns. */
+const VALUE_CHANGE = new Set(['dax', 'newMeasure', 'relationship']);
+
+/**
+ * The checks to run again after these proposals are applied: the checks they were made for and, when they change what measures return, every open finding
+ * of the checks that judge measure values that names a measure they change (a fixed prior-year measure also changes the totals under slicers and the
+ * answers to the test questions that use it), so that the Review page does not keep reporting what the change fixed.
+ */
+export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'ops'>[], findings: readonly Pick<Finding, 'itemId' | 'status' | 'headline' | 'evidence' | 'recommendation'>[]): string[] {
+  const ids = new Set(proposals.map((proposal) => proposal.itemId));
+  const names = new Set(proposals.flatMap((proposal) => proposal.ops.filter((op) => VALUE_CHANGE.has(op.kind))
+    .flatMap((op) => [...op.object.matchAll(/\[([^\]]+)\]/g)].map((match) => match[1].trim().toLowerCase()))).filter((name) => name.length > 2));
+  if (!names.size) return [...ids];
+  for (const finding of findings) {
+    if (ids.has(finding.itemId) || !VALUE_CHECK.test(finding.itemId) || (finding.status !== 'fail' && finding.status !== 'warn')) continue;
+    const text = `${finding.headline}\n${finding.evidence}\n${finding.recommendation}`.toLowerCase();
+    if ([...names].some((name) => text.includes(name))) ids.add(finding.itemId);
+  }
+  return [...ids];
+}
+
 /** The plain error of the server when proposals that change the same lines are chosen together: apply and export both say it. */
 export function isOverlapError(text: string): boolean {
   return /cannot be combined/i.test(text);

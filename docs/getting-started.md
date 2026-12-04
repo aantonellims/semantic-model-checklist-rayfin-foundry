@@ -130,7 +130,8 @@ Improve never edits a report: after a rename, update the reports that use the ol
 ## 6. Check the result
 
 After an apply, select **Re-run the affected checks** in its result. The findings and the score follow the model: a fixed failure becomes a pass, or a
-warning that says what is left.
+warning that says what is left. When the change rewrote a measure, the checks of its values that named it (the totals under slicers, the test
+questions) are run again too, so that none of them keeps reporting what was fixed.
 
 If you made a change yourself in Power BI (a draft pasted in Prep data for AI, for example), select **Re-run** on that row of the Review page. A check
 that you ticked **Done** says *Not re-verified* until a run confirms it.

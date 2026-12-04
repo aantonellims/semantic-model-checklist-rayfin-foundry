@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  affectedChecks, checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -128,7 +128,7 @@ function ImproveContent(props: ImprovePageProps) {
     bringIntoView(proposal.id);
   }
 
-  const dialogItems = dialog?.kind === 'apply' ? [...new Set(dialog.proposals.map((proposal) => proposal.itemId))] : [];
+  const dialogItems = dialog?.kind === 'apply' ? affectedChecks(dialog.proposals, results) : [];
   const proposalGroups = groupProposalsBySection(state.proposals, props.sections);
 
   return (
