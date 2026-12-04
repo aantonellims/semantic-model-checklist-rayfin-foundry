@@ -1236,6 +1236,23 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 
 - The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give, and the tabs already open were in use. The chips, the order of the rows and the decimal are covered by the frontend tests (`Remediation.spec.tsx`, `ReadinessCard.spec.tsx`), and the bundle that was deployed contains them.
 
+### One place applies or exports a fix (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command: the smoke test found no problem, with its usual warning that the app itself was not asked.)*
+
+**What changed, and why.** Feedback: the details of a finding on the Review page offered **Preview fix** with a patch and a copy of the model to download, while the Improve page exports or applies the same proposal, so there were two places to act on one fix. The preview is now read-only, with its risk in the words of the Improve page, and one step under it, **Apply or export in Improve**, which opens that page on the same proposal ([Run a review](usage.md#run-a-review), step 6). The patch and the proposed model folder are in Improve's **Export for CI/CD**, so nothing that could be downloaded before is lost.
+
+**Automated.** 1,525 functions tests, 1,603 frontend tests (36 files) and the 63 repository docs tests passed, with type checking and lint clean. Covered:
+- the preview is read-only and offers no download;
+- **Apply or export in Improve** opens Improve on the proposal once, and opening the tab again later does not jump to it;
+- a blocked change offers nothing to apply;
+- the Improve page brings the proposal into view once and looks for nothing that is gone;
+- the server's preview is the proposal that Improve lists, with the patch and ZIP fields sent empty for pages built before.
+
+**In the deployed app.** The bundle that was deployed has the new preview and no download button.
+
+**Not verified.** The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
