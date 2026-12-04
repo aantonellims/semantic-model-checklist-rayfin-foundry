@@ -1196,6 +1196,24 @@ describe('step 3: reviewing the proposals', () => {
     click('View the proposal for AI instructions are set');
     expect(screen.getByRole('heading', { name: 'Draft the AI instructions' })).toHaveFocus();
   });
+
+  it('opens on the proposal that a fix preview of the Review page sent the person to, once, and looks for nothing that is gone', async () => {
+    const scrolled = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scrolled });
+    render(<ImprovePage {...pageProps(createBackend(withProposals(proposal(), reviewProposal())))} focusProposal="p-i17" />);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Rename 2 columns' })).toHaveFocus());
+    expect(scrolled).toHaveBeenCalledOnce();
+    click('Discard the proposal: Describe 4 measures');
+    click('Yes, discard');
+    expect(await screen.findByText('The proposal was discarded.')).toBeVisible();
+    expect(scrolled).toHaveBeenCalledOnce();
+    cleanup();
+    render(<ImprovePage {...pageProps(createBackend(withProposals(proposal())))} focusProposal="p-gone" />);
+    await screen.findByRole('heading', { name: 'Plan' });
+    await settled();
+    expect(scrolled).toHaveBeenCalledOnce();
+    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView;
+  });
 });
 
 describe('drafts', () => {

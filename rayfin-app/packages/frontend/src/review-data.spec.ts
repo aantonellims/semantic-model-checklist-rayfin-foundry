@@ -276,7 +276,7 @@ describe('drafts and fix previews', () => {
   });
 
   const rawFix = (overrides: Record<string, unknown> = {}) => ({
-    summary: 'Proposed edit', warnings: ['Review it'], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', ...overrides,
+    summary: 'Proposed edit', warnings: ['Review it'], noFix: '', html: '<p>Diff</p>', ...overrides,
   });
 
   it('keeps the shape of a fix preview that has no draft', () => {
@@ -287,10 +287,14 @@ describe('drafts and fix previews', () => {
     expect(() => fixFrom(null)).toThrow(/invalid response/);
   });
 
-  it('gives a draft no diff, patch or ZIP, whether or not the server sent them', () => {
+  it('leaves out the patch and the ZIP that an older server sends: a change is exported from the Improve page only', () => {
+    expect(fixFrom(rawFix({ patch: 'diff --git a/x b/x', zip: 'UEs=' }))).toEqual(rawFix());
+  });
+
+  it('gives a draft no diff, whether or not the server sent one', () => {
     const fix = fixFrom({ summary: 'Time periods', warnings: [], noFix: '', draft: rawDraft() });
-    expect(fix).toEqual({ summary: 'Time periods', warnings: [], noFix: '', html: '', patch: '', zip: '', draft: rawDraft() });
-    expect(fixFrom(rawFix({ draft: rawDraft() }))).toMatchObject({ html: '', patch: '', zip: '', draft: rawDraft() });
+    expect(fix).toEqual({ summary: 'Time periods', warnings: [], noFix: '', html: '', draft: rawDraft() });
+    expect(fixFrom(rawFix({ draft: rawDraft() }))).toEqual({ ...rawFix(), html: '', draft: rawDraft() });
   });
 
   it('refuses a fix preview whose draft cannot be read', () => {

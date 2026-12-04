@@ -6,7 +6,7 @@ import { CAPACITY_LIMIT_TEXT, CAPACITY_PROBE_TIMEOUT_MS, CapacityLimitError, cap
 import { CheckSection } from '@/CheckSection';
 import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
-import { GroundingNote } from '@/GroundingNote';
+import { FixPreview } from '@/FixPreview';
 import { Hero } from '@/Hero';
 import ImprovePage from '@/ImprovePage';
 import { LeavePageDialog } from '@/LeavePageDialog';
@@ -52,9 +52,6 @@ const TABS_MARGIN_ABOVE = 16;
 /** What a page that says it is busy without saying with what is taken to be doing, and the most of a sentence that is kept. */
 const GENERIC_WORK = 'Work on this page is still running.';
 const MAX_REASON_LENGTH = 300;
-
-/** The heading of a preview that has no proposal, and that says why in the paragraph under it. */
-const NO_AUTOMATIC_FIX = 'No automatic fix for this check';
 
 /** What a page that asked to be left should do once the Review page is showing: open a finding's details, or run checks again. */
 type Follow = { open: string } | { rerun: string[] };
@@ -128,7 +125,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page. Each time the page
   // changes it is a new `instance`: what a page that was left says afterwards (that it is busy, say) is ignored, and the reason a page gave for
   // being busy goes with it.
-  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string }>();
+  // `focus` is a proposal that the Improve page brings into view when it opens: the one a fix preview on the Review page sent the person to.
+  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string; focus?: string }>();
   // The person asked to leave a page that is busy, and has not answered yet.
   const [leaving, setLeaving] = useState<{ next: Page; follow?: Follow; instance: number }>();
   // How many proposals the Improve page said are waiting, for the review it said it about.
@@ -172,9 +170,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const instance = shown?.instance ?? 0;
   // What the open page says it is busy with: leaving it asks first. The Review page has none: its checks go on when it is left.
   const reason = page === 'review' ? undefined : shown?.reason;
-  const showPage = useCallback((next: Page) => {
+  const showPage = useCallback((next: Page, focus?: string) => {
     if (!runId) return;
-    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1 }));
+    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1, ...(focus ? { focus } : {}) }));
   }, [runId]);
   const reportBusy = useCallback((from: number, why: string | null) => {
     const text = typeof why === 'string' ? why.trim().slice(0, MAX_REASON_LENGTH) || GENERIC_WORK : undefined;
@@ -919,6 +917,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
+  // The Review page previews a fix; it is applied or exported on the Improve page only, which opens on the same saved proposal. The details are
+  // a dialog of the Review page, so nothing there can be busy and keep the person: the page is shown at once.
+  function openInImprove(proposalId: string) {
+    setDetail(undefined);
+    setFix(undefined);
+    showPage('improve', proposalId);
+  }
+
   async function openReport() {
     if (!client || !run || busy) return;
     setBusy('Loading report...');
@@ -1265,7 +1271,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {pageProps && (
           <>
             <PageTabPanel base={tabsBase} page="improve" active={page === 'improve'}>
-              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} />}
+              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} focusProposal={shown?.focus} />}
             </PageTabPanel>
             <PageTabPanel base={tabsBase} page="evaluate" active={page === 'evaluate'}>
               {page === 'evaluate' && <EvaluatePage key={pageProps.run.id} {...pageProps} />}
@@ -1299,23 +1305,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
               {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
               {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
-              {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
-                <h3 className="font-semibold text-slate-900">{fix.summary || (fix.noFix ? NO_AUTOMATIC_FIX : '')}</h3>
-                {!fix.summary && !!fix.noFix && <p className="text-sm text-slate-700">{fix.noFix}</p>}
-                {fix.grounding && <GroundingNote grounding={fix.grounding} />}
-                {fix.risk && fix.risk !== 'none' && <p className="text-sm text-slate-700">Risk: {fix.risk === 'safe' ? 'safe metadata change' : fix.risk === 'review' ? 'needs careful review' : 'blocked from automatic application'}</p>}
-                <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-                <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>
-                <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
-                {!!fix.patch && <div className="flex flex-wrap gap-3 pt-1">
-                  <button type="button" className={button} onClick={() => download(fix.patch, 'text/plain', 'model-fix.patch')}><Download className="size-4" aria-hidden />Download .patch</button>
-                  <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}><Download className="size-4" aria-hidden />Download model copy ZIP</button>
-                </div>}
-              </section>}
-              {fix?.proposalId && <div className="mt-4 flex flex-wrap items-center gap-3">
-                <p className="text-sm text-slate-600">{fix.reused ? 'Showing the saved proposal.' : 'This proposal is saved.'} Improve uses these exact changes.</p>
-                <button type="button" className={button} onClick={() => { setDetail(undefined); setFix(undefined); goToPage('improve'); }}>Open Improve</button>
-              </div>}
+              {fix && !fix.draft && <FixPreview fix={fix} disabled={!!busy} onOpenInImprove={openInImprove} />}
             </div>
           </aside>
         </>

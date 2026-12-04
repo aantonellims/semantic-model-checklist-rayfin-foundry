@@ -1,5 +1,4 @@
-import { structuredPatch, createTwoFilesPatch } from 'diff';
-import { zipSync, strToU8 } from 'fflate';
+import { structuredPatch } from 'diff';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -47,23 +46,10 @@ export function fileDiff({ path, before, after }) {
   return { path, deleted: after === null, hunks, added, removed };
 }
 
-export function toPatch(changes) {
-  return changes.map((c) => createTwoFilesPatch(`a/${c.path}`, c.after === null ? '/dev/null' : `b/${c.path}`, c.before, c.after ?? '', '', '', { context: 3 })).join('\n');
-}
-
 function validateDefinitionPath(file) {
   if (typeof file !== 'string' || !file || /[\\:\0]/.test(file) || file.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw new Error('The model definition contains an unsafe file path and cannot be exported.');
   }
-}
-
-export function toZip(files) {
-  const data = Object.create(null);
-  for (const [p, c] of files) {
-    validateDefinitionPath(p);
-    data[p] = strToU8(c);
-  }
-  return Buffer.from(zipSync(data));
 }
 
 export function renderDiffHtml(changes) {

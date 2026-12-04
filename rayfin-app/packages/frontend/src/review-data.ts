@@ -31,7 +31,7 @@ export type FoundryHealth = { ready: boolean; model: string; agents: string[]; m
 /** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
 export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
-export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; patch: string; zip: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
+export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
 /** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
 export type Grounding = { fixes: string; limit: string };
 
@@ -373,15 +373,17 @@ export function groundingFrom(value: unknown): Grounding | undefined {
   return grounding.fixes.trim() || grounding.limit.trim() ? grounding : undefined;
 }
 
-/** The output of `previewReviewFix`. A draft has no diff, patch or ZIP, whatever else the server sent with it. */
+/**
+ * The output of `previewReviewFix`. A draft has no diff, whatever else the server sent with it. The patch and the ZIP that a server sends for pages
+ * built before the Review page left exporting to the Improve page are not read: a change is exported there, with its checks.
+ */
 export function fixFrom(value: unknown): Fix {
   const fix = object(value);
   const draft = fix.draft === undefined || fix.draft === null ? undefined : draftFrom(fix.draft);
-  const diffPart = (part: unknown) => (draft ? '' : string(part));
   const grounding = groundingFrom(fix.grounding);
   return {
     summary: string(fix.summary), warnings: array(fix.warnings).map(string), noFix: string(fix.noFix),
-    html: diffPart(fix.html), patch: diffPart(fix.patch), zip: diffPart(fix.zip),
+    html: draft ? '' : string(fix.html),
     ...(draft ? { draft } : {}),
     ...(typeof fix.proposalId === 'string' && fix.proposalId ? { proposalId: fix.proposalId, reused: fix.reused === true } : {}),
     ...(typeof fix.risk === 'string' ? { risk: fix.risk } : {}),

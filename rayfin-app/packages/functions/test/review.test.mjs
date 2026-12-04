@@ -12,6 +12,7 @@ import { CAPACITY_LIMIT_TEXT } from '../dist/core/capacity.js';
 import { definitionPolling } from '../dist/fabricItems.js';
 import { setItemSignoff } from '../dist/remediation.js';
 import { checklist } from '../dist/runs.js';
+import { improveState } from '../dist/improve.js';
 
 const originalFetch = globalThis.fetch;
 const token = userToken();
@@ -1366,7 +1367,7 @@ test('a setting the user configures gets a paste-ready draft instead of a diff, 
   await assert.rejects(previewReviewFix(ctx, run.id, 'i01'), /does not support a model-definition fix preview/);
 });
 
-test('fix preview emits a real patch and ZIP from a copy, never a source write', async () => {
+test('a fix preview shows the diff of the proposal that Improve lists, made on a copy, and offers nothing to download: a change is exported from Improve', async () => {
   const { ctx } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   output = [verdict('i13', 'warn')];
@@ -1376,21 +1377,20 @@ test('fix preview emits a real patch and ZIP from a copy, never a source write',
     tool('finish_proposal', { summary: 'Do not sum IDs', warnings: [] }),
   ];
   const preview = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
-  assert.match(preview.patch, /\+\t\tsummarizeBy: none/);
+  assert.match(preview.html, /summarizeBy: none/);
+  assert.deepEqual([preview.patch, preview.zip], ['', ''], 'pages built before still read both fields; nothing is offered to download');
   assert.equal(preview.route, 'agent-editable');
   assert.equal(preview.draft, undefined);
   assert.ok(preview.proposalId);
   assert.equal(preview.reused, false);
+  const { state } = JSON.parse(await improveState(ctx, run.id));
+  assert.deepEqual(state.proposals.map((proposal) => proposal.id), [preview.proposalId], 'the Improve page has the same proposal, to apply or export');
   output = [];
   const reused = JSON.parse(await previewReviewFix(ctx, run.id, 'i13'));
   assert.equal(reused.reused, true);
   assert.equal(reused.proposalId, preview.proposalId);
   assert.equal(reused.revision, preview.revision);
-  assert.equal(reused.patch, preview.patch);
-  assert.equal(reused.zip, preview.zip);
-  const { unzipSync, strFromU8 } = await import('fflate');
-  const zip = unzipSync(Buffer.from(preview.zip, 'base64'));
-  assert.match(strFromU8(zip['definition/tables/A.tmdl']), /summarizeBy: none/);
+  assert.equal(reused.html, preview.html);
   assert.match(modelText, /summarizeBy: sum/);
   assert.ok(requests.every(({ target }) => !/updateDefinition|refresh|refreshes/.test(target)));
 });

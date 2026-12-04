@@ -251,11 +251,11 @@ test('an agent that makes a change this check does not cover as well keeps the p
   const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i13'));
   assert.equal(preview.reused, true);
   assert.deepEqual(preview.grounding, proposal.grounding);
-  assert.doesNotMatch(preview.patch, /Total sales amount/);
-  assert.match(preview.patch, /summarizeBy: none/);
+  assert.doesNotMatch(preview.html, /Total sales amount/);
+  assert.match(preview.html, /summarizeBy: none/);
 });
 
-test('Review shows blocked changes for inspection but never offers their patch or model ZIP', async () => {
+test('Review shows blocked changes for inspection, and Improve refuses to export them', async () => {
   const { ctx, runId } = await reviewed();
   const proposed = await proposeEdit(ctx, runId, 'i13', [retarget(), finish('Retargets a source column')]);
   const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i13'));

@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import type { ImprovePageProps } from '@/ImprovePage';
 import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { ROUTE_TONES } from '@/status-tones';
@@ -416,7 +417,7 @@ describe('Foundry-backed Fabric checklist', () => {
     expect(await screen.findByRole('option', { name: 'Finance' })).toBeVisible();
   });
 
-  it('opens sandboxed reports and copy-only fix previews and surfaces preview errors inside the dialog', async () => {
+  it('opens sandboxed reports and read-only fix previews and surfaces preview errors inside the dialog', async () => {
     store.saved.results = [finding('i01')];
     api.previewReviewFix.invoke
       .mockResolvedValueOnce({ summary: 'Proposed edit', warnings: ['Review before applying'], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=' })
@@ -429,10 +430,10 @@ describe('Foundry-backed Fabric checklist', () => {
     fireEvent.click(screen.getByRole('button', { name: /Use a star schema$/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Preview fix' }));
     expect(await screen.findByRole('heading', { name: 'Proposed edit' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Download .patch' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /Download/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Preview fix' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Fix timed out');
-    expect(screen.queryByRole('button', { name: 'Download .patch' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Proposed edit' })).toBeNull();
   });
 });
 
@@ -1844,7 +1845,8 @@ describe('previews and drafts in the finding details', () => {
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
     expect(within(dialog).queryByRole('region', { name: 'Proposed fix' })).toBeNull();
     expect(within(dialog).queryByRole('button', { name: /Download/ })).toBeNull();
-    expect(within(dialog).queryByText(/proposal on a copy/)).toBeNull();
+    expect(within(dialog).queryByText(/Preview only/)).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: 'Apply or export in Improve' })).toBeNull();
     expect(within(dialog).getByRole('button', { name: 'Draft it' })).toBeEnabled();
   });
 
@@ -1927,16 +1929,53 @@ describe('previews and drafts in the finding details', () => {
     await waitFor(() => expect(within(dialog).queryByRole('region', { name: 'Time periods' })).toBeNull());
   });
 
-  it('keeps a fix preview as it was, with its diff and downloads', async () => {
-    api.previewReviewFix.invoke.mockResolvedValueOnce({ summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=' });
+  it('shows a fix preview read-only, with its diff and its risk, nothing to download, and the way to apply or export it in Improve', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce({
+      summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', proposalId: 'p-i01', reused: false, risk: 'review',
+    });
     store.saved.results = [routed('i01', 'agent-editable', 'fail')];
     await openSavedReview();
     const dialog = await openDetails();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
-    expect(await within(dialog).findByRole('region', { name: 'Proposed fix' })).toBeVisible();
-    expect(within(dialog).getByRole('button', { name: 'Download .patch' })).toBeEnabled();
+    const fix = await within(dialog).findByRole('region', { name: 'Proposed fix' });
+    expect(within(fix).getByText('Diff')).toBeVisible();
+    expect(within(fix).getByText('Needs review')).toBeVisible();
+    expect(within(fix).getByText(/Preview only: the change is made on a copy, and nothing is written to your model\./)).toBeVisible();
+    expect(within(dialog).queryByRole('button', { name: /Download/ })).toBeNull();
+    expect(within(fix).getByText(/Changes are applied, or exported for your pipeline, on the Improve page/)).toBeVisible();
+    expect(within(fix).getByRole('button', { name: 'Apply or export in Improve' })).toBeEnabled();
     expect(within(dialog).queryByRole('region', { name: 'Time periods' })).toBeNull();
     expect(within(dialog).queryByRole('region', { name: 'How this answers the check' })).toBeNull();
+  });
+
+  it('takes the person to the Improve page on the same proposal, once: opening Improve again later does not jump to it', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce({ summary: 'Proposed edit', warnings: [], noFix: '', html: '<p>Diff</p>', proposalId: 'p-i01', reused: true, risk: 'safe' });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    const fix = await within(dialog).findByRole('region', { name: 'Proposed fix' });
+    expect(within(fix).getByText(/This is the proposal already saved for this finding\./)).toBeVisible();
+    fireEvent.click(within(fix).getByRole('button', { name: 'Apply or export in Improve' }));
+    expect(screen.queryByRole('dialog', { name: 'Finding details' })).toBeNull();
+    expect(await screen.findByRole('region', { name: 'Improve page' })).toBeVisible();
+    expect(tab('Improve')).toHaveAttribute('aria-selected', 'true');
+    expect((improvePage() as ImprovePageProps).focusProposal).toBe('p-i01');
+    fireEvent.click(screen.getByRole('button', { name: 'Improve: back to Review' }));
+    await showPage('Improve');
+    expect((improvePage() as ImprovePageProps).focusProposal).toBeUndefined();
+  });
+
+  it('offers nothing to apply for a change the app never makes, and says to make it yourself', async () => {
+    api.previewReviewFix.invoke.mockResolvedValueOnce({ summary: 'Points a table at another source', warnings: [], noFix: '', html: '<p>Diff</p>', proposalId: 'p-i01', reused: false, risk: 'blocked' });
+    store.saved.results = [routed('i01', 'agent-editable', 'fail')];
+    await openSavedReview();
+    const dialog = await openDetails();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Preview fix' }));
+    const fix = await within(dialog).findByRole('region', { name: 'Proposed fix' });
+    expect(within(fix).getByText('Blocked')).toBeVisible();
+    expect(within(fix).getByText(/Never applied\. It is shown so you can see what the agent wanted: make this change yourself/)).toBeVisible();
+    expect(within(fix).queryByRole('button', { name: 'Apply or export in Improve' })).toBeNull();
   });
 
   it('says under the heading of a fix preview how it answers the check and what it does not do, when the server says it', async () => {
@@ -1953,7 +1992,7 @@ describe('previews and drafts in the finding details', () => {
     expect(within(block).getByText('This check asks for descriptions. The proposal adds or changes 4 of them.')).toBeVisible();
     expect(within(block).getByText('Hiding a column does not remove it.')).toBeVisible();
     expect(within(fix).getByRole('heading', { name: 'Proposed edit' }).compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(block.compareDocumentPosition(within(fix).getByText(/proposal on a copy/)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(block.compareDocumentPosition(within(fix).getByText(/Preview only/)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('leaves out the limit of a fix preview when it is empty, and shows the preview when the grounding cannot be read', async () => {
@@ -1987,6 +2026,8 @@ describe('previews and drafts in the finding details', () => {
     expect(heading.compareDocumentPosition(paragraph) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(fix).queryByRole('region', { name: 'How this answers the check' })).toBeNull();
     expect(within(fix).queryByRole('button', { name: /Download/ })).toBeNull();
+    expect(within(fix).queryByText(/Preview only/)).toBeNull();
+    expect(within(fix).queryByRole('button', { name: 'Apply or export in Improve' })).toBeNull();
   });
 });
 

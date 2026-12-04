@@ -86,7 +86,7 @@ For each finding:
 
    | Badge | What you do |
    |---|---|
-   | **App can fix** | **Preview fix** prepares the change on a copy of the model and shows the exact difference. The same proposal waits for you on the Improve page. |
+   | **App can fix** | **Preview fix** shows the change, made on a copy of the model, read-only. To apply it or export it, select **Apply or export in Improve**: the Improve page opens on the same proposal ([step 5](#5-improve-the-model)). |
    | **You configure in Prep data for AI** | **Draft it** gives you the text to paste and the steps to follow in Power BI (AI instructions, the AI data schema, verified answers). The app never writes these settings. |
    | **Data Agent setting**, **Power BI service only** or **Process** | The finding says where and how to make the change; the app cannot make it. |
 
@@ -102,7 +102,8 @@ and [What each check is worth](readiness.md#what-each-check-is-worth-and-the-ord
 
 ## 5. Improve the model
 
-Open the **Improve** tab. Its four steps are at the top of the page:
+Open the **Improve** tab, or select **Apply or export in Improve** under a fix you previewed on the Review page. The Review page shows what is wrong
+and what a fix looks like; the Improve page is the one place where a change is applied or exported. Its four steps are at the top of the page:
 
 1. **Tell the agent about your model** (optional, a few lines): what the model is for, and the words your users use. The proposals follow them.
 2. **Plan**: the findings that need action, in the order of the Review page. Select **Propose all quick wins** (about 10 minutes for some thirty
