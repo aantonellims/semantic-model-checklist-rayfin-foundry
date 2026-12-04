@@ -184,6 +184,16 @@ describe('the readiness card', () => {
     expect(card.queryByText(/Your decisions count as handled/)).toBeNull();
   });
 
+  it('shows the score with one decimal, so that half a point shows', () => {
+    const { card } = setup(readinessOf({ score: 38, exact: 38.3, band: 'medium', checksOnly: true, checksMax: 50 }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('38.3 of 50');
+  });
+
+  it('shows the whole score when an older server sends no decimal', () => {
+    const { card } = setup(readinessOf({ score: 38, band: 'medium', checksOnly: true, checksMax: 50 }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('38 of 50');
+  });
+
   it('says that a score is held while the last evaluation is below its threshold', () => {
     const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'evaluation' }, evaluation: { state: 'low', score: 0.6, counted: true, points: 21, max: 35 } }));
     expect(card.getByText('Held at 79 while the last evaluation is below its threshold.')).toBeVisible();

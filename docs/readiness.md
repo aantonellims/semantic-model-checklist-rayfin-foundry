@@ -96,7 +96,9 @@ has not been tested is not called low for that. The caps below keep their share 
 before an evaluation either. The evaluation is the other 50 points.
 
 A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A finding that you marked done, or kept as it is, counts as
-handled ([below](#done-or-keep-as-is)). The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
+handled ([below](#done-or-keep-as-is)). The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. The score is shown with
+**one decimal** (38.3 of 50, 79.4 %), so that a change of half a point shows, and the band and the caps below judge that number: 39.6 of 50 is *Medium*, never a rounded 40.
+Three rules keep the number honest:
 
 - While a showstopper still fails, the score is **held at 79** at most (**39 of 50** while no evaluation counts), so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
   earned: a model whose test questions are answered correctly nine times in ten is not shown as *Low* because one fix is open. (Before 2026-11-20 it was held at 59, and a model that answered 90 % of its questions
@@ -133,6 +135,20 @@ apart: a **showstopper that still fails** is about wrong answers, so it earns at
 confirms it, whichever tick you chose. The card says how many points your decisions add ("Your decisions count as handled: 1 finding kept as it is adds 0.5 points to the
 score"), so it is always clear how much of the score is evidence and how much is your word. A tick is made against a verdict: a run that changes the verdict takes it back,
 and you decide again. Nothing here is required: the final approval never waits for a tick.
+
+### What each check is worth, and the order of the rows
+
+Every warning and failure on the Review page shows what it costs the score, next to its verdict (**+0.5 pts**): what fixing it, marking it done or keeping it as it is
+would add. Once you decide, the chip turns green and says what your decision added (**+0.5 pts counted**); a showstopper that still fails says that the rest comes when a
+run confirms it. Within each section the rows are **ordered by what they cost the score**, from the most to the least, then by what they weigh, then in the order of the
+checklist; a decision never moves a row, so it stays under your pointer. The section header says so ("ordered by what each check costs the score").
+
+What a check weighs follows from its kind: the 30 points of the showstoppers are shared by the showstoppers that apply (about 4 to 5 points each), the 15 points of the
+important checks by about thirty of them (about 0.5 each), and the 5 points of the nice-to-have checks by the rest (about 0.3 each). That is deliberate: the star schema is
+one important check, worth about half a point, because many models answer well without one and a model should not lose much for a structure that nobody will rebuild. Keeping
+it as it is therefore adds at most half a point. When the structure does give wrong answers, the cost is where the wrong answers are: the key measures (`i57`), a showstopper,
+which holds the score below High until it passes. If you keep the structure, take the tables whose filters do not reach the facts out of the AI data schema (Prep data for AI)
+or fix the relationship, so that Copilot cannot give those wrong answers, and run that check again.
 
 ### How steady the score is between two runs
 

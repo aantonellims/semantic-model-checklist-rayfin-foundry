@@ -1244,7 +1244,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
         {sections.map((section) => (
           <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}
-            busy={!!busy} staleInputs={staleInputs} canRun={canRun}
+            busy={!!busy} staleInputs={staleInputs} canRun={canRun} impact={approval?.readiness?.impact}
             onSelect={(itemId, on) => setSelected((previous) => {
               const next = new Set(previous);
               if (on) next.add(itemId); else next.delete(itemId);

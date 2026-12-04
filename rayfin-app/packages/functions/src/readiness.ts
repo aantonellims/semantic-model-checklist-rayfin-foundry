@@ -157,10 +157,21 @@ export type ReadinessBand = 'high' | 'medium' | 'low';
  * `at` is on the scale of the score: out of 100, or out of `checksMax` while no evaluation counts (79 becomes 39).
  */
 export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' | 'evaluation' }
+/**
+ * What a check that applies weighs in the score, on the scale of the score, with one decimal: `weight` is its whole share; `cost` is what its result costs on
+ * the evidence alone (what a pass would add, before any decision of the person); `gain` is what it would still add if it passed, once the person's decision
+ * is counted. The page orders the checks of a section by `cost`, so that a decision never moves a row, and says what a decision added (`cost - gain`).
+ */
+export interface CheckImpact { weight: number; cost: number; gain: number }
 export interface Readiness {
   verdict: ReadinessVerdict;
   /** 0 to 100, whole points (0 to `checksMax` while `checksOnly`). */
   score: number;
+  /**
+   * The same score with one decimal, so that a small change shows (38.3 of 50 rather than 38). It never goes above a cap that applies, even one that does not
+   * hold the whole score yet, so that a decision never makes the number shown go down, and it is never rounded up to the maximum. The band and the caps use `score`.
+   */
+  exact: number;
   band: ReadinessBand;
   /** Only when true: no evaluation counts yet, so the score is what the checks earned, out of `checksMax`, and the band and the caps judge it against that. The evaluation adds the rest. */
   checksOnly?: true;
@@ -184,6 +195,8 @@ export interface Readiness {
    * decisions add to the score (on the scale of the score, one decimal), so that the page can say how much of the score is the person's word.
    */
   decisions?: { done: number; kept: number; points: number };
+  /** What each check that applies weighs in the score: see `CheckImpact`. A check that does not apply is not in it. */
+  impact: Record<string, CheckImpact>;
   /** Checks with no result yet, and checks that could not finish. */
   missing: number;
   errored: number;
@@ -206,6 +219,8 @@ export interface ReadinessInput {
 
 const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
 const tenth = (value: number) => Math.round(value * 10) / 10;
+/** A score as it is shown: "38" when it is whole, "38.3" otherwise. */
+export const scoreText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 const percent = (fraction: number) => `${Math.round(fraction * 100)} %`;
 /** "86 %". A score under a bar never rounds up to it ("80 %, below the 80 % threshold" would read as a mistake), so it gets a decimal then: "79.6 %". The page does the same (percentText). */
 export function percentText(fraction: number, bar?: number): string {
@@ -240,8 +255,9 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const byDecision = { showstopper: 0, important: 0, nice: 0 };
   const decisionCount: Record<Decision, number> = { done: 0, kept: 0 };
   const inPlace = { showstopper: { checks: 0, percent: 0 }, important: { checks: 0, percent: 0 }, nice: { checks: 0, percent: 0 } };
-  /** What each check earned of its share, 0 to 1. */
+  /** What each check earned of its share, 0 to 1, and what its result alone earned (before any decision of the person). */
   const earnedBy = new Map<string, number>();
+  const evidenceBy = new Map<string, { tier: Tier; credit: number }>();
   const tiers: Record<Tier, TierSummary> = {
     showstopper: emptyTier('showstopper', POINTS.foundation), important: emptyTier('important', POINTS.quality), nice: emptyTier('nice', POINTS.polish),
   };
@@ -263,7 +279,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
       const open = status === 'warn' || status === 'fail' || status === 'manual';
       decision = open ? decided.get(item.id) : undefined;
       let evidence = 0;
-      if (status === 'pass') { summary.passed += 1; earned = creditOf('pass'); state = 'passed'; }
+      if (status === 'pass') { summary.passed += 1; earned = creditOf('pass'); evidence = earned; state = 'passed'; }
       else if (status === 'fail') {
         summary.failed += 1;
         state = decision ? 'confirmed' : 'failing';
@@ -279,6 +295,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
       }
       if (decision) { decisionCount[decision] += 1; byDecision[tier] += earned - evidence; }
       if (progress && (status === 'warn' || status === 'fail')) { inPlace[tier].checks += 1; inPlace[tier].percent += progressPercent(progress); }
+      evidenceBy.set(item.id, { tier, credit: evidence });
     }
     credit[tier] += earned;
     earnedBy.set(item.id, earned);
@@ -311,6 +328,11 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const share = tiers.showstopper.applicable ? POINTS.foundation / tiers.showstopper.applicable : 0;
   const stillToEarn = (itemId: string) => share * (1 - (earnedBy.get(itemId) ?? 0)) * factor;
   for (const entry of showstoppers) entry.gain = entry.state === 'not_applicable' ? 0 : tenth(stillToEarn(entry.itemId));
+  // What every check that applies weighs, on the scale of the score: the page orders the checks by what their result costs and says what a decision added.
+  const shareOf = (tier: Tier) => (tiers[tier].applicable && tiers[tier].max ? tiers[tier].max / tiers[tier].applicable : 0) * factor;
+  const impact: Record<string, CheckImpact> = Object.fromEntries([...evidenceBy].map(([itemId, { tier, credit: evidence }]) => [itemId, {
+    weight: tenth(shareOf(tier)), cost: tenth(shareOf(tier) * (1 - evidence)), gain: tenth(shareOf(tier) * (1 - (earnedBy.get(itemId) ?? 0))),
+  }]));
 
   const blocking = showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.itemId);
   const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
@@ -325,14 +347,17 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   // A score below the maximum is never rounded up to it: out of 100, or out of `checksMax` while no evaluation counts (49.8 of 50 is 49, not 50).
   const top = checksOnly ? checksMax : 100;
   const whole = (value: number) => Math.min(Math.round(value), value < top ? top - 1 : top);
-  const rounded = whole(raw);
+  // The score that is shown has one decimal (38.3 of 50), so that a small change shows: the caps, the band and the caveats judge that number, so that they always agree with it.
+  const value = Math.min(tenth(raw), raw < top ? tenth(top - 0.1) : top);
   const scaled = (points: number) => (checksOnly ? Math.floor((points * checksMax) / 100) : points);
-  const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (rounded > scaled(at) ? { at: scaled(at), reason } : undefined);
+  const held = (reason: ScoreCap['reason'], at: number): ScoreCap | undefined => (value > scaled(at) ? { at: scaled(at), reason } : undefined);
   const cap = (blocking.length ? held('blocked', BLOCKED_CAP) : undefined)
     ?? (confirmed.length ? held('confirmed', CONFIRMED_CAP) : undefined)
     ?? (gate.state === 'low' ? held('evaluation', EVALUATION_CAP) : undefined);
-  const score = cap ? cap.at : rounded;
-  const band = bandOf(checksOnly ? Math.min(100, Math.round((score / checksMax) * 100)) : score);
+  const exact = cap ? cap.at : value;
+  // The same score in whole points, for the pages that were built before the decimal.
+  const score = cap ? cap.at : whole(exact);
+  const band = bandOf(checksOnly ? Math.min(100, (exact / checksMax) * 100) : exact);
   // What the score would be once the showstoppers that stop the approval pass, with the caps that would still hold then (the ones that are not about those showstoppers).
   const stillHeld = confirmed.length ? CONFIRMED_CAP : gate.state === 'low' ? EVALUATION_CAP : undefined;
   const potential = blocking.length ? Math.min(whole(raw + blocking.reduce((sum, itemId) => sum + stillToEarn(itemId), 0)), stillHeld === undefined ? 100 : scaled(stillHeld)) : undefined;
@@ -347,7 +372,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   if (gate.state === 'none') caveats.push(`The model has not been tested with questions yet. Evaluate it to earn up to ${POINTS.tested} more points.`);
   else if (gate.state === 'stale') caveats.push(`The model changed since its last evaluation${typeof gate.score === 'number' ? ` (${percent(gate.score)})` : ''}, so that result does not count until you evaluate it again.`);
   else if (gate.state === 'low') caveats.push(`The last evaluation scored ${percentText(gate.score ?? 0, gate.threshold)}, below the ${percent(gate.threshold)} threshold. The questions it got wrong show what to improve.`);
-  if (!caveats.length && !checksOnly && score < HIGH_AT) caveats.push(`The score is ${score} % (${band}): the open important checks keep it from High.`);
+  if (!caveats.length && !checksOnly && exact < HIGH_AT) caveats.push(`The score is ${scoreText(exact)} % (${band}): the open important checks keep it from High.`);
 
   let verdict: ReadinessVerdict = 'conditional';
   if (blocking.length) verdict = 'blocked';
@@ -356,8 +381,8 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const close = verdict === 'blocked' && gate.state === 'ok' && blocking.length <= CLOSE_BLOCKERS && !missing && !errored;
 
   return {
-    verdict, score, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
-    tiers, evaluation, showstoppers, blocking, confirmed, ...(decisions ? { decisions } : {}), missing, errored, caveats,
+    verdict, score, exact, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    tiers, evaluation, showstoppers, blocking, confirmed, ...(decisions ? { decisions } : {}), impact, missing, errored, caveats,
   };
 }
 

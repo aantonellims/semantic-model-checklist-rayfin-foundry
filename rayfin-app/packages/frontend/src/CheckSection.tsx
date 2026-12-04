@@ -1,6 +1,7 @@
 import { History, Play, RotateCw } from 'lucide-react';
+import { ImpactChip } from '@/ImpactChip';
 import { SignoffCell } from '@/Remediation';
-import { ACTIONABLE, checkTitle, keptAfterFailedRerun, tierOf, type Decision, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
+import { ACTIONABLE, byImpact, checkTitle, keptAfterFailedRerun, tierOf, type CheckImpact, type Decision, type Finding, type Item, type Section, type Signoffs } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
 import { ProgressChip } from '@/ProgressChip';
 import { StatusBadge } from '@/status';
@@ -15,11 +16,13 @@ type Props = {
   /** Items whose sign-off is still being saved. */
   pending: ReadonlySet<string>;
   busy: boolean; staleInputs: boolean; canRun: boolean;
+  /** What each check weighs in the score (from the readiness): the rows are ordered by it and each finding says what it costs. Absent from an older server. */
+  impact?: Readonly<Record<string, CheckImpact>>;
   onSelect: (itemId: string, on: boolean) => void; onOpen: (item: Item) => void; onRun: (itemIds: string[]) => void; onSignoff: (itemId: string, decision: Decision | 'none') => void;
 };
 
-/** One section of the checklist: its checks, their verdicts, and the controls to run them and to mark them done or keep them as they are. */
-export function CheckSection({ section, results, selected, signoffs, unverified, pending, busy, staleInputs, canRun, onSelect, onOpen, onRun, onSignoff }: Props) {
+/** One section of the checklist: its checks, from the one that costs the score most, their verdicts, and the controls to run them and to mark them done or keep them as they are. */
+export function CheckSection({ section, results, selected, signoffs, unverified, pending, busy, staleInputs, canRun, impact, onSelect, onOpen, onRun, onSignoff }: Props) {
   const assessedHere = assessedIn(section, results);
   return (
     <section id={sectionAnchor(section)} className={`${card} rise overflow-hidden`}>
@@ -30,7 +33,7 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
             <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-200" aria-hidden>
               <div className={`h-full rounded-full transition-[width] duration-500 ${section.items.length && assessedHere === section.items.length ? 'bg-emerald-500' : 'bg-primary'}`} style={{ width: `${section.items.length ? (assessedHere / section.items.length) * 100 : 0}%` }} />
             </div>
-            <p className="text-xs text-slate-500">{assessedHere} of {section.items.length} assessed</p>
+            <p className="text-xs text-slate-500">{assessedHere} of {section.items.length} assessed{impact ? ' · ordered by what each check costs the score' : ''}</p>
           </div>
         </div>
         <button type="button" className={button} disabled={!canRun} onClick={() => onRun(section.items.map((item) => item.id))}><Play className="size-3.5" aria-hidden />Run section</button>
@@ -47,8 +50,9 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {section.items.map((item) => {
+            {byImpact(section.items, impact).map((item) => {
               const finding = results.find((result) => result.itemId === item.id);
+              const weighs = impact?.[item.id];
               return (
                 <tr key={item.id} data-status={finding?.status} className={`align-top transition-colors ${selected.has(item.id) ? 'bg-primary/5' : 'hover:bg-slate-50/80'}`}>
                   <td className="px-4 py-3.5">
@@ -68,6 +72,9 @@ export function CheckSection({ section, results, selected, signoffs, unverified,
                           <div className="flex flex-wrap items-center gap-1.5">
                             <StatusBadge status={finding.status} />
                             {finding.progress && (finding.status === 'warn' || finding.status === 'fail') && <ProgressChip progress={finding.progress} />}
+                            {weighs && ACTIONABLE.includes(finding.status) && (
+                              <ImpactChip impact={weighs} decided={signoffs[item.id]?.done === true} failingShowstopper={tierOf(item) === 'showstopper' && finding.status === 'fail'} />
+                            )}
                             {finding.route && ACTIONABLE.includes(finding.status) && <RouteBadge route={finding.route} />}
                             {keptAfterFailedRerun(finding) && (
                               <span title="The latest run of this check did not finish, so this is the result of an earlier run on this model. Re-run it to refresh the result."

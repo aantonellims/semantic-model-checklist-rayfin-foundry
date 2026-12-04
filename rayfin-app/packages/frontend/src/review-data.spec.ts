@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, sectionsFrom, signoffsFrom, tierOf,
+  approvalFrom, authSettingsFrom, byImpact, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, scoreText, sectionsFrom, signoffsFrom, tierOf,
   type Readiness,
 } from '@/review-data';
 
@@ -523,6 +523,24 @@ describe('the readiness', () => {
   it('is absent when the server does not report one, as with an older deployment', () => {
     expect(approvalFrom(approval()).readiness).toBeUndefined();
     expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('reads the score with one decimal and what each check weighs, and leaves out what it cannot use', () => {
+    const read = approvalFrom(approval({ readiness: rawReadiness({
+      exact: 38.3, impact: { i01: { weight: 0.5, cost: 0.3, gain: 0 }, i57: { weight: 4.3, cost: 4.3, gain: 4.3 }, i02: { weight: -1, cost: 0, gain: 0 }, i03: 'x' },
+    }) })).readiness as Readiness;
+    expect(read.exact).toBe(38.3);
+    expect(read.impact).toEqual({ i01: { weight: 0.5, cost: 0.3, gain: 0 }, i57: { weight: 4.3, cost: 4.3, gain: 4.3 } });
+    const older = approvalFrom(approval({ readiness: rawReadiness({ exact: 'x', impact: [] }) })).readiness as Readiness;
+    expect([older.exact, older.impact]).toEqual([undefined, undefined]);
+    expect([scoreText(38), scoreText(38.3)]).toEqual(['38', '38.3']);
+  });
+
+  it('orders the checks of a section by what their results cost, then by what they weigh, then as in the checklist', () => {
+    const items = ['i01', 'i02', 'i03', 'i04', 'i05'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
+    const impact = { i01: { weight: 0.5, cost: 0.3, gain: 0 }, i02: { weight: 4.3, cost: 0, gain: 0 }, i03: { weight: 0.5, cost: 0.3, gain: 0.3 }, i04: { weight: 4.3, cost: 4.3, gain: 2.1 } };
+    expect(byImpact(items, impact).map((item) => item.id)).toEqual(['i04', 'i01', 'i03', 'i02', 'i05']);
+    expect(byImpact(items).map((item) => item.id), 'without the readiness, the checklist order').toEqual(['i01', 'i02', 'i03', 'i04', 'i05']);
   });
 
   it('says how many checks of a kind the review left out, and that the checks can earn less when a whole kind was', () => {

@@ -340,7 +340,7 @@ test('the report says "Almost ready" for a blocked model that answers well, with
   assert.match(report.markdown, /\*\*Almost ready: \d+ % \(medium\)\. The score is held at 79 while a showstopper still fails\. Putting that showstopper right would lift it to about \d+ %\.\*\*/);
   assert.match(report.html, /<strong>Almost ready: \d+ % \(medium\)\./);
   const far = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.5, 'low') });
-  assert.match(readinessReport(sections, far, evaluation(0.5, 'low')).markdown, /\*\*Not ready yet: \d+ % \(\w+\)\./);
+  assert.match(readinessReport(sections, far, evaluation(0.5, 'low')).markdown, /\*\*Not ready yet: [\d.]+ % \(\w+\)\./);
   const low = assessReadiness({ sections, findings: findings.map((entry) => ({ ...entry, status: 'pass' })), signoffs: [], evaluation: evaluation(0.62, 'low') });
   assert.equal(low.cap?.reason, 'evaluation');
   assert.match(readinessReport(sections, low, evaluation(0.62, 'low')).markdown, /The score is held at 79 while the last evaluation is below its threshold\./);
@@ -352,7 +352,7 @@ test('the exported report lists what was remediated, what is pending, the approv
   const report = JSON.parse(await reviewReport(ctx, runId));
   assert.match(report.markdown, /## Remediation sign-off/);
   // The showstopper that warns was marked done: it counts as handled (its whole share), and it is no longer worth a look.
-  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 49 of 50 from the checks alone \(high\)\.\*\*\n\nYour decisions count as handled: 1 finding marked done adds 1\.9 points to the score\.\n/, '49.8 points: a score below the maximum is never rounded up to it');
+  assert.match(report.markdown, /## Copilot readiness\n\n\*\*Can be enabled, with caveats: 49\.8 of 50 from the checks alone \(high\)\.\*\*\n\nYour decisions count as handled: 1 finding marked done adds 1\.9 points to the score\.\n/, 'the score has one decimal, and 49.8 is never rounded up to 50');
   assert.match(report.markdown, /\| Showstoppers \| 7 of 8 pass, 1 warn \| 30 of 30 \|/);
   assert.match(report.markdown, /\| Evaluation \| not evaluated \| 0 of 50 \|/);
   assert.match(report.markdown, /\| i57 .* \| warn \| Warning, marked done by the reviewer \(not re-verified\) \|/);

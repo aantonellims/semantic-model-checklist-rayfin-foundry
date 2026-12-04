@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
-import { DECISIONS, decisionOf, percentText, TIER_LABELS, verdictTitle, type Decision, type Readiness, type ShowstopperEntry, type ShowstopperState } from './readiness.js';
+import { DECISIONS, decisionOf, percentText, scoreText as shownScore, TIER_LABELS, verdictTitle, type Decision, type Readiness, type ShowstopperEntry, type ShowstopperState } from './readiness.js';
 import { findings, loadRun, scoped, skippedCounts } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
@@ -139,11 +139,12 @@ export function readinessReport(
 ): { markdown: string; html: string } {
   const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
   const held = readiness.cap ? ` The score is held at ${readiness.cap.at} ${HELD_TEXT[readiness.cap.reason]}.` : '';
-  // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %".
-  const scoreText = (value: number) => (readiness.checksOnly ? `${value} of ${readiness.checksMax ?? 50}` : `${value} %`);
-  const worth = readiness.potential === undefined || readiness.potential <= readiness.score ? ''
+  // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %"; both show the score with one decimal (38.3 of 50).
+  const scoreText = (value: number) => (readiness.checksOnly ? `${shownScore(value)} of ${readiness.checksMax ?? 50}` : `${shownScore(value)} %`);
+  const shown = readiness.exact;
+  const worth = readiness.potential === undefined || readiness.potential <= shown ? ''
     : ` Putting ${readiness.blocking.length === 1 ? 'that showstopper' : `those ${readiness.blocking.length} showstoppers`} right would lift it to about ${scoreText(readiness.potential)}.`;
-  const headline = `${verdictTitle(readiness)}: ${scoreText(readiness.score)}${readiness.checksOnly ? ' from the checks alone' : ''} (${readiness.band}).${held}${worth}`;
+  const headline = `${verdictTitle(readiness)}: ${scoreText(shown)}${readiness.checksOnly ? ' from the checks alone' : ''} (${readiness.band}).${held}${worth}`;
   const parts = [
     { name: `${TIER_LABELS.showstopper}s`, result: tierResult(readiness.tiers.showstopper), points: `${readiness.tiers.showstopper.points} of ${readiness.tiers.showstopper.max}` },
     { name: 'Evaluation', result: evaluationText(evaluation), points: `${readiness.evaluation.points} of ${readiness.evaluation.max}` },

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import type { EvaluationGate } from '@/review-data';
-import { account, api, authSettings, evaluation, finding, gate, resetHarness, resumeLastReview, reviewJson, run, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
+import { account, api, authSettings, evaluation, finding, gate, readiness, resetHarness, resumeLastReview, reviewJson, run, seed, store, tokensBeyondLists, userAuth } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
 vi.mock('@/auth', async () => ({ createUserAuth: (await import('@/test/harness')).createUserAuth }));
@@ -68,6 +68,22 @@ describe('remediation sign-off', () => {
     await waitFor(() => expect(api.setItemDecision.invoke).toHaveBeenLastCalledWith({ runId: 'run-id', itemId: 'i01', decision: 'none' }, expect.anything()));
     expect(await screen.findByText('Remediation: 0 of 2 actionable items marked done')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: 'Mark i01 done' })).not.toBeChecked();
+  });
+
+  it('orders the checks of a section by what they cost the score, says what each finding costs, and what a decision added', async () => {
+    seedReview({ i01: 'fail', i02: 'pass', i03: 'warn', i04: 'fail' });
+    store.saved.signoffs = { i04: { done: true, decision: 'kept', updatedAt: '2026-10-31T12:00:00.000Z' } };
+    store.saved.readiness = readiness({
+      impact: { i01: { weight: 0.5, cost: 0.5, gain: 0.5 }, i02: { weight: 4.3, cost: 0, gain: 0 }, i03: { weight: 4.3, cost: 2.1, gain: 2.1 }, i04: { weight: 0.5, cost: 0.3, gain: 0 } },
+    });
+    await openReview();
+    expect(screen.getAllByRole('checkbox', { name: /^Select i0\d$/ }).map((box) => box.getAttribute('aria-label'))).toEqual(['Select i03', 'Select i01', 'Select i04', 'Select i02']);
+    expect(screen.getByText(/ordered by what each check costs the score/)).toBeVisible();
+    const row = (id: string) => within(screen.getByRole('checkbox', { name: `Select ${id}` }).closest('tr') as HTMLElement);
+    expect(row('i03').getByText('+2.1 pts')).toHaveAttribute('title', expect.stringMatching(/^What this check costs the score now: 2\.1 pts of the 4\.3 pts it is worth\./));
+    expect(row('i01').getByText('+0.5 pts')).toBeVisible();
+    expect(row('i04').getByText('+0.3 pts counted')).toHaveAttribute('title', 'Your decision counts this check as handled: it added 0.3 pts to the score.');
+    expect(row('i02').queryByText(/pts/)).toBeNull();
   });
 
   it('keeps a finding as it is: it counts as handled, done and keep exclude each other, and taking the choice back leaves the finding pending', async () => {

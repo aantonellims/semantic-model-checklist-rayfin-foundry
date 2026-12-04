@@ -1,7 +1,7 @@
 import { CircleCheck, CircleDashed, CircleX, FlaskConical, Hourglass, ShieldAlert, ShieldCheck, ShieldX, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useId, type ReactNode } from 'react';
 import { LabelChip } from '@/evaluate/chips';
-import { checkTitle, percentText, readinessTitle, type Readiness, type ReadinessVerdict, type Section, type ShowstopperEntry, type ShowstopperState, type TierSummary } from '@/review-data';
+import { checkTitle, percentText, readinessTitle, scoreText, type Readiness, type ReadinessVerdict, type Section, type ShowstopperEntry, type ShowstopperState, type TierSummary } from '@/review-data';
 import { button, callout, card, compact, iconTile } from '@/ui';
 
 type Props = {
@@ -38,7 +38,7 @@ function lead(readiness: Readiness): string {
   const { verdict, blocking, missing, errored, potential, evaluation } = readiness;
   const one = readiness.caveats.length === 1;
   const it = blocking.length === 1 ? 'it' : 'them';
-  const lift = potential !== undefined && potential > readiness.score && evaluation.counted ? ` Putting ${it} right would lift the score to about ${potential} %.` : '';
+  const lift = potential !== undefined && potential > (readiness.exact ?? readiness.score) && evaluation.counted ? ` Putting ${it} right would lift the score to about ${potential} %.` : '';
   // Before the model is tested with questions, a third of the points are still to be earned: the number is where it stands, not a judgement of the model.
   const untested = evaluation.state === 'none' ? ` The score is provisional: no test questions stand behind it yet, and Evaluate is worth up to ${evaluation.max} more points.` : '';
   switch (verdict) {
@@ -121,6 +121,8 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
   const Icon = look.icon;
   const titles = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, checkTitle(item.text)]));
   const { tiers, evaluation } = readiness;
+  // The score with one decimal, so that a decision that adds half a point shows; an older server sends only the whole score.
+  const shown = readiness.exact ?? readiness.score;
   const applicable = readiness.showstoppers.filter((entry) => entry.state !== 'not_applicable').sort(byAttention);
   const notApplicable = readiness.showstoppers.filter((entry) => entry.state === 'not_applicable').map((entry) => entry.itemId);
   const evaluationResult = evaluation.counted && evaluation.score !== undefined
@@ -139,7 +141,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
       <div className="grid gap-6 px-6 py-5 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
         <div className="space-y-2.5">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Score</p>
-          <p className="text-5xl font-semibold tabular-nums text-slate-900"><span className="sr-only">Readiness score:</span>{' '}{readiness.score}{readiness.checksOnly ? <span className="text-2xl font-medium text-slate-500"> of {readiness.checksMax ?? 50}</span> : ' %'}</p>
+          <p className="text-5xl font-semibold tabular-nums text-slate-900"><span className="sr-only">Readiness score:</span>{' '}{scoreText(shown)}{readiness.checksOnly ? <span className="text-2xl font-medium text-slate-500"> of {readiness.checksMax ?? 50}</span> : ' %'}</p>
           {readiness.checksOnly && <p className="text-sm text-slate-600">From the checks alone: the evaluation can add up to {readiness.evaluation.max} more points, and none of it is needed to enable the model.</p>}
           <LabelChip label={readiness.band} />
           {readiness.verdict === 'incomplete' && <p className="text-sm text-slate-600">Provisional until every check has a result.</p>}
@@ -147,7 +149,7 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
             <div className="flex h-3 overflow-hidden rounded-full" aria-hidden>
               <div className="w-[60%] bg-rose-200" /><div className="w-[20%] bg-amber-200" /><div className="flex-1 bg-emerald-200" />
             </div>
-            <div aria-hidden className="absolute top-0 h-5 w-1 -translate-x-1/2 rounded bg-slate-900 ring-2 ring-white" style={{ left: `${Math.min(readiness.checksOnly ? (readiness.score / (readiness.checksMax ?? 50)) * 100 : readiness.score, 100)}%` }} />
+            <div aria-hidden className="absolute top-0 h-5 w-1 -translate-x-1/2 rounded bg-slate-900 ring-2 ring-white" style={{ left: `${Math.min(readiness.checksOnly ? (shown / (readiness.checksMax ?? 50)) * 100 : shown, 100)}%` }} />
           </div>
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
             {ZONES.map((zone) => (

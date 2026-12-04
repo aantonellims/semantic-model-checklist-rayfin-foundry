@@ -76,6 +76,21 @@ export const CLOSE_TITLE = 'Almost ready';
 export const readinessTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : READINESS_TITLES[readiness.verdict]);
 /** `gain` is what the check would add to the score, in points, if it passed. `decision` is there when the person decided about a showstopper that still warns or fails. */
 export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number; decision?: Decision };
+/** What a check weighs in the score, on its scale and with one decimal: its whole share, what its result costs, what is still to earn after a decision. */
+export type CheckImpact = { weight: number; cost: number; gain: number };
+/**
+ * The checks of a section from the one that costs the score most to the one that costs it least (what their results cost, before any decision, so that a
+ * decision never moves a row), then by what they weigh, and in the order of the checklist when they weigh the same. Without the readiness, the checklist order.
+ */
+export function byImpact(items: readonly Item[], impact?: Readonly<Record<string, CheckImpact>>): Item[] {
+  if (!impact) return [...items];
+  const of = (item: Item) => impact[item.id] ?? { weight: 0, cost: 0, gain: 0 };
+  return items.map((item, index) => ({ item, index })).sort((a, b) => of(b.item).cost - of(a.item).cost || of(b.item).weight - of(a.item).weight || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** A score as it is shown: "38" when it is whole, "38.3" otherwise. */
+export const scoreText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 export type TierSummary = {
   tier: Tier; total: number; applicable: number; passed: number; warned: number; failed: number; notAssessed: number; points: number; max: number;
   /** Only when some warnings or failures counted what is already in place: how many did, and how far along they are on average, in whole percent. */
@@ -98,6 +113,8 @@ const CAP_REASONS = ['blocked', 'confirmed', 'evaluation'] as const;
  */
 export type Readiness = {
   verdict: ReadinessVerdict; score: number; band: ReadinessBand;
+  /** The score with one decimal (38.3 of 50), which the page shows; absent from an older server, and the page then shows `score`. */
+  exact?: number;
   /** Only when true: no evaluation counts yet, so the score is what the checks earned out of `checksMax`, and the band judges it against that. */
   checksOnly?: true; checksMax?: number;
   cap?: ScoreCap;
@@ -114,6 +131,11 @@ export type Readiness = {
   confirmed: string[];
   /** Only when the person decided about findings that still ask for action: how many were marked done or kept as they are, and the points that adds to the score. */
   decisions?: { done: number; kept: number; points: number };
+  /**
+   * What each check that applies weighs in the score (functions/src/readiness.ts, `CheckImpact`): `weight` its whole share, `cost` what its result costs on the
+   * evidence alone, `gain` what is still to earn once the person's decision counts. Absent from an older server.
+   */
+  impact?: Record<string, CheckImpact>;
   missing: number; errored: number;
   caveats: string[];
 };
@@ -517,11 +539,30 @@ export function readinessFrom(value: unknown): Readiness | undefined {
       }),
       blocking: array(readiness.blocking).map(string), confirmed: array(readiness.confirmed).map(string),
       ...decisionsFrom(readiness.decisions),
+      ...exactFrom(readiness.exact),
+      ...impactFrom(readiness.impact),
       missing: count(readiness.missing), errored: count(readiness.errored), caveats: array(readiness.caveats).map(string),
     };
   } catch {
     return undefined;
   }
+}
+
+/** The score with one decimal only decorates the card: a value that cannot be used is left out, and the card shows the whole score. */
+function exactFrom(value: unknown): { exact?: number } {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? { exact: value } : {};
+}
+
+/** What each check weighs only decorates the rows and their order, so an entry that cannot be used is left out, and so is a map that is not one. */
+function impactFrom(value: unknown): { impact?: Record<string, CheckImpact> } {
+  if (!isObject(value)) return {};
+  const usable = (entry: unknown) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
+  const entries = Object.entries(value).filter(([, entry]) => isObject(entry) && usable(entry.weight) && usable(entry.cost) && usable(entry.gain))
+    .map(([itemId, entry]) => {
+      const { weight, cost, gain } = entry as CheckImpact;
+      return [itemId, { weight, cost, gain }] as const;
+    });
+  return entries.length ? { impact: Object.fromEntries(entries) } : {};
 }
 
 /** What the decisions add to the score only decorates the card, so a value that cannot be used is left out. */
