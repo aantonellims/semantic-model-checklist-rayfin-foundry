@@ -1200,6 +1200,24 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 
 **What it does not say.** Only the model reviewer was measured, on steps that read the model and run no live query: the Prep for AI, DAX, question, improvement, fix and evaluation agents, and the steps that run live queries (most of a review's cost), were not. One of the 20 runs at the model's own level ended in 9 s without a verdict (*the agent ended without recording*, which the page repeats); it is left out of the table. A full review at `low` is in the section above.
 
+### Done or Keep as is, and a star schema that says what makes it fail (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to a lab environment, in its existing Fabric workspace, with `node scripts/deploy-rayfin.mjs --environment <name> --workspace-id <guid> --skip-signin`: the smoke test found no problem, with its usual warning that the app itself was not asked. Checked in the deployed app, opened in its item page in Fabric, with Computer Use.)*
+
+**What changed, and why.** Feedback during a customer demo: the star-schema row read as if a model had to be a strict star schema, and a tick on a finding did not move the score, so there was no way to say "understood, we keep it as it is" (a restructuring is rarely worth it). Every warning and failure now has two ticks, **Done** and **Keep as is**, one of which at most is ticked, and both count the check as handled ([Done, or keep as is](readiness.md#done-or-keep-as-is)); a showstopper that still fails earns at least half and keeps the score below High, as before. The star-schema row says that a model that answers correctly is a warning at most, and the agent is asked to lead its headline with the answers that go wrong.
+
+**Automated.** 1,523 functions tests passed, and 1,594 frontend tests with type checking and lint clean. Two full frontend runs each had one test time out at 15 s in a file that this change does not touch (`EvaluatePage.spec.tsx` in one run, `rayfin-auth.service.spec.ts` in the other); both files passed when run on their own.
+
+**The migration.** `rayfin up` added `ReviewSignoffs.decision` (`nvarchar(16)`, nullable). The 70 sign-offs saved before it were kept, and are read as *done*.
+
+**In the deployed app.** On the review of `ManufacturingOps` started at 13:55 (61 checks: pass 20, warn 21, fail 9, n/a 11; **Not ready yet, 38 of 50**), the Review page showed the column *Done / keep* with the two ticks on every warning and failure and none on the checks that pass or do not apply, and the star-schema row with its new wording. Ticking **Keep as is** on `i01` (fail: "Asset filters do not reach production, producing incorrect asset-level totals") saved `done = 1, decision = 'kept'`. The page said "Remediation: 1 of 30 actionable items handled (0 marked done, 1 kept as it is)", and the card went to **39 of 50** (important checks 10.3 → 10.8 of 15) with "Your decisions count as handled: 1 finding kept as it is adds 0.5 points to the score." The full report opened. The browser window was then needed by its user, so the tick was taken back in the database (`done = 0`, which is what unticking does), and the review is at 38 of 50 again.
+
+**Not verified.**
+
+- In the deployed app: the *Done* tick, switching from one tick to the other, a showstopper kept as it is, and the remediation section of the report (*Kept as it is*, with the date). The tests cover them.
+- The new headline guidance of `i01`: it applies to reviews made after the deployment.
+- macOS: the commits carry `[skip ci]`.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
