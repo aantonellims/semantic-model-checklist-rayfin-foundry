@@ -2,7 +2,7 @@ import { ChevronDown, FileDiff, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DraftCard } from '@/DraftCard';
 import { GroundingNote } from '@/GroundingNote';
-import { includeText, isSelectable, kindLabel, plural, proposalAnchor, RISK_ACTION, RISK_TEXT, type Proposal, type ReportsSummary } from '@/improve-data';
+import { includeText, isSelectable, kindLabel, plural, proposalAnchor, RISK_TEXT, selectionLine, type Proposal, type ReportsSummary } from '@/improve-data';
 import { DiffView } from '@/improve/DiffView';
 import { RiskBadge, RouteChip } from '@/improve/parts';
 import { ReportImpact } from '@/improve/ReportImpact';
@@ -53,8 +53,8 @@ export function ProposalCard({ proposal, selected, disabled, locked, canPropose,
   const reason = stale
     ? 'This proposal is out of date or predates the current safeguards. The model, finding, or business context may have changed. Propose it again.'
     : risk === 'blocked' ? `${RISK_TEXT.blocked.note} Make this change yourself in Power BI, or through your own review process.` : '';
-  // What a person does with a change that can be applied: the same words as the guide at the top of the page.
-  const action = !reason && (risk === 'safe' || risk === 'review') ? RISK_ACTION[risk] : '';
+  // What a person does with a change that can be applied: the same words as the guide at the top of the page, until the box no longer says what it said by default.
+  const action = !reason && (risk === 'safe' || risk === 'review') ? selectionLine(risk, selected) : '';
   // The check still fails, so this is not "no change needed": the app just has no automatic fix for it.
   const badge = draft ? 'Draft' : noChange ? 'No automatic fix' : undefined;
 

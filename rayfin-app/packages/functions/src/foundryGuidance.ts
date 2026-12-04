@@ -26,7 +26,11 @@ export const FOUNDRY_REWRITES: Record<string, [from: string, to: string][]> = {
     ['Cold ms | Warm ms', 'Run 1 ms | Run 2 ms'],
   ],
   i18: [['via dax_query_operations', 'via run_dax']],
-  i57: [['via the powerbi-modeling MCP (total, and by Date[Year] or another key dimension)', 'with run_dax, several measures per query: one ROW query for the totals and one SUMMARIZECOLUMNS query by Date[Year] or another key dimension, each with every key measure as a column; re-run only a failing measure on its own']],
+  i57: [
+    ['via the powerbi-modeling MCP (total, and by Date[Year] or another key dimension)', 'with run_dax, several measures per query: one ROW query for the totals and one SUMMARIZECOLUMNS query by Date[Year] or another key dimension, each with every key measure as a column; re-run only a failing measure on its own'],
+    // "0 of 12 key measures return wrong or empty results" next to a warning reads as a contradiction: a warning says what it is about.
+    ['headline = "N of M key measures return wrong or empty results".', 'headline = "N of M key measures return wrong or empty results" when N is above 0; when no key measure is wrong and the status is a warning, the headline says what the warning is about instead (for example "All 12 key measures are right; the prior year includes 29 February in a leap year").'],
+  ],
   i69: [['for 3-5 ratio/percent/average/rank measures', 'for every ratio, percent, average, rank and time-intelligence measure among the in-scope key measures (several per query)']],
   i70: [['(references/question-to-dax.md, Step 1-2)', '(Question-to-DAX validation procedure, Steps 1-2)']],
   i71: [['via powerbi-modeling dax_query_operations Execute', 'with run_dax']],

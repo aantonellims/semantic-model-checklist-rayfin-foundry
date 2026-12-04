@@ -89,6 +89,21 @@ describe('the guide at the top of the page', () => {
     expect(article('Rename 2 columns').getByRole('checkbox')).toHaveAccessibleDescription(RISK_ACTION.review);
     expect(article('Rename 2 columns').getByText(RISK_ACTION.review)).toBeVisible();
   });
+
+  it('says what the box now says once a person ticks a change that needs review or clears a safe one, and the advice again when it is back', async () => {
+    await ready(withProposals(proposal(), reviewProposal()));
+    const review = article('Rename 2 columns').getByRole('checkbox');
+    const safe = article('Describe 4 measures').getByRole('checkbox');
+    fireEvent.click(review);
+    expect(review).toBeChecked();
+    expect(review).toHaveAccessibleDescription('Selected: it goes into the next apply or export.');
+    expect(article('Rename 2 columns').queryByText(RISK_ACTION.review)).toBeNull();
+    fireEvent.click(safe);
+    expect(safe).not.toBeChecked();
+    expect(safe).toHaveAccessibleDescription('Not selected: it stays out of the next apply or export until you tick the box.');
+    fireEvent.click(review);
+    expect(review).toHaveAccessibleDescription(RISK_ACTION.review);
+  });
 });
 
 describe('the reports that a change that needs review can break', () => {

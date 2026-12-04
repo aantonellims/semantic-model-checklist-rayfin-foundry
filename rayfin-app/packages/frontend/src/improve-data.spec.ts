@@ -545,6 +545,11 @@ describe('the reports a change can reach', () => {
       .toBe('None of the 2 reports connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.');
   });
 
+  it('says in the confirmation that no report is connected, rather than "none of the 0 reports"', () => {
+    expect(reportsCaution([review({ impact: impact({ reports: [] }) })], reportsSummary({ connected: 0 })))
+      .toBe('No report in this workspace is connected to this model. Reports elsewhere may use these names.');
+  });
+
   it('admits in the confirmation that it could not tell, whenever one of the selected changes cannot be tied to the reports', () => {
     const unknown = 'The app could not tell which reports use all of these changes.';
     expect(reportsCaution([review({ impact: impact({ reports: [], unmapped: 1 }) })], reportsSummary())).toBe(unknown);

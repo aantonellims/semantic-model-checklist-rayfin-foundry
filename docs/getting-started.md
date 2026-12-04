@@ -14,6 +14,7 @@ see [Deploy it in your tenant](../README.md#deploy-it-in-your-tenant); to try it
 | The link to the app (whoever deployed it has it), or the app item in its Fabric workspace | The app runs in Fabric: you sign in with the account you already use there. |
 | The app's Fabric capacity running, not paused | A paused capacity makes the app unreachable. |
 | **Read and Write** permission on the model (for example **Contributor** in its workspace) | The app downloads the model's definition to review it, and Fabric allows that only with write permission. Reviewing writes nothing. |
+| A model that holds data: refreshed at least once since it was published | The checks of the values (the key measures, the test questions, the speed) and an evaluation need data. A model that was never refreshed is still reviewed: the app says so, runs the checks that read the definition and waits for a refresh for the others. |
 | The tenant setting **Users can use the Power BI Model Context Protocol server endpoint (preview)** turned on for you, by a Fabric administrator | The agents run their read-only queries through it, and it gives the app the model's verified answers. |
 | A browser tab that you leave open while the agents work | The open tab drives the review and the evaluation. |
 | Optional: a Fabric Data Agent built on this model | It adds 18 checks about the Data Agent. |
@@ -44,7 +45,9 @@ You can also run an evaluation before improving, to have a baseline to compare w
    The first time, Microsoft may ask you to approve the app's permissions, or the app may ask you to open it in its own tab ([details](usage.md#run-a-review)).
 2. Choose a **workspace**, then a **semantic model** (the search boxes help). Leave the Data Agent on **No Data Agent** unless you have one built on this model.
    You only see the workspaces and models that your own account can see.
-3. Select **Load model**.
+3. Select **Load model**. If the page then says that the model **holds no data yet**, it was never refreshed since it was published: open it in Fabric
+   (the link is in the notice), select **Refresh now**, and carry on. The checks that read the definition run either way; the ones that need data say
+   *Not run* until the refresh, and **Retry failed checks** runs them afterwards.
 
 Coming back to a review later? Select **Resume last review**, or **Resume** next to another model, instead of **Load model**: **Load model** always
 starts a new review.
@@ -70,6 +73,8 @@ When the checks finish, start with the **Copilot readiness** card, before the li
   score is then **out of 100**. It is *High* from 80 % of what can be earned (40 of 50 before an evaluation) and *Medium* from 60 %.
 - **The showstoppers**: the few checks that decide whether Copilot's answers can be trusted (clear names and descriptions, the AI data schema,
   measures that return the right numbers, queries that run). While one fails, the score stays below *High* (39 of 50 at most, or 79 %).
+- **Readiness by category**, under the card: each section of the checklist with the share of its points it earns (*High*, *Medium* or *Low*), its
+  verdicts and its points. It shows where the points are lost; **Checks** takes you to that section.
 
 **You do not need 100 %, and nothing ever blocks the approval**: enabling the model is your decision, and the card tells you what is worth fixing first.
 Once every check has a result, the **Next steps** card offers **Open Improve** and **Open Evaluate**.

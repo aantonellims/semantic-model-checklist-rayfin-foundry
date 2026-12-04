@@ -151,6 +151,14 @@ it as it is therefore adds at most half a point. When the structure does give wr
 which holds the score below High until it passes. If you keep the structure, take the tables whose filters do not reach the facts out of the AI data schema (Prep data for AI)
 or fix the relationship, so that Copilot cannot give those wrong answers, and run that check again.
 
+### The score of each category
+
+Under the readiness card, **Readiness by category** shows each section of the checklist (*Semantic Model Optimization*, *DAX Best Practices*, *AI Data Schema* and the
+others) with the share of its points that its checks earn, in the bands of the score (**High** from 80 %, **Medium** from 60 %), its verdicts ("5 pass · 2 warn · 1 fail")
+and its points ("3.6 of 4.5 pts"). Every check counts in its category with what it weighs in the score and what it earns (a decision counts as it does in the score), so the
+categories add up to the score of the checks: the card shows where the points are lost at a glance, and **Checks** goes to that section. A section whose checks do not apply
+to the model (the verified answers of a model that has none, say) says *Does not apply to this model*, and earns and costs nothing.
+
 ### How steady the score is between two runs
 
 An AI agent assesses each check, so two reviews of the same model can differ a little. It was measured on five complete reviews of the same model (61 checks, no change to the model between them):
@@ -217,6 +225,12 @@ only apply when a Data Agent was chosen, and `i22` and `i25` are not applicable 
 Three checks that the checklist or earlier editions marked critical are **not** showstoppers now: the speed pattern *Avoid FILTER over entire tables* (`i58`), which is a
 performance rule, *The Q&A setting is on* (`i78`), a setting that does not apply to a model prepared with the Copilot tooling experience (the service makes the switch unavailable), that Microsoft is retiring (announced for February 2027) and that the app often cannot read, and the star schema
 (`i01`), which is strongly recommended.
+
+**The AI data schema when none was saved.** Copilot then uses every field that is visible in the model (the hidden ones are excluded from it), so `i17` judges those:
+a model whose visible fields are already business fields gets a **warning** (save a selection that matches the scope, so that what the model gains later is not given to the
+AI unless someone chooses it), and it **fails** only when technical or helper fields (keys, ids, audit or sort columns, helper measures) are visible and nothing keeps them
+from the AI. The dependencies of the selected measures (`i18`, an important check) are a warning at most: the engine computes a measure whatever the selection, and the advice
+is to select its dependencies in the AI data schema, where a field can be selected while it stays hidden in reports.
 
 ## Strongly recommended, never required
 

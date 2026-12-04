@@ -513,6 +513,18 @@ export const RISK_ACTION: Record<ProposalRisk, string> = {
   none: 'Nothing is written to the model. Follow the steps of the draft, or open the finding to see what only you can do.',
 };
 
+/** The line under a change once its box no longer says what it said by default (a safe change cleared, a change that needs review ticked). */
+export const SELECTION_CHANGED = {
+  selected: 'Selected: it goes into the next apply or export.',
+  cleared: 'Not selected: it stays out of the next apply or export until you tick the box.',
+} as const;
+
+/** The line under a change that can be applied: the advice for its kind while its box is as it was, and what the box now says once the person changed it. */
+export function selectionLine(risk: 'safe' | 'review', selected: boolean): string {
+  if (selected === (risk === 'safe')) return RISK_ACTION[risk];
+  return selected ? SELECTION_CHANGED.selected : SELECTION_CHANGED.cleared;
+}
+
 /** "A, B and 2 more": the first names of a list, in words. */
 export function namesOf(names: readonly string[], shown = 3): string {
   const first = names.slice(0, shown);
@@ -581,6 +593,7 @@ export function reportsCaution(proposals: readonly Proposal[], summary: ReportsS
   const gaps = scanGaps(summary);
   const unknown = gaps.total ? ` ${gapsAdvice(gaps)}` : '';
   if (names.length) return `${plural(names.length + more, 'report')} in this workspace ${names.length + more === 1 ? 'uses' : 'use'} what these changes touch: ${namesOf(names, 5)}.${unknown}`;
+  if (!summary.connected && !gaps.total) return 'No report in this workspace is connected to this model. Reports elsewhere may use these names.';
   return gaps.total
     ? `None of the ${plural(summary.connected, 'report')} connected to this model that could be read uses a field that these changes can break or change.${unknown} Reports elsewhere may too.`
     : `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.`;
