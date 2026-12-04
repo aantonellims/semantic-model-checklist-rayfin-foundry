@@ -54,6 +54,6 @@ test('a check that needs data, on a model that holds none, is an execution error
   assert.match(verdict.evidence, /the table 'Sales' holds no data because it needs to be recalculated or refreshed/);
   assert.match(verdict.recommendation, /Refresh the model.*Retry failed checks/);
   assert.match(noDataVerdict('i71', { state: 'empty', checkedAt: '' }).evidence, /Power BI counted no rows in any table of the model: it was probably never refreshed after it was published/);
-  for (const itemId of ['i57', 'i69', 'i71', 'i74', 'i77']) assert.ok(DATA_ITEMS.has(itemId), itemId);
+  for (const itemId of ['i02', 'i57', 'i65', 'i69', 'i71', 'i74', 'i77']) assert.ok(DATA_ITEMS.has(itemId), itemId);
   for (const itemId of ['i01', 'i08', 'i09', 'i17', 'i30', 'i70', 'i72']) assert.ok(!DATA_ITEMS.has(itemId), `${itemId} reads the definition`);
 });

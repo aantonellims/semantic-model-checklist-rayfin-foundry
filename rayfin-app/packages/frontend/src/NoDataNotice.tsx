@@ -13,7 +13,7 @@ export function NoDataNotice({ state, modelName, modelUrl, where }: { state: Dat
     ? `Power BI says that its table ${state.table ? `'${state.table}' ` : ''}needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed.`
     : 'Power BI counted no rows in any of its tables: the model was probably never refreshed after it was published, or its sources hold no data.';
   const effect = where === 'review'
-    ? 'The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) run as usual. The checks that judge the values the measures return are not run until the model holds data, so they cannot call correct measures wrong.'
+    ? 'The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) run as usual. The checks that need its data (the values of the measures, the best practice rules, the date table, the speed and the memory) are not run until the model holds data, so they cannot call correct measures wrong.'
     : 'The questions of an evaluation are answered with the values the model returns, so an evaluation now would only measure the empty tables.';
   const next = where === 'review'
     ? 'Refresh the model in Fabric, then select Retry failed checks.'

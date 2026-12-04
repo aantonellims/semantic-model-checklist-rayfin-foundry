@@ -23,10 +23,11 @@ export const DATA_STATE_ARTIFACT = 'data-state';
 
 /**
  * The checks whose verdict rests on the values that queries return: the key measures, totals under slicers, the generated questions and their answers, the
- * speed of the queries and the memory of the data. Without data they can only report the empty tables, never the model. The checks that read the definition
- * (names, descriptions, relationships, DAX patterns, Prep for AI) are not affected.
+ * speed of the queries and the memory of the data, and the two checks that read the state of the data on the way: the best practice rules (the state of the
+ * partitions, the cardinality of the keys) and the date table (whether its dates are continuous). Without data they can only report the empty tables, never
+ * the model. The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) are not affected.
  */
-export const DATA_ITEMS: ReadonlySet<string> = new Set(['i03', 'i07', 'i57', 'i69', 'i71', 'i73', 'i74', 'i75', 'i76', 'i77']);
+export const DATA_ITEMS: ReadonlySet<string> = new Set(['i02', 'i03', 'i07', 'i57', 'i65', 'i69', 'i71', 'i73', 'i74', 'i75', 'i76', 'i77']);
 
 /** What the query service says about a table that was never processed (or must be processed again after its definition changed). */
 const UNPROCESSED = /does not hold any data because it needs to be (?:recalculated|refreshed|processed)|needs to be (?:recalculated or refreshed|processed)|(?:has|have) not been processed|is not processed/i;
