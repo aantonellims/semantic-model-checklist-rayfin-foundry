@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  affectedChecks, checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  affectedChecks, checksToRunAgain, choiceKey, groupProposalsBySection, isOutOfDateCheck, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -187,7 +187,8 @@ function ImproveContent(props: ImprovePageProps) {
       <BackupsCard backups={state.backups} writesEnabled={state.writes.enabled} disabled={working || pendingOperation} signedIn={signedIn} error={improve.errors.backups} note={improve.notes.backups}
         runId={run.id} onCreate={() => void improve.createBackup()} onDownload={(backup) => void improve.downloadBackup(backup.id, backup.label)}
         onRestore={(backup, trigger) => ask({ kind: 'restore', backup }, trigger)} />
-      <ReloadCard disabled={working || pendingOperation} signedIn={signedIn} result={improve.reloaded} error={improve.errors.reload} runId={run.id} onReload={() => void improve.reloadModel()} onGoTo={props.goTo} onRerun={props.rerunItems} />
+      <ReloadCard disabled={working || pendingOperation} signedIn={signedIn} result={improve.reloaded} error={improve.errors.reload} runId={run.id} outOfDate={results.filter(isOutOfDateCheck).map((result) => result.itemId)}
+        onReload={() => void improve.reloadModel()} onGoTo={props.goTo} onRerun={props.rerunItems} />
       <ChangeLog changes={state.changes} />
       {dialog?.kind === 'apply' && (
         <ConfirmDialog runId={run.id} expected={run.displayName} title={`Back up and apply ${plural(dialog.proposals.length, 'change')} to “${run.displayName}”?`}

@@ -8,6 +8,8 @@ import { button, callout, primary } from '@/ui';
 
 type Props = {
   disabled: boolean; signedIn: boolean; result?: Reloaded; error?: string; runId: string;
+  /** The checks of the review whose result is out of date now (a change from this page, or the reload itself, made them so). */
+  outOfDate: readonly string[];
   onReload: () => void; onGoTo: (page: Page) => void;
   /** Runs the checks that the reload made out of date, on the Review page. */
   onRerun: (itemIds: string[]) => void;
@@ -27,10 +29,11 @@ const LOOK: Record<Matched, { tone: keyof typeof callout; title: string; help: s
 };
 
 /** After a change made outside this page (a pipeline applied an export, or a setting was saved in Prep data for AI): reads the live model again and says what changed. */
-export function ReloadCard({ disabled, signedIn, result, error, runId, onReload, onGoTo, onRerun }: Props) {
+export function ReloadCard({ disabled, signedIn, result, error, runId, outOfDate, onReload, onGoTo, onRerun }: Props) {
   const headingId = useId();
   const look = result && LOOK[result.matched];
-  const rerun = result && (result.matched === 'expected' || result.matched === 'prep') ? result.items : [];
+  // Every check that is out of date runs again, those of an apply made before the reload included, so that one run brings the whole review up to date.
+  const rerun = result && (result.matched === 'expected' || result.matched === 'prep') ? [...new Set([...result.items, ...outOfDate])] : [];
   return (
     <StepCard id={headingId} title="After a change outside this page" icon={RefreshCw}
       note="When your pipeline has applied the changes you exported, or you have saved a draft in Prep data for AI, read the live model again. The app says what changed and which checks to run again.">
