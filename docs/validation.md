@@ -1253,6 +1253,29 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 
 **Not verified.** The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give.
 
+### A sample sales model, end to end on the deployed app (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command after each round: the smoke test found no problem, with its usual warning that the app itself was not asked. Checked in the deployed app, opened in its item page in Fabric, with Computer Use; the numbers of the model were checked with DAX queries through Power BI's REST API.)*
+
+**The model.** A clean star schema (a sales fact and six dimensions), every object described, keys and source columns hidden, 12 measures of which three are year-over-year measures built on `SAMEPERIODLASTYEAR`, no Prep for AI configuration, built from DAX calculated tables and published **without a refresh**. Ground truth after a refresh: 360 sales rows, sales of 84,506.18 (48,432.17 in 2024, 36,074.01 in 2025), dates from 2024-01-01 to 2025-12-31.
+
+**What was wrong, and what changed.**
+
+- *A model that holds no data.* Before the refresh every check of the values judged the empty tables: the key measures failed ("12 of 12 key measures return wrong or empty results"), and the best-practice rules reported the empty partitions as seven high-severity violations, which stayed after the refresh. The app now asks whether the model holds data when it is loaded and says so, and the twelve checks that need data wait for it ([A model that holds no data](architecture.md#a-model-that-holds-no-data)). In the deployed app the notice showed, the checks of the definition ran, and after a refresh **Retry failed checks** ran the others.
+- *The AI data schema (`i17`, a showstopper) failed only because no selection was saved*, although every visible field was a business field; it is now a warning in that case ("The visible schema is lean, but no AI data schema selection has been saved"). *The dependencies of the measures (`i18`) failed and asked to add the hidden source columns*; it is now a warning that says to select them in the AI data schema and keep them hidden in reports. Both follow Microsoft's documentation of the AI data schema and of the semantic model best practices for a data agent.
+- *After the prior-year measure was fixed, the totals under slicers (`i69`), the cross-checked answers (`i73`) and the questions answered poorly (`i75`) kept failing on the bug that had just been fixed*, because only `i57` was run again. Run again by hand, `i69` and `i73` passed and `i75` dropped to a warning. **Re-run the affected checks** now includes them.
+- The Improve page said "Not selected ... Then tick the box" under a box that was ticked, and "None of the 0 reports" when no report is connected; the key-measures check headlined "0 of 12 key measures return wrong or empty results" next to a warning. All three now say what is the case.
+- New: **Readiness by category**, under the readiness card.
+
+**In the deployed app, on the refreshed model.**
+
+- *Review*: 61 checks, **Not ready yet, 36.5 of 50**, with two failing showstoppers: the key measures (`i57`: `Sales Previous Year` is blank for 2025 when the year is filtered, instead of 48,432.17, so the year-over-year change shows +36,074.01 instead of −12,358.16) and the AI data schema (`i17`, judged by the earlier guidance). The category card showed where the points went (the AI data schema at 19 %, the AI instructions at 17 %, the semantic model optimization at 94 %).
+- *Improve*: the proposal for `i57` (one file, +7 −2: the prior dates captured before the filters of the Date table are removed, and a year-over-year change that is blank when a year is missing) was checked first with the same DAX as query measures: 48,432.17 for 2024 under 2025, −12,358.16 (−25.5 %), and 18,844.38 for a category filtered on 2025, equal to its 2024 sales. No report was connected. **Back up and apply**: one file changed as intended and 11 were identical to the backup; the model kept its data (360 rows) and its live measures gave the same numbers.
+- *Re-run*: `i57` became a warning (only the leap-day edge of `SAMEPERIODLASTYEAR` is left), and with the recalibrated `i17` the checks went to **41.5 of 50, Can be enabled, with caveats**.
+- *Evaluate*: 25 questions written in about two minutes (the expected result of "What were total net sales in 2025?" was 36,074.0085, as the ground truth), then **88 % (High)**: 21 of 25 complete, every simple and medium question, 3 of 7 complex ones; the readiness card then read **85.3 %**, with caveats (two showstoppers with a warning).
+
+**Not verified.** A review run from start to end with the final build of this round (the checks above ran on the build before the last two commits, and the four recalibrated checks were run again on their own); the recording of the journey that follows this validation runs it.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
