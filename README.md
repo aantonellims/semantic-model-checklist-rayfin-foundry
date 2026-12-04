@@ -2,7 +2,7 @@
 
 **Run the whole [Semantic Model Data Agent Checklist](https://github.com/microsoft/fabric-toolbox/blob/main/samples/data_agent_checklist_notebooks/Semantic%20Model%20Data%20Agent%20Checklist.md) on a Power BI / Fabric semantic model with Microsoft Foundry agents, turn the findings into exact, reviewable changes, and test the model with business questions before you enable Copilot. It runs in your own Fabric workspace as a Rayfin app, and a Fabric notebook deploys it.**
 
-[Introduction](#introduction) · [Architecture](#architecture) · [Prerequisites](#prerequisites) · [Deploy](#deploy-it-in-your-tenant) · [Demo models](#try-it-on-the-demo-models) · [What you get](#what-you-get) · [The agents](#the-agents) · [Documentation](#documentation) · [Known limits](#known-limits)
+[Introduction](#introduction) · [Architecture](#architecture) · [Prerequisites](#prerequisites) · [Deploy](#deploy-it-in-your-tenant) · [Getting started](docs/getting-started.md) · [Demo models](#try-it-on-the-demo-models) · [What you get](#what-you-get) · [The agents](#the-agents) · [Documentation](#documentation) · [Known limits](#known-limits)
 
 ## Introduction
 
@@ -178,6 +178,8 @@ Approval only pre-authorises the listed scopes: every user still gets exactly th
 
 ### Open the app
 
+**New to the app?** [Getting started](docs/getting-started.md) takes you through a first review step by step: what to do in which order, what you see, and when you are done.
+
 The notebook's last cell, or the end of the script, gives the Fabric link to the app, after the result of the check of the deployed app. Sign in, wait for **Microsoft Foundry agents ready**, pick a workspace and a semantic
 model (and optionally a Data Agent), then **Load model** and **Run full checklist**. A full review takes about **10 minutes** for the 61 checks of a demo model on `gpt-6.1-terra` with the three steps at the same time that the page runs by default (22 to 26 minutes one step at a time; 5 to 6 minutes with the [reasoning effort `low`](#speed-and-cost-the-steps-in-parallel-and-a-lower-reasoning-effort-as-an-option), an option with a risk), about **12 minutes for a large model** (44 tables, 270 measures) and **8½ minutes at `low` for all 79 checks of a model with its Data Agent** (68 minutes one step at a time on an earlier build), and about $1.7 to $2.1 of model deployment ($2.3 for the large one; $1.3 to $1.7 at `low`), and
 needs the browser tab to stay open; **Resume** continues one that was interrupted. Three choices under the buttons change it: **Checks to run** leaves out the important or the nice-to-have checks (the showstoppers always run, and the score is read out of what ran); **Steps at the same time** runs several backend steps together (three by default, one to four: in the measured reviews three steps took 9 to 10 minutes against 22 to 26 for one step, with the same verdicts within the spread between two runs and no error; a model deployment that runs out of tokens makes the page run one step fewer by itself, and a large model needs more to hold three steps, see [Model and quota](docs/deployment.md#model-and-quota) and [docs/usage.md](docs/usage.md#run-a-review); the Improve page's **Propose all quick wins** prepares as many proposals at the same time, three at most: 32 to 34 proposals in about 9½ minutes at the model's own effort, 5 to 7 minutes at `low`, against 16 to 18 minutes one at a time); and **Reuse conversations** (off by default) lets the quick checks of one agent go on in one conversation, which cost a fifth to two fifths less for those checks on the deployed agents and nothing that could be measured over a whole review ([measurements](docs/validation.md#the-review-on-the-deployed-app-steps-at-the-same-time-reused-conversations-and-the-reasoning-effort-2026-11-23-branch-featfaster-review)). When the checks are done, the **Copilot readiness** card says whether the model can be enabled, with a score and the showstoppers that decide it, and the **Next steps** card offers the tabs: **Improve** to turn the findings into changes and **Evaluate** to test the model with business questions; then comes the
@@ -291,6 +293,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 
 | | |
 |---|---|
+| [docs/getting-started.md](docs/getting-started.md) | **Start here to use the app**: a first review step by step, from loading a model to turning Copilot on, with what to do in which order and when you are done |
 | [docs/deployment.md](docs/deployment.md) | Prerequisites in depth, every option, redeploying, environments, secrets, teardown |
 | [docs/deploy-from-notebook.md](docs/deploy-from-notebook.md) | The same deployment from a Fabric notebook, for someone with a browser and no machine to install tools on: parameters, modes, permissions, what was tested |
 | [docs/usage.md](docs/usage.md) | Using the app: Review, Improve, Evaluate, the final approval, results, recovery from interruptions |

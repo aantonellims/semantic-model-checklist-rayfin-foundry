@@ -1,5 +1,7 @@
 # Using the app
 
+New to the app? [Getting started](getting-started.md) takes you through a first review step by step. This page is the reference for each page of the app.
+
 The app has three pages, in tabs under the header once a model is loaded. They work on the same review of one model:
 
 | Page | What it is for |
