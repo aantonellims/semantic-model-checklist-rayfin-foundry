@@ -4,7 +4,7 @@ import { vi } from 'vitest';
 import type { AuthSettings, UserAccount } from '@/auth';
 import type { PageProps } from '@/page-contracts';
 import { PARALLEL_KEY, REUSE_KEY } from '@/review-schedule';
-import { TIERS, tierOf, type Approval, type Choice, type EvaluationGate, type Finding, type Readiness, type ReviewScope, type Route, type Run, type Section, type SettingKey, type Signoffs, type Tier, type TierSummary } from '@/review-data';
+import { TIERS, tierOf, type Approval, type Choice, type DataState, type EvaluationGate, type Finding, type Readiness, type ReviewScope, type Route, type Run, type Section, type SettingKey, type Signoffs, type Tier, type TierSummary } from '@/review-data';
 
 // Role queries over the checklist table are slow in jsdom; the default 1 s wait is too tight when several suites share a busy machine.
 configure({ asyncUtilTimeout: 5_000 });
@@ -110,6 +110,8 @@ export type Saved = {
   scope?: ReviewScope;
   /** Every check of the checklist, those that the scope leaves out too: what `setReviewScope` chooses from. */
   allSections?: Section[];
+  /** Whether the model held data when the server last asked; none for a server (or a review) that never asked. */
+  dataState?: DataState;
 };
 const freshSettings = (): Approval['settings'] => ({ approvedForCopilot: { state: 'not_requested' }, copilotMcpAccess: { state: 'not_requested' } });
 export const store: { saved: Saved; tokens: number; user?: UserAccount; /** The reviews of other models the fake server offers next to the last one; none unless a spec sets them. */ earlier: Run[] } = {
@@ -145,6 +147,7 @@ export function gate(saved: Saved): Approval {
 export const reviewJson = (saved: Saved) => ({
   sections: saved.sections, run: saved.run, results: saved.results, questionsReady: saved.questionsReady, signoffs: saved.signoffs, approval: gate(saved),
   ...(saved.scope ? { scope: saved.scope } : {}),
+  ...(saved.dataState ? { dataState: saved.dataState } : {}),
 });
 /** Sets what the fake backend returns, replacing `saved` so each test starts from its own copy. */
 export function seed(update: Partial<Saved> = {}) {

@@ -12,6 +12,7 @@ import ImprovePage from '@/ImprovePage';
 import { LeavePageDialog } from '@/LeavePageDialog';
 import { getRayfinClient } from '@/lib/rayfin-client';
 import { NextSteps } from '@/NextSteps';
+import { NoDataNotice } from '@/NoDataNotice';
 import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
 import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
@@ -23,9 +24,9 @@ import { RunOptions } from '@/RunOptions';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, dataStateFrom, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, holdsNoData, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
   NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
-  type Approval, type Decision, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
+  type Approval, type DataState, type Decision, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
 import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, storedParallel, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -112,6 +113,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [fix, setFix] = useState<Fix>();
   const [report, setReport] = useState<{ html: string; markdown: string }>();
   const [questionsReady, setQuestionsReady] = useState(false);
+  // Whether the model held data when the server last asked, for the review it was said about (see NoDataNotice).
+  const [dataState, setDataState] = useState<{ runId: string; value?: DataState }>();
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
@@ -271,6 +274,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
     putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(known ? known.questionsReady : state.questionsReady === true);
+    setDataState({ runId: next.id, value: dataStateFrom(state.dataState) });
   }, [putApproval]);
 
   useEffect(() => {
@@ -1101,6 +1105,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const pageProps: PageProps | undefined = client && run ? {
     client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
     withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy, refreshGate,
+    ...(dataState?.runId === run.id && dataState.value ? { dataState: dataState.value } : {}),
   } : undefined;
   const signInBar = (
     <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
@@ -1170,6 +1175,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             )}
           </div>
         </section>
+        {run && dataState?.runId === run.id && holdsNoData(dataState.value) && dataState.value && (
+          <NoDataNotice state={dataState.value} modelName={run.displayName} modelUrl={run.modelUrl} where="review" />
+        )}
         {error && !detail && (
           <div role="alert" className={`${callout.error} whitespace-pre-wrap`}>
             <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />

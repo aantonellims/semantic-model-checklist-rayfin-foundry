@@ -32,6 +32,21 @@ export type FoundryHealth = { ready: boolean; model: string; agents: string[]; m
 export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
 export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
+
+/** Whether the model held data when the app last asked (see dataState.ts on the server): `unprocessed` and `empty` mean that it held none. */
+export type DataState = { state: 'ok' | 'unprocessed' | 'empty' | 'unknown'; table?: string; checkedAt: string };
+
+/** The data state of a review, or undefined when the server sent none or one that cannot be read: the page then says nothing about it. */
+export function dataStateFrom(value: unknown): DataState | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const entry = value as Record<string, unknown>;
+  const state = entry.state;
+  if ((state !== 'ok' && state !== 'unprocessed' && state !== 'empty' && state !== 'unknown') || typeof entry.checkedAt !== 'string') return undefined;
+  return { state, checkedAt: entry.checkedAt, ...(typeof entry.table === 'string' && entry.table.trim() ? { table: entry.table.trim().slice(0, 120) } : {}) };
+}
+
+/** Whether a data state says that the model holds no data, so that the checks that judge its values, and an evaluation, cannot run. */
+export const holdsNoData = (state: DataState | undefined): boolean => state?.state === 'unprocessed' || state?.state === 'empty';
 /** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
 export type Grounding = { fixes: string; limit: string };
 

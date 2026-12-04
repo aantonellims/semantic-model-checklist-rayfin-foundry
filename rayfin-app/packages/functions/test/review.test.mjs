@@ -1367,6 +1367,42 @@ test('a setting the user configures gets a paste-ready draft instead of a diff, 
   await assert.rejects(previewReviewFix(ctx, run.id, 'i01'), /does not support a model-definition fix preview/);
 });
 
+test('a model that was never refreshed: the page is told, the checks that need data are not run and say why, and they run once the model holds data', async () => {
+  const base = globalThis.fetch;
+  let processed = false;
+  const refusal = { error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { code: 'DatasetExecuteQueriesError', details: [{ code: 'DetailsMessage', detail: { type: 1, value: "The query referenced calculated table '<oii>A</oii>' which does not hold any data because it needs to be recalculated or refreshed." } }] } } };
+  globalThis.fetch = async (target, init = {}) => {
+    if (!String(target).endsWith('/executeQueries')) return base(target, init);
+    requests.push({ target: String(target), init });
+    return processed
+      ? new Response(JSON.stringify({ results: [{ tables: [{ rows: [{ '[t0]': 360 }] }] }] }))
+      : new Response(JSON.stringify(refusal), { status: 400 });
+  };
+  const { ctx } = testStore();
+  const loaded = JSON.parse(await prepareReview(ctx, url, '', token));
+  assert.deepEqual([loaded.dataState.state, loaded.dataState.table], ['unprocessed', 'A'], 'the page is told when the model is loaded');
+  assert.match(JSON.parse(requests.find(({ target }) => target.endsWith('/executeQueries')).init.body).queries[0].query, /^EVALUATE ROW\("t0", COUNTROWS\('A'\)\)$/);
+  const asked = () => requests.filter(({ target }) => target.includes('/responses?')).length;
+  const before = asked();
+  output = [verdict('i03', 'warn')];
+  const empty = JSON.parse(await runReviewItems(ctx, loaded.run.id, ['i03'], token));
+  const row = empty.results.find((entry) => entry.itemId === 'i03');
+  assert.equal(row.status, 'error', 'an execution error, not a verdict on the model');
+  assert.match(row.headline, /^Not run: the model holds no data yet/);
+  assert.match(row.evidence, /table 'A' holds no data because it needs to be recalculated or refreshed/);
+  assert.equal(asked(), before, 'the agent is not asked');
+  output = [verdict('i01', 'warn')];
+  const design = JSON.parse(await runReviewItems(ctx, loaded.run.id, ['i01'], token));
+  assert.equal(design.results.find((entry) => entry.itemId === 'i01').status, 'warn', 'a check that reads the definition runs as usual');
+
+  processed = true;
+  output = [verdict('i03', 'warn')];
+  const refreshed = JSON.parse(await runReviewItems(ctx, loaded.run.id, ['i03'], token));
+  assert.equal(refreshed.results.find((entry) => entry.itemId === 'i03').status, 'warn', 'once the model holds data the check runs');
+  assert.equal(refreshed.dataState.state, 'ok', 'and the page is told');
+  globalThis.fetch = base;
+});
+
 test('a fix preview shows the diff of the proposal that Improve lists, made on a copy, and offers nothing to download: a change is exported from Improve', async () => {
   const { ctx } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));

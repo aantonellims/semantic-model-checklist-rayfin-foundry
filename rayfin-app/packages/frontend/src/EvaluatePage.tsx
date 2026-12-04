@@ -12,7 +12,9 @@ import { ReviewStep } from '@/evaluate/ReviewStep';
 import { RunStep } from '@/evaluate/RunStep';
 import { isAnswered, useEvaluation, type StepKey } from '@/evaluate/use-evaluation';
 import { WriteStep } from '@/evaluate/WriteStep';
+import { NoDataNotice } from '@/NoDataNotice';
 import type { PageProps } from '@/page-contracts';
+import { holdsNoData } from '@/review-data';
 import { button, callout, card, compact } from '@/ui';
 
 type Dialog =
@@ -138,6 +140,7 @@ function Evaluation(props: PageProps) {
   return (
     <div className="space-y-5">
       <Intro backend={state.backend} />
+      {holdsNoData(props.dataState) && props.dataState && <NoDataNotice state={props.dataState} modelName={run.displayName} modelUrl={run.modelUrl} where="evaluate" />}
       <FlowSteps steps={steps} onJump={(key) => bringIntoView(stepHeading(key))} />
       <div role="status" aria-live="polite" className="empty:hidden">
         {working && !ev.generation && !ev.runView && (

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, byImpact, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
+  approvalFrom, authSettingsFrom, byImpact, carryEvaluation, checkTitle, dataAgentUrlOf, dataStateFrom, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, holdsNoData, httpsLink,
   isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, scoreText, sectionsFrom, signoffsFrom, tierOf,
   type Readiness,
 } from '@/review-data';
@@ -289,6 +289,14 @@ describe('drafts and fix previews', () => {
 
   it('leaves out the patch and the ZIP that an older server sends: a change is exported from the Improve page only', () => {
     expect(fixFrom(rawFix({ patch: 'diff --git a/x b/x', zip: 'UEs=' }))).toEqual(rawFix());
+  });
+
+  it('reads whether the model holds data, and nothing that is not a data state', () => {
+    expect(dataStateFrom({ state: 'unprocessed', table: ' Sales ', checkedAt: '2026-12-04T18:00:00.000Z', detail: 'x' })).toEqual({ state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' });
+    expect(dataStateFrom({ state: 'ok', checkedAt: 'x', table: '' })).toEqual({ state: 'ok', checkedAt: 'x' });
+    for (const value of [undefined, null, 'unprocessed', [], { state: 'gone', checkedAt: 'x' }, { state: 'ok' }]) expect(dataStateFrom(value), JSON.stringify(value)).toBeUndefined();
+    expect([holdsNoData({ state: 'unprocessed', checkedAt: '' }), holdsNoData({ state: 'empty', checkedAt: '' }), holdsNoData({ state: 'ok', checkedAt: '' }), holdsNoData({ state: 'unknown', checkedAt: '' }), holdsNoData(undefined)])
+      .toEqual([true, true, false, false, false]);
   });
 
   it('gives a draft no diff, whether or not the server sent one', () => {

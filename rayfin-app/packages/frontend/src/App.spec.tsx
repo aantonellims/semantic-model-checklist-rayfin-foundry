@@ -7,7 +7,7 @@ import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
 import { ROUTE_TONES } from '@/status-tones';
 import {
-  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, readiness, resetHarness, resumeLastReview, reviewJson, routed, run, sections, store, userAuth,
+  api, authSettings, chooseModel, evaluation, finding, gate, getClient, guid, health, listDisabled, loadChosenModel, pages, pick, portal, readiness, resetHarness, resumeLastReview, reviewJson, routed, run, sections, seed, store, userAuth,
 } from '@/test/harness';
 
 vi.mock('@/lib/rayfin-client', async () => ({ getRayfinClient: (await import('@/test/harness')).getClient }));
@@ -2028,6 +2028,43 @@ describe('previews and drafts in the finding details', () => {
     expect(within(fix).queryByRole('button', { name: /Download/ })).toBeNull();
     expect(within(fix).queryByText(/Preview only/)).toBeNull();
     expect(within(fix).queryByRole('button', { name: 'Apply or export in Improve' })).toBeNull();
+  });
+});
+
+describe('a model that holds no data', () => {
+  it('says so under the model, with the table that Power BI named, what still runs, what to do and a link to the model in Fabric', async () => {
+    seed({ dataState: { state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' } });
+    await openSavedReview();
+    const notice = screen.getByRole('status', { name: 'The model holds no data' });
+    expect(within(notice).getByText('Sample model holds no data yet')).toBeVisible();
+    expect(notice).toHaveTextContent("Power BI says that its table 'Sales' needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed.");
+    expect(notice).toHaveTextContent('The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) run as usual.');
+    expect(notice).toHaveTextContent('What to do: Refresh the model in Fabric, then select Retry failed checks.');
+    expect(within(notice).getByRole('link', { name: 'Open the model in Fabric' })).toHaveAttribute('href', `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`);
+  });
+
+  it('says that every table is empty when Power BI counted no rows', async () => {
+    seed({ dataState: { state: 'empty', checkedAt: '2026-12-04T18:00:00.000Z' } });
+    await openSavedReview();
+    expect(screen.getByRole('status', { name: 'The model holds no data' })).toHaveTextContent('Every table of the model is empty.');
+  });
+
+  it('says nothing for a model that holds data, for an open question, and for a review loaded before the app asked', async () => {
+    for (const dataState of [{ state: 'ok' as const, checkedAt: '' }, { state: 'unknown' as const, checkedAt: '' }, undefined]) {
+      seed(dataState ? { dataState } : {});
+      const view = render(<App />);
+      await resumeLastReview();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Run full checklist' })).toBeEnabled());
+      expect(screen.queryByRole('status', { name: 'The model holds no data' })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('hands the data state to the other pages, so that Evaluate can say it too', async () => {
+    seed({ dataState: { state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' } });
+    await openSavedReview();
+    await showPage('Evaluate');
+    expect(evaluatePage().dataState).toEqual({ state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' });
   });
 });
 
