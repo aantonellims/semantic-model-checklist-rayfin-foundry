@@ -134,8 +134,10 @@ warning that says what is left. When the change rewrote a measure, the checks of
 questions) are run again too, so that none of them keeps reporting what was fixed. Until they finish, the progress shows them as *to run again* and the
 score is provisional.
 
-If you made a change yourself in Power BI (a draft pasted in Prep data for AI, for example), select **Re-run** on that row of the Review page. A check
-that you ticked **Done** says *Not re-verified* until a run confirms it.
+If you saved a draft in Power BI (in Prep data for AI: the AI instructions, the AI data schema or the example prompts), open **Improve** and choose
+**Reload the model**: the review reads the settings you saved, and **Re-run the affected checks** runs the checks that read them. A **Re-run** on the
+Review page alone would judge the model as it was loaded. Any other change made outside the app needs a new review (**Load model**). A check that you
+ticked **Done** says *Not re-verified* until a run confirms it.
 
 ## 7. Test it with questions
 

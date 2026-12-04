@@ -214,6 +214,8 @@ describe('reading the answers of the other improve functions', () => {
     expect(advanceFrom({ state }).review).toBeUndefined();
     expect(reloadFrom({ state, review, matched: 'different', message: 'Another change was found.' })).toMatchObject({ matched: 'different', message: 'Another change was found.', review });
     expect(() => reloadFrom({ state, review, matched: 'maybe', message: '' })).toThrow('invalid result');
+    expect(reloadFrom({ state, review, matched: 'prep', message: 'Changed in Prep data for AI.', items: ['i30', 'i78'] })).toMatchObject({ matched: 'prep', items: ['i30', 'i78'] });
+    expect(reloadFrom({ state, review, matched: 'expected', message: '' }).items).toEqual([]);
   });
 });
 

@@ -55,6 +55,9 @@ type Props = {
 
 const HEADINGS = { 3: ['h3', 'h4'], 5: ['h5', 'h6'] } as const;
 
+/** The last step of every draft that is pasted in Prep data for AI: the review reads the model as it was loaded, so it has to read it again to see the setting. */
+const RELOAD_STEP = 'Back in this app, choose Reload the model on the Improve page: the review reads what you saved, and you can run the checks it lists again.';
+
 /** Paste-ready text for a setting the user configures. It has no diff and nothing to download: the app never changes these settings. */
 export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel = 3 }: Props) {
   const headingId = useId();
@@ -65,6 +68,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel 
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const link = destination(draft.target, settingsUrl, dataAgentUrl);
+  const steps = draft.target === DATA_AGENT_TARGET ? draft.steps : [...draft.steps, RELOAD_STEP];
 
   async function copy() {
     clearTimeout(timer.current);
@@ -100,7 +104,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel 
       <div className="space-y-1.5">
         <Steps className="text-sm font-semibold text-slate-900">Steps</Steps>
         <ol className="list-decimal space-y-1 pl-5 text-sm leading-relaxed text-slate-700">
-          {draft.steps.map((step, index) => <li key={`${index}:${step}`}>{step}</li>)}
+          {steps.map((step, index) => <li key={`${index}:${step}`}>{step}</li>)}
         </ol>
       </div>
       {!!draft.warnings.length && (

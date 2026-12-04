@@ -810,10 +810,60 @@ test('reloading a model that was changed by something else does not pretend the 
   const reloaded = JSON.parse(await improveReload(ctx, runId, token));
   assert.equal(reloaded.matched, 'different');
   assert.match(reloaded.message, /Load the model again to start a new review/);
+  assert.match(reloaded.message, /definition\/tables\/Sales\.tmdl/, 'it names what changed');
   assert.deepEqual([...(await loadSnapshot(ctx, runId)).files], [...before.files], 'the review keeps describing what it reviewed');
   assert.equal(reloaded.review.results.find((row) => row.itemId === 'i13').status, 'warn');
   model.failReads = true;
   await assert.rejects(improveReload(ctx, runId, token), /./);
+});
+
+test('reloading adopts AI instructions saved in Prep data for AI, and marks only the checks that read them to be run again', async () => {
+  const { ctx, runId, rows } = await reviewed();
+  // Power BI saved the pasted draft, noted the Copilot tooling experience in model.tmdl and turned Q&A off.
+  model.files.set('Copilot/Instructions/instructions.md', 'Use [Total Sales] for revenue.\nNet sales means [Total Sales].\n');
+  model.files.set('definition/model.tmdl', 'model Model\n\tculture: en-US\n\tannotation PBI_ProTooling = ["CopilotTooling_PrepDataForAI"]\n\nref table Sales\n');
+  model.files.set('definition.pbism', '{"version":"4.0","settings":{"qnaEnabled":false}}\n');
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'prep');
+  assert.deepEqual(reloaded.items, ['i30', 'i78']);
+  assert.match(reloaded.message, /Prep data for AI changed in Power BI \(Copilot\/Instructions\/instructions\.md, definition\.pbism, definition\/model\.tmdl\)\. The review now reads them\. 2 checks that read them need to be run again\./);
+  const status = (itemId) => reloaded.review.results.find((row) => row.itemId === itemId).status;
+  assert.deepEqual(['i30', 'i78'].map(status), ['error', 'error']);
+  assert.deepEqual(['i01', 'i04', 'i09', 'i13'].map(status), ['pass', 'warn', 'warn', 'warn'], 'the AI scope did not change, so the checks of the model keep their result');
+  assert.match((await loadSnapshot(ctx, runId)).files.get('Copilot/Instructions/instructions.md'), /Net sales means/);
+  assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)));
+  assert.deepEqual(reloaded.state.changes.map((entry) => [entry.kind, entry.summary]), [['reload', 'Reloaded the model after a change in Prep data for AI']]);
+  assert.equal(rows.ModelChange.length, 1);
+  assert.equal(JSON.parse(await improveReload(ctx, runId, token)).matched, 'unchanged');
+  assert.equal(model.updates.length, 0, 'nothing is written to the model');
+});
+
+test('a change of the AI data schema that changes what the AI can use also marks the checks that judge the model in that scope', async () => {
+  const { ctx, runId } = await reviewed();
+  model.files.set('Copilot/schema.json', JSON.stringify({ tables: [{ name: 'Sales', visibility: 'Visible', columns: [{ name: 'ID', visibility: 'Hidden' }], measures: [] }] }));
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'prep');
+  assert.deepEqual(reloaded.items, ['i01', 'i04', 'i09', 'i13', 'i30', 'i78']);
+});
+
+test('a model that Fabric only stored in its own form is adopted without marking any check', async () => {
+  const { ctx, runId } = await reviewed();
+  model.files.set('definition/tables/Sales.tmdl', `${SALES.replace(/\n/g, '\r\n')}\r\n`);
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'unchanged');
+  assert.deepEqual(reloaded.items, []);
+  assert.equal(reloaded.review.results.find((row) => row.itemId === 'i30').status, 'fail');
+  assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)), 'a later apply is not refused because of the form');
+});
+
+test('a change in Prep data for AI together with another change is still refused', async () => {
+  const { ctx, runId } = await reviewed();
+  model.files.set('Copilot/Instructions/instructions.md', 'Something else.\n');
+  model.files.set('definition/model.tmdl', 'model Model\n\tculture: de-DE\n\nref table Sales\n');
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'different');
+  assert.match(reloaded.message, /definition\/model\.tmdl/);
+  assert.equal(reloaded.review.results.find((row) => row.itemId === 'i30').status, 'fail');
 });
 
 test('what the page receives never contains definition content or tokens', async () => {

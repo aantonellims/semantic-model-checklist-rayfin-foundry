@@ -10,8 +10,11 @@ import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, refusalOf } f
 import * as definition from './core/definition-apply.js';
 import { backupToZip } from './core/backup-zip.js';
 import { buildBundle } from './core/bundle.js';
+import { buildAiContext } from './aiContext.js';
+import { AI_SCOPE_ITEMS } from './aiScope.js';
 import { verifyModelAccess } from './approval.js';
 import { ciResources } from './ciKit.js';
+import { PREP_FOR_AI_ITEMS } from './prepForAi.js';
 import { proposeFix } from './engine.js';
 import { publicError } from './errors.js';
 import { foundryClient } from './foundry.js';
@@ -72,6 +75,79 @@ function canonicalFingerprint(parts: Part[]): string {
   return fingerprintParts(parts.map((part) => /\.tmdl$/i.test(part.path)
     ? definition.partFromText(part.path, definition.canonicalizeTmdl(Buffer.from(part.payload, 'base64').toString('utf8'))) as Part
     : part));
+}
+
+/** The parts a save in Prep data for AI writes: the AI instructions, the AI data schema, the example prompts and their settings. */
+const PREP_FOR_AI_PART = /^copilot\//i;
+/** Prep data for AI also notes the Copilot tooling experience in this annotation of model.tmdl (see usesCopilotTooling in prepForAi.ts). */
+const TOOLING_ANNOTATION = /^[ \t]*annotation[ \t]+PBI_ProTooling[ \t]*=[^\r\n]*\r?\n?/gim;
+/** The check that looks for the scope of the model in the AI instructions and the example prompts. */
+const SCOPE_CHECK = 'i16';
+
+/**
+ * A part as it is compared to tell a change made in Prep data for AI from any other: TMDL in Fabric's canonical form, the model settings as JSON, anything else as it is.
+ * `withoutMarkers` also leaves out what Power BI writes with a save in Prep data for AI: the tooling annotation of model.tmdl, and the Q&A switch that the Copilot
+ * tooling experience turns off.
+ */
+function comparable(path: string, text: string, withoutMarkers: boolean): string {
+  const plain = text.replace(/^\uFEFF/, '');
+  if (/\.tmdl$/i.test(path)) return definition.canonicalizeTmdl(withoutMarkers ? plain.replace(TOOLING_ANNOTATION, '') : plain).trim();
+  if (/(^|\/)definition\.pbism$/i.test(path)) {
+    try {
+      const json = JSON.parse(plain) as Record<string, unknown>;
+      if (withoutMarkers && isRecord(json.settings)) delete json.settings.qnaEnabled;
+      return JSON.stringify(json);
+    } catch {
+      return plain.trim();
+    }
+  }
+  return plain.trim();
+}
+
+/**
+ * Which parts of the live model differ from the reviewed one: the Copilot/ parts that Prep data for AI wrote, the parts where only the markers that Power BI writes
+ * with them changed, and the parts that changed in any other way. A part that Fabric only stored in its own form did not change.
+ */
+function liveChanges(files: Map<string, string>, live: Part[]): { prep: string[]; markers: string[]; other: string[] } {
+  const keyed = (entries: Iterable<[string, string]>) => new Map([...entries].map(([path, text]) => [path.replace(/\\/g, '/').toLowerCase(), { path, text }]));
+  const before = keyed(files);
+  const after = keyed(live.map((part) => [part.path, Buffer.from(part.payload, 'base64').toString('utf8')] as [string, string]));
+  const prep: string[] = [];
+  const markers: string[] = [];
+  const other: string[] = [];
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const old = before.get(key);
+    const now = after.get(key);
+    const path = (now ?? old)?.path ?? key;
+    if (old?.text === now?.text) continue;
+    if (PREP_FOR_AI_PART.test(key)) prep.push(path);
+    else if (!old || !now) other.push(path);
+    else if (comparable(key, old.text, false) === comparable(key, now.text, false)) continue;
+    else if (comparable(key, old.text, true) === comparable(key, now.text, true)) markers.push(path);
+    else other.push(path);
+  }
+  return { prep: prep.sort(), markers: markers.sort(), other: other.sort() };
+}
+
+/** What the AI assistants can use: the tables, columns and measures that the AI data schema and the model leave available. Empty when it cannot be read. */
+function aiScopeOf(files: Map<string, string>, info: { displayName: string }): string {
+  try {
+    const context = buildAiContext(files, info);
+    return JSON.stringify(context.tables.map((table) => [table.name, table.columns.map((column) => column.name).sort(), table.measures.map((measure) => measure.name).sort()])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The checks a change in Prep data for AI makes out of date in this review: every check that reads that configuration and, when the change also changed what the
+ * AI can use, the checks that judge the model within that scope. Only checks that have a result count: the others have not run yet.
+ */
+function checksAfterPrepChange(files: Map<string, string>, live: Part[], info: { displayName: string }, assessed: Iterable<string>): string[] {
+  const scopeChanged = aiScopeOf(files, info) !== aiScopeOf(new Map(definition.partsToFiles(live as definition.Part[]) as Map<string, string>), info);
+  const reads = (itemId: string) => PREP_FOR_AI_ITEMS.has(itemId) || itemId === SCOPE_CHECK || (scopeChanged && AI_SCOPE_ITEMS.has(itemId));
+  return [...new Set(assessed)].filter(reads).sort();
 }
 
 /** What an update of this definition could harm (an incremental refresh policy): read once per version of the model, because every answer of this page carries it. */
@@ -691,7 +767,7 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
   const live = await definition.getDefinition(applyContext(userToken), workspaceId, modelId) as Part[];
   const liveFingerprint = fingerprintParts(live);
   const answer = async (matched: 'unchanged' | 'different', message: string) =>
-    JSON.stringify({ state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched, message });
+    JSON.stringify({ state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched, message, items: [] });
   if (liveFingerprint === current) return await answer('unchanged', 'The model in Fabric is the same as the one that was reviewed. There is nothing to reload.');
   const records = await listChangeRecords(ctx, runId);
   // What an export would have made and what Fabric holds after a pipeline applied it are the same model even when Fabric stored the text in its own form.
@@ -699,7 +775,29 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
   const expected = records.find((entry) => (entry.kind === 'export' || entry.kind === 'apply') && entry.fingerprintBefore === current
     && (entry.fingerprintAfter === liveCanonical || entry.fingerprintAfter === liveFingerprint));
   if (!expected) {
-    return await answer('different', 'The model in Fabric was changed by something other than the proposals you exported, so the checks no longer describe it. Load the model again to start a new review.');
+    // A setting saved in Prep data for AI (the AI instructions, the AI data schema, the example prompts) changes only the Copilot/ parts and the markers that Power BI
+    // writes with them. The review adopts that change, so that the draft a person pasted can be checked without starting a new review; any other change cannot be.
+    const changed = liveChanges(files, live);
+    if (changed.other.length) {
+      const named = `${changed.other.slice(0, 3).join(', ')}${changed.other.length > 3 ? ` and ${changed.other.length - 3} more` : ''}`;
+      return await answer('different', `The model in Fabric was changed by something other than the proposals you exported or a setting of Prep data for AI (${named}), so the checks no longer describe it. Load the model again to start a new review.`);
+    }
+    const prepChanged = changed.prep.length + changed.markers.length > 0;
+    const addressed = prepChanged ? checksAfterPrepChange(files, live, info, (await findings(ctx, runId)).map((row) => row.itemId)) : [];
+    await rebaseline(ctx, runId, identity, info, live, addressed);
+    await addChange(ctx, runId, {
+      kind: 'reload', outcome: 'succeeded', actor: identity.name,
+      summary: prepChanged ? 'Reloaded the model after a change in Prep data for AI' : 'Reloaded the model as Fabric stores it',
+      detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveCanonical,
+    });
+    const rerun = addressed.length ? ` ${addressed.length} check${addressed.length === 1 ? '' : 's'} that read ${addressed.length === 1 ? 'it' : 'them'} need to be run again.` : '';
+    const parts = [...changed.prep, ...changed.markers];
+    return JSON.stringify({
+      state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: prepChanged ? 'prep' : 'unchanged', items: addressed,
+      message: prepChanged
+        ? `The settings of Prep data for AI changed in Power BI (${parts.slice(0, 4).join(', ')}${parts.length > 4 ? ` and ${parts.length - 4} more` : ''}). The review now reads them.${rerun}`
+        : 'The model in Fabric is the one that was reviewed, stored in Fabric\'s own form. The review now reads it as stored.',
+    });
   }
   const addressed = itemsOf(expected.detail);
   await rebaseline(ctx, runId, identity, info, live, addressed);
@@ -709,7 +807,7 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
     detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveCanonical,
   });
   return JSON.stringify({
-    state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: 'expected',
+    state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: 'expected', items: addressed,
     message: addressed.length ? `The model was reloaded. ${addressed.length} check${addressed.length === 1 ? '' : 's'} need to be run again.` : 'The model was reloaded.',
   });
 }

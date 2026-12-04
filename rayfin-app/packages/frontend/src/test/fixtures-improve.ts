@@ -202,7 +202,7 @@ export function createBackend(initial: Partial<StatePayload> = {}) {
     /** Changes what a function answers, by its name: to send a JSON string, drop a field or break the shape. */
     after: {} as Record<string, ((answer: Answer, input: Record<string, unknown>) => unknown) | undefined>,
     review: undefined as unknown,
-    reloadAnswer: { matched: 'expected', message: 'The live model has the 2 changes you exported.' } as { matched: string; message: string },
+    reloadAnswer: { matched: 'expected', message: 'The live model has the 2 changes you exported.' } as { matched: string; message: string; items?: string[] },
     /** What evalSuggestContext answers. */
     suggestion: SUGGESTION,
     /** What the reading of the reports finds: the summary of the workspace, and which reports each change that needs review reaches. */
