@@ -23,8 +23,16 @@ export interface ProgressPart {
 export type Progress = readonly ProgressPart[];
 
 export const MAX_PROGRESS_PARTS = 4;
-const MAX_WHAT = 40;
+const MAX_WHAT = 60;
 const MAX_COUNT = 1_000_000;
+
+/** A label cut to the limit ends on a whole word ("measures using built-in"), never inside one ("measures using built-i"). */
+function clipLabel(text: string): string {
+  if (text.length <= MAX_WHAT) return text;
+  const cut = text.slice(0, MAX_WHAT + 1);
+  const space = cut.lastIndexOf(' ');
+  return (space > MAX_WHAT / 2 ? cut.slice(0, space) : cut.slice(0, MAX_WHAT)).trim();
+}
 
 /** A warning earns at least what it earned before anything was counted: half of its points (a count that disagrees with the status never takes any away)... */
 export const WARN_FLOOR = 0.5;
@@ -46,7 +54,7 @@ export function checkProgress(value: unknown): ProgressCheck {
     if (typeof what !== 'string' || typeof done !== 'number' || typeof of !== 'number' || !Number.isInteger(done) || !Number.isInteger(of)) {
       return { ok: false, reason: 'each part of progress needs what (text) and done and of (whole numbers)' };
     }
-    const label = what.replace(/[\r\n|`*_#<>[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_WHAT);
+    const label = clipLabel(what.replace(/[\r\n|`*_#<>[\]]/g, ' ').replace(/\s+/g, ' ').trim());
     if (!label) return { ok: false, reason: 'each part of progress needs a what that says what is counted' };
     if (of < 1 || of > MAX_COUNT || done < 0) return { ok: false, reason: `${label}: of must be at least 1 and done at least 0` };
     if (done > of) return { ok: false, reason: `${label}: done (${done}) cannot be more than of (${of})` };

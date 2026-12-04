@@ -32,7 +32,9 @@ test('what is counted is read as one to four parts of whole numbers, and what is
 test('the text of what is counted cannot carry markup, a line break or a table border, and is kept short', () => {
   const [part] = checkProgress([{ what: '  **dimension**\n| tables `x` <b> ', done: 1, of: 2 }]).progress;
   assert.equal(part.what, 'dimension tables x b');
-  assert.equal(checkProgress([{ what: 'w'.repeat(100), done: 1, of: 2 }]).progress[0].what.length, 40);
+  assert.equal(checkProgress([{ what: 'w'.repeat(100), done: 1, of: 2 }]).progress[0].what.length, 60);
+  assert.equal(checkProgress([{ what: 'date tables marked and continuous, time-intelligence measures using built-in functions', done: 1, of: 2 }]).progress[0].what,
+    'date tables marked and continuous, time-intelligence', 'a long label ends on a whole word');
 });
 
 test('a stored progress is read back from its JSON, and one that cannot be used reads as nothing instead of throwing', () => {
@@ -42,7 +44,7 @@ test('a stored progress is read back from its JSON, and one that cannot be used 
   assert.deepEqual(parseProgress([tables(3, 4)]), [tables(3, 4)], 'the parts themselves are read as well');
   for (const value of [undefined, null, '', '   ', '{', '[]', '[{"what":"t","done":9,"of":2}]', 5]) assert.equal(parseProgress(value), undefined, String(value));
   assert.equal(serializeProgress(undefined), '', 'a finding that counted nothing is stored as an empty text');
-  assert.ok(serializeProgress([tables(999_999, 1_000_000), columns(999_999, 1_000_000), { what: 'm'.repeat(40), done: 999_999, of: 1_000_000 }, { what: 'x'.repeat(40), done: 999_999, of: 1_000_000 }]).length <= 500, 'the longest progress fits the column');
+  assert.ok(serializeProgress([tables(999_999, 1_000_000), columns(999_999, 1_000_000), { what: 'm'.repeat(60), done: 999_999, of: 1_000_000 }, { what: 'x'.repeat(60), done: 999_999, of: 1_000_000 }]).length <= 500, 'the longest progress fits the column');
 });
 
 test('how far along a check is, is the average of its parts, so that a small kind of object weighs as much as a big one', () => {
