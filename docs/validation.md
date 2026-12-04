@@ -1276,6 +1276,20 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 
 **Not verified.** A review run from start to end with the final build of this round (the checks above ran on the build before the last two commits, and the four recalibrated checks were run again on their own); the recording of the journey that follows this validation runs it.
 
+### Prep data for AI saved in the Power BI service is in the linguistic schema, not in Copilot/ parts (2026-12-05, branches `feat/reload-prep-for-ai`, `feat/linguistic-prep-for-ai`)
+
+*(On a copy of the sample sales model, made with the Fabric REST API in the app's workspace and deleted afterwards; the settings were saved in the Power BI service's own editor with Computer Use, and the definition was read with `getDefinition` before and after.)*
+
+**What the service writes.** In the model's web editor (Editing mode), Prep data for AI > Add AI instructions (two lines) and Simplify the data schema (three hidden columns selected) were applied. Fabric then returned **no `Copilot/` part**. Instead:
+- a new part, `definition/cultures/en-US.tmdl`, whose linguistic schema holds the instructions as `CustomInstructions` and each object's AI visibility (`{"Value": "Visible", "State": "Authored"}` for the three columns the person selected, `{"Value": "Hidden"}` without a state for the columns the model hides, nothing for the others), with generated and suggested synonyms;
+- `annotation PBI_ProTooling = ["WebModelingEdit","CopilotTooling"]` and `ref cultureInfo en-US` in `model.tmdl`;
+- a lineage tag on every table, column, measure and hierarchy, which the model did not have.
+
+The schema apply took a few minutes ("Applying changes ..."). Entering Editing mode first converted the model to the large storage format, which changed nothing in the definition.
+
+**What it meant for the app, and what changed.**
+- *The review read such a model as never prepared for AI* ("AI instructions: NOT configured", "no AI data schema selection is saved"), because it read only the `Copilot/` parts that Power BI Desktop writes. It now reads the linguistic schema too (`readLinguisticSettings`), the `Copilot/` parts first. On the real before and after definitions: before, no instructions and no selection; after, the two lines of instructions and a saved selection that brings exactly the three selected columns into the AI scope.
+- *A draft pasted in Prep data for AI could not be checked without a new review.* The checks read the model as it was loaded, and **Reload the model** refused any change other than an exported one. Reload now adopts a live model whose only differences are the settings of Prep data for AI and the markers above. On the real before and after definitions it was adopted, with 14 checks to run again: the Prep for AI checks, and the checks that judge the model in its AI scope, since that scope had changed. **Re-run the affected checks** on the reload card runs every check whose result is out of date.
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

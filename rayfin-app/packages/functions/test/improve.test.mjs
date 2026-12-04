@@ -826,7 +826,7 @@ test('reloading adopts AI instructions saved in Prep data for AI, and marks only
   const reloaded = JSON.parse(await improveReload(ctx, runId, token));
   assert.equal(reloaded.matched, 'prep');
   assert.deepEqual(reloaded.items, ['i30', 'i78']);
-  assert.match(reloaded.message, /Prep data for AI changed in Power BI \(Copilot\/Instructions\/instructions\.md, definition\.pbism, definition\/model\.tmdl\)\. The review now reads them\. 2 checks that read them need to be run again\./);
+  assert.match(reloaded.message, /Prep data for AI changed in Power BI \(Copilot\/Instructions\/instructions\.md\)\. Power BI also wrote its own markers in 2 other files \(lineage tags, the tooling annotation\), which change nothing the model answers\. The review now reads them\. 2 checks that read them need to be run again\./);
   const status = (itemId) => reloaded.review.results.find((row) => row.itemId === itemId).status;
   assert.deepEqual(['i30', 'i78'].map(status), ['error', 'error']);
   assert.deepEqual(['i01', 'i04', 'i09', 'i13'].map(status), ['pass', 'warn', 'warn', 'warn'], 'the AI scope did not change, so the checks of the model keep their result');
@@ -856,6 +856,59 @@ test('a model that Fabric only stored in its own form is adopted without marking
   assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)), 'a later apply is not refused because of the form');
 });
 
+/** What Prep data for AI in the Power BI service writes when it saves: the linguistic schema of the culture, the tooling annotation and a reference to the culture. */
+const culture = (instructions, visible = []) => [
+  'cultureInfo en-US', '', '\tlinguisticMetadata =', '\t\t\t{',
+  '\t\t\t  "Version": "4.2.0",',
+  '\t\t\t  "Entities": {',
+  '\t\t\t    "sale": { "Definition": { "Binding": { "ConceptualEntity": "Sales" } }, "State": "Generated", "Terms": [ { "sale": { "State": "Generated" } }, { "revenue line": { "State": "Authored" } } ] },',
+  ...visible.map((column) => `\t\t\t    "sale.${column.toLowerCase()}": { "Definition": { "Binding": { "ConceptualEntity": "Sales", "ConceptualProperty": "${column}" } }, "State": "Generated", "Visibility": { "Value": "Visible", "State": "Authored" } },`),
+  '\t\t\t    "sale.total_sales": { "Definition": { "Binding": { "ConceptualEntity": "Sales", "ConceptualProperty": "Total Sales" } }, "State": "Generated" }',
+  '\t\t\t  },',
+  `\t\t\t  "CustomInstructions": ${JSON.stringify(instructions)}`,
+  '\t\t\t}', '\t\tcontentType: json', '',
+].join('\n');
+const savedInService = (instructions, visible) => {
+  model.files.set('definition/cultures/en-US.tmdl', culture(instructions, visible));
+  model.files.set('definition/model.tmdl', 'model Model\n\tculture: en-US\n\nannotation PBI_ProTooling = ["WebModelingEdit","CopilotTooling"]\n\nref table Sales\n\nref cultureInfo en-US\n');
+};
+
+test('reloading adopts what Prep data for AI saved in the Power BI service, with the lineage tags its editor added, and reads it in the review', async () => {
+  // The model has no lineage tags yet: the editor of the Power BI service gives every object one when it saves.
+  // ID is hidden in the model, so it is not in the AI scope until the AI data schema selects it.
+  const untagged = SALES.split('\n').filter((line) => !line.includes('lineageTag')).join('\n').replace('\t\tsummarizeBy: sum\n\t\tsourceColumn: ID', '\t\tisHidden\n\t\tsummarizeBy: sum\n\t\tsourceColumn: ID');
+  model.files.set('definition/tables/Sales.tmdl', untagged);
+  model.files.delete('Copilot/Instructions/instructions.md');
+  const { ctx, runId } = await reviewed();
+  savedInService('Net sales means [Total Sales].\nUse the Date table for periods.', ['ID']);
+  let tag = 0;
+  model.files.set('definition/tables/Sales.tmdl', untagged.replace(/^(\t*)(table|column|measure) (.+)$/gm, (line, indent) => `${line}\n${indent}\tlineageTag: tag-${++tag}`));
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'prep');
+  assert.match(reloaded.message, /definition\/cultures\/en-US\.tmdl/);
+  // ID was hidden from the AI and is now selected for it: the AI scope changed, so the checks that judge the model in that scope run again too.
+  assert.deepEqual(reloaded.items, ['i01', 'i04', 'i09', 'i13', 'i30', 'i78']);
+  const { readPrepForAi } = await import('../dist/prepForAi.js');
+  const { buildAiContext } = await import('../dist/aiContext.js');
+  const { files } = await loadSnapshot(ctx, runId);
+  const config = readPrepForAi(files);
+  assert.equal(config.instructions, 'Net sales means [Total Sales].\nUse the Date table for periods.');
+  assert.deepEqual([config.instructionsSource, config.schemaSource], ['linguistic', 'linguistic']);
+  const context = buildAiContext(files, { displayName: 'Test model' });
+  assert.equal(context.schemaSaved, true);
+  const sales = context.tables.find((table) => table.name === 'Sales');
+  assert.deepEqual(sales.columns.map((column) => column.name), ['ID', 'Amount']);
+  assert.deepEqual(sales.synonyms, ['revenue line'], 'an authored term is a synonym; a generated one is not');
+});
+
+test('reloading after AI instructions only were saved in the service marks the Prep for AI checks, not the checks of the model', async () => {
+  model.files.delete('Copilot/Instructions/instructions.md');
+  const { ctx, runId } = await reviewed();
+  savedInService('Net sales means [Total Sales].');
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'prep');
+  assert.deepEqual(reloaded.items, ['i30', 'i78']);
+});
 test('a change in Prep data for AI together with another change is still refused', async () => {
   const { ctx, runId } = await reviewed();
   model.files.set('Copilot/Instructions/instructions.md', 'Something else.\n');

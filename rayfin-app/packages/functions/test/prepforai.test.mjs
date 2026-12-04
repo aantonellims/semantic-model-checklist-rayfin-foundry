@@ -110,13 +110,56 @@ test('a definition without Copilot parts reads as not configured, except for the
   assert.deepEqual([config.verifiedAnswers, config.examplePrompts, config.problems], [[], [], []]);
   const digest = describePrepForAi(bare);
   for (const expected of [
-    /no Copilot\/ part at all/, /settings\.qnaEnabled\): not set in the definition/, /AI instructions: NOT configured \(Copilot\/Instructions\/instructions\.md does not exist\)/,
-    /Verified answers: COULD NOT BE READ\./, /Example prompts \(Copilot\/examplePrompts\.json\): none configured/, /AI data schema \(Copilot\/schema\.json\): no selection was saved/,
+    /no Copilot\/ part at all/, /settings\.qnaEnabled\): not set in the definition/, /AI instructions: NOT configured \(Copilot\/Instructions\/instructions\.md does not exist, and the linguistic schema of the model has no CustomInstructions\)/,
+    /Verified answers: COULD NOT BE READ\./, /Example prompts \(Copilot\/examplePrompts\.json\): none configured/, /AI data schema: no selection was saved \(there is no Copilot\/schema\.json, and no field selection was saved in Prep data for AI in the Power BI service\)/,
   ]) assert.match(digest, expected);
   // Only Power BI's own export can say that there are none: the definition does not return the verified answers that were created in Power BI.
   assert.match(describePrepForAi(bare, { state: 'read', verifiedAnswers: [], at: '' }), /Verified answers: none\. Power BI's own export of the verified answers lists none/);
 });
 
+test('settings saved in Prep data for AI in the Power BI service are read from the linguistic schema of the model\'s culture', () => {
+  const linguistic = (body) => `cultureInfo en-US\n\n\tlinguisticMetadata =\n\t\t\t${JSON.stringify(body, null, 2).replace(/\n/g, '\n\t\t\t')}\n\t\tcontentType: json\n`;
+  const entity = (table, property, visibility, terms = []) => ({
+    Definition: { Binding: { ConceptualEntity: table, ...(property ? { ConceptualProperty: property } : {}) } }, State: 'Generated',
+    ...(visibility ? { Visibility: visibility } : {}), Terms: terms.map(([text, state]) => ({ [text]: { State: state } })),
+  });
+  const files = new Map([
+    ...Object.entries(tables),
+    ['definition/tables/Sales.tmdl', tmdl('table Sales', '\tcolumn Amount', '\t\tdataType: decimal', '', '\tcolumn Key', '\t\tisHidden', '', '\tmeasure Revenue = SUM(Sales[Amount])', '')],
+    ['definition/model.tmdl', 'model Model\n\tculture: en-US\n\nannotation PBI_ProTooling = ["WebModelingEdit","CopilotTooling"]\n\nref cultureInfo en-US\n'],
+    ['definition/cultures/en-US.tmdl', linguistic({
+      Version: '4.2.0', Language: 'en-US',
+      Entities: {
+        sale: entity('Sales', undefined, { Value: 'Visible', State: 'Authored' }, [['sale', 'Generated'], ['revenue line', 'Authored']]),
+        'sale.amount': entity('Sales', 'Amount', { Value: 'Hidden', State: 'Authored' }),
+        'sale.revenue': entity('Sales', 'Revenue', undefined, [['turnover', 'Authored'], ['proceeds', 'Suggested']]),
+        'sale.key': entity('Sales', 'Key', { Value: 'Hidden' }),
+      },
+      CustomInstructions: 'Revenue means [Revenue].\n"Last year" is the previous calendar year.',
+    })],
+  ]);
+  const config = readPrepForAi(files);
+  assert.equal(config.instructions, 'Revenue means [Revenue].\n"Last year" is the previous calendar year.');
+  assert.deepEqual([config.instructionsSource, config.schemaSource, config.linguisticPath, config.copilotTooling], ['linguistic', 'linguistic', 'definition/cultures/en-US.tmdl', true]);
+  const sales = config.schema.find((table) => table.name === 'Sales');
+  assert.deepEqual([sales.visibility, sales.synonyms], ['Visible', 1], 'the table was chosen in Prep data for AI, and only an authored term is a synonym');
+  assert.deepEqual(sales.columns.map((column) => [column.name, column.visibility]), [['Amount', 'Hidden'], ['Key', 'Hidden']]);
+  assert.deepEqual(sales.measures.map((measure) => [measure.name, measure.visibility, measure.synonyms]), [['Revenue', 'Auto', 1]], 'a measure with synonyms and no visibility follows the model');
+  const digest = describePrepForAi(files);
+  assert.match(digest, /Prep for AI was configured in the Power BI service: its settings are stored in the linguistic schema of the model \(definition\/cultures\/en-US\.tmdl\)/);
+  assert.match(digest, /AI instructions \(saved in Prep data for AI in the Power BI service, read from CustomInstructions/);
+  assert.match(digest, /^> Revenue means \[Revenue\]\.$/m);
+  assert.match(digest, /AI data schema \(saved in Prep data for AI in the Power BI service, read from the visibility of each object/);
+  // The Copilot/ parts of Power BI Desktop come first when they exist.
+  const both = new Map([...files, ['Copilot/Instructions/instructions.md', 'From Desktop.\n']]);
+  assert.deepEqual([readPrepForAi(both).instructions, readPrepForAi(both).instructionsSource], ['From Desktop.', 'copilot']);
+  // Instructions alone are not a selection of the AI data schema.
+  const instructionsOnly = new Map([...Object.entries(tables), ['definition/cultures/en-US.tmdl', linguistic({ Entities: { 'sale.key': entity('Sales', 'Key', { Value: 'Hidden' }) }, CustomInstructions: 'Hi.' })]]);
+  assert.deepEqual([readPrepForAi(instructionsOnly).instructions, readPrepForAi(instructionsOnly).schema], ['Hi.', undefined]);
+  // A linguistic schema that cannot be read is reported, never taken for "not configured" silently.
+  const broken = readPrepForAi(new Map([...Object.entries(tables), ['definition/cultures/en-US.tmdl', 'cultureInfo en-US\n\n\tlinguisticMetadata =\n\t\t\t{ "Entities": \n']]));
+  assert.match(broken.problems.join(' '), /definition\/cultures\/en-US\.tmdl has a linguistic schema that could not be read/);
+});
 test('the case of a model prepared with the Copilot tooling experience: Q&A off, no AI instructions, an AI schema that selects everything', () => {
   const files = new Map([
     ...Object.entries(tables),
@@ -283,7 +326,7 @@ test('malformed or unexpected parts are reported instead of breaking the review 
   assert.ok(config.problems.some((problem) => /unexpected layout \(Copilot\/VerifiedAnswers\/answers\.json\)/.test(problem)));
   assert.deepEqual(config.verifiedAnswers[0].problems, ['definition.json could not be read']);
   const digest = describePrepForAi(files);
-  assert.match(digest, /AI data schema \(Copilot\/schema\.json\): the file could not be read\./);
+  assert.match(digest, /AI data schema: Copilot\/schema\.json could not be read\./);
   assert.match(digest, /Example prompts \(Copilot\/examplePrompts\.json\): the file could not be read\./);
   assert.match(digest, /Parts that could not be read: .*Copilot\/schema\.json is not valid JSON/);
   assert.doesNotThrow(() => describePrepForAi(new Map([['Copilot/schema.json', json({ tables: [null, 5, { name: 'A', columns: null, measures: [null, { name: 'M' }] }] })]])));
