@@ -3,6 +3,7 @@ import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useStat
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { CAPACITY_LIMIT_TEXT, CAPACITY_PROBE_TIMEOUT_MS, CapacityLimitError, capacityProbeFrom, isCapacityLimit, type CapacityProbe } from '@/capacity';
+import { CategoryScores } from '@/CategoryScores';
 import { CheckSection } from '@/CheckSection';
 import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
@@ -25,7 +26,7 @@ import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save
 import { SectionNav } from '@/SectionNav';
 import {
   ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, dataStateFrom, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, holdsNoData, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
+  NEEDS_QUESTIONS, notRunForNoData, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
   type Approval, type DataState, type Decision, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
 import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, storedParallel, type StepTask } from '@/review-schedule';
@@ -746,9 +747,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
-          // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
+          // need its questions are skipped, so it stays an explicit decision), not a check the recovery of a lost step has just repeated,
+          // and not a check that was not run because the model holds no data (it needs a refresh, which a retry cannot do).
           if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) return;
-          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
+          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result) && !notRunForNoData(result)))) {
             if (halted()) return;
             if (dependent(item) && !prepared) continue;
             await check([item], section.title, 'Foundry agent re-checking', slot, ' on its own');
@@ -776,12 +778,20 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       if (merging) latest = validateResults(object(functionOutput(final)).results, sections);
       applyReview(final);
       reconciled = true;
-      if (atOnce < parallel) setNotice(slowedText(parallel, atOnce));
-      if (latest.some((result) => result.status === 'error')) {
-        // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
-        setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
-          ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
-          : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      const slowed = atOnce < parallel ? slowedText(parallel, atOnce) : '';
+      const unfinished = latest.filter((result) => result.status === 'error');
+      if (unfinished.length && unfinished.every(notRunForNoData)) {
+        // Not a failure to retry: nothing went wrong, the model has nothing to judge yet, and the notice above the checks says how to fill it.
+        const count = unfinished.length === 1 ? '1 check that judges values was' : `${unfinished.length} checks that judge values were`;
+        setNotice(`${slowed ? `${slowed} ` : ''}${count} not run because the model holds no data yet. Refresh it in Fabric, then select Retry failed checks.`);
+      } else {
+        if (slowed) setNotice(slowed);
+        if (unfinished.length) {
+          // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
+          setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
+            ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
+            : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+        }
       }
     } catch (failure) {
       const reason = message(failure);
@@ -1253,6 +1263,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {approval?.readiness && !!results.length && (
           <ReadinessCard readiness={approval.readiness} sections={sections} onOpenItem={openItemById} onOpenEvaluate={() => showPage('evaluate')} />
         )}
+        {approval?.readiness?.impact && !!results.length && <CategoryScores sections={sections} results={results} impact={approval.readiness.impact} />}
         {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
         {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}

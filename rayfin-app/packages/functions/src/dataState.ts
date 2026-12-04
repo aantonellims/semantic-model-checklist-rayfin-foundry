@@ -117,7 +117,7 @@ export function parseDataState(text: string | undefined): DataState | undefined 
 export function noDataReason(state: DataState): string {
   return state.state === 'unprocessed'
     ? `Power BI says that the table ${state.table ? `'${state.table}' ` : ''}holds no data because it needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed`
-    : 'every table of the model is empty';
+    : 'Power BI counted no rows in any table of the model: it was probably never refreshed after it was published, or its sources hold no data';
 }
 
 /**

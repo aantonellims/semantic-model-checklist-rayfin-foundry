@@ -47,6 +47,10 @@ export function dataStateFrom(value: unknown): DataState | undefined {
 
 /** Whether a data state says that the model holds no data, so that the checks that judge its values, and an evaluation, cannot run. */
 export const holdsNoData = (state: DataState | undefined): boolean => state?.state === 'unprocessed' || state?.state === 'empty';
+/** The headline the server gives a check that judges values and was not run because the model held no data (`noDataVerdict` in dataState.ts). */
+export const NO_DATA_HEADLINE = 'Not run: the model holds no data yet.';
+/** Whether a result is a check that was not run because the model held no data: it needs a refresh, not a retry of a failure. */
+export const notRunForNoData = (result: { status: string; headline: string }): boolean => result.status === 'error' && result.headline.startsWith(NO_DATA_HEADLINE);
 /** How a proposal answers the check it was made for: why it counts as a fix, and what it does not do (empty when there is nothing to say). */
 export type Grounding = { fixes: string; limit: string };
 

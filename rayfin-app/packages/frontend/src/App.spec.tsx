@@ -2043,10 +2043,10 @@ describe('a model that holds no data', () => {
     expect(within(notice).getByRole('link', { name: 'Open the model in Fabric' })).toHaveAttribute('href', `https://app.fabric.microsoft.com/groups/${guid(1)}/datasets/${guid(2)}/details?experience=power-bi`);
   });
 
-  it('says that every table is empty when Power BI counted no rows', async () => {
+  it('says that Power BI counted no rows, and the likely cause, when every table is empty', async () => {
     seed({ dataState: { state: 'empty', checkedAt: '2026-12-04T18:00:00.000Z' } });
     await openSavedReview();
-    expect(screen.getByRole('status', { name: 'The model holds no data' })).toHaveTextContent('Every table of the model is empty.');
+    expect(screen.getByRole('status', { name: 'The model holds no data' })).toHaveTextContent('Power BI counted no rows in any of its tables: the model was probably never refreshed after it was published, or its sources hold no data.');
   });
 
   it('says nothing for a model that holds data, for an open question, and for a review loaded before the app asked', async () => {

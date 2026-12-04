@@ -866,12 +866,12 @@ test('the review is read in one round of database calls when no question set has
   const { ctx, runId, rows } = await reviewed();
   const { slow, asked, answerRound } = slowDatabase(ctx);
   const loading = reviewState(slow, runId);
-  // The review, its findings, the sign-offs, the approvals, and for the evaluation gate the runs and the acknowledgments.
-  await answerRound(6);
+  // The review, its findings, the sign-offs, the approvals, for the evaluation gate the runs and the acknowledgments, and whether the model held data.
+  await answerRound(7);
   const body = JSON.parse(await loading);
   assert.equal(body.results.length, 6);
   assert.equal(body.approval.evaluation.state, 'none');
-  assert.deepEqual(asked.slice().sort(), ['EvalRun', 'ReviewApproval', 'ReviewApproval', 'ReviewFinding', 'ReviewRun', 'ReviewSignoff']);
+  assert.deepEqual(asked.slice().sort(), ['AgentArtifact:data-state', 'EvalRun', 'ReviewApproval', 'ReviewApproval', 'ReviewFinding', 'ReviewRun', 'ReviewSignoff']);
 
   rows.ReviewRun[0].status = 'error';
   await assert.rejects(reviewState(ctx, runId), /Load the semantic model successfully before running checks\./);
