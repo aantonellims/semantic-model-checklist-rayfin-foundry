@@ -1,4 +1,4 @@
-import { aiSchemaSelection, readPrepForAi, type FieldRef } from './prepForAi.js';
+import { aiSchemaSelection, readLinguisticSettings, readPrepForAi, type FieldRef } from './prepForAi.js';
 import type { ServiceCopilot } from './serviceCopilot.js';
 
 /**
@@ -247,6 +247,15 @@ function readSynonyms(files: Map<string, string>): { find(kind: 'table' | 'colum
     add('table', entry.name, '', entry);
     for (const [kind, key] of [['column', 'columns'], ['measure', 'measures']] as const) {
       for (const child of Array.isArray(entry[key]) ? entry[key] : []) if (isRecord(child) && typeof child.name === 'string') add(kind, entry.name, child.name, child);
+    }
+  }
+  // Without Copilot/schema.json, the synonyms a person added in the Power BI service are the authored terms of the linguistic schema.
+  if (!part) {
+    for (const entity of readLinguisticSettings(files)?.entities ?? []) {
+      if (entity.level || entity.hierarchy || !entity.synonyms.length) continue;
+      const synonyms = entity.synonyms.map((text) => oneLine(text, 100)).filter(Boolean).slice(0, MAX_SYNONYMS);
+      if (!entity.property) byName.set(`table|${lower(entity.table)}|`, synonyms);
+      else for (const kind of ['column', 'measure']) byName.set(`${kind}|${lower(entity.table)}|${lower(entity.property)}`, synonyms);
     }
   }
   return {

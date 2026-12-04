@@ -77,21 +77,33 @@ function canonicalFingerprint(parts: Part[]): string {
     : part));
 }
 
-/** The parts a save in Prep data for AI writes: the AI instructions, the AI data schema, the example prompts and their settings. */
-const PREP_FOR_AI_PART = /^copilot\//i;
-/** Prep data for AI also notes the Copilot tooling experience in this annotation of model.tmdl (see usesCopilotTooling in prepForAi.ts). */
-const TOOLING_ANNOTATION = /^[ \t]*annotation[ \t]+PBI_ProTooling[ \t]*=[^\r\n]*\r?\n?/gim;
+/**
+ * The parts a save in Prep data for AI writes: the Copilot/ parts (Power BI Desktop) or the linguistic schema of a culture (the Power BI service, which keeps the
+ * AI instructions, the AI data schema and the synonyms there).
+ */
+const PREP_FOR_AI_PART = /^(copilot\/|definition\/cultures\/[^/]+\.tmdl$)/i;
+/**
+ * What Power BI writes in the other parts with such a save: the tooling annotation of model.tmdl (see usesCopilotTooling in prepForAi.ts), the reference to the
+ * culture it added, and the lineage tags that the editor in the service gives the objects that had none. None of them changes what the model is or answers.
+ */
+const SAVE_MARKERS = [
+  /^[ \t]*annotation[ \t]+PBI_ProTooling[ \t]*=[^\r\n]*\r?\n?/gim,
+  /^[ \t]*ref[ \t]+cultureInfo[ \t][^\r\n]*\r?\n?/gim,
+  /^[ \t]*lineageTag[ \t]*:[^\r\n]*\r?\n?/gim,
+];
 /** The check that looks for the scope of the model in the AI instructions and the example prompts. */
 const SCOPE_CHECK = 'i16';
 
 /**
  * A part as it is compared to tell a change made in Prep data for AI from any other: TMDL in Fabric's canonical form, the model settings as JSON, anything else as it is.
- * `withoutMarkers` also leaves out what Power BI writes with a save in Prep data for AI: the tooling annotation of model.tmdl, and the Q&A switch that the Copilot
- * tooling experience turns off.
+ * `withoutMarkers` also leaves out what Power BI writes with a save in Prep data for AI (SAVE_MARKERS), and the Q&A switch that the Copilot tooling experience turns off.
  */
 function comparable(path: string, text: string, withoutMarkers: boolean): string {
   const plain = text.replace(/^\uFEFF/, '');
-  if (/\.tmdl$/i.test(path)) return definition.canonicalizeTmdl(withoutMarkers ? plain.replace(TOOLING_ANNOTATION, '') : plain).trim();
+  if (/\.tmdl$/i.test(path)) {
+    const kept = withoutMarkers ? SAVE_MARKERS.reduce((current, marker) => current.replace(marker, ''), plain) : plain;
+    return definition.canonicalizeTmdl(kept).replace(/\n{2,}/g, '\n').trim();
+  }
   if (/(^|\/)definition\.pbism$/i.test(path)) {
     try {
       const json = JSON.parse(plain) as Record<string, unknown>;
@@ -791,11 +803,14 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
       detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveCanonical,
     });
     const rerun = addressed.length ? ` ${addressed.length} check${addressed.length === 1 ? '' : 's'} that read ${addressed.length === 1 ? 'it' : 'them'} need to be run again.` : '';
-    const parts = [...changed.prep, ...changed.markers];
+    const named = changed.prep.length ? changed.prep : changed.markers;
+    const others = changed.prep.length && changed.markers.length
+      ? ` Power BI also wrote its own markers in ${changed.markers.length === 1 ? '1 other file' : `${changed.markers.length} other files`} (lineage tags, the tooling annotation), which change nothing the model answers.`
+      : '';
     return JSON.stringify({
       state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: prepChanged ? 'prep' : 'unchanged', items: addressed,
       message: prepChanged
-        ? `The settings of Prep data for AI changed in Power BI (${parts.slice(0, 4).join(', ')}${parts.length > 4 ? ` and ${parts.length - 4} more` : ''}). The review now reads them.${rerun}`
+        ? `The settings of Prep data for AI changed in Power BI (${named.slice(0, 4).join(', ')}${named.length > 4 ? ` and ${named.length - 4} more` : ''}).${others} The review now reads them.${rerun}`
         : 'The model in Fabric is the one that was reviewed, stored in Fabric\'s own form. The review now reads it as stored.',
     });
   }

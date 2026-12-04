@@ -105,7 +105,7 @@ export function describeAiScope(files: Map<string, string>, info: { displayName:
     const scope = computeScope(files, info);
     const { hidden, schemaSaved } = scope.context;
     const excluded = hidden.tables.length + hidden.columns.length + hidden.measures.length;
-    const header = `- AI data schema: ${schemaSaved ? 'saved by the model owner (Copilot/schema.json)' : 'not saved, so the objects hidden in the model are the ones left out'}.`;
+    const header = `- AI data schema: ${schemaSaved ? 'saved by the model owner in Prep data for AI' : 'not saved, so the objects hidden in the model are the ones left out'}.`;
     if (!excluded) return `${SCOPE_HEAD}\n${header}\n- Nothing is excluded: every table, column and measure of the model is in scope (${scope.tables.length} tables, ${scope.columns.length} columns, ${scope.measures.length} measures).`;
     return [
       SCOPE_HEAD,

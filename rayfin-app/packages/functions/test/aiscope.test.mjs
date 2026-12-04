@@ -118,7 +118,7 @@ const names = (context) => ({
 test('the scope lists what the AI data schema leaves out, from the same view the evaluation of the model uses', () => {
   const text = describeAiScope(prepared, info);
   assert.match(text, /^AI scope of this model \(what the AI assistants/);
-  assert.match(text, /- AI data schema: saved by the model owner \(Copilot\/schema\.json\)\./);
+  assert.match(text, /- AI data schema: saved by the model owner in Prep data for AI\./);
   assert.match(text, /- In scope: 3 of 4 tables, 7 of 10 columns and 2 of 3 measures\./);
   assert.match(text, /- Excluded tables \(1, with all their columns and measures\): Sales\./);
   assert.match(text, /- Excluded columns of the tables that stay in scope \(1\): Lines\[line_code\]\./);
