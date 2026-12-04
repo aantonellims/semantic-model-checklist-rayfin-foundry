@@ -17,6 +17,7 @@ import { NoDataNotice } from '@/NoDataNotice';
 import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
 import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
+import { isOutOfDateCheck } from '@/improve-data';
 import { ModelPickers, SignInBar, type ListLoaders } from '@/Pickers';
 import { ReadinessCard } from '@/ReadinessCard';
 import { RemediationSummary } from '@/Remediation';
@@ -1085,7 +1086,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const pending = runId ? pendingSavesFor(runId) : [];
   const pendingIds = [...new Set(pending.flatMap((entry) => entry.itemIds))];
   const unverifiedIds = new Set(approval?.unverified.map((entry) => entry.itemId) ?? []);
-  const countOf = (status: string) => results.filter((result) => result.status === status).length;
+  // A check that a change from the Improve page made out of date is kept as an error until it runs again: the progress counts it apart, as a check to run
+  // again, and not as a check that could not run.
+  const outOfDate = results.filter(isOutOfDateCheck).length;
+  const countOf = (status: string) => results.filter((result) => result.status === status).length - (status === 'error' ? outOfDate : 0);
   const percent = Math.round((assessed.length / (total || 1)) * 100);
   const everythingAssessed = !!run && total > 0 && !missing.length;
   const remediated = !!approval && (approval.readiness ? approval.readiness.blocking.length === 0 : approval.pendingItems.length === 0);
@@ -1257,6 +1261,12 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
                   {toneOf(status).label}: {countOf(status)}
                 </span>
               ))}
+              {!!outOfDate && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700">
+                  <span className="size-2 rounded-full bg-slate-400" aria-hidden />
+                  to run again: {outOfDate}
+                </span>
+              )}
             </div>
           </div>
         </section>
