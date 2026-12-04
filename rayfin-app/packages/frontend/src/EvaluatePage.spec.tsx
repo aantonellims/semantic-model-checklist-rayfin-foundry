@@ -120,6 +120,16 @@ describe('opening the page', () => {
     expect(screen.getByText(/Assistant: Simulated Copilot\./)).toBeInTheDocument();
   });
 
+  it('says that the model holds no data when the review says so, and nothing otherwise', async () => {
+    const { unmount } = await open(evalState(), { dataState: { state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' } });
+    const notice = screen.getByRole('status', { name: 'The model holds no data' });
+    expect(notice).toHaveTextContent('The questions of an evaluation are answered with the values the model returns, so an evaluation now would only measure the empty tables.');
+    expect(notice).toHaveTextContent('What to do: Refresh the model in Fabric, then select Retry failed checks on the Review page before you evaluate it.');
+    unmount();
+    await open(evalState(), { dataState: { state: 'ok', checkedAt: '2026-12-04T18:00:00.000Z' } });
+    expect(screen.queryByRole('status', { name: 'The model holds no data' })).toBeNull();
+  });
+
   it('reports a failed load in an alert and loads again on request', async () => {
     const fake = new FakeEval();
     fake.functions.evalState.invoke.mockRejectedValueOnce(new Error('UserThrown: Could not reach the server.'));

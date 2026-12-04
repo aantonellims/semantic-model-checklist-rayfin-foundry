@@ -252,6 +252,11 @@ export class PowerBiQueries {
     await this.client.close();
   }
 
+  /** A read-only query through the REST API only, without the MCP connection: for a short question asked once, such as whether the model holds data. */
+  async executeViaRest(query: string, maxRows = 100, signal: AbortSignal = AbortSignal.timeout(60_000)) {
+    return this.executeRest(readOnlyDax(query), maxRows, signal);
+  }
+
   /**
    * Power BI's own export of the model's verified answers, as the text of its reply. Read-only, on the same pinned connection as the queries, and
    * never offered to an agent. The definition API does not return the verified answers that were created in Power BI.

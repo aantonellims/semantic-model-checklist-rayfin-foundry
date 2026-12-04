@@ -3,15 +3,17 @@ import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useStat
 import { createUserAuth, type AuthSettings, type UserAuth } from '@/auth';
 import { ApprovalPanel, type ApprovalMethod } from '@/ApprovalPanel';
 import { CAPACITY_LIMIT_TEXT, CAPACITY_PROBE_TIMEOUT_MS, CapacityLimitError, capacityProbeFrom, isCapacityLimit, type CapacityProbe } from '@/capacity';
+import { CategoryScores } from '@/CategoryScores';
 import { CheckSection } from '@/CheckSection';
 import { DraftCard } from '@/DraftCard';
 import EvaluatePage from '@/EvaluatePage';
-import { GroundingNote } from '@/GroundingNote';
+import { FixPreview } from '@/FixPreview';
 import { Hero } from '@/Hero';
 import ImprovePage from '@/ImprovePage';
 import { LeavePageDialog } from '@/LeavePageDialog';
 import { getRayfinClient } from '@/lib/rayfin-client';
 import { NextSteps } from '@/NextSteps';
+import { NoDataNotice } from '@/NoDataNotice';
 import { PageNotices, PageTabPanel, PageTabs } from '@/PageTabs';
 import type { Page, PageProps } from '@/page-contracts';
 import { forgetPendingSave, pendingSavesFor, realVerdictIds, rememberPendingSave, type PendingSave } from '@/pending-saves';
@@ -23,9 +25,9 @@ import { RunOptions } from '@/RunOptions';
 import { readWithRetry, saveHandedBack, seconds, type SaveOutcome } from '@/save-handed-back';
 import { SectionNav } from '@/SectionNav';
 import {
-  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
-  NEEDS_QUESTIONS, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
-  type Approval, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
+  ACTIONABLE, approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, dataStateFrom, earlierRunsFrom, EVERY_KIND, fixFrom, functionOutput, healthFrom, holdsNoData, keptAfterFailedRerun, lastRunFailed, listingFrom, message, modelUrlOf,
+  NEEDS_QUESTIONS, notRunForNoData, object, runFrom, scopeFrom, sectionsFrom, signoffsFrom, STATUSES, string, tierOf, TIERS, validateResults,
+  type Approval, type DataState, type Decision, type Finding, type Fix, type FoundryHealth, type Item, type ReviewScope, type Run, type Section, type Selection, type SettingKey, type Signoff, type Signoffs, type Tier,
 } from '@/review-data';
 import { mergeFindings, PARALLEL_KEY, parallelFrom, planSteps, REUSE_KEY, reuseFrom, runSteps, storedParallel, type StepTask } from '@/review-schedule';
 import { forgetInterruptedReview, isSessionLost, isStepLost, LOST_STEP_PAUSE_MS, LostStepError, peekInterruptedReview, READ_TIMEOUT_MS, recoveryTiming, reloadApp, rememberInterruptedReview, renewSessionBeforeLongCall, SESSION_ENDED, UnsavedVerdictsError } from '@/session-recovery';
@@ -52,9 +54,6 @@ const TABS_MARGIN_ABOVE = 16;
 /** What a page that says it is busy without saying with what is taken to be doing, and the most of a sentence that is kept. */
 const GENERIC_WORK = 'Work on this page is still running.';
 const MAX_REASON_LENGTH = 300;
-
-/** The heading of a preview that has no proposal, and that says why in the paragraph under it. */
-const NO_AUTOMATIC_FIX = 'No automatic fix for this check';
 
 /** What a page that asked to be left should do once the Review page is showing: open a finding's details, or run checks again. */
 type Follow = { open: string } | { rerun: string[] };
@@ -115,6 +114,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const [fix, setFix] = useState<Fix>();
   const [report, setReport] = useState<{ html: string; markdown: string }>();
   const [questionsReady, setQuestionsReady] = useState(false);
+  // Whether the model held data when the server last asked, for the review it was said about (see NoDataNotice).
+  const [dataState, setDataState] = useState<{ runId: string; value?: DataState }>();
   const [reload, setReload] = useState(0);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState('');
@@ -128,7 +129,8 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   // The page being shown belongs to the review it was chosen on, so another review always opens on the Review page. Each time the page
   // changes it is a new `instance`: what a page that was left says afterwards (that it is busy, say) is ignored, and the reason a page gave for
   // being busy goes with it.
-  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string }>();
+  // `focus` is a proposal that the Improve page brings into view when it opens: the one a fix preview on the Review page sent the person to.
+  const [view, setView] = useState<{ runId: string; page: Page; instance: number; reason?: string; focus?: string }>();
   // The person asked to leave a page that is busy, and has not answered yet.
   const [leaving, setLeaving] = useState<{ next: Page; follow?: Follow; instance: number }>();
   // How many proposals the Improve page said are waiting, for the review it said it about.
@@ -172,9 +174,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const instance = shown?.instance ?? 0;
   // What the open page says it is busy with: leaving it asks first. The Review page has none: its checks go on when it is left.
   const reason = page === 'review' ? undefined : shown?.reason;
-  const showPage = useCallback((next: Page) => {
+  const showPage = useCallback((next: Page, focus?: string) => {
     if (!runId) return;
-    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1 }));
+    setView((previous) => ((previous?.runId === runId ? previous.page : 'review') === next ? previous : { runId, page: next, instance: (previous?.instance ?? 0) + 1, ...(focus ? { focus } : {}) }));
   }, [runId]);
   const reportBusy = useCallback((from: number, why: string | null) => {
     const text = typeof why === 'string' ? why.trim().slice(0, MAX_REASON_LENGTH) || GENERIC_WORK : undefined;
@@ -273,6 +275,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     // The evaluation the page knew about this review stays when the reply does not mention it; another review never inherits it.
     putApproval((previous) => (nextApproval && currentRun.current === next.id ? carryEvaluation(nextApproval, previous) : nextApproval));
     setQuestionsReady(known ? known.questionsReady : state.questionsReady === true);
+    setDataState({ runId: next.id, value: dataStateFrom(state.dataState) });
   }, [putApproval]);
 
   useEffect(() => {
@@ -744,9 +747,10 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
           // Checks that shared a backend step may have run out of time together: each one that did not finish gets a single retry with a whole step to itself.
           // A check that already had a step to itself gets the same single retry when it does not finish, because a one-off delay of the
           // service can use up a whole step. Not when failed checks are being retried (they already are alone), not i70 (the checks that
-          // need its questions are skipped, so it stays an explicit decision) and not a check the recovery of a lost step has just repeated.
+          // need its questions are skipped, so it stays an explicit decision), not a check the recovery of a lost step has just repeated,
+          // and not a check that was not run because the model holds no data (it needs a refresh, which a retry cannot do).
           if (batch.length < 2 && (alone.has(batch[0].id) || batch[0].id === 'i70' || repeated.has(batch[0].id))) return;
-          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result)))) {
+          for (const item of batch.filter((candidate) => latest.some((result) => result.itemId === candidate.id && lastRunFailed(result) && !notRunForNoData(result)))) {
             if (halted()) return;
             if (dependent(item) && !prepared) continue;
             await check([item], section.title, 'Foundry agent re-checking', slot, ' on its own');
@@ -774,12 +778,20 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
       if (merging) latest = validateResults(object(functionOutput(final)).results, sections);
       applyReview(final);
       reconciled = true;
-      if (atOnce < parallel) setNotice(slowedText(parallel, atOnce));
-      if (latest.some((result) => result.status === 'error')) {
-        // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
-        setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
-          ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
-          : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+      const slowed = atOnce < parallel ? slowedText(parallel, atOnce) : '';
+      const unfinished = latest.filter((result) => result.status === 'error');
+      if (unfinished.length && unfinished.every(notRunForNoData)) {
+        // Not a failure to retry: nothing went wrong, the model has nothing to judge yet, and the notice above the checks says how to fill it.
+        const count = unfinished.length === 1 ? '1 check that judges values was' : `${unfinished.length} checks that judge values were`;
+        setNotice(`${slowed ? `${slowed} ` : ''}${count} not run because the model holds no data yet. Refresh it in Fabric, then select Retry failed checks.`);
+      } else {
+        if (slowed) setNotice(slowed);
+        if (unfinished.length) {
+          // The checks that did not finish say why in their evidence: when it was the capacity, so does the page, because waiting is the remedy and trying at once is not.
+          setError(latest.some((result) => lastRunFailed(result) && isCapacityLimit(result.evidence))
+            ? `${CAPACITY_LIMIT_TEXT} Some checks could not finish because of it. Use Retry failed checks once it has recovered; an execution error is not an assessment.`
+            : 'Some checks could not finish. Use Retry failed checks; an execution error is not an assessment.');
+        }
       }
     } catch (failure) {
       const reason = message(failure);
@@ -919,6 +931,14 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
+  // The Review page previews a fix; it is applied or exported on the Improve page only, which opens on the same saved proposal. The details are
+  // a dialog of the Review page, so nothing there can be busy and keep the person: the page is shown at once.
+  function openInImprove(proposalId: string) {
+    setDetail(undefined);
+    setFix(undefined);
+    showPage('improve', proposalId);
+  }
+
   async function openReport() {
     if (!client || !run || busy) return;
     setBusy('Loading report...');
@@ -933,23 +953,24 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
     }
   }
 
-  // Ticks are saved one after another so the server's answers arrive in the order they were made; each shows at once and is
+  // Decisions are saved one after another so the server's answers arrive in the order they were made; each shows at once and is
   // rolled back if saving fails. An item that is waiting its turn keeps the value the user chose while earlier answers arrive.
-  function toggleSignoff(itemId: string, done: boolean) {
+  function decide(itemId: string, decision: Decision | 'none') {
     if (!client || !run || unsaved.current.has(itemId)) return;
     const runId = run.id;
     const before = signoffs[itemId];
-    unsaved.current.set(itemId, { done, updatedAt: before?.updatedAt ?? '' });
+    const chosen: Signoff = { done: decision !== 'none', decision: decision === 'none' ? before?.decision ?? 'done' : decision, updatedAt: before?.updatedAt ?? '' };
+    unsaved.current.set(itemId, chosen);
     setPendingSignoffs(new Set(unsaved.current.keys()));
     setError('');
-    setSignoffs((previous) => ({ ...previous, [itemId]: { done, updatedAt: before?.updatedAt ?? '' } }));
+    setSignoffs((previous) => ({ ...previous, [itemId]: chosen }));
     const settle = () => {
       unsaved.current.delete(itemId);
       setPendingSignoffs(new Set(unsaved.current.keys()));
     };
     signoffQueue.current = signoffQueue.current.then(async () => {
       try {
-        const response = object(functionOutput(await client.functions.setItemSignoff.invoke({ runId, itemId, done }, { timeoutMs: 60_000 })));
+        const response = object(functionOutput(await client.functions.setItemDecision.invoke({ runId, itemId, decision }, { timeoutMs: 60_000 })));
         const confirmed = signoffsFrom(response.signoffs);
         const gate = approvalFrom(response.approval);
         settle();
@@ -1094,6 +1115,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
   const pageProps: PageProps | undefined = client && run ? {
     client, run, sections, results, signedIn: !!account, accountName: account?.name ?? '', foundryReady, shellBusy: !!busy || running,
     withToken, applyReviewState: applyReview, openFinding, rerunItems, goTo: (next) => goToPage(next), setBusy: setPageBusy, refreshGate,
+    ...(dataState?.runId === run.id && dataState.value ? { dataState: dataState.value } : {}),
   } : undefined;
   const signInBar = (
     <SignInBar configured={authSettings === undefined ? undefined : !!authSettings} account={account} restoring={session.restoring || (authSettings === undefined && !!busy)} signingIn={session.signingIn} problem={session.problem} expired={session.expired}
@@ -1163,6 +1185,9 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
             )}
           </div>
         </section>
+        {run && dataState?.runId === run.id && holdsNoData(dataState.value) && dataState.value && (
+          <NoDataNotice state={dataState.value} modelName={run.displayName} modelUrl={run.modelUrl} where="review" />
+        )}
         {error && !detail && (
           <div role="alert" className={`${callout.error} whitespace-pre-wrap`}>
             <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
@@ -1238,18 +1263,19 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {approval?.readiness && !!results.length && (
           <ReadinessCard readiness={approval.readiness} sections={sections} onOpenItem={openItemById} onOpenEvaluate={() => showPage('evaluate')} />
         )}
+        {approval?.readiness?.impact && !!results.length && <CategoryScores sections={sections} results={results} impact={approval.readiness.impact} />}
         {everythingAssessed && <NextSteps onImprove={() => showPage('improve')} onEvaluate={() => showPage('evaluate')} />}
         <SectionNav sections={sections} results={results} />
         {approval && !!results.length && <RemediationSummary approval={approval} results={results} />}
         {sections.map((section) => (
           <CheckSection key={section.id} section={section} results={results} selected={selected} signoffs={signoffs} unverified={unverifiedIds} pending={pendingSignoffs}
-            busy={!!busy} staleInputs={staleInputs} canRun={canRun}
+            busy={!!busy} staleInputs={staleInputs} canRun={canRun} impact={approval?.readiness?.impact}
             onSelect={(itemId, on) => setSelected((previous) => {
               const next = new Set(previous);
               if (on) next.add(itemId); else next.delete(itemId);
               return next;
             })}
-            onOpen={(item) => void openDetails(item)} onRun={(ids) => void runItems(ids)} onSignoff={toggleSignoff} />
+            onOpen={(item) => void openDetails(item)} onRun={(ids) => void runItems(ids)} onSignoff={decide} />
         ))}
         {run && approval && !!results.length && (
           <ApprovalPanel approval={approval} modelName={run.displayName} userName={account?.name ?? ''} signedIn={!!account} disabled={!!busy || staleInputs}
@@ -1264,7 +1290,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
         {pageProps && (
           <>
             <PageTabPanel base={tabsBase} page="improve" active={page === 'improve'}>
-              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} />}
+              {page === 'improve' && <ImprovePage key={pageProps.run.id} {...pageProps} reportCount={reportProposals} focusProposal={shown?.focus} />}
             </PageTabPanel>
             <PageTabPanel base={tabsBase} page="evaluate" active={page === 'evaluate'}>
               {page === 'evaluate' && <EvaluatePage key={pageProps.run.id} {...pageProps} />}
@@ -1298,23 +1324,7 @@ export default function HostedChecklist({ signInHint }: { signInHint?: string })
               {error && <p role="alert" className={`${callout.error} my-4`}><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>}
               {busy && <p role="status" className="my-4 flex items-center gap-2 text-sm text-slate-600"><LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-hidden />{busy}</p>}
               {fix?.draft && <DraftCard draft={fix.draft} settingsUrl={approval?.settingsUrl ?? ''} dataAgentUrl={run?.dataAgentUrl ?? ''} />}
-              {fix && !fix.draft && <section aria-label="Proposed fix" className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
-                <h3 className="font-semibold text-slate-900">{fix.summary || (fix.noFix ? NO_AUTOMATIC_FIX : '')}</h3>
-                {!fix.summary && !!fix.noFix && <p className="text-sm text-slate-700">{fix.noFix}</p>}
-                {fix.grounding && <GroundingNote grounding={fix.grounding} />}
-                {fix.risk && fix.risk !== 'none' && <p className="text-sm text-slate-700">Risk: {fix.risk === 'safe' ? 'safe metadata change' : fix.risk === 'review' ? 'needs careful review' : 'blocked from automatic application'}</p>}
-                <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">{fix.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-                <p className={`${callout.info} text-sm`}><Info className="mt-0.5 size-4 shrink-0" aria-hidden />This is a proposal on a copy. Nothing is written to the semantic model.</p>
-                <div className="overflow-auto" dangerouslySetInnerHTML={{ __html: fix.html }} />
-                {!!fix.patch && <div className="flex flex-wrap gap-3 pt-1">
-                  <button type="button" className={button} onClick={() => download(fix.patch, 'text/plain', 'model-fix.patch')}><Download className="size-4" aria-hidden />Download .patch</button>
-                  <button type="button" className={button} onClick={() => download(Uint8Array.from(atob(fix.zip), (char) => char.charCodeAt(0)), 'application/zip', 'model-definition-copy.zip')}><Download className="size-4" aria-hidden />Download model copy ZIP</button>
-                </div>}
-              </section>}
-              {fix?.proposalId && <div className="mt-4 flex flex-wrap items-center gap-3">
-                <p className="text-sm text-slate-600">{fix.reused ? 'Showing the saved proposal.' : 'This proposal is saved.'} Improve uses these exact changes.</p>
-                <button type="button" className={button} onClick={() => { setDetail(undefined); setFix(undefined); goToPage('improve'); }}>Open Improve</button>
-              </div>}
+              {fix && !fix.draft && <FixPreview fix={fix} disabled={!!busy} onOpenInImprove={openInImprove} />}
             </div>
           </aside>
         </>

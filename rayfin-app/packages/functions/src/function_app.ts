@@ -7,7 +7,7 @@ import {
   foundryStatus, hostedState, itemDetails, prepareReview, previewReviewFix, reviewReport, reviewState,
   runReviewItems, saveReviewFindings, setReviewScope, summarizeReview,
 } from './review.js';
-import { applyCopilotApproval, approvalState, setItemSignoff } from './remediation.js';
+import { applyCopilotApproval, approvalState, setItemDecision, setItemSignoff } from './remediation.js';
 import {
   evalAcknowledge, evalDelete, evalExport, evalFinishRun, evalGenerate, evalRunQuestion, evalSaveQuestions, evalStartRun, evalState, evalSuggestContext,
 } from './eval.js';
@@ -46,6 +46,7 @@ udf.func('summarizeReview', async (runId: string, ctx: RayfinContext<UniversalAp
 udf.func('reviewReport', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => reviewReport(ctx, runId)), []);
 udf.func('previewReviewFix', async (runId: string, itemId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => previewReviewFix(ctx, runId, itemId)), []);
 udf.func('setItemSignoff', async (runId: string, itemId: string, done: boolean, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => setItemSignoff(ctx, runId, itemId, done)), []);
+udf.func('setItemDecision', async (runId: string, itemId: string, decision: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => setItemDecision(ctx, runId, itemId, decision)), []);
 udf.func('approvalState', async (runId: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => approvalState(ctx, runId)), []);
 udf.func('applyCopilotApproval', async (runId: string, setting: string, method: string, userToken: string, ctx: RayfinContext<UniversalAppSchema>): Promise<string> => guard(() => applyCopilotApproval(ctx, runId, setting, method, userToken)), []);
 

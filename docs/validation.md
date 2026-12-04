@@ -1200,6 +1200,82 @@ In all, **30 continued steps with a baseline gave 84 verdicts, 83 of them the mo
 
 **What it does not say.** Only the model reviewer was measured, on steps that read the model and run no live query: the Prep for AI, DAX, question, improvement, fix and evaluation agents, and the steps that run live queries (most of a review's cost), were not. One of the 20 runs at the model's own level ended in 9 s without a verdict (*the agent ended without recording*, which the page repeats); it is left out of the table. A full review at `low` is in the section above.
 
+### Done or Keep as is, and a star schema that says what makes it fail (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to a lab environment, in its existing Fabric workspace, with `node scripts/deploy-rayfin.mjs --environment <name> --workspace-id <guid> --skip-signin`: the smoke test found no problem, with its usual warning that the app itself was not asked. Checked in the deployed app, opened in its item page in Fabric, with Computer Use.)*
+
+**What changed, and why.** Feedback during a customer demo: the star-schema row read as if a model had to be a strict star schema, and a tick on a finding did not move the score, so there was no way to say "understood, we keep it as it is" (a restructuring is rarely worth it). Every warning and failure now has two ticks, **Done** and **Keep as is**, one of which at most is ticked, and both count the check as handled ([Done, or keep as is](readiness.md#done-or-keep-as-is)); a showstopper that still fails earns at least half and keeps the score below High, as before. The star-schema row says that a model that answers correctly is a warning at most, and the agent is asked to lead its headline with the answers that go wrong.
+
+**Automated.** 1,523 functions tests passed, and 1,594 frontend tests with type checking and lint clean. Two full frontend runs each had one test time out at 15 s in a file that this change does not touch (`EvaluatePage.spec.tsx` in one run, `rayfin-auth.service.spec.ts` in the other); both files passed when run on their own.
+
+**The migration.** `rayfin up` added `ReviewSignoffs.decision` (`nvarchar(16)`, nullable). The 70 sign-offs saved before it were kept, and are read as *done*.
+
+**In the deployed app.** On the review of `ManufacturingOps` started at 13:55 (61 checks: pass 20, warn 21, fail 9, n/a 11; **Not ready yet, 38 of 50**), the Review page showed the column *Done / keep* with the two ticks on every warning and failure and none on the checks that pass or do not apply, and the star-schema row with its new wording. Ticking **Keep as is** on `i01` (fail: "Asset filters do not reach production, producing incorrect asset-level totals") saved `done = 1, decision = 'kept'`. The page said "Remediation: 1 of 30 actionable items handled (0 marked done, 1 kept as it is)", and the card went to **39 of 50** (important checks 10.3 → 10.8 of 15) with "Your decisions count as handled: 1 finding kept as it is adds 0.5 points to the score." The full report opened. The browser window was then needed by its user, so the tick was taken back in the database (`done = 0`, which is what unticking does), and the review is at 38 of 50 again.
+
+**Not verified.**
+
+- In the deployed app: the *Done* tick, switching from one tick to the other, a showstopper kept as it is, and the remediation section of the report (*Kept as it is*, with the date). The tests cover them.
+- The new headline guidance of `i01`: it applies to reviews made after the deployment.
+- macOS: the commits carry `[skip ci]`.
+
+### What each check is worth, the order of the rows, and a score with one decimal (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command: the smoke test found no problem, with its usual warning that the app itself was not asked.)*
+
+**What changed, and why.** Feedback on the change above: keeping the star schema as it is added a quarter of a point to a review at 38 of 50, the card still said 38, and nothing said where the missing points were. Every warning and failure now shows what it costs the score (**+0.5 pts**) and, once decided, what the decision added (**+0.5 pts counted**); the rows of each section are ordered by that cost; and the score has one decimal, which the band and the caps judge ([What each check is worth](readiness.md#what-each-check-is-worth-and-the-order-of-the-rows)). The star schema keeps its weight: when the structure gives wrong answers, the cost is in the key measures (`i57`).
+
+**Automated.** 1,525 functions tests, 1,599 frontend tests (36 files) and 566 repository tests passed, with type checking and lint clean.
+
+**From the live database, scored by the deployed code.** The findings, sign-offs and evaluations of the two reviews started at 13:55 were read from the app's database and scored with the deployed build, by the same steps as the server: a tick counts only against the verdict it was made on, and an evaluation counts only once it is complete (the one started on the AI ready review is still recorded as running, at 0 of 25 questions, so both are scored on the checks alone).
+
+- `ManufacturingOpsAIReady`, with the reviewer's two decisions (`i01` kept as it is, `i09` done): **38.3 of 50** (Medium), where the page built before this change said 38. The largest costs are the key measures `i57` (+4.3) and the verified answers `i25` (+2.1), then `i33` and `i38` (+0.5) and `i17` (+0.4); the star schema `i01` shows **+0.3 pts counted**.
+- `ManufacturingOps`, without a decision: **38 of 50**, with `i57` and `i17` at +2.8 each, `i09` at +0.8, then the important checks at +0.5.
+- The grey chips add up to 11.5 and 12.3 points, against 11.7 and 12.0 missing from the two scores: each is rounded to a tenth, which the guide now says.
+
+**Not verified.**
+
+- The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give, and the tabs already open were in use. The chips, the order of the rows and the decimal are covered by the frontend tests (`Remediation.spec.tsx`, `ReadinessCard.spec.tsx`), and the bundle that was deployed contains them.
+
+### One place applies or exports a fix (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command: the smoke test found no problem, with its usual warning that the app itself was not asked.)*
+
+**What changed, and why.** Feedback: the details of a finding on the Review page offered **Preview fix** with a patch and a copy of the model to download, while the Improve page exports or applies the same proposal, so there were two places to act on one fix. The preview is now read-only, with its risk in the words of the Improve page, and one step under it, **Apply or export in Improve**, which opens that page on the same proposal ([Run a review](usage.md#run-a-review), step 6). The patch and the proposed model folder are in Improve's **Export for CI/CD**, so nothing that could be downloaded before is lost.
+
+**Automated.** 1,525 functions tests, 1,603 frontend tests (36 files) and the 63 repository docs tests passed, with type checking and lint clean. Covered:
+- the preview is read-only and offers no download;
+- **Apply or export in Improve** opens Improve on the proposal once, and opening the tab again later does not jump to it;
+- a blocked change offers nothing to apply;
+- the Improve page brings the proposal into view once and looks for nothing that is gone;
+- the server's preview is the proposal that Improve lists, with the patch and ZIP fields sent empty for pages built before.
+
+**In the deployed app.** The bundle that was deployed has the new preview and no download button.
+
+**Not verified.** The page in a browser after this deployment: a new browser tab needed a sign-in that only the account owner can give.
+
+### A sample sales model, end to end on the deployed app (2026-12-04, branch `feat/keep-as-is`)
+
+*(Deployed from the branch to the same lab environment with the same command after each round: the smoke test found no problem, with its usual warning that the app itself was not asked. Checked in the deployed app, opened in its item page in Fabric, with Computer Use; the numbers of the model were checked with DAX queries through Power BI's REST API.)*
+
+**The model.** A clean star schema (a sales fact and six dimensions), every object described, keys and source columns hidden, 12 measures of which three are year-over-year measures built on `SAMEPERIODLASTYEAR`, no Prep for AI configuration, built from DAX calculated tables and published **without a refresh**. Ground truth after a refresh: 360 sales rows, sales of 84,506.18 (48,432.17 in 2024, 36,074.01 in 2025), dates from 2024-01-01 to 2025-12-31.
+
+**What was wrong, and what changed.**
+
+- *A model that holds no data.* Before the refresh every check of the values judged the empty tables: the key measures failed ("12 of 12 key measures return wrong or empty results"), and the best-practice rules reported the empty partitions as seven high-severity violations, which stayed after the refresh. The app now asks whether the model holds data when it is loaded and says so, and the twelve checks that need data wait for it ([A model that holds no data](architecture.md#a-model-that-holds-no-data)). In the deployed app the notice showed, the checks of the definition ran, and after a refresh **Retry failed checks** ran the others.
+- *The AI data schema (`i17`, a showstopper) failed only because no selection was saved*, although every visible field was a business field; it is now a warning in that case ("The visible schema is lean, but no AI data schema selection has been saved"). *The dependencies of the measures (`i18`) failed and asked to add the hidden source columns*; it is now a warning that says to select them in the AI data schema and keep them hidden in reports. Both follow Microsoft's documentation of the AI data schema and of the semantic model best practices for a data agent.
+- *After the prior-year measure was fixed, the totals under slicers (`i69`), the cross-checked answers (`i73`) and the questions answered poorly (`i75`) kept failing on the bug that had just been fixed*, because only `i57` was run again. Run again by hand, `i69` and `i73` passed and `i75` dropped to a warning. **Re-run the affected checks** now includes them.
+- The Improve page said "Not selected ... Then tick the box" under a box that was ticked, and "None of the 0 reports" when no report is connected; the key-measures check headlined "0 of 12 key measures return wrong or empty results" next to a warning. All three now say what is the case.
+- New: **Readiness by category**, under the readiness card.
+
+**In the deployed app, on the refreshed model.**
+
+- *Review*: 61 checks, **Not ready yet, 36.5 of 50**, with two failing showstoppers: the key measures (`i57`: `Sales Previous Year` is blank for 2025 when the year is filtered, instead of 48,432.17, so the year-over-year change shows +36,074.01 instead of −12,358.16) and the AI data schema (`i17`, judged by the earlier guidance). The category card showed where the points went (the AI data schema at 19 %, the AI instructions at 17 %, the semantic model optimization at 94 %).
+- *Improve*: the proposal for `i57` (one file, +7 −2: the prior dates captured before the filters of the Date table are removed, and a year-over-year change that is blank when a year is missing) was checked first with the same DAX as query measures: 48,432.17 for 2024 under 2025, −12,358.16 (−25.5 %), and 18,844.38 for a category filtered on 2025, equal to its 2024 sales. No report was connected. **Back up and apply**: one file changed as intended and 11 were identical to the backup; the model kept its data (360 rows) and its live measures gave the same numbers.
+- *Re-run*: `i57` became a warning (only the leap-day edge of `SAMEPERIODLASTYEAR` is left), and with the recalibrated `i17` the checks went to **41.5 of 50, Can be enabled, with caveats**.
+- *Evaluate*: 25 questions written in about two minutes (the expected result of "What were total net sales in 2025?" was 36,074.0085, as the ground truth), then **88 % (High)**: 21 of 25 complete, every simple and medium question, 3 of 7 complex ones; the readiness card then read **85.3 %**, with caveats (two showstoppers with a warning).
+
+**Not verified.** A review run from start to end with the final build of this round (the checks above ran on the build before the last two commits, and the four recalibrated checks were run again on their own); the recording of the journey that follows this validation runs it.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

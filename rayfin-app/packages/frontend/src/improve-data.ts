@@ -489,6 +489,29 @@ export function checksToRunAgain(findings: readonly Pick<Finding, 'status' | 'he
   return findings.filter(isOutOfDateCheck).length;
 }
 
+/** The checks that judge what the measures return (the DAX best practices and the validation questions): a change of a measure can change their verdict. */
+const VALUE_CHECK = /^i(?:5[7-9]|6\d|7[0-7])$/;
+/** The kinds of change that change what a measure returns. */
+const VALUE_CHANGE = new Set(['dax', 'newMeasure', 'relationship']);
+
+/**
+ * The checks to run again after these proposals are applied: the checks they were made for and, when they change what measures return, every open finding
+ * of the checks that judge measure values that names a measure they change (a fixed prior-year measure also changes the totals under slicers and the
+ * answers to the test questions that use it), so that the Review page does not keep reporting what the change fixed.
+ */
+export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'ops'>[], findings: readonly Pick<Finding, 'itemId' | 'status' | 'headline' | 'evidence' | 'recommendation'>[]): string[] {
+  const ids = new Set(proposals.map((proposal) => proposal.itemId));
+  const names = new Set(proposals.flatMap((proposal) => proposal.ops.filter((op) => VALUE_CHANGE.has(op.kind))
+    .flatMap((op) => [...op.object.matchAll(/\[([^\]]+)\]/g)].map((match) => match[1].trim().toLowerCase()))).filter((name) => name.length > 2));
+  if (!names.size) return [...ids];
+  for (const finding of findings) {
+    if (ids.has(finding.itemId) || !VALUE_CHECK.test(finding.itemId) || (finding.status !== 'fail' && finding.status !== 'warn')) continue;
+    const text = `${finding.headline}\n${finding.evidence}\n${finding.recommendation}`.toLowerCase();
+    if ([...names].some((name) => text.includes(name))) ids.add(finding.itemId);
+  }
+  return [...ids];
+}
+
 /** The plain error of the server when proposals that change the same lines are chosen together: apply and export both say it. */
 export function isOverlapError(text: string): boolean {
   return /cannot be combined/i.test(text);
@@ -512,6 +535,18 @@ export const RISK_ACTION: Record<ProposalRisk, string> = {
   blocked: 'Never applied. It is shown so you can see what the agent wanted: make this change yourself, in Power BI or through your own review process.',
   none: 'Nothing is written to the model. Follow the steps of the draft, or open the finding to see what only you can do.',
 };
+
+/** The line under a change once its box no longer says what it said by default (a safe change cleared, a change that needs review ticked). */
+export const SELECTION_CHANGED = {
+  selected: 'Selected: it goes into the next apply or export.',
+  cleared: 'Not selected: it stays out of the next apply or export until you tick the box.',
+} as const;
+
+/** The line under a change that can be applied: the advice for its kind while its box is as it was, and what the box now says once the person changed it. */
+export function selectionLine(risk: 'safe' | 'review', selected: boolean): string {
+  if (selected === (risk === 'safe')) return RISK_ACTION[risk];
+  return selected ? SELECTION_CHANGED.selected : SELECTION_CHANGED.cleared;
+}
 
 /** "A, B and 2 more": the first names of a list, in words. */
 export function namesOf(names: readonly string[], shown = 3): string {
@@ -581,6 +616,7 @@ export function reportsCaution(proposals: readonly Proposal[], summary: ReportsS
   const gaps = scanGaps(summary);
   const unknown = gaps.total ? ` ${gapsAdvice(gaps)}` : '';
   if (names.length) return `${plural(names.length + more, 'report')} in this workspace ${names.length + more === 1 ? 'uses' : 'use'} what these changes touch: ${namesOf(names, 5)}.${unknown}`;
+  if (!summary.connected && !gaps.total) return 'No report in this workspace is connected to this model. Reports elsewhere may use these names.';
   return gaps.total
     ? `None of the ${plural(summary.connected, 'report')} connected to this model that could be read uses a field that these changes can break or change.${unknown} Reports elsewhere may too.`
     : `None of the ${plural(summary.connected, 'report')} connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.`;

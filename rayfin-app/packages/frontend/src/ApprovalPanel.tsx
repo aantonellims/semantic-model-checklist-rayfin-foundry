@@ -1,7 +1,7 @@
 import { BadgeCheck, CircleAlert, CircleCheckBig, CircleDashed, ExternalLink, FlaskConical, Info, RotateCw, ShieldCheck, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { evaluationStatus, message, percentText, readinessTitle, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
+import { evaluationStatus, message, percentText, readinessTitle, scoreText, type Approval, type EvaluationGate, type SettingKey, type SettingState } from '@/review-data';
 import { SESSION_ENDED } from '@/session-recovery';
 import { button, callout, card, iconTile, primary } from '@/ui';
 
@@ -244,7 +244,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
   const headingId = useId();
   const gateId = useId();
   const { readiness } = approval;
-  // With the readiness, only a showstopper that still fails and was marked done asks for an acknowledgement: the other items that were ticked decide nothing here.
+  // With the readiness, only a showstopper that still fails and was marked done or kept as it is asks for an acknowledgement: the other items that were ticked decide nothing here.
   const unacknowledged = readiness ? approval.unverified.filter((entry) => readiness.confirmed.includes(entry.itemId)) : approval.unverified;
   const [request, setRequest] = useState<ApprovalRequest>();
   const [submitting, setSubmitting] = useState(false);
@@ -305,7 +305,7 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
                 <CircleCheckBig className="mt-0.5 size-4 shrink-0 text-emerald-600" aria-hidden />
                 <span>
                   {readiness ? 'Every check has a result and no showstopper fails.' : 'Every check has a result and every item that needs action is marked done.'}
-                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.checksOnly ? `${readiness.score} of ${readiness.checksMax ?? 50} from the checks alone` : `${readiness.score} %`} ({readiness.band}), {readinessTitle(readiness).toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
+                  {readiness && <> Copilot readiness: <strong className="font-semibold">{readiness.checksOnly ? `${scoreText(readiness.exact ?? readiness.score)} of ${readiness.checksMax ?? 50} from the checks alone` : `${scoreText(readiness.exact ?? readiness.score)} %`} ({readiness.band}), {readinessTitle(readiness).toLowerCase()}.</strong>{readiness.band === 'low' && ' The score is low, so read the caveats on the Review page before you continue.'} The other open items only lower the score; none of them stops you.</>}
                 </span>
               </p>
             )
@@ -317,9 +317,9 @@ export function ApprovalPanel({ approval, modelName, userName, extraPermissions,
             )}
           {needsAcknowledgement && (
             <div className={`${callout.info} flex-col`}>
-              <p className="flex items-start gap-2 font-medium"><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{readiness ? 'These showstoppers are marked done, but their latest automated check still reports a problem (this does not stop you):' : 'These items are marked done, but their latest automated check still reports a problem (this does not stop you):'}</p>
+              <p className="flex items-start gap-2 font-medium"><Info className="mt-0.5 size-4 shrink-0" aria-hidden />{readiness ? 'These showstoppers still report a problem, and you marked them done or kept them as they are (this does not stop you):' : 'These items are marked done, but their latest automated check still reports a problem (this does not stop you):'}</p>
               <ul className="list-disc space-y-0.5 pl-5">
-                {unacknowledged.map((entry) => <li key={entry.itemId}>{entry.itemId}: {itemText(entry.itemId)} ({entry.status})</li>)}
+                {unacknowledged.map((entry) => <li key={entry.itemId}>{entry.itemId}: {itemText(entry.itemId)} ({entry.status}, {entry.decision === 'kept' ? 'kept as it is' : 'marked done, not re-verified'})</li>)}
               </ul>
             </div>
           )}

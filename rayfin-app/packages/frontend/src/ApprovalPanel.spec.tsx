@@ -9,7 +9,7 @@ const SETTINGS_URL = 'https://app.fabric.microsoft.com/groups/ws/datasets/model/
 const COPILOT_SETTINGS_URL = 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi';
 
 const approval = (overrides: Record<string, unknown> = {}) => approvalFrom({
-  ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [], settingsUrl: SETTINGS_URL, copilotSettingsUrl: COPILOT_SETTINGS_URL, settings, ...overrides,
+  ready: true, reasons: [], actionable: 2, done: 2, kept: 0, pendingItems: [], unverified: [], settingsUrl: SETTINGS_URL, copilotSettingsUrl: COPILOT_SETTINGS_URL, settings, ...overrides,
 });
 const gateOf = (overrides: Record<string, unknown> = {}) => ({ state: 'none', threshold: 0.8, ackRequired: true, acknowledged: false, ...overrides });
 const NONE = gateOf();
@@ -134,7 +134,7 @@ describe('the evaluation in the final approval', () => {
   });
 
   it('only informs about items marked done that still report a problem, with no checkbox, and never holds the approval', () => {
-    setup({ unverified: [{ itemId: 'i01', status: 'warn' }], evaluation: { ...NONE, acknowledged: true } });
+    setup({ unverified: [{ itemId: 'i01', status: 'warn', decision: 'done' }], evaluation: { ...NONE, acknowledged: true } });
     expect(screen.getByText(/marked done, but their latest automated check still reports a problem \(this does not stop you\)/)).toBeVisible();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expectActions(true);
@@ -286,25 +286,27 @@ describe('the final approval with the readiness', () => {
     expectActions(true);
   });
 
-  it('only informs about a showstopper that still fails and was marked done, not about the other items that were ticked', () => {
+  it('only informs about a showstopper that still fails and was marked done or kept as it is, not about the other items that were ticked', () => {
     setup({
-      evaluation: OK, unverified: [{ itemId: 'i01', status: 'fail' }, { itemId: 'i02', status: 'warn' }], readiness: readiness({ confirmed: ['i01'] }),
+      evaluation: OK, readiness: readiness({ confirmed: ['i01', 'i17'] }),
+      unverified: [{ itemId: 'i01', status: 'fail', decision: 'done' }, { itemId: 'i17', status: 'fail', decision: 'kept' }, { itemId: 'i02', status: 'warn', decision: 'kept' }],
     });
-    expect(screen.getByText(/These showstoppers are marked done, but their latest automated check still reports a problem \(this does not stop you\):/)).toBeVisible();
-    expect(screen.getByText('i01: i01 (fail)')).toBeVisible();
+    expect(screen.getByText(/These showstoppers still report a problem, and you marked them done or kept them as they are \(this does not stop you\):/)).toBeVisible();
+    expect(screen.getByText('i01: i01 (fail, marked done, not re-verified)')).toBeVisible();
+    expect(screen.getByText('i17: i17 (fail, kept as it is)')).toBeVisible();
     expect(screen.queryByText(/i02: i02/)).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expectActions(true);
   });
 
   it('shows nothing when the only items that were ticked and still report a problem are not showstoppers', () => {
-    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }], readiness: readiness() });
-    expect(screen.queryByText(/marked done, but their latest automated check/)).toBeNull();
+    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn', decision: 'done' }], readiness: readiness() });
+    expect(screen.queryByText(/still report a problem/)).toBeNull();
     expectActions(true);
   });
 
   it('informs about every ticked item when the server reports no readiness, without a checkbox', () => {
-    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn' }] });
+    setup({ evaluation: OK, unverified: [{ itemId: 'i02', status: 'warn', decision: 'done' }] });
     expect(screen.getByText(/These items are marked done, but their latest automated check still reports a problem \(this does not stop you\):/)).toBeVisible();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expectActions(true);

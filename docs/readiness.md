@@ -12,7 +12,9 @@ every check that is a showstopper, strongly recommended or nice to have, with th
   work**, and, when you use a Data Agent or verified answers, that these agree with the model. They are worth fixing first, but **nothing ever blocks the approval**:
   enabling the model for Copilot is always your decision, and the app only tells you what is worth knowing before you take it.
 - A **star schema is strongly recommended, never required.** It gives the most reliable numbers, but many models answer well without one and restructuring a model
-  takes time: the evaluation shows whether your model needs it.
+  takes time: the evaluation shows whether your model needs it. It fails only when relationships give wrong or missing answers, and when the change is not worth it,
+  **Keep as is** counts it as handled.
+- Every warning and failure can be ticked **Done** (fixed) or **Keep as is** (read, and left as it is): both count the check as handled in the score.
 - Every other check is **important** (it improves accuracy, speed or trust) or **nice to have** (polish, or only useful in some setups). They move the score,
   and you improve them in the order that suits you.
 - The **evaluation** (the Evaluate tab) is the other half of the confidence: it shows how a simulated assistant answers real questions on your model.
@@ -84,24 +86,26 @@ The score has 100 points, earned in four parts:
 
 | Part | Points | What earns them |
 |---|---:|---|
-| **Showstoppers** | 30 | The share of the showstoppers that apply and pass. A pass earns its whole share; a warning or a failure earns what is already in place when the check counted it ([below](#a-warning-earns-what-is-already-in-place)), and otherwise half for a warning and nothing for a failure; a failure that you marked done earns at least half, until a run confirms it. |
+| **Showstoppers** | 30 | The share of the showstoppers that apply and pass. A pass earns its whole share; a warning or a failure earns what is already in place when the check counted it ([below](#a-warning-earns-what-is-already-in-place)), and otherwise half for a warning and nothing for a failure; a warning that you marked done or kept as it is earns its whole share, and a failure that you marked done or kept as it is earns at least half, until a run confirms it ([below](#done-or-keep-as-is)). |
 | **Evaluation** | 50 | The confidence of the latest evaluation of the current model (a score of 90 % earns 45 points). An evaluation made before the model changed earns nothing. |
-| **Important checks** | 15 | The same share, over the important checks. |
-| **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks. |
+| **Important checks** | 15 | The same share, over the important checks; a warning or a failure that you marked done or kept as it is earns its whole share. |
+| **Nice-to-have checks** | 5 | The same share, over the nice-to-have checks, with the same rule for what you marked done or kept as it is. |
 
 The checks together can earn **50 points**. While no evaluation counts, the card shows the score **out of 50** and judges the band against that (30 of 50 is *Medium*, 40 of 50 is *High*), so a model that
 has not been tested is not called low for that. The caps below keep their share of it: a failing showstopper holds the checks at **39 of 50** (79 % of 50), so *High* never sits next to *Not ready yet*
 before an evaluation either. The evaluation is the other 50 points.
 
-A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A tick on a check that is not a showstopper earns nothing
-either: only results earn points. The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. Three rules keep the number honest:
+A check that does not apply to the model is left out, and a check that has no result yet earns nothing. A finding that you marked done, or kept as it is, counts as
+handled ([below](#done-or-keep-as-is)). The bands are the ones of the Evaluate tab: **High** from 80, **Medium** from 60, **Low** below 60. The score is shown with
+**one decimal** (38.3 of 50, 79.4 %), so that a change of half a point shows, and the band and the caps below judge that number: 39.6 of 50 is *Medium*, never a rounded 40.
+Three rules keep the number honest:
 
 - While a showstopper still fails, the score is **held at 79** at most (**39 of 50** while no evaluation counts), so a high number never sits next to *Not ready yet* or *Almost ready*. It is never held lower than the points that were
   earned: a model whose test questions are answered correctly nine times in ten is not shown as *Low* because one fix is open. (Before 2026-11-20 it was held at 59, and a model that answered 90 % of its questions
   correctly showed 59 % *Low*.)
-- While a showstopper is cleared only because you marked it done, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
+- While a showstopper that still fails counts as handled only because you marked it done or kept it as it is, or while the last evaluation is below its threshold (80 %), the score is **held at 79** at most as well: your word lets you go ahead, and a
   low evaluation is a caveat, but neither takes the score into High.
-- A score below 100 is never rounded up to 100, and an evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
+- A score below the maximum is never rounded up to it: its decimal stops at 49.9 of 50 (or 99.9 %), and the whole number that pages built before the decimal show stops at 49 (or 99 %). An evaluation below its threshold is never written as the threshold ("79.6 %", not "80 %, below the 80 % threshold").
 
 While a showstopper fails, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 30 points (5 points of 30 when six apply), and the
 score the model would have once they pass is shown. The showstoppers are listed with the ones that fail first.
@@ -117,6 +121,43 @@ Two examples, for a review of 61 checks without a Data Agent (six of the eight s
 
 Without an evaluation the most a model can earn is 50 points: the app says so, and **Evaluate** is the way to the rest. After a change to the model (an
 apply from Improve, or a reload after your pipeline), the old evaluation stops counting until the questions are run again.
+
+### Done, or keep as is
+
+Every warning and failure has two ticks in the **Done / keep** column of the Review page, and one of them at most can be ticked:
+
+- **Done**: you fixed it, or checked it yourself. The row says *Not re-verified* until a run confirms it.
+- **Keep as is**: you read the finding and decide to leave the model as it is, because the change is not worth it for you (restructuring a model into a star schema,
+  say). The finding stays on the page, so that everyone can see what was decided, and the exported report lists it as *Kept as it is*, with the date.
+
+Both count the check as **handled**: it earns its whole share of the points, and a showstopper with a warning is no longer listed as worth a look. One thing is kept
+apart: a **showstopper that still fails** is about wrong answers, so it earns at least half of its share, and the score stays below High (79 %, or 39 of 50) until a run
+confirms it, whichever tick you chose. The card says how many points your decisions add ("Your decisions count as handled: 1 finding kept as it is adds 0.5 points to the
+score"), so it is always clear how much of the score is evidence and how much is your word. A tick is made against a verdict: a run that changes the verdict takes it back,
+and you decide again. Nothing here is required: the final approval never waits for a tick.
+
+### What each check is worth, and the order of the rows
+
+Every warning and failure on the Review page shows what it costs the score, next to its verdict (**+0.5 pts**): what fixing it, marking it done or keeping it as it is
+would add. Once you decide, the chip turns green and says what your decision added (**+0.5 pts counted**); a showstopper that still fails says that the rest comes when a
+run confirms it. Within each section the rows are **ordered by what they cost the score**, from the most to the least, then by what they weigh, then in the order of the
+checklist; a decision never moves a row, so it stays under your pointer. The section header says so ("ordered by what each check costs the score"). Each figure is rounded to
+a tenth of a point, so the figures of a review add up to what the score is missing only to within a few tenths (12.3 against 12.0 on a review with 26 open findings).
+
+What a check weighs follows from its kind: the 30 points of the showstoppers are shared by the showstoppers that apply (about 4 to 5 points each), the 15 points of the
+important checks by about thirty of them (about 0.5 each), and the 5 points of the nice-to-have checks by the rest (about 0.3 each). That is deliberate: the star schema is
+one important check, worth about half a point, because many models answer well without one and a model should not lose much for a structure that nobody will rebuild. Keeping
+it as it is therefore adds at most half a point. When the structure does give wrong answers, the cost is where the wrong answers are: the key measures (`i57`), a showstopper,
+which holds the score below High until it passes. If you keep the structure, take the tables whose filters do not reach the facts out of the AI data schema (Prep data for AI)
+or fix the relationship, so that Copilot cannot give those wrong answers, and run that check again.
+
+### The score of each category
+
+Under the readiness card, **Readiness by category** shows each section of the checklist (*Semantic Model Optimization*, *DAX Best Practices*, *AI Data Schema* and the
+others) with the share of its points that its checks earn, in the bands of the score (**High** from 80 %, **Medium** from 60 %), its verdicts ("5 pass · 2 warn · 1 fail")
+and its points ("3.6 of 4.5 pts"). Every check counts in its category with what it weighs in the score and what it earns (a decision counts as it does in the score), so the
+categories add up to the score of the checks: the card shows where the points are lost at a glance, and **Checks** goes to that section. A section whose checks do not apply
+to the model (the verified answers of a model that has none, say) says *Does not apply to this model*, and earns and costs nothing.
 
 ### How steady the score is between two runs
 
@@ -185,6 +226,12 @@ Three checks that the checklist or earlier editions marked critical are **not** 
 performance rule, *The Q&A setting is on* (`i78`), a setting that does not apply to a model prepared with the Copilot tooling experience (the service makes the switch unavailable), that Microsoft is retiring (announced for February 2027) and that the app often cannot read, and the star schema
 (`i01`), which is strongly recommended.
 
+**The AI data schema when none was saved.** Copilot then uses every field that is visible in the model (the hidden ones are excluded from it), so `i17` judges those:
+a model whose visible fields are already business fields gets a **warning** (save a selection that matches the scope, so that what the model gains later is not given to the
+AI unless someone chooses it), and it **fails** only when technical or helper fields (keys, ids, audit or sort columns, helper measures) are visible and nothing keeps them
+from the AI. The dependencies of the selected measures (`i18`, an important check) are a warning at most: the engine computes a measure whatever the selection, and the advice
+is to select its dependencies in the AI data schema, where a field can be selected while it stays hidden in reports.
+
 ## Strongly recommended, never required
 
 An **important** check can be strongly recommended: it is worth doing early, it has a blue label of its own, and it never stops the approval or holds the verdict back.
@@ -193,11 +240,13 @@ be made in an afternoon, and the evaluation says whether yours needs it.
 
 | Check | Why it is strongly recommended, and not required |
 |---|---|
-| i01 Use a star schema with clear fact and dimension tables | Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you. |
+| i01 Use a star schema with clear fact and dimension tables | Copilot joins facts to dimensions through the relationships, so a clear star schema gives the most reliable numbers. Many models answer well without one: the evaluation shows whether yours does. It never stops you. A model that is not a strict star schema but answers correctly is a warning at most; this check fails only when relationships give wrong or missing answers, such as filters that do not reach a fact table. When restructuring is not worth it, keep the model as it is: the check then counts as handled. |
 
-It counts like any other important check, in the 15 points of that tier. If your model is not a star schema and its evaluation is good, nothing more is asked of you; if the
-evaluation shows wrong numbers on questions that join several tables, the structure is the first place to look, and the Improve tab says what it can and cannot change
-(flattening a snowflake needs Power Query or the source).
+It counts like any other important check, in the 15 points of that tier. The row says so on the Review page, and when it fails, its finding names the answers that go
+wrong and the relationship that causes them (for example, asset filters that do not reach the production table), not the shape of the model. If your model is not a star
+schema and its evaluation is good, nothing more is asked of you; if the evaluation shows wrong numbers on questions that join several tables, the structure is the first
+place to look, and the Improve tab says what it can and cannot change (flattening a snowflake needs Power Query or the source). When the change is not worth it, tick
+**Keep as is**: the check counts as handled ([Done, or keep as is](#done-or-keep-as-is)).
 
 ## The nice-to-have checks
 

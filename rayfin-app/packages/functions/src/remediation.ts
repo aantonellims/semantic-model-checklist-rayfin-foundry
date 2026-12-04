@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
-import { percentText, TIER_LABELS, verdictTitle, type Readiness, type ShowstopperState } from './readiness.js';
+import { DECISIONS, decisionOf, percentText, scoreText as shownScore, TIER_LABELS, verdictTitle, type Decision, type Readiness, type ShowstopperEntry, type ShowstopperState } from './readiness.js';
 import { findings, loadRun, scoped, skippedCounts } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
@@ -45,12 +45,13 @@ export async function requireRunIdentity(ctx: StoreContext, runId: string, ident
 }
 
 async function signoffRows(ctx: StoreContext, runId: string) {
-  return await withRetry('read the sign-offs', () => ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
+  return await withRetry('read the sign-offs', () => ctx.getDataClient().ReviewSignoff.select(['id', 'itemId', 'done', 'decision', 'statusAtSignoff', 'findingUpdatedAt', 'updatedAt'])
     .where({ runId: { eq: runId } }).first(200).execute());
 }
 
-export function signoffMap(rows: { itemId: string; done: boolean; updatedAt: Date | string }[]): Record<string, { done: boolean; updatedAt: string }> {
-  return Object.fromEntries(rows.map((row) => [row.itemId, { done: row.done, updatedAt: new Date(row.updatedAt).toISOString() }]));
+/** Each sign-off as the page and the report read it: whether it stands, what it means ("done" or "kept") and when it was made. */
+export function signoffMap(rows: { itemId: string; done: boolean; decision?: string | null; updatedAt: Date | string }[]): Record<string, { done: boolean; decision: Decision; updatedAt: string }> {
+  return Object.fromEntries(rows.map((row) => [row.itemId, { done: row.done, decision: decisionOf(row.decision), updatedAt: new Date(row.updatedAt).toISOString() }]));
 }
 
 export async function approvalSummary(
@@ -102,6 +103,20 @@ const STATE_TEXT: Record<ShowstopperState, string> = {
   passed: 'Passed', not_applicable: 'Not applicable', not_assessed: 'Not assessed', warning: 'Warning: worth a look', 
   failing: 'Fails: worth fixing first', confirmed: 'Fails, marked done by the reviewer (not re-verified)',
 };
+/** What the report says about a showstopper: a decision of the reviewer changes the words of a warning or a failure. */
+function stateText(entry: ShowstopperEntry): string {
+  if (entry.decision === 'kept') return entry.state === 'confirmed' ? 'Fails, kept as it is by the reviewer' : entry.state === 'warning' ? 'Warning, kept as it is by the reviewer' : STATE_TEXT[entry.state];
+  if (entry.decision === 'done' && entry.state === 'warning') return 'Warning, marked done by the reviewer (not re-verified)';
+  return STATE_TEXT[entry.state];
+}
+/** "Your decisions count as handled: 2 findings kept as they are and 1 marked done add 1.4 points to the score.": how much of the score is the reviewer's word. */
+export function decisionsText(decisions: NonNullable<Readiness['decisions']>): string {
+  const parts = [
+    ...(decisions.kept ? [`${decisions.kept} ${decisions.kept === 1 ? 'finding kept as it is' : 'findings kept as they are'}`] : []),
+    ...(decisions.done ? [`${decisions.done} ${decisions.done === 1 ? 'finding marked done' : 'findings marked done'}`] : []),
+  ];
+  return `Your decisions count as handled: ${parts.join(' and ')} ${decisions.done + decisions.kept === 1 ? 'adds' : 'add'} ${decisions.points} ${decisions.points === 1 ? 'point' : 'points'} to the score.`;
+}
 const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '');
 
 /** How a tier stands, in a few words: "14 of 36 pass, 8 warn". When some warnings or failures counted what is already in place, it says how far along they are. */
@@ -114,7 +129,7 @@ function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string 
 
 const HELD_TEXT: Record<NonNullable<Readiness['cap']>['reason'], string> = {
   blocked: 'while a showstopper still fails',
-  confirmed: 'until the showstoppers that were marked done are checked again',
+  confirmed: 'while a showstopper that still fails counts as handled only by the reviewer\'s decision',
   evaluation: 'while the last evaluation is below its threshold',
 };
 
@@ -124,30 +139,33 @@ export function readinessReport(
 ): { markdown: string; html: string } {
   const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
   const held = readiness.cap ? ` The score is held at ${readiness.cap.at} ${HELD_TEXT[readiness.cap.reason]}.` : '';
-  // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %".
-  const scoreText = (value: number) => (readiness.checksOnly ? `${value} of ${readiness.checksMax ?? 50}` : `${value} %`);
-  const worth = readiness.potential === undefined || readiness.potential <= readiness.score ? ''
+  // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %"; both show the score with one decimal (38.3 of 50).
+  const scoreText = (value: number) => (readiness.checksOnly ? `${shownScore(value)} of ${readiness.checksMax ?? 50}` : `${shownScore(value)} %`);
+  const shown = readiness.exact;
+  const worth = readiness.potential === undefined || readiness.potential <= shown ? ''
     : ` Putting ${readiness.blocking.length === 1 ? 'that showstopper' : `those ${readiness.blocking.length} showstoppers`} right would lift it to about ${scoreText(readiness.potential)}.`;
-  const headline = `${verdictTitle(readiness)}: ${scoreText(readiness.score)}${readiness.checksOnly ? ' from the checks alone' : ''} (${readiness.band}).${held}${worth}`;
+  const headline = `${verdictTitle(readiness)}: ${scoreText(shown)}${readiness.checksOnly ? ' from the checks alone' : ''} (${readiness.band}).${held}${worth}`;
   const parts = [
     { name: `${TIER_LABELS.showstopper}s`, result: tierResult(readiness.tiers.showstopper), points: `${readiness.tiers.showstopper.points} of ${readiness.tiers.showstopper.max}` },
     { name: 'Evaluation', result: evaluationText(evaluation), points: `${readiness.evaluation.points} of ${readiness.evaluation.max}` },
     { name: `${TIER_LABELS.important} checks`, result: tierResult(readiness.tiers.important), points: `${readiness.tiers.important.points} of ${readiness.tiers.important.max}` },
     { name: `${TIER_LABELS.nice} checks`, result: tierResult(readiness.tiers.nice), points: `${readiness.tiers.nice.points} of ${readiness.tiers.nice.max}` },
   ];
-  const rows = readiness.showstoppers.map((entry) => ({ title: `${entry.itemId} ${text.get(entry.itemId) ?? ''}`.trim(), status: entry.status, state: STATE_TEXT[entry.state] }));
+  const rows = readiness.showstoppers.map((entry) => ({ title: `${entry.itemId} ${text.get(entry.itemId) ?? ''}`.trim(), status: entry.status, state: stateText(entry) }));
+  const decided = readiness.decisions ? decisionsText(readiness.decisions) : '';
   const note = 'The score is a guide, not a certification: a showstopper that fails is worth fixing first but never blocks the final approval, every other open item only lowers the score, and the evaluation is a simulation of an AI assistant.';
   // The executive summary is written once, when the checks finish; sign-offs and evaluations come later, so the report says which of the two verdicts is the current one.
   const dated = summarised ? 'The summary at the top of this report was written when the checks finished. This section says where the model stands now, with your sign-offs and the evaluation.' : '';
   const markdown = [
     '## Copilot readiness', '', `**${headline}**`, '',
+    ...(decided ? [decided, ''] : []),
     ...(dated ? [`_${dated}_`, ''] : []),
     '| Part | Result | Points |', '| --- | --- | ---: |', ...parts.map((part) => `| ${part.name} | ${part.result.replace(/\|/g, '\\|')} | ${part.points} |`), '',
     ...(readiness.caveats.length ? ['Caveats:', '', ...readiness.caveats.map((caveat) => `- ${caveat}`), ''] : []),
     ...(rows.length ? ['| Showstopper | Status | State |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.title.replace(/\|/g, '\\|')} | ${row.status} | ${row.state} |`), ''] : []),
     `_${note}_`, '',
   ].join('\n');
-  const html = `<section><h2>Copilot readiness</h2><p><strong>${escapeHtml(headline)}</strong></p>${dated ? `<p><em>${escapeHtml(dated)}</em></p>` : ''}<table><thead><tr><th>Part</th><th>Result</th><th>Points</th></tr></thead><tbody>${parts.map((part) => `<tr><td>${escapeHtml(part.name)}</td><td>${escapeHtml(part.result)}</td><td>${escapeHtml(part.points)}</td></tr>`).join('')}</tbody></table>${readiness.caveats.length
+  const html = `<section><h2>Copilot readiness</h2><p><strong>${escapeHtml(headline)}</strong></p>${decided ? `<p>${escapeHtml(decided)}</p>` : ''}${dated ? `<p><em>${escapeHtml(dated)}</em></p>` : ''}<table><thead><tr><th>Part</th><th>Result</th><th>Points</th></tr></thead><tbody>${parts.map((part) => `<tr><td>${escapeHtml(part.name)}</td><td>${escapeHtml(part.result)}</td><td>${escapeHtml(part.points)}</td></tr>`).join('')}</tbody></table>${readiness.caveats.length
     ? `<p>Caveats:</p><ul>${readiness.caveats.map((caveat) => `<li>${escapeHtml(caveat)}</li>`).join('')}</ul>` : ''}${rows.length
     ? `<table><thead><tr><th>Showstopper</th><th>Status</th><th>State</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.state)}</td></tr>`).join('')}</tbody></table>` : ''}<p><em>${escapeHtml(note)}</em></p></section>`;
   return { markdown, html };
@@ -156,7 +174,7 @@ export function readinessReport(
 /** The sign-off and approval trail appended to the exported report, so the file shows what was acted on and what was not. `summarised` says that the report opens with an executive summary. */
 export function remediationReport(
   sections: { items: { id: string; text: string }[] }[], results: Record<string, { status: string }>,
-  state: { signoffs: Record<string, { done: boolean; updatedAt: string }>; approval: Omit<Awaited<ReturnType<typeof approvalSummary>>, 'signoffs'> },
+  state: { signoffs: Record<string, { done: boolean; decision?: Decision; updatedAt: string }>; approval: Omit<Awaited<ReturnType<typeof approvalSummary>>, 'signoffs'> },
   summarised = false,
 ): { markdown: string; html: string } {
   const rows = sections.flatMap((section) => section.items).filter((item) => ACTIONABLE_STATUSES.has(results[item.id]?.status ?? ''))
@@ -164,7 +182,9 @@ export function remediationReport(
       const status = results[item.id].status;
       const signed = state.signoffs[item.id];
       const unverified = state.approval.unverified.some((entry) => entry.itemId === item.id);
-      const remediation = signed?.done ? `Done ${signed.updatedAt.slice(0, 10)}${unverified ? ' (not re-verified)' : ''}` : 'Pending';
+      const remediation = !signed?.done ? 'Pending'
+        : signed.decision === 'kept' ? `Kept as it is ${signed.updatedAt.slice(0, 10)}`
+          : `Done ${signed.updatedAt.slice(0, 10)}${unverified ? ' (not re-verified)' : ''}`;
       return { id: item.id, text: item.text, status, remediation };
     });
   const settings = SETTINGS.map((setting) => {
@@ -173,19 +193,23 @@ export function remediationReport(
       : `${current.state}${current.method ? ` (${current.method})` : ''}${current.at ? ` ${current.at.slice(0, 10)}` : ''}`;
     return { label: SETTING_LABELS[setting], text };
   });
-  const heading = `${state.approval.done} of ${state.approval.actionable} actionable items marked done by the reviewer.`;
+  const kept = state.approval.kept ?? 0;
+  const heading = kept
+    ? `${state.approval.done} of ${state.approval.actionable} actionable items handled by the reviewer: ${state.approval.done - kept} marked done, ${kept} kept as ${kept === 1 ? 'it is' : 'they are'}.`
+    : `${state.approval.done} of ${state.approval.actionable} actionable items marked done by the reviewer.`;
   const evaluation = evaluationText(state.approval.evaluation);
+  const caution = 'A done or keep mark is the reviewer\'s own decision, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot.';
   const markdown = [
     '## Remediation sign-off', '', heading, '',
     ...(rows.length ? ['| Item | Status | Remediation |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.id} ${row.text.replace(/\|/g, '\\|')} | ${row.status} | ${row.remediation} |`)] : ['No items needed remediation.']),
     '', '## Final Copilot approval', '',
     ...settings.map((setting) => `- ${setting.label}: ${setting.text}`),
     `- Evaluation of the model with a simulated AI assistant: ${evaluation}`,
-    '', '_A done mark is the reviewer\'s own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot._', '',
+    '', `_${caution}_`, '',
   ].join('\n');
   const html = `<section><h2>Remediation sign-off</h2><p>${escapeHtml(heading)}</p>${rows.length
     ? `<table><thead><tr><th>Item</th><th>Status</th><th>Remediation</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(`${row.id} ${row.text}`)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.remediation)}</td></tr>`).join('')}</tbody></table>`
-    : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}<li>${escapeHtml(`Evaluation of the model with a simulated AI assistant: ${evaluation}`)}</li></ul><p><em>A done mark is the reviewer's own confirmation, and "requested" means Power BI accepted a request it cannot read back; neither is an independent verification. The evaluation is a simulation, not Copilot.</em></p></section>`;
+    : '<p>No items needed remediation.</p>'}<h2>Final Copilot approval</h2><ul>${settings.map((setting) => `<li>${escapeHtml(setting.label)}: ${escapeHtml(setting.text)}</li>`).join('')}<li>${escapeHtml(`Evaluation of the model with a simulated AI assistant: ${evaluation}`)}</li></ul><p><em>${escapeHtml(caution)}</em></p></section>`;
   // A state that was built without the readiness (an older caller) is reported as it always was.
   const readiness = state.approval.readiness ? readinessReport(sections, state.approval.readiness, state.approval.evaluation, summarised) : undefined;
   return { markdown: `${readiness ? `${readiness.markdown}\n` : ''}${markdown}`, html: `${readiness?.html ?? ''}${html}` };
@@ -203,21 +227,32 @@ export async function invalidateStaleSignoff(ctx: StoreContext, runId: string, i
   }, { kind: 'write' });
 }
 
-export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean): Promise<string> {
+export async function setItemSignoff(ctx: StoreContext, runId: string, itemId: string, done: boolean, decision: Decision = 'done'): Promise<string> {
   if (typeof itemId !== 'string' || typeof done !== 'boolean') throw new Error('Provide a checklist item and whether it is done.');
+  if (!DECISIONS.includes(decision)) throw new Error('Choose whether the item is done or kept as it is.');
   const run = await loadRun(ctx, runId);
   if (!scoped(run.dataAgentUrl, run.scope).some((section) => section.items.some((item) => item.id === itemId))) throw new Error('Unknown or out-of-scope checklist item.');
   const finding = (await findings(ctx, runId)).find((candidate) => candidate.itemId === itemId);
   if (!finding || !ACTIONABLE_STATUSES.has(finding.status)) {
-    throw new Error('Only warnings, failures and manual checks can be marked done. Re-run checks that could not finish.');
+    throw new Error('Only warnings, failures and manual checks can be marked done or kept as they are. Re-run checks that could not finish.');
   }
   const data = ctx.getDataClient();
   const id = signoffRowId(runId, itemId);
-  const fields = { done, statusAtSignoff: finding.status, findingUpdatedAt: new Date(finding.updatedAt), updatedAt: new Date() };
+  const fields = { done, decision, statusAtSignoff: finding.status, findingUpdatedAt: new Date(finding.updatedAt), updatedAt: new Date() };
   const existing = await data.ReviewSignoff.select(['id']).where({ id: { eq: id } }).first(1).execute();
   if (existing.length) await data.ReviewSignoff.update({ id }, fields);
   else await data.ReviewSignoff.create({ id, owner_id: ownerId(ctx), runId, itemId, ...fields });
   return JSON.stringify(await remediationState(ctx, runId));
+}
+
+/**
+ * What the person decided about a finding that asks for action: "done" (fixed, or checked), "kept" (reviewed, and the model stays as it is) or "none"
+ * (no decision). Either decision counts the check as handled in the readiness; "none" takes it back.
+ */
+export async function setItemDecision(ctx: StoreContext, runId: string, itemId: string, decision: string): Promise<string> {
+  if (decision === 'none') return await setItemSignoff(ctx, runId, itemId, false);
+  if (!(DECISIONS as readonly string[]).includes(decision)) throw new Error('Choose done, kept or none.');
+  return await setItemSignoff(ctx, runId, itemId, true, decision as Decision);
 }
 
 export async function applyCopilotApproval(ctx: StoreContext, runId: string, setting: string, method: string, userToken: string): Promise<string> {

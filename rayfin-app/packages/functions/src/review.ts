@@ -28,6 +28,8 @@ import { authSettings, requiredUserAuth, userAuthConfig, userTokenProvider, vali
 import { withRoute } from './routes.js';
 import { describeUsage, type TokenUsage } from './usage.js';
 import { claimSession, laneOf, releaseSession } from './session.js';
+import { DATA_ITEMS, DATA_STATE_ARTIFACT, holdsNoData, noDataVerdict, parseDataState, probeDataState, type DataState } from './dataState.js';
+import { noUsage } from './usage.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -155,6 +157,9 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
     getWorkspaceName: () => model.getWorkspaceName(), getToken: async () => userToken,
   });
   const [files, service] = await Promise.all([model.loadDefinition(), readServiceCopilotAfterBlock(exporter, { waitUpToMs: LOAD_BLOCK_WAIT_MS, ms: 60_000 })]);
+  // Whether the model holds data: a model that was published and never refreshed has empty tables, and the checks that judge the values of its measures
+  // would judge those instead of the model. One short query, through the REST API; it never fails the load.
+  const dataState = await probeDataState(files, (dax, signal) => exporter().executeViaRest(dax, 5, signal));
   const id = randomUUID();
   await ctx.getDataClient().ReviewRun.create({
     id, owner_id: ownerId(ctx), modelUrl, dataAgentUrl, agentModel: configuredModel(ctx).slice(0, 128),
@@ -165,6 +170,7 @@ export async function prepareReview(ctx: StoreContext, modelUrl: string, dataAge
     if (snapshot.length > 8_000_000) throw new Error('The model definition exceeds the hosted review limit of eight million characters.');
     await writeArtifact(ctx, id, 'model-definition', Buffer.from(gzipSync(strToU8(snapshot))).toString('base64'));
     await writeArtifact(ctx, id, COPILOT_SERVICE_ARTIFACT, JSON.stringify(service));
+    await writeArtifact(ctx, id, DATA_STATE_ARTIFACT, JSON.stringify(dataState));
     if (dataAgentUrl) {
       const agent = parseDataAgentUrl(dataAgentUrl);
       const agentFiles = await fetchItemDefinition({ ...agent, getToken: model.getToken, signal: model.signal });
@@ -244,6 +250,8 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   const runRead = loadRun(ctx, id);
   const resultsRead = findings(ctx, id);
   const remediation = remediationState(ctx, id, { run: runRead, results: resultsRead });
+  // Whether the model held data when it was last asked: the page says so when it did not. A review loaded before the app asked has none, and shows nothing.
+  const dataRead = readArtifactOptional(ctx, id, DATA_STATE_ARTIFACT).then(parseDataState, () => undefined);
   for (const pending of [runRead, resultsRead, remediation]) pending.catch(() => undefined);
   const run = await runRead;
   const results = await resultsRead;
@@ -253,8 +261,10 @@ export async function reviewState(ctx: StoreContext, id: string): Promise<string
   const artifacts = results.some((finding) => finding.itemId === 'i70' && finding.status !== 'error')
     ? await withRetry('look for the question set', () => ctx.getDataClient().AgentArtifact.select(['id']).where({ referenceId: { eq: id }, name: { eq: 'validation-questions' } }).first(1).execute())
     : [];
+  const dataState = await dataRead;
   return JSON.stringify({
-    run, sections, scope: scopeView(run), results: results.filter((row) => inScope.has(row.itemId)).map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0, ...(await remediation),
+    run, sections, scope: scopeView(run), results: results.filter((row) => inScope.has(row.itemId)).map((row) => forPage(withRoute(row))), questionsReady: artifacts.length > 0,
+    ...(dataState ? { dataState } : {}), ...(await remediation),
   });
 }
 
@@ -410,6 +420,19 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const targets = sections.filter((section) => section.items.some((item) => itemIds.includes(item.id)));
   if (targets.length !== 1) throw new Error('Each bounded invocation must target items from one checklist section.');
   if (itemIds.includes('i70') && itemIds.length !== 1) throw new Error('Prepare the validation questions (i70) before running the dependent checks.');
+  // A check that judges the values the model returns, on a model that held no data when it was last asked, asks again first (a refresh made meanwhile is seen),
+  // and is not run while the model is still empty: it would judge the empty tables and call correct measures wrong. It ends as an execution error that says why.
+  let noData: DataState | undefined;
+  if (itemIds.some((item) => DATA_ITEMS.has(item))) {
+    const stored = parseDataState(await readArtifactOptional(ctx, id, DATA_STATE_ARTIFACT).catch(() => undefined));
+    if (holdsNoData(stored)) {
+      const now = await probeDataState(model.files ?? snapshot.files, (dax, signal) => queries.executeViaRest(dax, 5, signal));
+      if (now.state !== 'unknown') await writeArtifact(ctx, id, DATA_STATE_ARTIFACT, JSON.stringify(now)).catch(() => console.error('Could not save the data state of the model.'));
+      if (holdsNoData(now)) noData = now;
+      note(noData ? `the model still holds no data (${now.state}): the checks that need data are not run` : `the model holds data now (${now.state}): the checks run`, !!noData);
+    }
+  }
+  const runnable = noData ? itemIds.filter((item) => !DATA_ITEMS.has(item)) : itemIds;
   // What the agent still needs from the database is read at once: a service that answers slowly costs the time of its slowest call, not of all of them.
   let savedRows: ReturnType<typeof findings> | undefined;
   const saved = () => (savedRows ??= findings(ctx, id));
@@ -491,7 +514,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const agentKey = agentForSection(targets[0].id);
   const quick = !itemIds.includes('i70') && targets[0].items.filter((item) => itemIds.includes(item.id)).every((item) => item.heavy !== true);
   const lane = step.session ?? 0;
-  const claiming = lane > 0 && quick;
+  const claiming = lane > 0 && quick && runnable.length > 0;
   const [, reportScan, git, , claimed] = await Promise.all([
     withRetry('mark the review as running', () => data.ReviewRun.update({ id }, { status: 'partial' }), { kind: 'write' }),
     scanReports(), readGit(), renewService(), claiming ? claimSession(ctx, id, agentKey, undefined, snapshot.stamp, lane) : undefined,
@@ -505,11 +528,15 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
       : claimed ? `conversation${where}: a new one, kept for the next step (the earlier one was not used: ${claimed.why})` : `conversation${where}: its own, the earlier conversation could not be read or marked`);
   }
   let result: Awaited<ReturnType<typeof reviewSection>>;
-  try {
+  if (!runnable.length) {
+    // Every check of this step needs data that the model does not hold: the agent is not asked.
+    await queries.close();
+    result = { findings: new Map(), failures: new Map(), toolCalls: [], text: '', conversations: {}, capacityLimited: false, usage: noUsage(), reusable: false };
+  } else try {
     result = await (async () => {
       try {
         return await reviewSection(foundryClient(ctx), {
-          section: targets[0], itemIds, model, info, skillsDir: join(resourceDir(), 'skills'),
+          section: targets[0], itemIds: runnable, model, info, skillsDir: join(resourceDir(), 'skills'),
           timeoutMs: budget, dataAgent, questions, reportScan, git, findings: savedFindings, onProgress: progress,
           ...(claimed ? { session: { conversationId: claimed.earlier?.conversationId } } : {}),
         });
@@ -538,7 +565,8 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
     }), { kind: 'write' }));
     changed.push(...outdated.map((previous) => ({ itemId: previous.itemId, status: 'error' })));
   }
-  const verdicts = itemIds.map((itemId) => result.findings.get(itemId) ?? failedVerdict(itemId, result.failures.get(itemId)));
+  const verdicts = itemIds.map((itemId) => result.findings.get(itemId)
+    ?? (noData && DATA_ITEMS.has(itemId) ? noDataVerdict(itemId, noData) : failedVerdict(itemId, result.failures.get(itemId))));
   // A run that gave up for lack of tokens says so in the reason of its checks, whether or not the loop of the agent counted it.
   const throttled = step.throttled ?? ([...result.failures.values()].some((reason) => RATE_LIMITED.test(reason)) ? 1 : 0);
   // The trace of a step with an execution error is kept: the next step replaces the record that shows what went wrong.

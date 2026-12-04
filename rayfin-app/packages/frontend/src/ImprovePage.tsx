@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  affectedChecks, checksToRunAgain, choiceKey, groupProposalsBySection, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -30,14 +30,28 @@ function reducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 }
 
+/** Scrolls a proposal's card into view and puts the focus on its title, which names the card, whatever level of heading it is. */
+function bringIntoView(proposalId: string) {
+  const element = document.getElementById(proposalAnchor(proposalId));
+  element?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
+  const titleId = element?.getAttribute('aria-labelledby');
+  (titleId ? document.getElementById(titleId) : null)?.focus({ preventScroll: true });
+}
+
+/** What the shell hands to the Improve page besides what every page gets. */
+export type ImprovePageProps = PageProps & {
+  /** A proposal to bring into view once the page has loaded: the one that a fix preview on the Review page sent the person to apply or export. */
+  focusProposal?: string;
+};
+
 /** The Improve page: the agent proposes changes to a copy of the model, the user reviews them, and approved ones go to a pipeline or, when allowed, straight to the model after a backup. */
-export default function ImprovePage(props: PageProps) {
+export default function ImprovePage(props: ImprovePageProps) {
   // A page belongs to one review: another model starts from nothing, so nothing of the previous one can leak into it.
   return <ImproveContent key={props.run.id} {...props} />;
 }
 
-function ImproveContent(props: PageProps) {
-  const { run, results, signedIn, foundryReady, shellBusy } = props;
+function ImproveContent(props: ImprovePageProps) {
+  const { run, results, signedIn, foundryReady, shellBusy, focusProposal } = props;
   const improve = useImprove(props);
   const { state } = improve;
   const barId = useId();
@@ -46,9 +60,16 @@ function ImproveContent(props: PageProps) {
   const [choices, setChoices] = useState<Choices>({});
   const [dialog, setDialog] = useState<DialogRequest>();
   const [focusBar, setFocusBar] = useState(0);
+  const focused = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (focusBar) document.getElementById(barId)?.focus();
   }, [focusBar, barId]);
+  // The proposal the page was opened for is brought into view once, as soon as the page has its proposals; one that is gone meanwhile is not looked for again.
+  useEffect(() => {
+    if (!focusProposal || !state || focused.current === focusProposal) return;
+    focused.current = focusProposal;
+    if (state.proposals.some((proposal) => proposal.id === focusProposal)) bringIntoView(focusProposal);
+  }, [focusProposal, state]);
 
   if (improve.loading) {
     return (
@@ -104,14 +125,10 @@ function ImproveContent(props: PageProps) {
     setDialog(request);
   }
   function view(proposal: Proposal) {
-    const element = document.getElementById(proposalAnchor(proposal.id));
-    element?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
-    // The card is named by its title, so the title is what takes the focus, whatever level of heading it is.
-    const titleId = element?.getAttribute('aria-labelledby');
-    (titleId ? document.getElementById(titleId) : null)?.focus({ preventScroll: true });
+    bringIntoView(proposal.id);
   }
 
-  const dialogItems = dialog?.kind === 'apply' ? [...new Set(dialog.proposals.map((proposal) => proposal.itemId))] : [];
+  const dialogItems = dialog?.kind === 'apply' ? affectedChecks(dialog.proposals, results) : [];
   const proposalGroups = groupProposalsBySection(state.proposals, props.sections);
 
   return (

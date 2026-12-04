@@ -38,6 +38,8 @@ export interface ReviewSignoffRecord {
   runId: string;
   itemId: string;
   done: boolean;
+  /** "done" or "kept"; absent in rows saved before it existed, which mean "done". */
+  decision?: string | null;
   statusAtSignoff: string;
   findingUpdatedAt: Date;
   updatedAt: Date;

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from 'fflate';
 import { parseModelUrl } from './core/fabric.js';
 import { CAPACITY_LIMIT_TEXT } from './core/capacity.js';
-import { DIFF_CSS, renderDiffHtml, toPatch, toZip } from './core/fixes.js';
+import { DIFF_CSS, renderDiffHtml } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
 import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
 import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, refusalOf } from './core/fixContracts.js';
@@ -285,7 +285,9 @@ export async function previewSharedProposal(ctx: StoreContext, runId: string, it
     ...(proposal.grounding ? { grounding: proposal.grounding } : {}),
     ...(proposal.draft ? { draft: proposal.draft } : {}),
     html: changes.length ? proposal.diffHtml : '',
-    patch: changes.length && proposal.risk !== 'blocked' ? toPatch(changes) : '', zip: changes.length && proposal.risk !== 'blocked' ? base64(toZip(replayed)) : '',
+    // The Review page shows the change and leaves applying and exporting it to the Improve page, with its checks. Pages built before that read
+    // these two fields and offered them as downloads, so they are still sent, empty.
+    patch: '', zip: '',
   });
 }
 

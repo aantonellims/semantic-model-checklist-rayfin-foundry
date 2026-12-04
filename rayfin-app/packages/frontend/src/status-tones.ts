@@ -23,7 +23,7 @@ export type RouteTone = { label: string; hint: string; icon: LucideIcon; badge: 
 export const ROUTE_TONES: Record<Route, RouteTone> = {
   'agent-editable': {
     label: 'App can fix', icon: WandSparkles, badge: 'bg-indigo-50 text-indigo-900 ring-indigo-200',
-    hint: 'The app can propose this change to a copy of the model. Nothing is written without your approval.',
+    hint: 'The app can prepare this change on a copy of the model: Preview fix shows it here, and the Improve page applies or exports it. Nothing is written without your approval.',
   },
   'user-config': {
     label: 'You configure in Prep data for AI', icon: SlidersHorizontal, badge: 'bg-violet-50 text-violet-900 ring-violet-200',

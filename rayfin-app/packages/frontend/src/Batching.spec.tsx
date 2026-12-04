@@ -153,6 +153,22 @@ describe('a check that fails inside a batch gets its own backend step', () => {
     expect(screen.getByText('error: 1')).toBeVisible();
   });
 
+  it('does not retry the checks that were not run because the model holds no data, and says why instead of reporting a failure', async () => {
+    store.saved.sections = [sectionOf(['i01', 'i57', 'i69'])];
+    const notRun = (itemId: string): Finding => ({ ...failedFinding(itemId), headline: 'Not run: the model holds no data yet. Refresh it, then run this check again.' });
+    answerWith(
+      (ids) => ids.filter((id) => id !== 'i01'),
+      (response) => ({ ...response, results: response.results.map((result) => (result.status === 'error' ? notRun(result.itemId) : result)) }),
+    );
+    await openSavedReview();
+    press('Run full checklist');
+    expect(await screen.findByText('2 checks that judge values were not run because the model holds no data yet. Refresh it in Fabric, then select Retry failed checks.')).toBeVisible();
+    expect(requested()).toEqual([['i01', 'i57', 'i69']]);
+    expect(screen.getByText('error: 2')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.summarizeReview.invoke).not.toHaveBeenCalled();
+  });
+
   it('keeps i70 a solo batch, never retries it automatically and skips the checks that need its questions', async () => {
     store.saved.sections = [sectionOf(['i70', 'i71', 'i72'], 's8', 'Question validation')];
     answerWith((ids) => ids.filter((id) => id === 'i70'));

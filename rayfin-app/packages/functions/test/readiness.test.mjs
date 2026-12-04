@@ -207,7 +207,42 @@ test('a showstopper that fails blocks the verdict and keeps the score out of the
   assert.deepEqual([low.cap, low.score, low.band], [undefined, 58, 'low'], 'a score that is under the cap anyway is shown as it is');
 
   const others = assess({ i02: 'fail' }, { evaluation: evaluated(0.8), signoffs: [{ itemId: 'i02', done: true }] });
-  assert.equal(others.tiers.important.points, 11.3, 'a tick on a check that is not a showstopper earns nothing: only results do');
+  assert.equal(others.tiers.important.points, 15, 'a tick on a check that is not a showstopper counts it as handled: it earns its whole share');
+  assert.deepEqual(others.decisions, { done: 1, kept: 0, points: 3.8 }, 'and the readiness says how much of the score is the person\'s word: 15 / 4 = 3.75 points');
+});
+
+test('a finding that the person keeps as it is counts as handled like one marked done, and only a showstopper that still fails keeps the score out of the high band', () => {
+  // An important check that fails and is kept as it is: the whole share, nothing worth a look, and the model can be ready.
+  const kept = assess({ i02: 'fail' }, { evaluation: evaluated(0.9), signoffs: [{ itemId: 'i02', done: true, decision: 'kept' }] });
+  assert.deepEqual(points(kept), [30, 45, 15, 5]);
+  assert.deepEqual([kept.verdict, kept.score, kept.band, kept.caveats, kept.cap], ['ready', 95, 'high', [], undefined]);
+  assert.deepEqual(kept.decisions, { done: 0, kept: 1, points: 3.8 });
+  const open = assess({ i02: 'fail' }, { evaluation: evaluated(0.9) });
+  assert.deepEqual([open.tiers.important.points, open.score, open.decisions], [11.3, 91, undefined], 'the same review without the decision');
+
+  // A showstopper that still fails and is kept: it counts as handled but earns half, the score stays below High, and the caveat says why.
+  const showstopper = assessWide({ i57: 'fail' }, { evaluation: evaluated(0.95), signoffs: [{ itemId: 'i57', done: true, decision: 'kept' }] });
+  assert.deepEqual([showstopper.verdict, showstopper.blocking, showstopper.confirmed, showstopper.cap, showstopper.score], ['conditional', [], ['i57'], { at: CONFIRMED_CAP, reason: 'confirmed' }, CONFIRMED_CAP]);
+  assert.deepEqual(showstopper.showstoppers.find((entry) => entry.itemId === 'i57'), { itemId: 'i57', status: 'fail', state: 'confirmed', why: SHOWSTOPPER_WHY.i57, gain: 3, decision: 'kept' });
+  assert.deepEqual(showstopper.caveats, ['1 showstopper still fails and was kept as it is by your decision (i57): it counts as handled, but the score stays below High while it fails.']);
+  assert.deepEqual(showstopper.decisions, { done: 0, kept: 1, points: 3 }, 'half of a showstopper share of six points');
+
+  // A showstopper that warns and is kept or marked done: the whole share, and it is no longer worth a look.
+  for (const decision of ['kept', 'done']) {
+    const warned = assessWide({ i17: 'warn' }, { evaluation: evaluated(0.95), signoffs: [{ itemId: 'i17', done: true, decision }] });
+    assert.equal(warned.tiers.showstopper.points, 30, decision);
+    assert.equal(warned.showstoppers.find((entry) => entry.itemId === 'i17').decision, decision);
+    assert.deepEqual([warned.verdict, warned.caveats], ['ready', []], `${decision}: a warning the person looked at is not worth a look any more`);
+  }
+  const undecided = assessWide({ i17: 'warn' }, { evaluation: evaluated(0.95) });
+  assert.match(undecided.caveats.join(' '), /1 showstopper has a warning \(i17\)/);
+  assert.equal(undecided.showstoppers.find((entry) => entry.itemId === 'i17').decision, undefined);
+
+  // A tick that no longer stands (the server leaves it out, done: false) and a tick on a check that passes or does not apply decide nothing.
+  const ignored = assess({ i05: 'not_applicable' }, { signoffs: [{ itemId: 'i02', done: false, decision: 'kept' }, { itemId: 'i06', done: true, decision: 'kept' }, { itemId: 'i05', done: true }] });
+  assert.equal(ignored.decisions, undefined);
+  // A tick saved before decisions existed meant "done".
+  assert.deepEqual(assess({ i02: 'warn' }, { signoffs: [{ itemId: 'i02', done: true, decision: null }] }).decisions, { done: 1, kept: 0, points: 1.9 });
 });
 
 test('a blocked model says what its showstoppers are worth, and is almost ready when its evaluation is good and few of them stand in the way', () => {
@@ -339,11 +374,38 @@ test('a showstopper that does not apply is shown as such and leaves the others t
   assert.equal(assess({ i01: 'manual' }).showstoppers[0].state, 'warning');
 });
 
+test('the score that is shown has one decimal, and the band and the caps judge that number', () => {
+  const withFindings = (over, progress = {}) => assessReadiness({
+    sections: wide, signoffs: [], findings: wide[0].items.map(({ id }) => ({ itemId: id, status: over[id] ?? 'pass', ...(progress[id] ? { progress: progress[id] } : {}) })),
+  });
+  const warned = assess({ i02: 'warn' });
+  assert.deepEqual([warned.exact, warned.score], [48.1, 48], 'one decimal for the page, whole points for the pages built before it');
+  assert.equal(assess({}).exact, 50);
+  const boundary = withFindings({ i02: 'warn', i05: 'fail', i06: 'fail', i03: 'fail' }, { i02: [{ what: 'columns', done: 9, of: 10 }] });
+  assert.deepEqual([boundary.exact, boundary.band], [39.6, 'medium'], '39.6 of 50 is below 80 %: the band judges the number that is shown, never a rounded 40');
+  const held = withFindings({ i01: 'fail', i06: 'fail', i03: 'warn' });
+  assert.deepEqual([held.exact, held.score, held.cap], [39, 39, { at: 39, reason: 'blocked' }], '39.1 of 50 with a failing showstopper is held at 39, and says so');
+});
+
+test('every check that applies says what it weighs, what its result costs and what is still to earn, and a decision never changes what it costs', () => {
+  // `small`: two showstoppers (15 points each), four important checks (3.75 each) and two nice-to-have ones (5 each when one of them does not apply).
+  const open = assess({ i02: 'fail', i04: 'not_applicable', i17: 'warn' });
+  assert.deepEqual(open.impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8 });
+  assert.deepEqual(open.impact.i17, { weight: 15, cost: 7.5, gain: 7.5 }, 'a warning that counted nothing has earned half');
+  assert.deepEqual(open.impact.i01, { weight: 15, cost: 0, gain: 0 }, 'a pass costs nothing');
+  assert.equal(open.impact.i04, undefined, 'a check that does not apply weighs nothing');
+  assert.equal(open.impact.i03.weight, 5, 'the share of a nice-to-have check is read out of the ones that apply');
+  const decided = assess({ i02: 'fail', i04: 'not_applicable', i17: 'fail' }, { signoffs: [{ itemId: 'i02', done: true, decision: 'kept' }, { itemId: 'i17', done: true, decision: 'kept' }] });
+  assert.deepEqual(decided.impact.i02, { weight: 3.8, cost: 3.8, gain: 0 }, 'kept: what the result costs does not change (the row stays where it is), and nothing is left to earn');
+  assert.deepEqual(decided.impact.i17, { weight: 15, cost: 15, gain: 7.5 }, 'a showstopper that still fails and is kept: half counts now, the rest when a run confirms it');
+  assert.deepEqual(assess({ i02: 'not run' }).impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8 }, 'a check without a result costs its whole share');
+});
+
 test('the verdicts have a title each, and the readiness is plain data that survives a round trip through JSON', () => {
   assert.deepEqual(Object.keys(VERDICT_TITLES).sort(), ['blocked', 'conditional', 'incomplete', 'ready']);
   const readiness = assessWide({ i01: 'fail', i05: 'warn' }, { evaluation: evaluated(0.9) });
   assert.deepEqual(JSON.parse(JSON.stringify(readiness)), readiness);
-  const keys = ['band', 'blocking', 'caveats', 'confirmed', 'errored', 'evaluation', 'missing', 'score', 'showstoppers', 'tiers', 'verdict'];
+  const keys = ['band', 'blocking', 'caveats', 'confirmed', 'errored', 'evaluation', 'exact', 'impact', 'missing', 'score', 'showstoppers', 'tiers', 'verdict'];
   assert.deepEqual(Object.keys(readiness).sort(), [...keys, 'cap', 'close', 'potential'].sort(), 'a score that was held says so, and a model that is blocked says what its fixes are worth and whether it is close');
   assert.deepEqual(Object.keys(assessWide({ i01: 'fail' }, { evaluation: evaluated(0.5, 'low') })).sort(), [...keys, 'potential'].sort(), 'a model that is blocked and far says only what its fixes are worth');
   assert.deepEqual(Object.keys(assess({}, { evaluation: evaluated(1) })).sort(), keys, 'and one that is neither says nothing');

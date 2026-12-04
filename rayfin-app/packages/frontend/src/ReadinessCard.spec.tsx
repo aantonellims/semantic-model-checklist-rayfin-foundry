@@ -159,10 +159,39 @@ describe('the readiness card', () => {
     expect(items[2]).toHaveTextContent('Warning: does not stop you · worth about 3.8 points');
   });
 
-  it('says that a score is held until the showstoppers that were marked done are checked again, or while the evaluation is below its threshold', () => {
+  it('says that a score is held while a showstopper that still fails counts as handled only by the person\'s decision, or while the evaluation is below its threshold', () => {
     const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'confirmed' }, confirmed: ['i57'], showstoppers: [entry('i57', 'confirmed', 'fail')] }));
-    expect(card.getByText('Held at 79 until the showstoppers you marked done are checked again.')).toBeVisible();
+    expect(card.getByText('Held at 79 while a showstopper that still fails counts as handled only by your decision.')).toBeVisible();
     expect(card.queryByText(/while a showstopper fails/)).toBeNull();
+  });
+
+  it('says what the person decided about a showstopper, and how many points the decisions add to the score', () => {
+    const { card } = setup(readinessOf({
+      score: 79, band: 'medium', confirmed: ['i57'], decisions: { done: 1, kept: 2, points: 4.6 },
+      showstoppers: [{ ...entry('i57', 'confirmed', 'fail'), decision: 'kept' }, { ...entry('i70', 'warning', 'warn'), decision: 'kept' }, { ...entry('i01', 'warning', 'warn'), decision: 'done' }],
+    }));
+    const items = within(card.getByRole('list', { name: 'Showstoppers' })).getAllByRole('listitem');
+    expect(items.map((item) => item.getAttribute('data-item'))).toEqual(['i57', 'i70', 'i01']);
+    expect(items[0]).toHaveTextContent('Fails, but you kept it as it is');
+    expect(items[1]).toHaveTextContent('Warning, kept as it is: counts as handled');
+    expect(items[1]).not.toHaveTextContent('worth about');
+    expect(items[2]).toHaveTextContent('Warning, marked done: counts as handled');
+    expect(card.getByText('Your decisions count as handled: 2 findings kept as they are and 1 finding marked done add 4.6 points to the score.')).toBeVisible();
+  });
+
+  it('says nothing about decisions when the person made none', () => {
+    const { card } = setup(readinessOf());
+    expect(card.queryByText(/Your decisions count as handled/)).toBeNull();
+  });
+
+  it('shows the score with one decimal, so that half a point shows', () => {
+    const { card } = setup(readinessOf({ score: 38, exact: 38.3, band: 'medium', checksOnly: true, checksMax: 50 }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('38.3 of 50');
+  });
+
+  it('shows the whole score when an older server sends no decimal', () => {
+    const { card } = setup(readinessOf({ score: 38, band: 'medium', checksOnly: true, checksMax: 50 }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('38 of 50');
   });
 
   it('says that a score is held while the last evaluation is below its threshold', () => {
@@ -241,7 +270,7 @@ describe('the readiness card', () => {
     expect(how).toHaveTextContent('up to 50 (30 for the showstoppers, 15 for the important checks and 5 for the nice-to-have ones)');
     expect(how).toHaveTextContent('the evaluation of the model on questions earns the other 50');
     expect(how).toHaveTextContent('A warning earns at least half of it, and more when the check counted what is already in place: a warning that is 90 % in place earns 90 % of its share (only a pass earns all of it).');
-    expect(how).toHaveTextContent('A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise; a showstopper that still fails but that you marked done earns at least half');
+    expect(how).toHaveTextContent('A failure earns what is in place, up to 45 %, when the check counted it, and nothing otherwise. A warning or a failure that you mark done, or keep as it is after reading it, counts as handled and earns its whole share, except a showstopper that still fails: it earns at least half, until a run confirms it.');
     expect(how).toHaveTextContent('it is held at 79 then, and never lower than the points that were earned');
   });
 

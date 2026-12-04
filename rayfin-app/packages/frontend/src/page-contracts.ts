@@ -1,5 +1,5 @@
 import type { getRayfinClient } from '@/lib/rayfin-client';
-import type { Finding, Run, Section } from '@/review-data';
+import type { DataState, Finding, Run, Section } from '@/review-data';
 import type { TokenNeeds } from '@/use-user-session';
 
 export type Client = Awaited<ReturnType<typeof getRayfinClient>>;
@@ -30,6 +30,8 @@ export interface PageProps {
   rerunItems: (itemIds: string[]) => void;
   /** Switches page. */
   goTo: (page: Page) => void;
+  /** Whether the model held data when the server last asked; absent when it was not asked (a review loaded before the app did) or the answer was unclear. */
+  dataState?: DataState;
   /**
    * A page calls this with a short plain sentence (for example "A change is being applied to the model.") while it has work that stops
    * when the page is left, and with null when it is idle. The shell then asks before the person leaves the page, and marks its tab as working.

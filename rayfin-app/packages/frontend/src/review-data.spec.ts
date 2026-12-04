@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { CAPACITY_LIMIT_TEXT } from '@/capacity';
 import {
-  approvalFrom, authSettingsFrom, carryEvaluation, checkTitle, dataAgentUrlOf, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, httpsLink,
-  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, sectionsFrom, signoffsFrom, tierOf,
+  approvalFrom, authSettingsFrom, byImpact, carryEvaluation, checkTitle, dataAgentUrlOf, dataStateFrom, draftFrom, earlierRunsFrom, EVERY_KIND, evaluationChip, evaluationFrom, evaluationLabel, evaluationStatus, findingsFrom, fixFrom, functionOutput, groundingFrom, holdsNoData, httpsLink,
+  isRoute, keptAfterFailedRerun, lastRunFailed, listingFrom, MAX_EARLIER_REVIEWS, message, modelUrlOf, NEEDS_QUESTIONS, percentText, planBatches, planSection, readinessTitle, RERUN_FAILED_MARK, ROUTES, scopeFrom, scoreText, sectionsFrom, signoffsFrom, tierOf,
   type Readiness,
 } from '@/review-data';
 
@@ -39,7 +39,7 @@ describe('server data decoding', () => {
 
   it('decodes the approval contract, keeping optional setting fields only when present', () => {
     expect(approvalFrom(approval())).toEqual({
-      ready: true, reasons: [], actionable: 2, done: 2, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn' }],
+      ready: true, reasons: [], actionable: 2, done: 2, kept: 0, pendingItems: [], unverified: [{ itemId: 'i01', status: 'warn', decision: 'done' }],
       settingsUrl: 'https://app.fabric.microsoft.com/groups/ws/datasets/model/details?experience=power-bi',
       copilotSettingsUrl: 'https://app.fabric.microsoft.com/groups/ws/settings/datasets/model?experience=power-bi',
       settings: {
@@ -47,6 +47,13 @@ describe('server data decoding', () => {
         copilotMcpAccess: { state: 'requested', method: 'api', at: '2026-10-31T12:00:00.000Z', message: 'Accepted.' },
       },
     });
+  });
+
+  it('reads which items were kept as they are, and treats a server that does not say as one where none was', () => {
+    const decided = approvalFrom(approval({ kept: 1, unverified: [{ itemId: 'i01', status: 'fail', decision: 'kept' }, { itemId: 'i02', status: 'warn', decision: 'done' }] }));
+    expect([decided.kept, decided.unverified]).toEqual([1, [{ itemId: 'i01', status: 'fail', decision: 'kept' }, { itemId: 'i02', status: 'warn', decision: 'done' }]]);
+    expect(approvalFrom(approval({ kept: -1 })).kept).toBe(0);
+    expect(approvalFrom(approval({ unverified: [{ itemId: 'i01', status: 'warn', decision: 'maybe' }] })).unverified[0].decision).toBe('done');
   });
 
   it('rejects an approval that does not follow the contract', () => {
@@ -68,8 +75,11 @@ describe('server data decoding', () => {
   it('decodes sign-offs and treats a missing map as empty', () => {
     expect(signoffsFrom(undefined)).toEqual({});
     expect(signoffsFrom(null)).toEqual({});
-    expect(signoffsFrom({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: 'yes' } }))
-      .toEqual({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: false, updatedAt: '' } });
+    expect(signoffsFrom({ i01: { done: true, updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: 'yes' }, i03: { done: true, decision: 'kept', updatedAt: '2026-10-31T12:00:00.000Z' } }))
+      .toEqual({
+        i01: { done: true, decision: 'done', updatedAt: '2026-10-31T12:00:00.000Z' }, i02: { done: false, decision: 'done', updatedAt: '' },
+        i03: { done: true, decision: 'kept', updatedAt: '2026-10-31T12:00:00.000Z' },
+      });
     expect(() => signoffsFrom({ i01: 'done' })).toThrow(/invalid response/);
   });
 
@@ -266,7 +276,7 @@ describe('drafts and fix previews', () => {
   });
 
   const rawFix = (overrides: Record<string, unknown> = {}) => ({
-    summary: 'Proposed edit', warnings: ['Review it'], noFix: '', html: '<p>Diff</p>', patch: 'patch', zip: 'UEs=', ...overrides,
+    summary: 'Proposed edit', warnings: ['Review it'], noFix: '', html: '<p>Diff</p>', ...overrides,
   });
 
   it('keeps the shape of a fix preview that has no draft', () => {
@@ -277,10 +287,22 @@ describe('drafts and fix previews', () => {
     expect(() => fixFrom(null)).toThrow(/invalid response/);
   });
 
-  it('gives a draft no diff, patch or ZIP, whether or not the server sent them', () => {
+  it('leaves out the patch and the ZIP that an older server sends: a change is exported from the Improve page only', () => {
+    expect(fixFrom(rawFix({ patch: 'diff --git a/x b/x', zip: 'UEs=' }))).toEqual(rawFix());
+  });
+
+  it('reads whether the model holds data, and nothing that is not a data state', () => {
+    expect(dataStateFrom({ state: 'unprocessed', table: ' Sales ', checkedAt: '2026-12-04T18:00:00.000Z', detail: 'x' })).toEqual({ state: 'unprocessed', table: 'Sales', checkedAt: '2026-12-04T18:00:00.000Z' });
+    expect(dataStateFrom({ state: 'ok', checkedAt: 'x', table: '' })).toEqual({ state: 'ok', checkedAt: 'x' });
+    for (const value of [undefined, null, 'unprocessed', [], { state: 'gone', checkedAt: 'x' }, { state: 'ok' }]) expect(dataStateFrom(value), JSON.stringify(value)).toBeUndefined();
+    expect([holdsNoData({ state: 'unprocessed', checkedAt: '' }), holdsNoData({ state: 'empty', checkedAt: '' }), holdsNoData({ state: 'ok', checkedAt: '' }), holdsNoData({ state: 'unknown', checkedAt: '' }), holdsNoData(undefined)])
+      .toEqual([true, true, false, false, false]);
+  });
+
+  it('gives a draft no diff, whether or not the server sent one', () => {
     const fix = fixFrom({ summary: 'Time periods', warnings: [], noFix: '', draft: rawDraft() });
-    expect(fix).toEqual({ summary: 'Time periods', warnings: [], noFix: '', html: '', patch: '', zip: '', draft: rawDraft() });
-    expect(fixFrom(rawFix({ draft: rawDraft() }))).toMatchObject({ html: '', patch: '', zip: '', draft: rawDraft() });
+    expect(fix).toEqual({ summary: 'Time periods', warnings: [], noFix: '', html: '', draft: rawDraft() });
+    expect(fixFrom(rawFix({ draft: rawDraft() }))).toEqual({ ...rawFix(), html: '', draft: rawDraft() });
   });
 
   it('refuses a fix preview whose draft cannot be read', () => {
@@ -513,6 +535,24 @@ describe('the readiness', () => {
   it('is absent when the server does not report one, as with an older deployment', () => {
     expect(approvalFrom(approval()).readiness).toBeUndefined();
     expect(approvalFrom(approval({ readiness: null })).readiness).toBeUndefined();
+  });
+
+  it('reads the score with one decimal and what each check weighs, and leaves out what it cannot use', () => {
+    const read = approvalFrom(approval({ readiness: rawReadiness({
+      exact: 38.3, impact: { i01: { weight: 0.5, cost: 0.3, gain: 0 }, i57: { weight: 4.3, cost: 4.3, gain: 4.3 }, i02: { weight: -1, cost: 0, gain: 0 }, i03: 'x' },
+    }) })).readiness as Readiness;
+    expect(read.exact).toBe(38.3);
+    expect(read.impact).toEqual({ i01: { weight: 0.5, cost: 0.3, gain: 0 }, i57: { weight: 4.3, cost: 4.3, gain: 4.3 } });
+    const older = approvalFrom(approval({ readiness: rawReadiness({ exact: 'x', impact: [] }) })).readiness as Readiness;
+    expect([older.exact, older.impact]).toEqual([undefined, undefined]);
+    expect([scoreText(38), scoreText(38.3)]).toEqual(['38', '38.3']);
+  });
+
+  it('orders the checks of a section by what their results cost, then by what they weigh, then as in the checklist', () => {
+    const items = ['i01', 'i02', 'i03', 'i04', 'i05'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
+    const impact = { i01: { weight: 0.5, cost: 0.3, gain: 0 }, i02: { weight: 4.3, cost: 0, gain: 0 }, i03: { weight: 0.5, cost: 0.3, gain: 0.3 }, i04: { weight: 4.3, cost: 4.3, gain: 2.1 } };
+    expect(byImpact(items, impact).map((item) => item.id)).toEqual(['i04', 'i01', 'i03', 'i02', 'i05']);
+    expect(byImpact(items).map((item) => item.id), 'without the readiness, the checklist order').toEqual(['i01', 'i02', 'i03', 'i04', 'i05']);
   });
 
   it('says how many checks of a kind the review left out, and that the checks can earn less when a whole kind was', () => {

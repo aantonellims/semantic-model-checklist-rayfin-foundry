@@ -9,10 +9,15 @@ import type { StoreContext } from './store.js';
 
 /**
  * A few rows of the published checklist tell a person to open a notebook, use a desktop tool or download a log. In this edition an agent
- * executes every row, so these say what the agent does. A row is reworded only while its published text still matches, so a checklist
+ * executes every row, so these say what the agent does. One more says how this edition grades it: a star schema is only strongly recommended
+ * (see readiness.ts), so its row says what makes it fail. A row is reworded only while its published text still matches, so a checklist
  * update that moves the ids can never put the wrong wording on another row.
  */
 export const AGENT_WORDING: readonly { id: string; published: RegExp; text: string }[] = [
+  {
+    id: 'i01', published: /^\W*Use star schema with clear fact and dimension tables \(avoid flat, denormalized, or pivoted data structures\)\s*$/i,
+    text: 'Use star schema with clear fact and dimension tables (avoid flat, denormalized, or pivoted data structures). Not a strict requirement: a model that answers correctly is a warning at most, and this check fails only when relationships give wrong or missing answers',
+  },
   { id: 'i02', published: /Best Practice Analyzer in a Fabric notebook/i, text: 'Assess the model against Best Practice Analyzer rules (run by the agent on live queries, no notebook needed)' },
   { id: 'i03', published: /Memory Analyzer in a Fabric notebook/i, text: 'Analyze model size and memory as the Semantic Model Memory Analyzer does (run by the agent on live storage metadata)' },
   { id: 'i07', published: /^\W*Use Performance Analyzer to test query performance/i, text: 'Test query performance of the measures in the AI data schema (the agent times them, as Performance Analyzer would)' },

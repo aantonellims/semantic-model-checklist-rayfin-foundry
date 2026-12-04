@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceFrom, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, gapsAdvice, gapsText, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
+  advanceFrom, affectedChecks, backupFrom, backupMadeFrom, backupZipFrom, changeFrom, checksToRunAgain, choiceKey, chosenEntry, exportFrom, formatBytes, formatWhen, gapsAdvice, gapsText, groupPlanBySection, groupProposalsBySection, improveEnvelopeFrom, improveStateFrom, includeText, isQuickWin, isSelectable,
   isSelected, isMadeAgainError, isOutOfDateCheck, isOverlapError, keptChoices, kindLabel, namesOf, operationFrom, OVERLAP_HELP, planItemFrom, plainDetail, plural, progressSteps, proposalAnchor, proposalFor, proposalFrom, proposalIdOf, proposedFrom, readyProposals, reloadFrom, reportsCaution, safeFilename, scanGaps, selectedProposals,
   settingsUrlOf, MAX_BUSINESS_CHARS, type Proposal,
 } from '@/improve-data';
@@ -379,6 +379,22 @@ describe('the rules the page applies', () => {
     expect(checksToRunAgain([left, { status: 'pass', headline: 'Fine' }, left, { status: 'error', headline: 'The check could not run.' }])).toBe(2);
   });
 
+  it('runs again, after a change of a measure, the open checks of measure values that name it, and only those', () => {
+    const fix = { itemId: 'i57', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'dax', risk: 'review' as const, object: '[Sales Previous Year], [Sales Year over Year]', note: '' }] };
+    const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+    const findings = [
+      finding('i57', 'fail', 'Sales Previous Year is blank for 2025.'),
+      finding('i69', 'fail', 'Year filters break `Sales Previous Year` and both year-over-year measures.'),
+      finding('i73', 'warn', 'The prior-year comparison is wrong: SALES PREVIOUS YEAR returns blank.'),
+      finding('i71', 'pass', 'Sales Previous Year returns plausible values.'),
+      finding('i74', 'warn', 'Total Sales took 2 seconds.'),
+      finding('i32', 'fail', 'Sales Previous Year overlaps with Sales Year over Year.'),
+    ];
+    expect(affectedChecks([fix], findings)).toEqual(['i57', 'i69', 'i73']);
+    const describe = { itemId: 'i09', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe' as const, object: '[Sales Previous Year]', note: '' }] };
+    expect(affectedChecks([describe], findings)).toEqual(['i09']);
+  });
+
   it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {
     const apply = '"Rename 2 columns" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Describe 4 measures" (the line is no longer there) Apply them one at a time.';
     expect(isOverlapError(apply)).toBe(true);
@@ -543,6 +559,11 @@ describe('the reports a change can reach', () => {
   it('says in the confirmation that none of the connected reports uses what the changes touch, and that others may', () => {
     expect(reportsCaution([review({ impact: impact({ reports: [] }) })], reportsSummary({ connected: 2 })))
       .toBe('None of the 2 reports connected to this model in this workspace uses a field that these changes can break or change. Reports elsewhere may.');
+  });
+
+  it('says in the confirmation that no report is connected, rather than "none of the 0 reports"', () => {
+    expect(reportsCaution([review({ impact: impact({ reports: [] }) })], reportsSummary({ connected: 0 })))
+      .toBe('No report in this workspace is connected to this model. Reports elsewhere may use these names.');
   });
 
   it('admits in the confirmation that it could not tell, whenever one of the selected changes cannot be tied to the reports', () => {
