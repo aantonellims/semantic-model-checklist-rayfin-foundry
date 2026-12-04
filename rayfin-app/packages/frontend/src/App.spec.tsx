@@ -475,6 +475,15 @@ describe('the pages of a loaded review', () => {
     expect(within(panel).getByRole('progressbar', { name: 'Checklist progress' })).toBeInTheDocument();
   });
 
+  it('counts a check that a change made out of date as a check to run again, not as an error', async () => {
+    store.saved.sections = [{ ...sections[0], items: FIVE }];
+    store.saved.results = [finding('i01'), { ...finding('i02'), status: 'error', headline: 'The model changed. Run this check again.' }, { ...finding('i03'), status: 'error' }];
+    await openSavedReview();
+    expect(screen.getByText('1 / 5 checks assessed')).toBeVisible();
+    expect(screen.getByText('to run again: 1')).toBeVisible();
+    expect(screen.getByText('error: 1')).toBeVisible();
+  });
+
   it('says how many checks have a result on the Review tab, and which model it is about', async () => {
     store.saved.sections = [{ ...sections[0], items: FIVE }];
     store.saved.results = [finding('i01'), finding('i02'), { ...finding('i03'), status: 'error' }];
