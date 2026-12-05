@@ -749,6 +749,24 @@ test('re-running a check updates the same record and does not inflate counters o
   assert.equal(requests.filter(({ target }) => target.includes('getDefinition')).length, 1);
 });
 
+test('the details of a finding show the DAX of a code block as it is, and its raw HTML as text', async () => {
+  const { ctx } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  output = [tool('record_item_result', {
+    item_id: 'i01', status: 'warn', headline: 'Finding i01', fixable: false,
+    evidence: '- **Seen:** <img src=x onerror=alert(1)> and <b>bold</b>, with a < b in prose',
+    recommendation: "- Use this measure:\n\n```dax\nFILTER ( VALUES ( 'Date'[Date] ), DAY ( 'Date'[Date] ) <= 28 )\n```\n\nand `a <= b` inline.",
+  })];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const html = await itemDetails(ctx, run.id, 'i01');
+  assert.match(html, /DAY \( &#39;Date&#39;\[Date\] \) &lt;= 28 \)/, 'a comparison in a code block is escaped once, so it reads <=');
+  assert.match(html, /<code>a &lt;= b<\/code>/);
+  assert.doesNotMatch(html, /&amp;lt;/, 'nothing is escaped twice');
+  assert.doesNotMatch(html, /<img|<b>bold/, 'raw HTML is never rendered');
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /a &lt; b in prose/);
+});
+
 test('a verdict that counted what is in place is saved with it, reaches the page as parts with what they earn, is sealed with the rest, and is replaced when the check runs again', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
