@@ -585,6 +585,21 @@ test('question preparation records a validated reusable set and later checks rec
   await reviewSection(client, { section: { ...preparation, items: [{ id: 'i71', text: 'Execute questions' }] }, itemIds: ['i71'], questions: cases, model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
   assert.ok(prompt.includes(JSON.stringify(cases)));
   assert.match(prompt, /do not generate a different set/);
+  // The step quotes the sections of Microsoft's Skill that its check uses (i71: writing DAX queries, and what an odd result shape means).
+  assert.match(prompt, /--- From the DAX knowledge, "DAX Queries" ---/);
+  assert.match(prompt, /--- From the test-model workflow, "5\. Fix failures and rerun" ---/);
+});
+
+test('a proposal is told the sections of Microsoft\'s Skill that it follows', async () => {
+  let prompt;
+  globalThis.fetch = async (_url, init) => {
+    prompt ??= JSON.stringify(JSON.parse(init.body).input);
+    return respond([tool('no_fix', { reason: 'Nothing to change.' })]);
+  };
+  await proposeFix(client, { model, item: summarizeItem, finding: { headline: 'Fix ID', evidence: '- ID sums', recommendation: '- Use none' }, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
+  assert.match(prompt, /From the Skill itself, \\"Rules\\"/);
+  assert.match(prompt, /From the TMDL knowledge, \\"Edit safely\\"/);
+  assert.match(prompt, /From the modeling standards, \\"Columns and data types\\"/, 'the standard of the check (i13: summarization)');
 });
 
 test('an unfinished fix cannot expose edits, and no_fix discards any draft edits', async () => {
