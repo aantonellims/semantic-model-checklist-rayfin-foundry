@@ -830,24 +830,28 @@ export function classifyChange(before, after) {
 }
 
 const sigOf = (entry) => SIGNATURES.get(entry) ?? `${entry.kind}|${entry.object}|${entry.added}|${entry.removed}`;
+const changeKey = (entry) => `${entry.kind}\u0000${entry.object}`;
 
-function summarizeOp(base, path, entries, previous) {
+function summarizeOp(base, path, entries, previous, lasting) {
   const known = new Set(previous.map(sigOf));
   const fresh = entries.filter((entry) => !known.has(sigOf(entry)));
-  if (!fresh.length) {
+  const kept = fresh.filter((entry) => lasting.has(changeKey(entry)));
+  if (!kept.length) {
     const undone = previous.length > 0 && entries.length < previous.length;
-    return { ...base, kind: 'none', risk: 'none', object: clipLabel(path), note: undone ? 'This edit undoes an earlier edit' : 'This edit changes nothing' };
+    const note = fresh.length ? 'A later edit undoes this change' : undone ? 'This edit undoes an earlier edit' : 'This edit changes nothing';
+    return { ...base, kind: 'none', risk: 'none', object: clipLabel(path), note };
   }
-  const top = fresh.reduce((best, entry) => (rankOf(entry.risk) > rankOf(best.risk) ? entry : best), fresh[0]);
-  const objects = [...new Set(fresh.map((entry) => entry.object))];
+  const top = kept.reduce((best, entry) => (rankOf(entry.risk) > rankOf(best.risk) ? entry : best), kept[0]);
+  const objects = [...new Set(kept.map((entry) => entry.object))];
   const object = objects.length > 2 ? `${objects.slice(0, 2).join(', ')} and ${objects.length - 2} more` : objects.join(', ');
-  const others = fresh.length - 1;
+  const others = kept.length - 1;
   return { ...base, kind: top.kind, risk: top.risk, object: clipLabel(object), note: others > 0 ? `${top.note} (and ${others} other change${others === 1 ? '' : 's'})` : top.note };
 }
 
 /**
  * Classifies the edits of a proposal. An edit is judged by the changes it adds on top of the edits before it, relative to the original
- * files: an edit that touches a measure added by an earlier edit is still part of a new measure. Never throws for a bad edit: edits that
+ * files: an edit that touches a measure added by an earlier edit is still part of a new measure. Only the changes that are still there once
+ * every edit is made count: a change that a later edit takes back never reaches the model. Never throws for a bad edit: edits that
  * cannot be replayed are reported in `problems` and count as blocked. The edits come back with their own fields plus the classification.
  * @param {Map<string, string>} files the definition the edits were made on
  * @param {Op[]} ops
@@ -874,13 +878,16 @@ export function classifyOps(files, ops) {
     }
   });
 
-  const finalAnalyses = sortedUnion(files, state).filter((path) => files.get(path) !== state.get(path)).map((path) => analyze(path, files.get(path), state.get(path)));
+  const changedPaths = sortedUnion(files, state).filter((path) => files.get(path) !== state.get(path));
+  const finalAnalyses = changedPaths.map((path) => analyze(path, files.get(path), state.get(path)));
   const renames = finalAnalyses.flatMap((analysis) => analysis.renames);
+  // What the model gets once every edit is made: a change that a later edit takes back never reaches it, so no edit is judged by it.
+  const lasting = new Map(changedPaths.map((path, index) => [path, new Set(finalAnalyses[index].entries(renames).map(changeKey))]));
   const last = new Map();
   const classified = steps.map((step) => {
     if (!step.ok) return { ...step.original, kind: 'invalid', risk: 'blocked', object: clipLabel(printable(step.original.path || 'edit', 100)), note: step.message };
     const entries = analyze(step.path, files.get(step.path), step.after).entries(renames);
-    const summary = summarizeOp(step.original, step.path, entries, last.get(step.path) ?? []);
+    const summary = summarizeOp(step.original, step.path, entries, last.get(step.path) ?? [], lasting.get(step.path) ?? new Set());
     last.set(step.path, entries);
     return summary;
   });

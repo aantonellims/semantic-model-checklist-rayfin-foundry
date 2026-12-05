@@ -79,7 +79,7 @@ export const FIX_CONTRACTS = Object.freeze({
 });
 
 /** Raise it when the rules above change in a way that makes a proposal made under the older rules worth making again: those proposals are then shown as out of date. */
-export const FIX_RULES_VERSION = 2;
+export const FIX_RULES_VERSION = 3;
 
 /** Plain words for a kind of change, for the places where a person reads what a check accepts. */
 export const KIND_WORDS = Object.freeze({
