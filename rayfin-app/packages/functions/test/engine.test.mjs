@@ -289,6 +289,8 @@ test('the rules that decide a status say that a result which looks wrong only be
   // A comparison that names no period has one owner: the time-period check drafts the line, the others cite it.
   assert.match(foundryGuidance('i31').how, /This check owns the comparisons that name no period: .* run the growth measure with no date filter and over the latest year of the data; when the two differ, record warn/);
   assert.match(foundryGuidance('i37').how, /A default window that sends a comparison with an earlier period to all dates is the finding of the time-period check \(i31\): one line here, never a status or a draft of its own/);
+  // A rule that a description of the field it names completes is not vague wording.
+  assert.match(foundryGuidance('i37').how, /Read the descriptions of the fields a rule names before calling it vague: a rule whose exception or default the description of one of those fields states .* is clear/);
   assert.match(foundryGuidance('i57').how, /A selection longer than the period compared .* is its documented behaviour, a pass with one line of the evidence; a comparison that names no period .* is the finding of the time-period check \(i31\)/);
   assert.doesNotMatch(foundryGuidance('i57').how, /with that like-for-like measure in the model, counts as done/, 'a documented limit is done, as the documented-caveat rule says');
   assert.match(foundryGuidance('i57').how, /built on the existing prior-period measure \(never a second prior-period measure that returns the same values\)/);
