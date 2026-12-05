@@ -1307,6 +1307,23 @@ The schema apply took a few minutes ("Applying changes ..."). Entering Editing m
 
 **What changed.** Raw HTML is now escaped by the renderer itself (an `html` renderer that returns the tag as text), and nothing is escaped before parsing: a comparison in a code block or an inline code span reads `<=`, prose reads `a < b`, and an image tag with an `onerror` handler or a bold tag in a finding is still shown as text, never rendered. A test saves a finding with both and reads its details (it fails on the previous renderer). Functions 1,541 tests.
 
+### A second round on the sample sales model: from 87.6 % to 94.3 % (2026-12-05, `main` with the branches above, live)
+
+*(One continuous session, recorded with the app and the Power BI service; the model is the sample sales model of the round of 2026-12-04.)*
+
+**Where it started.** After the first round (the prior-year DAX fixed, the evaluation at 91 %), the readiness was **87.6 %, High**: the checks gave 42.0 of 50 (showstoppers 26.3 of 30, important 11.8 of 15, nice to have 3.9 of 5), because nothing had been saved in Prep data for AI (AI data schema 53 %, AI instructions 17 %), two model fixes had only been previewed, and a few warnings were open.
+
+**What was done, all from the pages of the app and the editor of the service.**
+1. *Improve*: the date key (`isKey` on the date column, **Needs review**, no report in the workspace uses the model) and the default row labels of four dimensions (**Safe**), applied together after a backup: 5 files changed as intended, verified.
+2. *Propose all quick wins* (15 findings, three at a time, about a minute and a half). The proposal for the questions the model answers badly was graded **Safe**, 7 descriptions and nothing else (see the entry above for why it read *Needs review* before); with the row label of the promotion dimension and a description that maps NYC to New York, the three were applied together: 4 files changed as intended, verified.
+3. The apply made the drafts out of date; *Propose all quick wins* made them again on the new version (12, about a minute).
+4. In the Power BI service (the model's page in **Editing** mode, *Prep data for AI*): the scope paragraph that the finding of `i16` drafted and the drafts of `i30`, `i31`, `i32`, `i34` and `i35`, pasted together in *Add AI instructions* (5,815 of 10,000 characters), and, in *Simplify the data schema*, the five hidden sales columns that the measures depend on (they stay hidden in reports). The schema took about three minutes to save; the service wrote the culture part and the markers described above.
+5. *Reload the model* recognised a Prep data for AI change and listed **58 checks** to run again (the AI scope changed, so most of the review); **Re-run the affected checks** took about 10 minutes, three at a time: **37 pass, 11 warn, 0 fail**, checks **47.1 of 50** (AI data schema 53 % → 96 %, AI instructions 17 % → 89 %).
+6. `i57` (prior-year comparisons include 29 February at the calendar edge) was ticked **Keep as is**, since a whole-calendar comparison is the policy here: **48.4 of 50**.
+7. The evaluation, out of date after the changes, was run again on the same 25 questions: **92 %** (21 pass completely; it was 91 %).
+
+**Result.** Readiness **94.3 %, High** (showstoppers 29.5 of 30, evaluation 45.9 of 50, important 14.5 of 15, nice to have 4.4 of 5). The 11 warnings that remain: verified answers and example prompts (`i24`, `i23`: they are set up on report visuals and with the users, and no report uses the model yet), synonyms to confirm with the users (`i10`), a holiday-season date range to decide (`i77`), two column descriptions (`i09`), AI instructions that repeat some guidance (`i37`: five drafts and the scope were pasted together), the five hidden columns now in the AI schema (`i17` prefers the measures over raw columns, where `i18` asked for the columns the measures depend on), year-over-year values when there are no current sales (`i67`), questions the model cannot answer for want of data (`i75`), one Best Practice Analyzer rule (`i02`) and `i57`, kept as it is.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

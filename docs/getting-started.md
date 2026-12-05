@@ -139,6 +139,11 @@ If you saved a draft in Power BI (in Prep data for AI: the AI instructions, the 
 Review page alone would judge the model as it was loaded. Any other change made outside the app needs a new review (**Load model**). A check that you
 ticked **Done** says *Not re-verified* until a run confirms it.
 
+Apply the model changes first and paste the drafts after: an apply makes the drafts *out of date*, and **Propose all quick wins** refreshes them on
+the new version. Several AI-instruction drafts go into the one *Add AI instructions* box (10,000 characters at most), so paste them one after the
+other. In the Power BI service, **Prep data for AI** is on the ribbon of the model's page in **Editing** mode only (switch *Viewing* to *Editing* at
+the top right); saving the AI data schema takes a few minutes. Switch back to *Viewing* when you are done.
+
 ## 7. Test it with questions
 
 Open the **Evaluate** tab. A separate agent plays the AI assistant: it sees only what the model shows to AI, answers business questions without
