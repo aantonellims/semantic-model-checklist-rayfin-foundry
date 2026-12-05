@@ -92,8 +92,16 @@ export const KIND_WORDS = Object.freeze({
 /** Spacing and line breaks change nothing: they never make a change off topic, and never count as a fix either. */
 const NEUTRAL = new Set(['formatting', 'none']);
 
-/** The text of a checklist item without the warning sign that marks a critical one. */
-export const plainTitle = (text) => String(text ?? '').replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '').trim().slice(0, 160);
+/** The longest title a check is shown with: every title of the checklist fits (the longest is about 260 characters), as on the Review page. */
+const TITLE_MAX = 300;
+
+/** The text of a checklist item without the warning sign that marks a critical one; a text longer than a title can be is cut at a word, with an ellipsis. */
+export const plainTitle = (text) => {
+  const title = String(text ?? '').replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '').trim();
+  if (title.length <= TITLE_MAX) return title;
+  const cut = title.slice(0, TITLE_MAX - 1);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), TITLE_MAX / 2)).replace(/[\s,;:(]+$/u, '')}…`;
+};
 
 export const contractOf = (itemId) => FIX_CONTRACTS[itemId];
 export const canFixInDefinition = (itemId) => Object.hasOwn(FIX_CONTRACTS, itemId);

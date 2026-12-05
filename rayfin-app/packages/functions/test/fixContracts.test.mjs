@@ -160,6 +160,11 @@ test('plain words for lists of kinds and for the title of a critical check', () 
   assert.equal(wordsOf(['hidden', 'rename', 'description', 'rename']), 'showing or hiding fields, names and descriptions');
   assert.equal(plainTitle('⚠️Use star schema with clear fact and dimension tables'), 'Use star schema with clear fact and dimension tables');
   assert.equal(plainTitle('  🚫DO NOT add instructions'), 'DO NOT add instructions');
+  // The longest titles of the checklist are shown whole, as on the Review page: one of 171 characters was cut to "... or to a de".
+  const term = 'Filter values and business terms resolve: what users type (categories, regions, product names, a period such as "holiday season") maps to real values or to a defined range';
+  assert.equal(plainTitle(term), term);
+  const long = plainTitle(`${'word '.repeat(80)}end`);
+  assert.ok(long.length <= 300 && long.endsWith('word…'), 'a text longer than any title is cut at a word, with an ellipsis');
 });
 
 const PATH = 'definition/tables/Plants.tmdl';
