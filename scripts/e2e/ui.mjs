@@ -37,15 +37,16 @@ export function expect(condition, message) {
 }
 
 /**
- * The score of the readiness card as the card says it: "74 %" once an evaluation counts, and "37 of 50" before (the checks alone earn up to 50 of the 100 points).
+ * The score of the readiness card as the card says it: "74.3 %" once an evaluation counts, and "37.5 of 50" before (the checks alone earn up to 50 of the 100 points;
+ * the card gives one decimal, and a page built before that gave whole numbers).
  * `points` are the points on the scale of 100, which is what the cap ("held at 79 or less") and the bands are about: "37 of 50" is 37 points, not 74.
  * `percent` is the share of what the card can earn, to read how much of it is done.
  */
 export function readScore(text) {
-  const outOf = /(\d+)\s+of\s+(\d+)/.exec(String(text ?? ''));
+  const outOf = /(\d+(?:\.\d+)?)\s+of\s+(\d+)/.exec(String(text ?? ''));
   if (outOf && Number(outOf[2]) > 0) return { points: Number(outOf[1]), outOf: Number(outOf[2]), percent: Math.round((Number(outOf[1]) / Number(outOf[2])) * 100), text: `${outOf[1]} of ${outOf[2]}` };
-  const percent = /(\d+)\s*%/.exec(String(text ?? ''));
-  return percent ? { points: Number(percent[1]), outOf: 100, percent: Number(percent[1]), text: `${percent[1]} %` } : undefined;
+  const percent = /(\d+(?:\.\d+)?)\s*%/.exec(String(text ?? ''));
+  return percent ? { points: Number(percent[1]), outOf: 100, percent: Math.round(Number(percent[1])), text: `${percent[1]} %` } : undefined;
 }
 
 const RANK = { pass: 3, not_applicable: 3, warn: 2, fail: 1, error: 0, '': 0 };
