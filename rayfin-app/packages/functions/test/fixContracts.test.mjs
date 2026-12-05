@@ -126,6 +126,18 @@ test('default summarization, names with their references, and a hidden field cou
   assert.equal(judgeChanges('i01', hidden).ok, false, 'hiding a field is a companion of a star schema fix, never the fix');
 });
 
+test('a DAX fix may correct the description of the measure it changes, and hiding a calendar column of a fact fixes the slicing check', () => {
+  const files = before();
+  files.set('definition/tables/Plants.tmdl', PLANTS.replace("\tmeasure 'Total Units' = SUM(Production[Units])", "\t/// Units produced at the latest date of the selection.\n\tmeasure 'Total Units' = CALCULATE(SUM(Production[Units]), LASTDATE('Date'[Date]))"));
+  const rewritten = classifyChange(before(), files);
+  assert.deepEqual([...new Set(rewritten.map((change) => change.kind))].sort(), ['dax', 'description']);
+  for (const id of ['i57', 'i58', 'i69']) assert.equal(judgeChanges(id, rewritten).ok, true, id);
+  assert.equal(judgeChanges('i57', redescribed()).ok, false, 'a description alone is not a fix of a measure that returns wrong results');
+  const hidden = changed('definition/tables/Plants.tmdl', '\tcolumn Name\n', '\tcolumn Name\n\t\tisHidden\n');
+  assert.equal(judgeChanges('i69', hidden).ok, true);
+  assert.match(groundingOf('i69', judgeChanges('i69', hidden)).limit, /deselect it in Prep data for AI as well/);
+});
+
 test('whitespace changes and changes the app never applies do not decide whether the edits are a fix', () => {
   const spacing = new Map(before());
   spacing.set('definition/tables/Plants.tmdl', PLANTS.replace('\tcolumn Name', '    column Name'));

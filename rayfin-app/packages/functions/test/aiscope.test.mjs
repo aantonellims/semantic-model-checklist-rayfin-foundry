@@ -205,9 +205,19 @@ test('synonyms, row labels and summarization are counted for the objects in scop
 
   const summarization = describeAiFacts(prepared, info, ['i13']);
   assert.match(summarization, /of 5 in-scope numeric columns, 4 are summed .*, 1 set to none and 0 use another aggregation\./);
-  assert.match(summarization, /name or the key flag says they should not be added up .*: Lines\[LineID\] \(sum\), ProductionLog\[ScrapRate\] \(default\), ProductionLog\[Year\] \(sum\)\./);
+  assert.match(summarization, /the name, the key flag or a percentage format says they should not be added up .*: Lines\[LineID\] \(sum\), ProductionLog\[ScrapRate\] \(default\), ProductionLog\[Year\] \(sum\)\./);
+  assert.match(summarization, /The other summed numeric columns, which nothing marks \(1\): ProductionLog\[Qty\] \(sum\)\. Decide for every summed column, both lists included/, 'the agent judges every summed column, not only the ones a name marks');
   assert.match(summarization, /The model discourages implicit measures, so a wrong default matters less/);
   assert.doesNotMatch(summarization, /sls_amt|CustKey/);
+  // A rate that no word of its name marks is known by its percentage format; a % inside quotes is literal text.
+  const percent = new Map(prepared);
+  const log = [...percent.keys()].find((path) => path.endsWith('ProductionLog.tmdl'));
+  percent.set(log, percent.get(log).replace(/column Qty\n/, 'column Qty\n\t\tformatString: 0.0%\n'));
+  assert.match(describeAiFacts(percent, info, ['i13']), /ProductionLog\[Qty\] \(sum\) \[shown as a percentage\][^]*nothing marks \(0\): none/);
+  // The scope of a definition is cached by its Map: a changed definition is a new Map.
+  const quoted = new Map(percent);
+  quoted.set(log, percent.get(log).replace('formatString: 0.0%', 'formatString: 0" %"'));
+  assert.match(describeAiFacts(quoted, info, ['i13']), /nothing marks \(1\): ProductionLog\[Qty\] \(sum\)\./);
 });
 
 test('the checks that count something tell the agent what to report as progress, and the description check says exactly which numbers', () => {
@@ -374,12 +384,15 @@ test('the hygiene checks that could never pass now say what a pass, a warn and a
   assert.match(how('i12'), /discourageImplicitMeasures/);
   assert.match(how('i13'), /When the model sets discourageImplicitMeasures a wrong default matters less: a warn at most/);
   assert.match(how('i17'), /Judge what is SELECTED: whether an object that people need is missing from the selection belongs to the check about fields needed by the questions \(i21\)/);
-  assert.match(how('i17'), /roughly a third or more of the selected columns and measures are technical or helper objects/);
+  assert.match(how('i17'), /fail = roughly a third or more of the objects that reach the AI \(the saved selection, or the visible fields when none was saved\) are technical or helper columns/);
+  assert.match(how('i17'), /Helper measures and duplicate measures are judged by the checks of their own \(i19, i20\): at most one line here, never counted/, 'one helper measure is never counted by two checks');
   assert.match(how('i21'), /Judge it by the questions that can no longer be answered/);
   assert.match(how('i65'), /Whether a time-intelligence measure returns the right value belongs to the check of the key measures \(i57\)/);
   assert.match(how('i69'), /A measure that is wrong for another reason .* belongs to the check of the key measures \(i57\): do not repeat it here/);
   assert.match(how('i69'), /a Year or Month column next to the Date table\) that is in scope, that column too/);
   assert.match(how('i72'), /a term that is ambiguous or undefined .* belongs to the checks about synonyms, questions the model answers poorly and business terms/);
-  assert.match(how('i74'), /pass = every query returned in under 1 second on its second run/);
+  assert.match(how('i74'), /pass = every query is under 1 second on its faster run by that evidence, and none timed out/);
+  assert.match(how('i74'), /A request time above 1 second without executionTimeMs .* says nothing about the engine/s, 'the overhead of the REST API is never taken for a slow model');
+  assert.match(how('i74'), /When the speed of a query could not be established by that evidence, record not_applicable with the headline "Query speed could not be measured in this run"/, 'a missing timing is never a warning');
   assert.match(how('i74'), /The cold cache cannot be tested here: it is never a finding/);
 });

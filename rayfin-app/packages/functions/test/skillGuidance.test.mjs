@@ -31,6 +31,9 @@ test('a proposal quotes the rules for any change and the workflow of its kind, a
   assert.match(draft, /User-configured/, 'the route of a setting the user configures');
   assert.match(draft, /Never invent business definitions/);
   assert.doesNotMatch(draft, /Rules that break loading/, 'a draft edits no TMDL');
+  const descriptions = proposalSkillGuidance('i09', false);
+  assert.match(descriptions, /Don't polish descriptions on a model with a broken foundation/, 'the Skill quotes its order of work for descriptions');
+  assert.match(descriptions, /this proposal fixes its own finding on the model as it is, and another finding that is still open is never a reason to refuse it/, 'that order never blocks the fix of this finding');
 });
 
 test('a section ends at the next heading of its level, and a heading inside a code block is not one', () => {

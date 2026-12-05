@@ -43,6 +43,8 @@ export function routeOf(itemId: string, fixable: boolean): Route {
   if (n >= 23 && n <= 27) return 'user-config';
   if (n === 28) return edit ? 'agent-editable' : 'user-config';
   if (n >= 30 && n <= 38) return 'user-config';
+  // The baseline test before AI instructions finds what Prep data for AI has to close: a Data Agent over a semantic model passes no instruction of its own to the DAX it writes.
+  if (n === 40) return 'user-config';
   if (n >= 39 && n <= 44) return 'data-agent';
   if (n >= 45 && n <= 54) return 'process';
   if (n >= 57 && n <= 75) return edit ? 'agent-editable' : 'process';

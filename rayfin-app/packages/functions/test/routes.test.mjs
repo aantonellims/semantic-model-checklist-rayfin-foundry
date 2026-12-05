@@ -50,7 +50,8 @@ test('the sets the Prep for AI code already keeps agree with the routes', () => 
 });
 
 test('Data Agent settings, and the visibility of fields a verified answer needs, have their own routes', () => {
-  for (const id of ['i22', 'i39', 'i40', 'i41', 'i42', 'i43', 'i44', 'i55', 'i56']) assert.equal(routeOf(id, true), 'data-agent', id);
+  for (const id of ['i22', 'i39', 'i41', 'i42', 'i43', 'i44', 'i55', 'i56']) assert.equal(routeOf(id, true), 'data-agent', id);
+  assert.equal(routeOf('i40', true), 'user-config', 'what the baseline test finds is closed in Prep data for AI: the Data Agent passes no instruction of its own to the DAX of a semantic model');
   assert.equal(routeOf('i28', true), 'agent-editable');
   assert.equal(routeOf('i28', false), 'user-config');
   for (const id of ['i16', 'i29', 'i45', 'i46', 'i47', 'i50', 'i53', 'i54']) assert.equal(routeOf(id, true), 'process', id);

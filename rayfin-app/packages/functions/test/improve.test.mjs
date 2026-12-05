@@ -12,6 +12,7 @@ import {
   improveState, modelWrites, previewSharedProposal,
 } from '../dist/improve.js';
 import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js';
+import { duplicatedProperties } from '../dist/core/changeSet.js';
 import { loadSnapshot } from '../dist/review.js';
 import { listProposals, listBackups, loadOperation, saveOperation } from '../dist/improveStore.js';
 
@@ -536,6 +537,20 @@ test('proposals that change the same lines do not stop each other: the ones that
   assert.match(applied.detail, /^items:i13,i09$/);
   assert.deepEqual(body.state.proposals.map((proposal) => proposal.id), [overlapping.proposalId], 'what was left out stays in the list, to be proposed again');
   assert.equal(body.state.proposals[0].stale, true, 'and it is out of date now that the model changed');
+});
+
+test('two proposals that set the same property through the same text do not state it twice: the second is left for the next round', async () => {
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i02', 'warn', true);
+  addFinding('i06', 'warn', true);
+  const hideId = () => edit('column ID\n\t\tdataType: int64\n', 'column ID\n\t\tdataType: int64\n\t\tisHidden\n');
+  const first = await proposeEdit(ctx, runId, 'i02', [hideId(), finish('Hides the ID')]);
+  const again = await proposeEdit(ctx, runId, 'i06', [hideId(), finish('Hides the unused ID')]);
+  const exported = JSON.parse(await improveExport(ctx, runId, [selection(first), selection(again)], token)).export;
+  assert.deepEqual(exported.included, [first.proposalId]);
+  assert.match(exported.skipped[0].reason, /^It changes lines that "[^"]+" also change, so it cannot go in together with it\./);
+  assert.deepEqual(duplicatedProperties(['table T', '\tcolumn A', '\t\tisHidden', '\t\tdataType: int64', '\t\tisHidden', '\tcolumn B', '\t\tisHidden', ''].join('\n')), ['column A: isHidden']);
+  assert.deepEqual(duplicatedProperties(SALES), []);
 });
 
 test('applying is refused unless the deployment allows it, the model name is typed and the proposals are current', async () => {

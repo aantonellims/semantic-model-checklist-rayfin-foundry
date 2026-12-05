@@ -140,7 +140,8 @@ test('settings saved in Prep data for AI in the Power BI service are read from t
   ]);
   const config = readPrepForAi(files);
   assert.equal(config.instructions, 'Revenue means [Revenue].\n"Last year" is the previous calendar year.');
-  assert.deepEqual([config.instructionsSource, config.schemaSource, config.linguisticPath, config.copilotTooling], ['linguistic', 'linguistic', 'definition/cultures/en-US.tmdl', true]);
+  assert.deepEqual([config.instructionsSource, config.schemaSource, config.linguisticPath, config.copilotTooling], ['linguistic', 'linguistic', 'definition/cultures/en-US.tmdl', false], 'the bare CopilotTooling marker of the service is not the Copilot tooling experience');
+  assert.match(describePrepForAi(new Map([...files, ['definition.pbism', json({ settings: { qnaEnabled: true } })]])), /Q&A \(definition\.pbism settings\.qnaEnabled\): on\. Prep data for AI is saved in the linguistic schema of this model, which relies on Q&A .*Q&A has to stay on\./, 'a model prepared in the service is never told that Q&A is not required');
   const sales = config.schema.find((table) => table.name === 'Sales');
   assert.deepEqual([sales.visibility, sales.synonyms], ['Visible', 1], 'the table was chosen in Prep data for AI, and only an authored term is a synonym');
   assert.deepEqual(sales.columns.map((column) => [column.name, column.visibility]), [['Amount', 'Hidden'], ['Key', 'Hidden']]);
@@ -194,8 +195,8 @@ test('a model is on the Copilot tooling experience when it has Copilot parts or 
   assert.doesNotMatch(describePrepForAi(off), /normal state of this model/);
   assert.match(describePrepForAi(new Map([...annotated, ['definition.pbism', json({ settings: { qnaEnabled: false } })]])), /normal state of this model/);
   assert.match(foundryGuidance('i78').how, /When the model uses the Copilot tooling experience, Q&A does not apply[\s\S]*Record not_applicable[\s\S]*never recommend turning Q&A on/);
-  assert.match(foundryGuidance('i78').how, /February 2027/);
-  assert.doesNotMatch(foundryGuidance('i78').how, /December 2026/);
+  assert.match(foundryGuidance('i78').how, /December 2026 on the Data Agent pages, February 2027 on the Q&A pages; a replacement setting will then support instance value indexing/);
+  assert.match(foundryGuidance('i78').how, /a model whose AI instructions or AI data schema are saved in the linguistic schema, definition\/cultures, does not use it: it relies on Q&A/);
 });
 
 test('the digest shows the AI instructions as data, line by line, so nothing in them can pass for the prompt', () => {
@@ -353,7 +354,18 @@ test('the Prep for AI items are restated for Foundry: nothing in them calls the 
   assert.match(foundryGuidance('i24').how, /COULD NOT BE READ, record warn.*never say that none exist/);
   assert.match(foundryGuidance('i24').how, /only for a model that uses the large semantic model storage format; when Prep data for AI > Verified answers is greyed out under a banner that asks for it, the banner's button turns that format on first/, 'the prerequisite that stopped the first verified answers of the demo model');
   assert.match(foundryGuidance('i24').how, /no ranking phrase on a visual that lists every member when the instructions cap rankings\) and that cannot be read as a count when the visual shows a rate/, 'what the review of the first five answers of the demo model found');
-  assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers \(the digest says none exist\) = not_applicable; when the digest says they COULD NOT BE READ, record warn and say so\./);
+  assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers \(the digest says none exist\) = not_applicable; when the digest says they COULD NOT BE READ, record not_applicable and say in one line that they could not be tested for that reason\./);
+  // One failure to read the verified answers is one finding: the check that assesses them owns it, and the others are not assessed rather than six warnings.
+  for (const id of ['i25', 'i26', 'i27', 'i28', 'i29', 'i38', 'i50']) {
+    assert.match(foundryGuidance(id).how, /COULD NOT BE READ[^.]*record not_applicable/, id);
+    assert.doesNotMatch(foundryGuidance(id).how, /COULD NOT BE READ, record warn/, id);
+  }
+  assert.match(foundryGuidance('i24').how, /each with 5-7 complete trigger questions that mix formal and conversational phrasing \(Microsoft recommends five to seven/, 'a drafted answer passes the trigger check it is judged by');
+  assert.match(foundryGuidance('i25').how, /fail = triggers that are fragments or so vague that they could match the question of another answer/, 'the showstopper fails for a wrong answer, not for a missed match');
+  assert.match(foundryGuidance('i22').how, /those marked Visible and those left on Auto that the model does not hide/, 'Auto tables are available to the AI');
+  assert.match(foundryGuidance('i18').how, /never follow the expression of a calculated table or a calculated column/);
+  assert.match(foundryGuidance('i21').how, /never recommend unhiding a key or an id in the model/);
+  assert.match(foundryGuidance('i17').how, /never "set to Auto" or "reset to follow the model visibility"/);
   assert.match(foundryGuidance('i22').how, /no Data Agent was supplied for this review: record not_applicable/);
   // Checks that only add a step keep the restated shared text.
   assert.match(foundryGuidance('i18').how, /^RUN dependency tracing:.*via run_dax.*Then compare with the AI data schema/s);
@@ -485,6 +497,10 @@ test('the authoring workflow notes reach the checks they belong to: descriptions
   assert.match(foundryGuidance('i17').how, /The objects that a selected measure depends on .* are not noise.*never recommend excluding it/s, 'following the advice of i18 never makes i17 warn');
   assert.match(foundryGuidance('i17').how, /^Assess the AI data schema selection/, 'the override text is kept ahead of the appendix');
   assert.match(foundryGuidance('i03').how, /never present it as the output of the Semantic Model Memory Analyzer notebook/);
+  assert.match(foundryGuidance('i06').how, /marked as its table's key \(isKey\) .* it is never an unused column/s, 'a hidden key is row identity, not clutter');
+  assert.match(foundryGuidance('i06').how, /A few unused hidden columns on small dimension tables .* the status stays pass/s);
+  assert.match(foundryGuidance('i09').how, /the calculation is what is wrong: that belongs to the checks of DAX/, 'a wrong measure is never documented in its description');
+  assert.match(foundryGuidance('i01').how, /measure with run_dax, in one query, whether the column that would be on the one side is unique and has no blank/, 'the fix of a relationship is prepared from measured keys');
 });
 
 test('the AI readiness checks that judge the configuration get its digest, and a verdict on the Q&A setting is never offered as a file fix', async () => {

@@ -138,10 +138,30 @@ test('the selection of the Data Agent is compared with the AI data schema of the
   const digest = describeDataAgent(agent(), { id: MODEL, files: modelFiles });
   assert.match(digest, /Selection of "Plant ops" compared with this model's AI data schema:/);
   assert.match(digest, /Tables selected in the Data Agent but excluded from the model's AI data schema: Sales\./);
-  assert.match(digest, /Tables selected in the Data Agent that the model does not have \(renamed or deleted since\): Machines\./);
+  assert.match(digest, /Tables selected in the Data Agent that the model does not have \(deleted since\): Machines\./);
   assert.match(digest, /Tables available in the AI data schema but not selected in the Data Agent: Vendors, Customers\./);
   assert.match(digest, /Columns and measures selected in the Data Agent but excluded from the AI data schema: Plants\[Count\]\./);
   assert.match(digest, /available in the AI data schema \(in tables the Data Agent selects\) but not selected in the Data Agent: Plants\[Region\]\./);
+});
+
+test('a field renamed in the model after the Data Agent saved its selection is matched by its id, never reported as left out', () => {
+  // Seen on a real Data Agent: its datasource.json keeps the old display name of each object and the model object's lineage tag as its id.
+  const renamedModel = new Map(Object.entries({
+    'definition/tables/Plants.tmdl': tmdl('table Plants', '\tlineageTag: t-plants', '', '\tcolumn \'Plant Name\'', '\t\tlineageTag: t-name', '', '\tcolumn Region', '\t\tlineageTag: t-region', ''),
+  }));
+  const source = json({
+    artifactId: MODEL, displayName: 'Plant ops', type: 'semantic_model',
+    elements: [{ id: 't-plants', is_selected: true, display_name: 'Plants', type: 'semantic_model.table', children: [
+      { id: 't-name', is_selected: true, display_name: 'Name', type: 'semantic_model.column' },
+      { id: 't-region', is_selected: true, display_name: 'Region', type: 'semantic_model.column' },
+      { id: 't-gone', is_selected: true, display_name: 'Old', type: 'semantic_model.column' },
+    ] }],
+  });
+  const digest = describeDataAgent(new Map([['Files/Config/draft/stage_config.json', stage('')], ['Files/Config/draft/semantic-model-Plant ops/datasource.json', source]]), { id: MODEL, files: renamedModel });
+  assert.match(digest, /selected in the Data Agent under an older name \(renamed in the model after the Data Agent's selection was saved; matched by their id, so they ARE selected[^)]*\): Plants\[Name -> Plant Name\]\./);
+  assert.match(digest, /Columns and measures selected in the Data Agent that the model no longer has \(deleted since\): Plants\[Old\]\./);
+  assert.match(digest, /available in the AI data schema \(in tables the Data Agent selects\) but not selected in the Data Agent: none\./, 'the renamed column is selected, not missing');
+  assert.match(digest, /Data source instructions, description and example queries: not supported for a semantic model/);
 });
 
 test('a Data Agent that points at another model is not compared, and a model without a saved AI schema counts every visible object as available', () => {

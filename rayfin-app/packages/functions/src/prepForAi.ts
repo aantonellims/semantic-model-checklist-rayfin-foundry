@@ -244,12 +244,13 @@ function schemaFromLinguistic(settings: LinguisticSettings, objects: ModelObject
  * Whether the model is prepared with the Copilot tooling experience: Prep data for AI saves its configuration in the Copilot/ parts, and Power BI notes
  * it in the tooling annotation of model.tmdl. The Power BI service then shows the Q&A switch of the model as unavailable ("Q&A is unavailable when using
  * the Copilot tooling experience": the box is disabled and unchecked) and Prep data for AI is authored without it, so Q&A being off is the normal state
- * of such a model and not a gap. Microsoft's documentation of Prep data for AI still says that Q&A must be on; the product does not follow it.
+ * of such a model and not a gap. Microsoft's documentation of Prep data for AI still says that Q&A must be on; the product does not follow it. Prep data for AI in the
+ * Power BI service writes a bare `CopilotTooling` marker in the same annotation and saves in the linguistic schema, which relies on Q&A: that marker is not this experience.
  */
 export function usesCopilotTooling(files: Map<string, string>): boolean {
   const parts = indexParts(files);
   if ([...parts.keys()].some((key) => key.startsWith('copilot/'))) return true;
-  return [...parts].some(([key, part]) => /(^|\/)model\.tmdl$/.test(key) && /annotation\s+PBI_ProTooling\s*=[^\r\n]*CopilotTooling/i.test(part.content));
+  return [...parts].some(([key, part]) => /(^|\/)model\.tmdl$/.test(key) && /annotation\s+PBI_ProTooling\s*=[^\r\n]*CopilotTooling_PrepDataForAI/i.test(part.content));
 }
 
 function visibilityOf(value: unknown): Visibility {
@@ -606,7 +607,7 @@ function noAnswers(config: PrepForAiConfig): string {
   const why = config.service?.state === 'unavailable'
     ? `Power BI's own export of them could not be read (${config.service.reason ?? 'it did not answer'})`
     : 'Power BI\'s own export of them was not read for this review (the model was loaded before the app read it: loading the model again reads it)';
-  return `- Verified answers: COULD NOT BE READ. The definition API does not return the verified answers that were created in Power BI, and ${why}. Whether the model has verified answers is therefore unknown: say "could not be read" in every check about them, never state that none exist, never recommend creating them as if there were none, and ask the person to look at Prep data for AI > Verified answers.`;
+  return `- Verified answers: COULD NOT BE READ. The definition API does not return the verified answers that were created in Power BI, and ${why}. Whether the model has verified answers is therefore unknown: never state that none exist and never recommend creating them as if there were none. The check that assesses the verified answers says that they could not be read and asks the person to look at Prep data for AI > Verified answers; each of the other checks about them records not_applicable and says in one line that it could not be assessed for that reason.`;
 }
 
 function describeAnswers(config: PrepForAiConfig, objects: ModelObjects, schema: SchemaIndex | undefined): string[] {
@@ -681,7 +682,7 @@ function describeSchema(tables: SchemaTable[], objects: ModelObjects, source: Pr
   const lines = [
     source === 'linguistic'
       ? `- AI data schema (saved in Prep data for AI in the Power BI service, read from the visibility of each object in the linguistic schema; an object with no visibility there follows the model): ${tables.length} tables listed. Tables ${breakdown(tables)}; columns ${breakdown(columns)}; measures ${breakdown(measures)}. Visible = selected for the AI, Hidden = excluded, Auto = left to the default.`
-      : `- AI data schema (Copilot/schema.json): ${tables.length} tables listed. Tables ${breakdown(tables)}; columns ${breakdown(columns)}; measures ${breakdown(measures)}. Visible = selected for the AI, Hidden = excluded, Auto = left to the default.`,
+      : `- AI data schema (Copilot/schema.json): ${tables.length} tables listed. Tables ${breakdown(tables)}; columns ${breakdown(columns)}; measures ${breakdown(measures)}. Visible = selected for the AI, Hidden = excluded, Auto = left to the default; an object the file does not list follows the model (visible in the model = available to the AI).`,
     `  Objects with synonyms: ${tables.filter((table) => table.synonyms).length} tables, ${columns.filter((column) => column.synonyms).length} columns, ${measures.filter((measure) => measure.synonyms).length} measures.`,
   ];
   if (renamed.length) lines.push(`  ${renamed.length === 1 ? '1 object has' : `${renamed.length} objects have`} an older name in the file than in the model (renamed since the selection was saved; matched by id). The lists below use the current model names: ${names(renamed, 6)}.`);
@@ -700,7 +701,21 @@ function describeSchema(tables: SchemaTable[], objects: ModelObjects, source: Pr
     ...entry.columns.filter((column) => notExcluded(column.object) && column.hidden).map((column) => label({ table: entry.name, name: column.name })),
     ...entry.measures.filter((measure) => notExcluded(measure.object) && measure.hidden).map((measure) => label({ table: entry.name, name: measure.name })),
   ]);
-  lines.push(`  Hidden in the model (isHidden) but not excluded from the AI schema: ${modelHidden.length ? names(modelHidden, 25) : 'none'}.`, '  Per table, with the columns and measures that are not excluded:');
+  lines.push(`  Hidden in the model (isHidden) but not excluded from the AI schema: ${modelHidden.length ? names(modelHidden, 25) : 'none'}.`);
+  // An object that the selection does not list follows the model: a measure that is visible in the model is available to the AI, and never in doubt.
+  const listed = new Set(view.flatMap((entry) => [
+    `table|${lower(entry.name)}`,
+    ...entry.columns.map((column) => `${lower(entry.name)}|${lower(column.name)}`),
+    ...entry.measures.map((measure) => `${lower(entry.name)}|${lower(measure.name)}`),
+  ]));
+  const unlisted = [...objects.tables.values()].flatMap((table) => {
+    if (!listed.has(`table|${lower(table.name)}`)) return table.hidden ? [] : [`table ${table.name}`];
+    return [...table.columns.values(), ...table.measures.values()]
+      .filter((entry) => !entry.hidden && !listed.has(`${lower(table.name)}|${lower(entry.name)}`))
+      .map((entry) => label({ table: table.name, name: entry.name }));
+  });
+  if (unlisted.length) lines.push(`  Not listed in the selection, so they follow the model (visible in the model, so available to the AI): ${names(unlisted, 25)}.`);
+  lines.push('  Per table, with the columns and measures that are not excluded:');
   for (const entry of view.slice(0, 60)) {
     if (entry.table.visibility === 'Hidden') {
       lines.push(`  - ${entry.name}: excluded entirely`);
@@ -744,6 +759,14 @@ export function aiSchemaSelection(files: Map<string, string>): { saved: boolean;
     const name = own?.name ?? table.name;
     tables.set(lower(name), { name, excluded: table.visibility === 'Hidden', columns: side('column', table.columns), measures: side('measure', table.measures) });
   }
+  // What the selection does not list follows the model, as the AI sees it: available unless the model hides it.
+  for (const table of objects.tables.values()) {
+    const entry = tables.get(lower(table.name)) ?? { name: table.name, excluded: table.hidden, columns: new Map(), measures: new Map() };
+    for (const [kind, items] of [['columns', table.columns], ['measures', table.measures]] as const) {
+      for (const object of items.values()) if (!entry[kind].has(lower(object.name))) entry[kind].set(lower(object.name), { name: object.name, excluded: object.hidden });
+    }
+    tables.set(lower(table.name), entry);
+  }
   return { saved: true, tables };
 }
 
@@ -779,7 +802,7 @@ function describeStorageModes(objects: ModelObjects): string {
  * The Q&A line of the digest. With the Copilot tooling experience Q&A does not apply, and the line says so in the words the portal uses, because an agent
  * that is only told that Q&A is off turns it into a prerequisite that every Prep for AI check repeats ("enable Q&A"), which the service does not allow.
  */
-export function describeQna(config: Pick<PrepForAiConfig, 'qnaEnabled' | 'copilotTooling'>): string {
+export function describeQna(config: Pick<PrepForAiConfig, 'qnaEnabled' | 'copilotTooling'> & Partial<Pick<PrepForAiConfig, 'instructionsSource' | 'schemaSource'>>): string {
   const value = config.qnaEnabled === undefined ? 'not set in the definition' : config.qnaEnabled ? 'on' : 'OFF';
   if (config.copilotTooling) {
     const experience = 'This model is prepared with the Copilot tooling experience (it has Copilot/ parts or the tooling annotation of model.tmdl). In that experience the Power BI service shows the Q&A switch of the model as unavailable ("Q&A is unavailable when using the Copilot tooling experience"; the box is disabled) and Prep data for AI is authored without Q&A.';
@@ -787,7 +810,9 @@ export function describeQna(config: Pick<PrepForAiConfig, 'qnaEnabled' | 'copilo
       ? 'Q&A being on does no harm, and it is not required.'
       : 'Q&A being off is the normal state of this model: it is not a gap, it is not a prerequisite of anything in this checklist, and it can never be recommended (the setting cannot be turned on).'}`;
   }
-  return `- Q&A (definition.pbism settings.qnaEnabled): ${config.qnaEnabled === undefined ? 'not set in the definition (Microsoft documents it as on by default for Import and Direct Lake models)' : config.qnaEnabled ? 'on' : 'OFF. This model does not use the Copilot tooling experience, and Microsoft documents Q&A as required there to author verified answers and AI instructions (the Prep for AI tabs are disabled otherwise) and for instance value indexing'}.`;
+  const linguistic = config.instructionsSource === 'linguistic' || config.schemaSource === 'linguistic'
+    ? ' Prep data for AI is saved in the linguistic schema of this model, which relies on Q&A (Microsoft: "You must enable Power BI Q&A on your semantic model"): Q&A has to stay on.' : '';
+  return `- Q&A (definition.pbism settings.qnaEnabled): ${config.qnaEnabled === undefined ? 'not set in the definition (Microsoft documents it as on by default for Import and Direct Lake models)' : config.qnaEnabled ? 'on' : 'OFF. This model does not use the Copilot tooling experience, and Microsoft documents Q&A as required there to author verified answers and AI instructions (the Prep for AI tabs are disabled otherwise) and for instance value indexing'}.${linguistic}`;
 }
 
 /** The Prep for AI configuration of a definition as text for the review prompt; it never throws. `service` is Power BI's own export of the verified answers. */

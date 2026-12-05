@@ -632,7 +632,7 @@ const KIND_LABELS: Record<string, string> = {
   dataCategory: 'Data category', isDefaultLabel: 'Default label', isDefaultImage: 'Default image', newMeasure: 'New measure', dax: 'DAX change', rename: 'Rename',
   relationship: 'Relationship', dataType: 'Data type', sortByColumn: 'Sort by column', isKey: 'Key column', annotation: 'Annotation', other: 'Other change',
   partition: 'Data source', source: 'Data source', expression: 'Source query', role: 'Security role', tableChange: 'Table added or removed',
-  protectedPath: 'Protected file', sourceColumn: 'Source column', lineageTag: 'Lineage tag',
+  protectedPath: 'Protected file', sourceColumn: 'Source column', lineageTag: 'Lineage tag', filterDirection: 'Filter direction',
 };
 /** A change kind in words; one this page does not know is spelled out from its name. */
 export function kindLabel(kind: string): string {

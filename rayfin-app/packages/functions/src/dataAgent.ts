@@ -1,4 +1,4 @@
-import { aiSchemaSelection } from './prepForAi.js';
+import { aiSchemaSelection, scanModelObjects } from './prepForAi.js';
 
 /**
  * A Fabric Data Agent definition (instructions, data sources with the tables and columns selected, few-shot examples, publishing details) as a
@@ -6,8 +6,9 @@ import { aiSchemaSelection } from './prepForAi.js';
  * and comparing its selection with the model's AI data schema is exactly what several checks ask for.
  */
 
-interface AgentChild { name: string; kind: 'column' | 'measure' | 'other'; selected: boolean }
-interface AgentTable { name: string; selected: boolean; children: AgentChild[] }
+/** An object of a data source. `id` is the lineage tag of the model object it stands for, which survives a rename; `name` is the name it had when the selection was saved. */
+interface AgentChild { id?: string; name: string; kind: 'column' | 'measure' | 'other'; selected: boolean }
+interface AgentTable { id?: string; name: string; selected: boolean; children: AgentChild[] }
 interface AgentSource {
   folder: string; type: string; name: string; artifactId?: string; instructions: string; description: string;
   tables: AgentTable[]; fewShots: { question: string; query: string }[];
@@ -43,9 +44,9 @@ function collectObjects(nodes: unknown[], schema = ''): AgentTable[] {
     const name = text(node.display_name);
     if (/\.(table|view|function)$/.test(type) && name) {
       return [{
-        name: schema ? `${schema}.${name}` : name, selected: node.is_selected === true,
+        id: text(node.id) || undefined, name: schema ? `${schema}.${name}` : name, selected: node.is_selected === true,
         children: list(node.children).flatMap((child): AgentChild[] => isObject(child) && text(child.display_name) ? [{
-          name: text(child.display_name), selected: child.is_selected === true,
+          id: text(child.id) || undefined, name: text(child.display_name), selected: child.is_selected === true,
           kind: text(child.type).endsWith('.column') ? 'column' : text(child.type).endsWith('.measure') ? 'measure' : 'other',
         }] : []),
       }];
@@ -124,30 +125,44 @@ const asData = (value: string, shown: number): string[] => [
 
 function compareWithModel(source: AgentSource, model: { files: Map<string, string> }): string[] {
   const available = aiSchemaSelection(model.files);
+  const objects = scanModelObjects(model.files);
+  // The Data Agent keeps the name an object had when its selection was saved, and the lineage tag of the object as its id: the id says what it is now.
+  const tagged = (id: string | undefined) => (id ? objects.tagged.get(lower(id)) : undefined);
+  const tableName = (table: AgentTable) => { const found = tagged(table.id); return found?.kind === 'table' ? found.table.name : table.name; };
+  const childName = (child: AgentChild) => { const found = tagged(child.id); return found && found.kind !== 'table' && found.entry ? found.entry.name : child.name; };
   const selectedTables = source.tables.filter((table) => table.selected);
   const lines: string[] = [];
   const tableList = (items: string[]) => items.length ? names(items, 20) : 'none';
-  const known = (table: AgentTable) => available.tables.get(lower(table.name));
+  const known = (table: AgentTable) => available.tables.get(lower(tableName(table)));
+  const renamed = [
+    ...selectedTables.filter((table) => lower(tableName(table)) !== lower(table.name)).map((table) => `table ${table.name} -> ${tableName(table)}`),
+    ...selectedTables.flatMap((table) => table.children.filter((child) => child.selected && child.kind !== 'other' && lower(childName(child)) !== lower(child.name))
+      .map((child) => `${tableName(table)}[${child.name} -> ${childName(child)}]`)),
+  ];
   lines.push(
-    `  Tables selected in the Data Agent but excluded from the model's AI data schema${available.saved ? '' : ' (no AI data schema selection was saved, so only objects hidden in the model count as excluded)'}: ${tableList(selectedTables.filter((table) => known(table)?.excluded).map((table) => table.name))}.`,
-    `  Tables selected in the Data Agent that the model does not have (renamed or deleted since): ${tableList(selectedTables.filter((table) => !known(table)).map((table) => table.name))}.`,
-    `  Tables available in the AI data schema but not selected in the Data Agent: ${tableList([...available.tables.values()].filter((table) => !table.excluded && !selectedTables.some((entry) => lower(entry.name) === lower(table.name))).map((table) => table.name))}.`,
+    `  Tables selected in the Data Agent but excluded from the model's AI data schema${available.saved ? '' : ' (no AI data schema selection was saved, so only objects hidden in the model count as excluded)'}: ${tableList(selectedTables.filter((table) => known(table)?.excluded).map((table) => tableName(table)))}.`,
+    `  Tables selected in the Data Agent that the model does not have (deleted since): ${tableList(selectedTables.filter((table) => !known(table)).map((table) => table.name))}.`,
+    `  Tables available in the AI data schema but not selected in the Data Agent: ${tableList([...available.tables.values()].filter((table) => !table.excluded && !selectedTables.some((entry) => lower(tableName(entry)) === lower(table.name))).map((table) => table.name))}.`,
   );
   const wrongSelected: string[] = [];
   const missing: string[] = [];
+  const gone: string[] = [];
   for (const table of selectedTables) {
     const schema = known(table);
     if (!schema || schema.excluded) continue;
-    const chosen = new Set(table.children.filter((child) => child.selected).map((child) => `${child.kind}|${lower(child.name)}`));
+    const chosen = new Set(table.children.filter((child) => child.selected).map((child) => `${child.kind}|${lower(childName(child))}`));
     for (const child of table.children.filter((entry) => entry.selected && entry.kind !== 'other')) {
-      const entry = (child.kind === 'measure' ? schema.measures : schema.columns).get(lower(child.name));
-      if (entry?.excluded) wrongSelected.push(`${table.name}[${child.name}]`);
+      const entry = (child.kind === 'measure' ? schema.measures : schema.columns).get(lower(childName(child)));
+      if (!entry) gone.push(`${schema.name}[${child.name}]`);
+      else if (entry.excluded) wrongSelected.push(`${schema.name}[${entry.name}]`);
     }
     for (const [key, entry] of [...[...schema.columns].map(([name, value]) => [`column|${name}`, value] as const), ...[...schema.measures].map(([name, value]) => [`measure|${name}`, value] as const)]) {
-      if (!entry.excluded && !chosen.has(key)) missing.push(`${table.name}[${entry.name}]`);
+      if (!entry.excluded && !chosen.has(key)) missing.push(`${schema.name}[${entry.name}]`);
     }
   }
   lines.push(
+    `  Tables, columns and measures selected in the Data Agent under an older name (renamed in the model after the Data Agent's selection was saved; matched by their id, so they ARE selected; opening the data source in the Data Agent refreshes the names): ${tableList(renamed)}.`,
+    `  Columns and measures selected in the Data Agent that the model no longer has (deleted since): ${tableList(gone)}.`,
     `  Columns and measures selected in the Data Agent but excluded from the AI data schema: ${tableList(wrongSelected)}.`,
     `  Columns and measures available in the AI data schema (in tables the Data Agent selects) but not selected in the Data Agent: ${tableList(missing)}.`,
   );
@@ -175,11 +190,14 @@ export function describeDataAgent(files: Map<string, string>, model: { id: strin
     stage.sources.forEach((source, index) => {
       const selected = source.tables.filter((table) => table.selected);
       const isModel = source.type.includes('semantic') && !!source.artifactId && lower(source.artifactId) === lower(model.id);
+      const semantic = source.type.includes('semantic');
       lines.push(
-        `  ${index + 1}. ${source.type} "${source.name}"${isModel ? ' - THIS MODEL' : source.type.includes('semantic') ? ` - another semantic model (${source.artifactId ?? 'no id'})` : ''}`,
+        `  ${index + 1}. ${source.type} "${source.name}"${isModel ? ' - THIS MODEL' : semantic ? ` - another semantic model (${source.artifactId ?? 'no id'})` : ''}`,
         `     Tables selected: ${selected.length} of ${source.tables.length}${selected.length ? ` (${names(selected.map((table) => `${table.name} ${table.children.filter((child) => child.selected).length}/${table.children.length}`), 16)})` : ''}; not selected: ${source.tables.length - selected.length ? names(source.tables.filter((table) => !table.selected).map((table) => table.name), 16) : 'none'}.`,
-        `     Data source instructions: ${source.instructions ? `${source.instructions.length} characters, shown as data below` : 'none'}; description: ${source.description ? `"${flat(source.description, 300)}"` : 'none'}; few-shot examples: ${source.fewShots.length}.`,
-        ...(source.instructions ? asData(source.instructions, SOURCE_INSTRUCTIONS_SHOWN).map((line) => `     ${line}`) : []),
+        semantic
+          ? `     Data source instructions, description and example queries: not supported for a semantic model (Microsoft Learn: the Data Agent does not support data source instructions or descriptions for semantic models, and its DAX generation reads only the model and its Prep for AI); the model's rules, examples and field choices live in Prep data for AI.${source.instructions || source.description || source.fewShots.length ? ' The definition still holds some, which the Data Agent does not use.' : ''}`
+          : `     Data source instructions: ${source.instructions ? `${source.instructions.length} characters, shown as data below` : 'none'}; description: ${source.description ? `"${flat(source.description, 300)}"` : 'none'}; few-shot examples: ${source.fewShots.length}.`,
+        ...(source.instructions && !semantic ? asData(source.instructions, SOURCE_INSTRUCTIONS_SHOWN).map((line) => `     ${line}`) : []),
       );
     });
     const shots = stage.sources.flatMap((source) => source.fewShots.map((shot) => ({ ...shot, source })));

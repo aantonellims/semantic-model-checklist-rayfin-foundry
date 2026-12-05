@@ -6,7 +6,7 @@ import { SemanticModelClient, parseModelUrl, parseDataAgentUrl, fetchItemDefinit
 import { renderItemHtml, renderReportHtml } from './core/reportHtml.js';
 import { deterministicId, ownerId, readArtifact, readArtifactOptional, readArtifactStamped, writeArtifact, type StoreContext } from './store.js';
 import { AGENT_NAMES, existingAgents, foundryClient, requiredSecret } from './foundry.js';
-import { agentForSection, questionCases, reviewSection, REPORT_ITEMS, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
+import { agentForSection, questionCases, reviewSection, REPORT_ITEMS, shorten, STATUSES, summarizeFindings, VISUAL_ITEMS, type Finding, type QuestionCase, type Status } from './engine.js';
 import { scanReportMeasures, type ReportScan } from './reports.js';
 import { readGitConnection, type GitState } from './evidence.js';
 import { PowerBiQueries, readServiceCopilotAfterBlock } from './powerbi.js';
@@ -663,8 +663,8 @@ export async function saveVerdicts(ctx: StoreContext, id: string, verdicts: Verd
   const outcomes = await pool(verdicts, SAVE_LANES, async (finding) => {
     const findingId = deterministicId(`${id}:${finding.itemId}`);
     const fields = {
-      status: finding.status, headline: finding.headline.slice(0, 256), evidence: finding.evidence.slice(0, 4000),
-      recommendation: finding.recommendation.slice(0, 3000), progress: serializeProgress(finding.progress), fixable: finding.fixable, updatedAt: new Date(),
+      status: finding.status, headline: shorten(finding.headline, 256), evidence: shorten(finding.evidence, 4000),
+      recommendation: shorten(finding.recommendation, 3000), progress: serializeProgress(finding.progress), fixable: finding.fixable, updatedAt: new Date(),
     };
     return await withRetry(`save the verdict of ${finding.itemId}`, async (): Promise<'changed' | 'kept' | 'newer'> => {
       const [earlier] = await data.ReviewFinding.select(['id', 'status', 'evidence', 'updatedAt']).where({ id: { eq: findingId } }).first(1).execute();

@@ -35,7 +35,7 @@ const names = (items: string[], max: number) => (items.length ? `${items.slice(0
 const share = (part: number, whole: number) => `${part} of ${whole}${whole ? ` (${Math.round((part / whole) * 100)} %)` : ''}`;
 
 interface ScopedTable { name: string; description: string; synonyms: number }
-interface ScopedColumn { table: string; name: string; description: string; synonyms: number; dataType: string; hidden: boolean; summarizeBy: string; isKey: boolean; isDefaultLabel: boolean }
+interface ScopedColumn { table: string; name: string; description: string; synonyms: number; dataType: string; hidden: boolean; summarizeBy: string; isKey: boolean; isDefaultLabel: boolean; formatString: string }
 interface ScopedMeasure { table: string; name: string; description: string; synonyms: number; formatString: string }
 interface Scope {
   context: AiContext;
@@ -70,7 +70,7 @@ function computeScope(files: Map<string, string>, info: { displayName: string })
       const found = properties.get(key(column.name));
       columns.push({
         table: table.name, name: column.name, description: column.description, synonyms: column.synonyms.length, dataType: lower(column.dataType), hidden: column.hidden,
-        summarizeBy: found?.summarizeBy ?? '', isKey: !!found?.isKey, isDefaultLabel: !!found?.isDefaultLabel,
+        summarizeBy: found?.summarizeBy ?? '', isKey: !!found?.isKey, isDefaultLabel: !!found?.isDefaultLabel, formatString: found?.formatString ?? '',
       });
     }
     for (const measure of table.measures) measures.push({ table: table.name, name: measure.name, description: measure.description, synonyms: measure.synonyms.length, formatString: measure.formatString });
@@ -147,7 +147,9 @@ const words = (name: string) => name.replace(/([a-z\d])([A-Z])/g, '$1 $2').split
 const isNumeric = (column: ScopedColumn) => /^(int64|double|decimal)$/.test(column.dataType);
 /** A numeric column the model leaves summed: Power BI sums it when nothing says otherwise (summarizeBy absent or default). */
 const isSummed = (column: ScopedColumn) => column.summarizeBy === '' || column.summarizeBy === 'default' || column.summarizeBy === 'sum';
-const shouldNotBeAdded = (column: ScopedColumn) => column.isKey || words(column.name).some((word) => NOT_ADDED.has(word));
+/** A column shown as a percentage holds a rate, whatever its name: a sum of rates is no rate (a % inside quotes or after a backslash is literal text). */
+const isPercent = (column: ScopedColumn) => column.formatString.replace(/"[^"]*"|\\./g, '').includes('%');
+const shouldNotBeAdded = (column: ScopedColumn) => column.isKey || isPercent(column) || words(column.name).some((word) => NOT_ADDED.has(word));
 
 function namesFact(scope: Scope): string {
   const flagged = (text: string, name: string) => {
@@ -248,9 +250,12 @@ function implicitFact(scope: Scope): string {
 
 function summarizationFact(scope: Scope): string {
   const numeric = scope.columns.filter(isNumeric);
-  const wrong = numeric.filter((column) => isSummed(column) && shouldNotBeAdded(column));
+  const summed = numeric.filter((column) => isSummed(column));
+  const wrong = summed.filter(shouldNotBeAdded);
+  const unmarked = summed.filter((column) => !shouldNotBeAdded(column));
   const none = numeric.filter((column) => column.summarizeBy === 'none').length;
-  return `- i13 default summarization: of ${numeric.length} in-scope numeric columns, ${numeric.filter((column) => isSummed(column)).length} are summed (summarizeBy absent, default or sum), ${none} set to none and ${numeric.length - none - numeric.filter((column) => isSummed(column)).length} use another aggregation. Summed although the name or the key flag says they should not be added up (identifiers, keys, calendar parts, rates, unit prices): ${names(wrong.map((column) => `${label(column.table, column.name)}${column.summarizeBy ? ` (${column.summarizeBy})` : ' (default)'}`), SHOWN)}. Candidates by name only: decide for each whether adding it up makes sense.${scope.discourageImplicitMeasures ? ' The model discourages implicit measures, so a wrong default matters less than without that setting.' : ''} Progress to report when the verdict is warn or fail: numeric columns, of = ${numeric.length} and done = ${numeric.length} minus the ones you judge wrongly summed.`;
+  const shown = (columns: ScopedColumn[]) => names(columns.map((column) => `${label(column.table, column.name)}${column.summarizeBy ? ` (${column.summarizeBy})` : ' (default)'}${isPercent(column) ? ' [shown as a percentage]' : ''}`), SHOWN);
+  return `- i13 default summarization: of ${numeric.length} in-scope numeric columns, ${summed.length} are summed (summarizeBy absent, default or sum), ${none} set to none and ${numeric.length - none - summed.length} use another aggregation. Summed although the name, the key flag or a percentage format says they should not be added up (identifiers, keys, calendar parts, rates, unit prices): ${shown(wrong)}. The other summed numeric columns, which nothing marks (${unmarked.length}): ${shown(unmarked)}. Decide for every summed column, both lists included, whether adding it up makes sense: a code stored as a number (a shipping method, a status), a level or a threshold is not added up even when its name does not say so.${scope.discourageImplicitMeasures ? ' The model discourages implicit measures, so a wrong default matters less than without that setting.' : ''} Progress to report when the verdict is warn or fail: numeric columns, of = ${numeric.length} and done = ${numeric.length} minus the ones you judge wrongly summed.`;
 }
 
 /** The facts the pending checks of a step can use, as a block for the review prompt, or an empty string. It never throws. */

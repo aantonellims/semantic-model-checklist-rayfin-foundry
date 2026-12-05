@@ -359,8 +359,11 @@ To run checks against a deployed environment from your machine without the brows
   query API answered: the live checks of the Review then report that live access was refused, and Evaluate cannot write questions that can be answered. Use a model in a workspace on a Fabric
   capacity; a shared (Pro) capacity was not tried. See [the end-to-end journey](docs/validation.md#the-end-to-end-journey-through-the-pages).
 - Power BI can block one account's requests to its MCP server (HTTP 429, `RequestBlocked`) for half an hour to several hours; scaling the capacity did not end a block. While it lasts the app sends the
-  read-only DAX through the REST query API instead, so the checks and the evaluation go on, but the checks of the memory (`i03`), the timings (`i07`, `i74`) and the dependencies (`i18`, `i19`)
-  are less reliable (the REST API answers no storage or dependency function and gives no engine time) and the verified answers (which only the MCP server exports) are reported as "could not be read". See [Troubleshooting](docs/troubleshooting.md#in-the-app).
+  read-only DAX through the REST query API instead, so the checks and the evaluation go on. The REST API answers no storage or dependency function and gives no engine time, so the memory check (`i03`)
+  then judges the size from row counts, the timing checks (`i07`, `i74`) pass a query whose request time is under a second and otherwise say that the speed could not be measured (the request time
+  includes the service's own overhead), and the dependency checks (`i18`, `i19`) read the DAX of the definition; the verified
+  answers (which only the MCP server exports) are reported as "could not be read" by the verified-answers check (`i24`), and the other checks about them are not assessed. Run one review at a time with
+  the same account: parallel reviews are what triggers the block. See [Troubleshooting](docs/troubleshooting.md#in-the-app).
 - The experimental **Apply automatically** of *Copilot and Microsoft's MCP tools* does not work from the deployed app: Power BI answers the app's own sign-in with HTTP 401 (on 2026-11-18 the same request was accepted
   with the Azure CLI's token, and the portal then showed the setting on), so the app says so, and you turn the setting on in the model's settings page and confirm it in the app. See
   [docs/architecture.md](docs/architecture.md#user-sign-in-scoped-selection-remediation-sign-off-and-final-approval).

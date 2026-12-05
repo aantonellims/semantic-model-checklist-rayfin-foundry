@@ -5,7 +5,7 @@ import { parseModelUrl } from './core/fabric.js';
 import { CAPACITY_LIMIT_TEXT } from './core/capacity.js';
 import { DIFF_CSS, renderDiffHtml } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
-import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
+import { classifyChange, classifyOps, diffStats, duplicatedProperties, maxRisk, replayOps } from './core/changeSet.js';
 import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, plainTitle, refusalOf } from './core/fixContracts.js';
 import * as definition from './core/definition-apply.js';
 import { backupToZip } from './core/backup-zip.js';
@@ -472,7 +472,12 @@ function fit(files: Map<string, string>, chosen: StoredProposal[]): { replayed: 
   const left: { proposalId: string; reason: string }[] = [];
   for (const proposal of chosen) {
     try {
-      replayed = replayOps(replayed, proposal.edits).files;
+      const next = replayOps(replayed, proposal.edits).files;
+      // Two proposals that set the same property through the same text both replay, and the property would be stated twice: the definition would not load.
+      const doubled = [...new Set(proposal.edits.map((edit) => edit.path))]
+        .flatMap((path) => duplicatedProperties(next.get(path) ?? '').filter((entry) => !duplicatedProperties(files.get(path) ?? '').includes(entry)));
+      if (doubled.length) throw new Error(`it would state ${doubled[0]} twice`);
+      replayed = next;
       used.push(proposal);
     } catch (error) {
       const before = used.length ? `"${used.map((entry) => entry.title).join('", "')}"` : '';

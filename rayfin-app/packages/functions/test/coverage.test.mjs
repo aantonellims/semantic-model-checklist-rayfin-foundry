@@ -43,7 +43,7 @@ test('each item says what the Improve page can propose for it, from the same con
   assert.equal(fixOf('i01'), 'Changes to relationships and key columns (and showing or hiding fields where the change needs them)');
   assert.equal(fix('i01'), fixOf('i01'));
   assert.equal(fixOf('i09'), 'Changes to descriptions');
-  assert.equal(fixOf('i58'), 'Changes to DAX expressions');
+  assert.equal(fixOf('i58'), 'Changes to DAX expressions (and descriptions where the change needs them)');
   assert.equal(fixOf('i03'), 'None: a step for people, not a change to the model');
   assert.equal(fixOf('i10'), 'A draft to paste in Prep data for AI');
   assert.equal(fixOf('i22'), 'A draft to paste in the Data Agent');
