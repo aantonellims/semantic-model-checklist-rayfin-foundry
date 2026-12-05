@@ -230,6 +230,28 @@ test('a context suggestion is refused if the model snapshot changes while the ag
   await assert.rejects(env.h.evalSuggestContext(env.ctx, RUN, token), /model changed/);
 });
 
+test('a context suggestion survives a stalled response: it is started again with its query budget back, a recorded context is kept, and a stop is said in plain words', async () => {
+  const env = await setup();
+  const suggestion = { context: 'The model appears to track orders and sales.', evidence: [{ path: 'definition/tables/Sales.tmdl', quote: 'Every order line we sold.' }], unknowns: [] };
+  const probe = 'EVALUATE ROW("x", 1)';
+  env.answers.set(probe, [{ '[x]': 1 }]);
+  env.agent = async ({ tools, maxRestarts, restartInput }) => {
+    assert.ok(maxRestarts >= 1, 'a stalled response is started again, as the other runs of the assistant are');
+    const signal = new AbortController().signal;
+    for (let used = 0; used < 10; used++) await tools.run_dax({ query: probe }, signal);
+    await assert.rejects(tools.run_dax({ query: probe }, signal), /used your 10 data queries/);
+    assert.match(restartInput(), /The previous attempt was interrupted: start again\.$/);
+    await tools.run_dax({ query: probe }, signal);
+    await tools.record_business_context(suggestion);
+    throw new Error('The agent stopped responding.');
+  };
+  assert.deepEqual((await json(env.h.evalSuggestContext(env.ctx, RUN, token))).suggestion, suggestion, 'a context recorded before the run failed is kept');
+  env.agent = async () => { throw new Error('The agent stopped responding. Completed results are saved; run the check again.'); };
+  await assert.rejects(env.h.evalSuggestContext(env.ctx, RUN, token), /^Error: The assistant stopped before it had suggested a context\. Try again, or write your own\.$/);
+  env.agent = async () => { throw new Error('Foundry refused the request: the agent is not deployed.'); };
+  await assert.rejects(env.h.evalSuggestContext(env.ctx, RUN, token), /^Error: Foundry refused the request: the agent is not deployed\.$/);
+});
+
 test('supplied scalar and table answers require explicit approval and are scored without revealing them to the evaluator', async () => {
   const env = await setup();
   const supplied = [
