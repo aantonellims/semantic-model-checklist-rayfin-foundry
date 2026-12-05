@@ -767,6 +767,32 @@ test('the details of a finding show the DAX of a code block as it is, and its ra
   assert.match(html, /a &lt; b in prose/);
 });
 
+test('a finding is saved without the source markers of the agent, and one saved with them is shown and exported without them', async () => {
+  const { ctx, rows } = testStore();
+  const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
+  const link = '[DIVIDE function vs. divide operator](https://learn.microsoft.com/dax/best-practices/dax-divide-function-operator)';
+  output = [tool('record_item_result', {
+    item_id: 'i01', status: 'warn', headline: 'Finding i01', fixable: false,
+    evidence: `- **Guidance:** Microsoft recommends DIVIDE (${link}). 【source:hsrc_23260fc5de477cca】`,
+    recommendation: '- Use DIVIDE. 【4:0†source】',
+  })];
+  await runReviewItems(ctx, run.id, ['i01'], token);
+  const saved = rows.ReviewFinding.find((row) => row.itemId === 'i01');
+  assert.equal(saved.evidence, `- **Guidance:** Microsoft recommends DIVIDE (${link}).`);
+  assert.equal(saved.recommendation, '- Use DIVIDE.');
+
+  // A finding saved before the markers were removed at the source.
+  saved.evidence += '\n- **Also:** see 【source:hsrc_8fcdc2c22f3cc44b】 the variables guidance.';
+  const html = await itemDetails(ctx, run.id, 'i01');
+  assert.doesNotMatch(html, /【|hsrc_/);
+  assert.match(html, /see the variables guidance\./);
+  assert.match(html, /href="https:\/\/learn\.microsoft\.com\/dax\/best-practices\/dax-divide-function-operator"/, 'the link to the source stays');
+  const report = JSON.parse(await reviewReport(ctx, run.id));
+  assert.doesNotMatch(report.html, /【|hsrc_/);
+  assert.doesNotMatch(report.markdown, /【|hsrc_/);
+  assert.match(report.markdown, /see the variables guidance\./);
+});
+
 test('a verdict that counted what is in place is saved with it, reaches the page as parts with what they earn, is sealed with the rest, and is replaced when the check runs again', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));

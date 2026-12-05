@@ -1,4 +1,5 @@
 import { itemTitle } from './checklist.js';
+import { stripSourceMarkers } from './citations.js';
 
 // Markdown rendering of a finished (or partial) review. Shared by the local app and the Rayfin/Foundry app.
 export function renderReport({ sections, results, info, summary }) {
@@ -7,7 +8,7 @@ export function renderReport({ sections, results, info, summary }) {
   const out = [`# Semantic model readiness report: ${info.displayName}`, ''];
   out.push(`Pass ${count('pass')} · Warn ${count('warn')} · Fail ${count('fail')} · Manual ${count('manual')} · N/A ${count('not_applicable')}`, '');
   if (count('error')) out.push(`Execution errors: ${count('error')}. Retry these checks; they are not completed assessments.`, '');
-  if (summary) out.push(summary, '');
+  if (summary) out.push(stripSourceMarkers(summary), '');
   out.push('## Findings and what to do', '');
   for (const s of sections) {
     out.push(`### ${s.title}`, '');
@@ -19,8 +20,8 @@ export function renderReport({ sections, results, info, summary }) {
       }
       out.push(`#### ${icon[r.status]} ${itemTitle(i)}`, '', r.headline || '', '');
       if (r.progressText) out.push(`_${r.progressText}_`, '');
-      if (r.recommendation) out.push('**What to do**', '', r.recommendation, '');
-      if (r.evidence) out.push('**Technical evidence**', '', r.evidence, '');
+      if (r.recommendation) out.push('**What to do**', '', stripSourceMarkers(r.recommendation), '');
+      if (r.evidence) out.push('**Technical evidence**', '', stripSourceMarkers(r.evidence), '');
     }
   }
   return out.join('\n');

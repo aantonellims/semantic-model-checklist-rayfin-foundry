@@ -10,6 +10,7 @@ import { describeDataAgent } from './dataAgent.js';
 import { describeFindings, describeGit, type FindingRow, type GitState } from './evidence.js';
 import { ModelCopy } from './core/fixes.js';
 import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from './core/capacity.js';
+import { stripSourceMarkers } from './core/citations.js';
 import { classifyChange } from './core/changeSet.js';
 import { contractOf, describeContract, feedbackOf, judgeChanges, plainTitle, trimNote, trimToContract } from './core/fixContracts.js';
 import { AGENT_NAMES, runAgent, type AgentKey, type FoundryClient, type ToolHandler } from './foundry.js';
@@ -359,7 +360,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
         if (!(AGENT_STATUSES as readonly string[]).includes(status)) return `Invalid status. Use one of: ${AGENT_STATUSES.join(', ')}`;
         if (findings.has(itemId)) return 'This item already has a verdict.';
         if (itemId === 'i70' && !questions) return 'First call record_validation_questions with 8 to 10 questions and their exact DAX.';
-        const recommendation = str(args.recommendation, 3000);
+        const recommendation = stripSourceMarkers(str(args.recommendation, 3000));
         if ((status === 'warn' || status === 'fail') && !recommendation.trim()) return NEEDS_RECOMMENDATION;
         // What is already in place, counted: only a warning or a failure has any, and the score follows it (see progress.ts).
         let progress: Progress | undefined;
@@ -384,7 +385,7 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
         if (refused > 0 && !gathered) hollow.add(itemId);
         findings.set(itemId, {
           itemId, status: recorded, headline: requiredText(args.headline, 'headline', 256),
-          evidence: stamp(requiredText(args.evidence, 'evidence', EVIDENCE_LIMIT)), recommendation,
+          evidence: stamp(requiredText(typeof args.evidence === 'string' ? stripSourceMarkers(args.evidence) : args.evidence, 'evidence', EVIDENCE_LIMIT)), recommendation,
           fixable: args.fixable === true && (recorded === 'warn' || recorded === 'fail') && !!recommendation && fixableInDefinition(itemId, files),
           ...(progress ? { progress } : {}),
         });

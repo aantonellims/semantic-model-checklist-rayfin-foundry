@@ -1,5 +1,6 @@
 import { Marked } from 'marked';
 import { itemTitle } from './checklist.js';
+import { stripSourceMarkers } from './citations.js';
 
 const ICON = { pass: '✅', warn: '🟡', fail: '❌', manual: '🖐️', not_applicable: '➖', error: '❗' };
 const LABEL = { pass: 'Pass', warn: 'Warning', fail: 'Fail', manual: 'Manual', not_applicable: 'N/A', error: 'Execution error' };
@@ -29,8 +30,8 @@ const markdown = new Marked({
   },
 });
 // Findings are untrusted: prohibit raw HTML, executable links, and remote image requests. Escaping `<` before parsing would escape it twice
-// in code, where Marked escapes it again: a DAX comparison such as `<=` would read `&lt;=`.
-export const md = (s) => markdown.parse(String(s ?? ''));
+// in code, where Marked escapes it again: a DAX comparison such as `<=` would read `&lt;=`. A finding saved with source markers is shown without them.
+export const md = (s) => markdown.parse(stripSourceMarkers(s));
 
 export function renderItemHtml(item, r) {
   if (!r) return '<p><i>Not run yet. Use the ▶ button to run this item.</i></p>';
