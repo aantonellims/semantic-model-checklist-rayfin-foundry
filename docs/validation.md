@@ -1324,6 +1324,38 @@ The schema apply took a few minutes ("Applying changes ..."). Entering Editing m
 
 **Result.** Readiness **94.3 %, High** (showstoppers 29.5 of 30, evaluation 45.9 of 50, important 14.5 of 15, nice to have 4.4 of 5). The 11 warnings that remain: verified answers and example prompts (`i24`, `i23`: they are set up on report visuals and with the users, and no report uses the model yet), synonyms to confirm with the users (`i10`), a holiday-season date range to decide (`i77`), two column descriptions (`i09`), AI instructions that repeat some guidance (`i37`: five drafts and the scope were pasted together), the five hidden columns now in the AI schema (`i17` prefers the measures over raw columns, where `i18` asked for the columns the measures depend on), year-over-year values when there are no current sales (`i67`), questions the model cannot answer for want of data (`i75`), one Best Practice Analyzer rule (`i02`) and `i57`, kept as it is.
 
+### Source markers in findings, and `i17` against `i18` (2026-12-05, branch `fix/source-markers`)
+
+*(Seen on the sample sales model in the deployed app; checked again through the local rig, with the real agents, the real Power BI and the model as it is after the second round.)*
+
+**What was seen.**
+1. The technical details of many findings ended with a marker such as `【source:hsrc_23260fc5de477cca】`, the reference of a Skill file that the agent read, which nobody can open. 602 of the 4,574 findings saved in the lab app had one, mostly those of the DAX checks (`i57` to `i69`), where the Microsoft Learn page that the marker stands for is already linked just before it.
+2. After the second round, `i17` warned about the five hidden sales columns in the AI data schema and recommended excluding them, while `i18` passed because they were there: following `i17` would have made `i18` warn again. Microsoft's guidance is that of `i18` ([Semantic model best practices for data agent](https://learn.microsoft.com/fabric/data-science/semantic-model-best-practices): "When selecting schema, also include dependent objects").
+
+**What changed.**
+1. The marker is removed when a verdict is recorded, and when a saved finding is shown (details, full report) or exported (Markdown), so the reviews saved before read cleanly too. A test fails on the previous code.
+2. `i17` never counts a dependency of a selected measure as noise, never recommends excluding it and never lets it change the status; a key or id column counts as one only when the DAX of a selected measure uses it.
+
+**Checked.** Functions 1,542 tests, the type check and lint clean, documentation tests 63; deployed (no problem found). Through the local rig on the model: `i17` **passes**, "The saved AI data schema is lean and retains the selected measures' dependencies", with evidence that names the five columns as dependencies of the measures and says that a key used only by a relationship is not one; `i18` passes. The twelve DAX checks `i58` to `i69` ran again: no marker saved or shown, and the Microsoft Learn links kept (nine of the twelve findings have one).
+
+### The journey on `main` after these fixes, and whole titles on the Improve page (2026-12-05, branch `docs/readiness-refresh`)
+
+*(The end-to-end journey, `scripts/e2e.mjs`, headless on the local rig: the pages and functions of `main` at the merge of `fix/source-markers`, the real agents of the deployment and the real Power BI service, on the sample sales model as the second round left it. Nothing was written to the model.)*
+
+**Result.** **All 29 steps passed** in **19 min 18 s** (one was skipped: no proposal needed review, so there were no reports to check).
+- *Review*: the 61 checks in about 7½ minutes, three steps at a time: **41 pass, 8 warn, 0 fail, 12 not applicable, no error**. The card: **Can be enabled, with caveats, 47.5 of 50 from the checks alone (High)**; six showstoppers apply and none fails (`i57` warns). 3.7 M input tokens (73 % from the prompt cache) and 56.6 K output tokens.
+- *Improve*: a plan of 8 findings in 6 sections; *Suggest context from model* (1,959 characters, six quotations from the model); three proposals in 1 min 11 s: a draft to paste (synonyms), *No automatic fix* (`i57`) and a **Safe** change (a Gross Sales measure for `i75`); the export for CI/CD (39 files, 113 KB).
+- *Evaluate*: 25 questions written in 3 min 05 s over the four subject areas, run in 4 min 54 s: **95 %, High, 22 of 25 passed completely**; the results exported as Markdown, CSV and JSON, and a reload brought the review and its evaluation back.
+- The model's definition was byte-identical at the end, and the browser logged no error.
+
+**What it showed, and what changed.**
+1. Eight titles of the checklist are longer than 160 characters (up to 262, `i01`), and the Improve page and the readiness report cut them there, in the middle of a word ("… maps to real values or to a de"). They are now shown whole, as on the Review page; a text longer than 300 characters would be cut at a word, with an ellipsis.
+2. The journey read the card's "47.5 of 50" as "5 of 50" (its reading predated the one decimal of the score) and reported that. It now reads the decimal, in the journey and in its check of the exported report.
+
+A second run of Review and Improve, on this branch, passed its 18 steps in 11 min 09 s: the Improve page showed the long titles whole ("… maps to real values or to a defined range"). In that run `i57` **failed** (2 of 12 key measures), where the first run had a warning, so its card said *Not ready yet, 39 of 50*: the same borderline of that check as in the [measurements of the reasoning effort](../README.md#speed-and-cost-the-steps-in-parallel-and-a-lower-reasoning-effort-as-an-option), where it failed in some reviews of an unchanged model and not in others.
+
+The screenshots of the two runs are the pictures of the README and of [Using the app](usage.md) dated 2026-12-05 (the Plan is from the second run), cut out of the pages; the pickers, which list the account's own workspaces, are left out.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
