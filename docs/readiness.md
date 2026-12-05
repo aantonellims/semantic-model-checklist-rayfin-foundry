@@ -230,7 +230,8 @@ performance rule, *The Q&A setting is on* (`i78`), a setting that does not apply
 a model whose visible fields are already business fields gets a **warning** (save a selection that matches the scope, so that what the model gains later is not given to the
 AI unless someone chooses it), and it **fails** only when technical or helper fields (keys, ids, audit or sort columns, helper measures) are visible and nothing keeps them
 from the AI. The dependencies of the selected measures (`i18`, an important check) are a warning at most: the engine computes a measure whatever the selection, and the advice
-is to select its dependencies in the AI data schema, where a field can be selected while it stays hidden in reports.
+is to select its dependencies in the AI data schema, where a field can be selected while it stays hidden in reports. `i17` never counts such a dependency as a technical field,
+so following the advice of `i18` does not make `i17` warn.
 
 ## Strongly recommended, never required
 
