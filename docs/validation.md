@@ -1290,6 +1290,15 @@ The schema apply took a few minutes ("Applying changes ..."). Entering Editing m
 **What it meant for the app, and what changed.**
 - *The review read such a model as never prepared for AI* ("AI instructions: NOT configured", "no AI data schema selection is saved"), because it read only the `Copilot/` parts that Power BI Desktop writes. It now reads the linguistic schema too (`readLinguisticSettings`), the `Copilot/` parts first. On the real before and after definitions: before, no instructions and no selection; after, the two lines of instructions and a saved selection that brings exactly the three selected columns into the AI scope.
 - *A draft pasted in Prep data for AI could not be checked without a new review.* The checks read the model as it was loaded, and **Reload the model** refused any change other than an exported one. Reload now adopts a live model whose only differences are the settings of Prep data for AI and the markers above. On the real before and after definitions it was adopted, with 14 checks to run again: the Prep for AI checks, and the checks that judge the model in its AI scope, since that scope had changed. **Re-run the affected checks** on the reload card runs every check whose result is out of date.
+
+### A change that a later edit takes back no longer sets a proposal's risk (2026-12-05, branch `fix/net-change-risk`)
+
+*(On the sample sales model, from the proposals stored in the feature database.)*
+
+**What was seen.** The proposal for `i75` (*questions the model cannot answer well*) came back **Needs review**, "Changes the DAX of a measure: reports that use it will show different numbers", while its summary said that it changes descriptions without changing calculations, and its exact changes showed only descriptions. The agent had made two edits to `Sales.tmdl`: the first added descriptions to five measures and also rewrote the DAX of `[Total Discount]`, the second put that DAX back. Each edit was judged by what it added on top of the edits before it, so the first one kept the risk of a DAX change that never reached the model; the guard of the apply, which judges what the chosen proposals change together, already saw only descriptions.
+
+**What changed.** An edit is now judged only by the changes that are still there once every edit of the proposal is made (`classifyOps`, `changeSet.js`): the first edit is *Changes a description* (**Safe**), the second still says *This edit undoes an earlier edit*, and an edit whose whole change is taken back says *A later edit undoes this change*. `FIX_RULES_VERSION` is 3, so the proposals made under the older rule are shown as out of date and asked for again. Functions 1,539 → 1,540 tests (one new, one changed), with the type check and lint clean.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of

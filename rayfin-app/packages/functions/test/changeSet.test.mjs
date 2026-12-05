@@ -588,10 +588,22 @@ test('an edit that touches a measure added by an earlier edit is still part of a
   assert.equal(result.risk, 'safe');
 });
 
-test('an edit that undoes an earlier edit is reported as undoing it', () => {
+test('an edit that undoes an earlier edit is reported as undoing it, and the change it takes back counts for neither', () => {
   const result = classify(edit('mode: import', 'mode: directQuery'), edit('mode: directQuery', 'mode: import'));
-  assert.deepEqual(result.ops.map((op) => [op.kind, op.risk]), [['partition', 'blocked'], ['none', 'none']]);
+  assert.deepEqual(result.ops.map((op) => [op.kind, op.risk]), [['none', 'none'], ['none', 'none']]);
+  assert.match(result.ops[0].note, /later edit undoes this change/);
   assert.match(result.ops[1].note, /undoes an earlier edit/);
+  assert.equal(result.risk, 'none');
+});
+
+test('an edit is judged only by the changes that are still there once every edit is made', () => {
+  const before = `\tmeasure 'Total Sales' = SUM(Sales[Amount])\n\t\tformatString: #,0\n\t\tlineageTag: ${guid(4)}\n\n\tmeasure Margin =\n\t\t\tVAR s = [Total Sales]\n\t\t\tRETURN s * 0.2\n`;
+  const after = `\t/// Net sales of the lines.\n${before.replace('RETURN s * 0.2', 'RETURN s * 0.3')}`;
+  const result = classify(edit(before, after), edit('RETURN s * 0.3', 'RETURN s * 0.2'));
+  assert.deepEqual(result.ops.map((op) => [op.kind, op.risk]), [['description', 'safe'], ['none', 'none']]);
+  assert.equal(result.ops[0].object, '[Total Sales]');
+  assert.match(result.ops[1].note, /undoes an earlier edit/);
+  assert.equal(result.risk, 'safe');
 });
 
 test('the same object is described the same way by every edit that touches it', () => {
