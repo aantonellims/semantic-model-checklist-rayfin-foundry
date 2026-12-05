@@ -8,6 +8,10 @@ const markdown = new Marked({
   gfm: true,
   breaks: true,
   renderer: {
+    // Raw HTML in a finding (a block or an inline tag) is shown as text, never rendered.
+    html({ text }) {
+      return esc(text);
+    },
     link({ href, tokens }) {
       const label = this.parser.parseInline(tokens);
       if (href.startsWith('#')) return `<a href="${esc(href)}">${label}</a>`;
@@ -24,8 +28,9 @@ const markdown = new Marked({
     },
   },
 });
-// Findings are untrusted: prohibit raw HTML, executable links, and remote image requests.
-export const md = (s) => markdown.parse(String(s ?? '').replace(/</g, '&lt;'));
+// Findings are untrusted: prohibit raw HTML, executable links, and remote image requests. Escaping `<` before parsing would escape it twice
+// in code, where Marked escapes it again: a DAX comparison such as `<=` would read `&lt;=`.
+export const md = (s) => markdown.parse(String(s ?? ''));
 
 export function renderItemHtml(item, r) {
   if (!r) return '<p><i>Not run yet. Use the ▶ button to run this item.</i></p>';

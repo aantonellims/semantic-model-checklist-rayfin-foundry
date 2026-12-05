@@ -1299,6 +1299,14 @@ The schema apply took a few minutes ("Applying changes ..."). Entering Editing m
 
 **What changed.** An edit is now judged only by the changes that are still there once every edit of the proposal is made (`classifyOps`, `changeSet.js`): the first edit is *Changes a description* (**Safe**), the second still says *This edit undoes an earlier edit*, and an edit whose whole change is taken back says *A later edit undoes this change*. `FIX_RULES_VERSION` is 3, so the proposals made under the older rule are shown as out of date and asked for again. Functions 1,539 → 1,540 tests (one new, one changed), with the type check and lint clean.
 
+### DAX in a finding reads `<=`, not `&lt;=` (2026-12-05, branch `fix/finding-code-escape`)
+
+*(Seen on the sample sales model, in the details of `i57` on the Review page.)*
+
+**What was seen.** The like-for-like DAX that `i57` recommends read `DAY ( 'Date'[Date] ) &lt;= DAY ( EOMONTH ( … ) )`: copied as it was shown, the measure would not run. The finding stored `<=`; the renderer of findings (`md` in `core/reportHtml.js`) replaced every `<` with `&lt;` before parsing the Markdown, to keep raw HTML out, and Marked escapes the text of code again, so code showed the entity.
+
+**What changed.** Raw HTML is now escaped by the renderer itself (an `html` renderer that returns the tag as text), and nothing is escaped before parsing: a comparison in a code block or an inline code span reads `<=`, prose reads `a < b`, and an image tag with an `onerror` handler or a bold tag in a finding is still shown as text, never rendered. A test saves a finding with both and reads its details (it fails on the previous renderer). Functions 1,541 tests.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
