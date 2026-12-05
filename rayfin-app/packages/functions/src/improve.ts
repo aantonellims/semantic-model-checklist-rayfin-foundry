@@ -19,6 +19,8 @@ import { proposeFix } from './engine.js';
 import { publicError } from './errors.js';
 import { foundryClient } from './foundry.js';
 import { bundleReportsOf, impactFor, readStoredUsage, saveStoredUsage, scanReportUsage, summaryOf, toStoredUsage } from './improveReports.js';
+import { checkMeasuresAfterApply, invalidMeasures, type Run } from './measureStates.js';
+import { PowerBiQueries } from './powerbi.js';
 import { invalidateStaleSignoff, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { resourceDir } from './resources.js';
 import { agentBudget, loadSnapshot, reviewState } from './review.js';
@@ -576,6 +578,12 @@ function confirmName(confirm: unknown, displayName: string) {
 
 const withoutTarget = (operation: Record<string, unknown>) => { const { targetParts: _target, ...rest } = operation; return rest; };
 const packParts = (parts: Part[]) => Buffer.from(gzipSync(strToU8(JSON.stringify(parts)))).toString('base64');
+const filesOf = (parts: Part[]) => new Map<string, string>(definition.partsToFiles(parts as definition.Part[]) as Map<string, string>);
+/** Read-only queries on the model through Power BI's REST API, as the signed-in person: what checks an apply. */
+function restQueries(userToken: string, workspaceId: string, modelId: string, modelName: string): Run {
+  const queries = new PowerBiQueries({ workspaceId, modelId, modelName, getWorkspaceName: async () => '', getToken: async () => userToken });
+  return (dax, signal) => queries.executeViaRest(dax, 5_000, signal);
+}
 function unpackParts(packed: string): Part[] {
   const value: unknown = JSON.parse(strFromU8(gunzipSync(Buffer.from(packed, 'base64'))));
   if (!Array.isArray(value) || !value.every((part) => isRecord(part) && typeof part.path === 'string' && typeof part.payload === 'string')) throw new Error('The stored change is not valid. Start it again.');
@@ -599,6 +607,8 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   const leftOut = left.length ? `; ${left.length} that change${left.length === 1 ? 's' : ''} the same lines ${left.length === 1 ? 'was' : 'were'} left for the next round` : '';
   const live = await liveDefinition(userToken, workspaceId, modelId, current);
   const target = definition.filesToParts(replayed, live) as Part[];
+  // The measures that are not valid before the change, so that the check after it blames the change only for what it broke. Unknown when they cannot be read.
+  const invalidBefore = await invalidMeasures(restQueries(userToken, workspaceId, modelId, info.displayName)).then((list) => list.map((entry) => entry.ref), () => undefined);
   const operation = definition.newOperation({
     kind: 'apply', workspaceId, modelId, expectedFingerprint: current, targetParts: target as definition.Part[], changedPaths: diffStats(files, replayed).map((stat) => stat.path),
   }) as Record<string, unknown>;
@@ -606,6 +616,7 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   await saveOperation(ctx, runId, {
     operation: withoutTarget(operation), kind: 'apply', actor: identity.name, items: chosen.map((proposal) => proposal.itemId), proposalIds: chosen.map((proposal) => proposal.id),
     summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}${leftOut}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
+    ...(invalidBefore ? { invalidMeasuresBefore: invalidBefore } : {}),
   });
   return JSON.stringify({ state: await buildState(ctx, runId) });
 }
@@ -722,6 +733,10 @@ export async function improveAdvance(ctx: StoreContext, runId: string, operation
       loadBackup: async (id: string) => definition.backupToParts(definition.unpackBackup(await loadPackedBackup(ctx, runId, id))),
       // A change that is cut short by the platform's time limit continues from the last state the page could see.
       onProgress: async (progress: Record<string, unknown>) => { await saveOperation(ctx, runId, { ...base, lease, operation: withoutTarget(progress) }); },
+      // Fabric accepts DAX that cannot be bound: a measure that the change left invalid rolls it back (the Skill's "Valid": no measure is in an error state).
+      validate: async ({ parts, before }: { parts: Part[]; before: Part[] }) => checkMeasuresAfterApply({
+        run: restQueries(userToken, workspaceId, modelId, info.displayName), before: filesOf(before), after: filesOf(parts), invalidBefore: record.invalidMeasuresBefore,
+      }),
     };
     let operation = record.operation;
     if (!isEnded(operation)) {

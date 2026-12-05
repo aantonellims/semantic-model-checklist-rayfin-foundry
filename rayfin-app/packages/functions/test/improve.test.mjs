@@ -48,6 +48,8 @@ let output;
 let model;
 let requests;
 let nextUpdate;
+/** What Power BI's query API answers in a test that sets it: `(query) => Response`. Otherwise it answers nothing a query can use. */
+let powerBiQuery;
 
 const base64 = (text) => Buffer.from(text).toString('base64');
 const partsOf = (files) => [...files].map(([path, text]) => ({ path, payload: base64(text), payloadType: 'InlineBase64' }));
@@ -58,6 +60,7 @@ async function fabric(target, init = {}) {
   const text = String(target);
   requests.push({ url: text, method: init.method ?? 'GET', body: init.body });
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+  if (text.includes('/executeQueries') && powerBiQuery) return powerBiQuery(JSON.parse(init.body).queries[0].query);
   if (text.includes('api.powerbi.com')) return new Response('{}');
   if (text.includes('login.microsoftonline.com')) return json({ access_token: 'test-token', expires_in: 3600 });
   if (text.includes('/conversations?')) return json({ id: `conversation-${requests.length}` });
@@ -88,6 +91,7 @@ beforeEach(() => {
   output = [];
   requests = [];
   nextUpdate = [];
+  powerBiQuery = undefined;
   model = { files: new Map(Object.entries(FILES)), updates: [], reads: 0, failReads: false };
   globalThis.fetch = fabric;
   hooks.fetch = fabric;
@@ -628,6 +632,55 @@ test('an update that silently changes another part is detected and rolled back t
   assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['apply', 'rolled_back']]);
   assert.equal(rows.ReviewFinding.find((row) => row.itemId === 'i13').status, 'warn', 'the review is untouched');
   assert.equal(body.state.backups[0].reason, 'before-apply');
+});
+
+/** Power BI's answer to a query: rows, or the engine's refusal (which the REST API sends with HTTP 200). */
+const queryRows = (rows) => new Response(JSON.stringify({ results: [{ tables: [{ rows }] }] }));
+const queryError = (message) => new Response(JSON.stringify({ results: [{ tables: [{ rows: [] }], error: { code: 'QueryUserError', message } }] }));
+const INVALID_TOTAL = { '[Table]': 'Sales', '[Name]': 'Total Sales', '[State]': 'InvalidExpression' };
+
+test('Fabric accepts DAX that cannot be bound: a measure left invalid rolls the change back, with the reason the engine gives', async () => {
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i58', 'warn', true);
+  const proposal = await proposeEdit(ctx, runId, 'i58', [rewriteDax(), finish('Rewrites the measure')]);
+  const original = new Map(model.files);
+  const asked = [];
+  // Valid before the change, invalid once it is in, valid again after the rollback.
+  powerBiQuery = (query) => {
+    asked.push(query);
+    if (query.includes('INFO.VIEW.MEASURES')) return queryRows(model.updates.length === 1 ? [INVALID_TOTAL] : []);
+    return queryError("MdxScript(Model) (1, 5) Column '<oii>Amount</oii>' in table '<oii>Sales</oii>' cannot be found or may not be used in this expression.");
+  };
+  const started = JSON.parse(await improveApply(ctx, runId, [selection(proposal)], 'Test model', token)).state;
+  assert.deepEqual((await loadOperation(ctx, runId)).invalidMeasuresBefore, [], 'every measure was valid before the change, which is known');
+  const body = await drive(ctx, runId, started.operation.id);
+  assert.deepEqual([body.state.operation.state, body.state.operation.ok], ['failed', false]);
+  assert.match(body.state.operation.message, /rolled back/);
+  assert.match(body.state.operation.message, /'Sales'\[Total Sales\] is not valid in Fabric after the change \(InvalidExpression\): Column 'Amount' in table 'Sales' cannot be found or may not be used in this expression\.$/);
+  assert.deepEqual(model.files, original, 'the model is what it was');
+  assert.equal(model.updates.length, 2, 'the change, then the rollback');
+  assert.deepEqual(body.state.changes.map((entry) => [entry.kind, entry.outcome]), [['apply', 'rolled_back']]);
+  assert.match(body.state.changes[0].detail, /'Sales'\[Total Sales\] is not valid in Fabric/);
+  assert.equal(body.state.proposals.length, 1, 'the proposal stays, to be made again');
+  assert.deepEqual(asked.map((query) => (query.includes('INFO.VIEW.MEASURES') ? 'states' : query)), ['states', 'states', 'EVALUATE ROW("value", \'Sales\'[Total Sales])']);
+});
+
+test('an apply whose measures are valid says so, and an apply whose measures could not be checked says that, never that they passed', async () => {
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i58', 'warn', true);
+  const dax = await proposeEdit(ctx, runId, 'i58', [rewriteDax(), finish('Rewrites the measure')]);
+  // An older measure that is broken stays broken, and is not blamed on the change.
+  powerBiQuery = (query) => (query.includes('INFO.VIEW.MEASURES') ? queryRows([{ '[Table]': 'Sales', '[Name]': 'Old', '[State]': 'InvalidExpression' }]) : queryError('not asked'));
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(dax)], 'Test model', token)).state.operation.id);
+  assert.equal(applied.state.operation.ok, true);
+  assert.match(applied.state.operation.message, /^The model was updated and checked: .* The measure that the change made or changed is valid in Fabric, and no other measure became invalid\. 1 measure was already not valid before the change: 'Sales'\[Old\]\.$/);
+  powerBiQuery = undefined;
+  const summarize = await proposeEdit(ctx, runId, 'i13', [noSum(), finish('Stops summing IDs')]);
+  const unchecked = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(summarize)], 'Test model', token)).state.operation.id);
+  assert.equal(unchecked.state.operation.ok, true, 'a check that cannot run does not undo a change that was verified file by file');
+  assert.equal((await loadOperation(ctx, runId)).invalidMeasuresBefore, undefined, 'the states before it are not known');
+  assert.match(unchecked.state.operation.message, /The measures were not checked after the change: their states could not be read \(Power BI returned an invalid query result\)\. Open the model to see that its measures still work\.$/);
+  assert.doesNotMatch(unchecked.state.operation.message, /valid in Fabric/);
 });
 
 test('a backup can be restored: the model is byte-identical again and the checks about what was undone are to be run again', async () => {

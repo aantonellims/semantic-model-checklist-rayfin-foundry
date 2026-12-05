@@ -120,8 +120,8 @@ and what a fix looks like; the Improve page is the one place where a change is a
    - **Blocked**: roles, data sources and protected files. The app never changes them; make that change yourself.
 4. **Apply**, with the bar at the bottom of the page:
    - **Export for CI/CD** downloads the change with scripts that open a pull request, so that your pipeline applies it.
-   - **Back up and apply**, when your administrator turned it on, saves a backup, writes the change with your own permissions, checks the result and
-     puts the backup back by itself if anything differs. You confirm by typing the model's name.
+   - **Back up and apply**, when your administrator turned it on, saves a backup, writes the change with your own permissions, checks the result (every
+     file, and that no measure became invalid in Fabric) and puts the backup back by itself if anything is wrong. You confirm by typing the model's name.
    - **Restore this backup**, under **Backups**, puts any earlier version of the model back.
 
 When two proposals change the same objects, apply one, then select **Propose again** on the others: they say *Proposal is out of date*.

@@ -318,6 +318,8 @@ export interface OperationRecord {
   baseFingerprint: string;
   /** For a restore, the backup that is put back (the operation makes a backup of its own first). */
   restoresBackupId?: string;
+  /** For an apply, the measures (`'Table'[Measure]`) that were not valid in Fabric before it, when they could be read: the check after the change blames it only for others. */
+  invalidMeasuresBefore?: string[];
   /** Who is advancing the operation right now: a second call, from this page or another tab, waits instead of running the same step again. */
   lease?: { id: string; until: number };
 }
@@ -343,6 +345,10 @@ export async function loadOperation(ctx: StoreContext, runId: string): Promise<O
       summary: text(value.summary, 500), expectedFingerprint: text(value.expectedFingerprint, 64), finalized: value.finalized === true,
       baseFingerprint: text(value.baseFingerprint, 64),
       ...(typeof value.restoresBackupId === 'string' && value.restoresBackupId ? { restoresBackupId: text(value.restoresBackupId, 36) } : {}),
+      // An empty list is kept: it says that every measure was valid before the change, which is not the same as not knowing.
+      ...(Array.isArray(value.invalidMeasuresBefore)
+        ? { invalidMeasuresBefore: value.invalidMeasuresBefore.filter((entry): entry is string => typeof entry === 'string').slice(0, 5_000).map((entry) => entry.slice(0, 600)) }
+        : {}),
       ...(lease ? { lease } : {}),
     };
   } catch {

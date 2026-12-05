@@ -1085,13 +1085,17 @@ async function waitForUpdate(run) {
   return go(run, 'recovering', 'The update failed. Checking that the model is unchanged.');
 }
 
-/** Runs the caller's check of the changed measures on the model as Fabric holds it. A check that fails, throws or answers nonsense is a failed check. */
-async function validateChange(run, parts, changedPaths) {
-  const failed = (problems) => ({ ok: false, problems: problems.length ? problems : ['The changed measures did not pass the check that runs them.'] });
+/**
+ * Runs the caller's check of the changed measures on the model as Fabric holds it (with the backup, the model before the change). A check that fails, throws or answers
+ * nonsense is a failed check; what a check that passed says about itself (`notes`, such as which measures it found valid or that it could not run) is kept for the outcome.
+ */
+async function validateChange(run, parts, changedPaths, before) {
+  const failed = (problems) => ({ ok: false, problems: problems.length ? problems : ['The changed measures did not pass the check that runs them.'], notes: [] });
+  const clean = (list) => (Array.isArray(list) ? list.filter((text) => typeof text === 'string').slice(0, 5).map((text) => scrub(text, run.ctx.token, 300)).filter(Boolean) : []);
   try {
-    const verdict = await run.deps.validate({ parts, changedPaths: [...changedPaths] });
-    if (verdict && verdict.ok === true) return { ok: true, problems: [] };
-    return failed(Array.isArray(verdict?.problems) ? verdict.problems.filter((text) => typeof text === 'string').slice(0, 5).map((text) => scrub(text, run.ctx.token, 300)).filter(Boolean) : []);
+    const verdict = await run.deps.validate({ parts, changedPaths: [...changedPaths], before });
+    if (verdict && verdict.ok === true) return { ok: true, problems: [], notes: clean(verdict.notes).slice(0, 3) };
+    return failed(clean(verdict?.problems));
   } catch {
     return failed(['The changed measures could not be run to check them.']);
   }
@@ -1103,20 +1107,22 @@ async function stepVerifying(run) {
   const before = await backupParts(run);
   const result = verifyApplied({ before, after, target: op.targetParts, changedPaths: verifiedPaths(op, before), strict: op.kind === 'restore', equivalent: deps?.equivalent });
   let validationFailed = false;
+  let checked = [];
   if (result.ok && op.kind === 'apply' && typeof deps?.validate === 'function') {
-    const verdict = await validateChange(run, after, result.changedPaths);
+    const verdict = await validateChange(run, after, result.changedPaths, before);
     if (!verdict.ok) {
       result.ok = false;
       result.problems = verdict.problems;
       validationFailed = true;
     }
+    checked = verdict.notes;
   }
   op.verification = { ok: result.ok, problems: result.problems, changedPaths: result.changedPaths, unchangedChecked: result.unchangedChecked };
   op.readFailures = 0;
   if (result.ok) {
     op.appliedFingerprint = fingerprintParts(after);
     const changed = result.changedPaths.length;
-    const note = op.warnings.length ? ` ${op.warnings.join(' ')}` : '';
+    const note = [...op.warnings, ...checked].map((text) => ` ${text}`).join('');
     return finish(run, {
       ok: true,
       text: `${op.kind === 'apply'
@@ -1235,8 +1241,9 @@ function handleError(run, error) {
  * Runs as many steps as it can before `deadline` (epoch ms) and returns the updated operation. Keep it (it is plain JSON) and pass it
  * in again until `done`. Every step looks at the real state of the model again, so a call that was cut short can simply be repeated.
  * `deps` is `{ saveBackup(parts, reason) -> { id, fingerprint }, loadBackup(id) -> parts }` plus, optionally, `onProgress(operation)`,
- * `equivalent(file)` (see verifyApplied) and `validate({ parts, changedPaths }) -> { ok, problems? }`, which an apply runs on the model as
- * Fabric holds it after the text has been checked: Fabric accepts DAX that cannot run, so a measure that fails there rolls the change back.
+ * `equivalent(file)` (see verifyApplied) and `validate({ parts, changedPaths, before }) -> { ok, problems?, notes? }`, which an apply runs on the model as
+ * Fabric holds it after the text has been checked: Fabric accepts DAX that cannot run, so a measure that fails there rolls the change back. The notes of a check
+ * that passed end the message of the outcome.
  * @param {Ctx} ctx
  * @param {object} operation from newOperation or an earlier call
  * @param {{ saveBackup: Function, loadBackup: Function, onProgress?: Function, equivalent?: Function, validate?: Function }} deps
