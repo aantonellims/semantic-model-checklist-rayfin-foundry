@@ -16,9 +16,9 @@ The app is hosted entirely in Fabric as a **Rayfin** app. People sign in with th
 see only the workspaces and models their own account can see, and need no local server and no GitHub Copilot subscription.
 No Azure compute is created: on the Azure side there is one resource group, with a Microsoft Foundry account, project and model deployment.
 
-![A finished review of 61 checks in the deployed app: the four steps, the Review, Improve and Evaluate tabs, the verdict bar and the Copilot readiness card: the verdict (Not ready yet, 56 %), where its points come from, and the six showstoppers that apply, three that fail and three that only have a warning, each with why it matters](docs/img/rayfin-02-results-and-signoff.png)
+![A finished review of the 61 checks of a sample sales model: 41 pass, 8 warn, no failure, 12 not applicable, no error; then the Copilot readiness card: Can be enabled, with caveats, 47.5 of 50 from the checks alone (High), where the points come from (showstoppers 28.8 of 30, the evaluation not run yet, important checks 14.2 of 15, nice to have 4.5 of 5), what is worth a look, and the six showstoppers that apply](docs/img/rayfin-27-review-readiness.png)
 
-<sub>Screenshots of the deployed app, opened the way a person opens it (in its item page in Fabric), taken on 2026-11-19 on a real review of the public `ManufacturingOps` sample model of the Fabric Data Agent workshop, with the real Foundry agents (this deployment ran on the default model, `gpt-6.1-terra`, see [docs/deployment.md](docs/deployment.md#model-and-quota)). They are cut out of the pages, not retouched. More in [docs/usage.md](docs/usage.md).</sub>
+<sub>Pictures of the app's own pages, taken on 2026-12-05 by the repository's end-to-end journey ([`scripts/e2e.mjs`](scripts/e2e.mjs)): the pages and functions of `main` on its local rig (only the Microsoft sign-in is replaced, by the Azure CLI's), the real Foundry agents of a deployment on the default model (`gpt-6.1-terra`, see [docs/deployment.md](docs/deployment.md#model-and-quota)) and the real Power BI service, on a sample sales model without a Data Agent. They are cut out of the pages, not retouched; the pickers, which list a person's own workspaces, are left out. More in [docs/usage.md](docs/usage.md).</sub>
 
 > **Preview services.** Rayfin (Fabric Apps) and the Foundry Microsoft Copilot harness are preview features. This repository pins the
 > versions it was built and verified with, and its deployment script checks what it publishes. Behavior can still change upstream.
@@ -202,7 +202,7 @@ Open the app, choose that workspace and **Aurora Retail - Generic**, **Load mode
 
 ## What you get
 
-The pictures are of the deployed app, on a real review of the public `ManufacturingOps` sample model (see the note under the last one).
+The pictures are of the app's own pages, on one run of the end-to-end journey on a sample sales model (2026-12-05: see the note under the first picture of this page).
 
 **1. The checklist, run by agents.** Microsoft's published checklist plus three sections added here: **DAX Best Practices**, **Question-to-DAX Validation**
 and **AI Readiness** (the prerequisites that Microsoft Learn's
@@ -219,7 +219,7 @@ A **star schema is strongly recommended, never required**; every other check is 
 (until you evaluate, the score is shown **out of 50**, so an untested model is not called low), and the evaluation the other 50.
 **A warning earns what is already in place** (*93 % in place*), so a model whose descriptions are nearly all written is not scored like one that has not started. [Copilot readiness](docs/readiness.md) explains the verdicts, the score and the showstoppers.
 
-![The Copilot readiness card after the three showstoppers that failed were checked and marked done: Can be enabled, with caveats, 67 % (Medium), what is worth a look, and each showstopper with the note that it was marked done and not re-verified](docs/img/rayfin-17-readiness-with-caveats.png)
+![Readiness by category: each section of the checklist with the share of its points that its checks earn, its band, its verdicts and its points, from Semantic Model Optimization (99 %, High) to Verified Answers (50 %, Low: the model has no verified answers yet); AI Readiness does not apply to this model](docs/img/rayfin-28-readiness-by-category.png)
 
 **3. Improve: exact changes, with their risk.** The improver agent makes exact edits to a copy of the model's definition. The app replays them itself, grades every
 change as **safe**, **needs review** or **blocked** (never applied), and shows the diff. **A fix has to be a change of the kind the
@@ -229,14 +229,14 @@ deployment allows it, **back up and apply** it directly and **restore** any back
 reports**, so the page reads the reports of the model's workspace on request, with your own sign-in and without writing to them, and says
 under each such change which of them use what it changes.
 
-![The Improve page: a change that needs review with the exact diff and how it answers the check, the legend of the risks, and the Apply bar](docs/img/rayfin-07-improve-proposals.png)
+![A proposal of the Improve page, graded Safe and selected for you: the check it answers (questions the model cannot answer well), what it adds (a Gross Sales measure), how it answers the check, what the owner still has to decide, and what it changes, with the exact changes one click away](docs/img/rayfin-31-improve-proposal.png)
 
 **4. Evaluate: would an AI assistant answer real questions?** A question writer can suggest an editable business context from model metadata, then draft questions and reference DAX.
 Review the context and DAX yourself, or provide and approve fixed expected answers instead. A separate agent answers without seeing
 the expected answers, and a deterministic comparator scores it. Generated DAX is not independent validation; fixed answers can become
 stale after data refresh. The result is a simulation, not a Copilot or Data Agent certification.
 
-![The Evaluate page: the confidence (97 %), the breakdown by difficulty, category and subject area, and the questions that need attention first, with the reason](docs/img/rayfin-15-evaluate-results.png)
+![The Evaluate page: 95 % confidence (High), 22 of 25 questions passed completely, what to fix first, the breakdown by difficulty, category and subject area, and the answers that need attention first: two partial answers (no Year Quarter column) and one where the assistant asked which reading was meant](docs/img/rayfin-32-evaluate-results.png)
 
 **5. Final approval for Copilot.** The last step of the Review page, always available. It shows the
 latest evaluation first, and what is worth knowing before you approve; none of it stops you. Then two
@@ -244,9 +244,7 @@ settings of the model, each confirmed separately and recorded with who confirmed
 Microsoft's MCP tools**. Power BI offers no way to read either back, so the app links to the model's settings page, where you turn them
 on, and never calls them verified (see [Known limits](#known-limits)).
 
-![The final approval once the three showstoppers were marked done (the version before 2026-11-20): the readiness (67 %, can be enabled, with caveats) and the acknowledgement it asked for, the evaluation, then the two Copilot settings with the link to the model's settings page and the steps to follow. Today the approval is always available, and the acknowledgement is a note, "Worth knowing before you approve"](docs/img/rayfin-03-final-approval.png)
-
-<sub>The same real review as above, and its evaluation. The readiness card and the final approval were taken after the review's three failing showstoppers were marked done in the app (the marks were taken back afterwards); the first picture of this page shows the review as it is. The numbers are those of the checks of that day: they were recalibrated the same night (a model prepared for AI is now judged on what the AI can use, see [docs/validation.md](docs/validation.md#a-model-prepared-for-ai-was-judged-worse-than-the-one-it-came-from-2026-11-19-branch-fixreview-ai-scope)), and the same model now gives 38 % before its evaluation, with two failing showstoppers in place of three. **The wording of the cards in these pictures is also that of that day**: a failing showstopper "stops the final approval" there, whereas today **nothing stops the approval** (the card says "Nothing stops you from enabling this model", and the approval is always available). More in [docs/usage.md](docs/usage.md).</sub>
+<sub>The pictures of this page are of one run of the journey on the same model: its review, three proposals and its evaluation. [docs/usage.md](docs/usage.md) has more, among them pictures of earlier versions of the pages, which say so.</sub>
 
 ## The agents
 

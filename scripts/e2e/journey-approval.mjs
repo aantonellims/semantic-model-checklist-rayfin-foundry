@@ -104,7 +104,7 @@ export async function approvalPhase(world) {
       await panel.waitFor({ timeout: 60_000 });
       const found = await readiness(page);
       expect(found, `the Review page shows the readiness card (${VERDICTS.join(', ')})`);
-      expect(Number.isInteger(found.score) && found.score >= 0 && found.score <= 100, `the card shows a score ("74 %", or "37 of 50" before an evaluation counts; it shows ${found.scoreText})`);
+      expect(Number.isFinite(found.score) && found.score >= 0 && found.score <= 100, `the card shows a score ("74.3 %", or "37.5 of 50" before an evaluation counts; it shows ${found.scoreText})`);
       expect(found.showstoppers.length > 0, 'the card lists the showstoppers, each with what it is doing');
       expect(!['Not ready yet', 'Almost ready'].includes(found.title) || found.score <= 79, `a score is held at 79 or less while a showstopper stops the approval (the card says ${found.scoreText} with "${found.title}")`);
       await found.card.scrollIntoViewIfNeeded();
@@ -335,7 +335,7 @@ export async function approvalPhase(world) {
       expect(/## Remediation sign-off/.test(markdown), 'the report has the "Remediation sign-off" section');
       expect(new RegExp(`${state.signoffs.done} of ${state.signoffs.actionable} actionable items marked done by the reviewer`).test(markdown), `the report says that ${state.signoffs.done} of ${state.signoffs.actionable} items are marked done`);
       expect(/## Copilot readiness/.test(markdown), 'the report has the "Copilot readiness" section');
-      expect(new RegExp(`\\*\\*(${VERDICTS.join('|')}): (\\d+ %|\\d+ of \\d+ from the checks alone) \\((high|medium|low)\\)\\.`).test(markdown), 'the report states the verdict and the score, in the points the card shows');
+      expect(new RegExp(`\\*\\*(${VERDICTS.join('|')}): (\\d+(?:\\.\\d+)? %|\\d+(?:\\.\\d+)? of \\d+ from the checks alone) \\((high|medium|low)\\)\\.`).test(markdown), 'the report states the verdict and the score, in the points the card shows');
       expect(/\| Showstopper \| Status \| State \|/.test(markdown), 'the report lists every showstopper with its state');
       expect(/## Final Copilot approval/.test(markdown), 'the report has the "Final Copilot approval" section');
       expect(new RegExp(`- ${APPROVED}: attested \\(manual\\)`).test(markdown), `the report says "${APPROVED}" was attested manually`);

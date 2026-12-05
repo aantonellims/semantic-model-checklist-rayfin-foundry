@@ -6,7 +6,7 @@ import { CAPACITY_LIMIT_TEXT } from './core/capacity.js';
 import { DIFF_CSS, renderDiffHtml } from './core/fixes.js';
 import { fingerprintFiles, fingerprintParts } from './core/fingerprint.js';
 import { classifyChange, classifyOps, diffStats, maxRisk, replayOps } from './core/changeSet.js';
-import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, refusalOf } from './core/fixContracts.js';
+import { FIX_RULES_VERSION, contractOf, groundingOf, judgeChanges, plainTitle, refusalOf } from './core/fixContracts.js';
 import * as definition from './core/definition-apply.js';
 import { backupToZip } from './core/backup-zip.js';
 import { buildBundle } from './core/bundle.js';
@@ -189,7 +189,7 @@ async function reviewed(ctx: StoreContext, runId: string, userToken: string, opt
   return { identity, workspaceId, modelId, ...snapshot };
 }
 
-const titleOf = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB})+/u, '').trim().slice(0, 160);
+const titleOf = (text: string) => plainTitle(text);
 
 // ---- State ----
 

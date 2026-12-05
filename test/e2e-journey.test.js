@@ -188,6 +188,8 @@ test('the score of the readiness card is read in both forms the card uses: out o
   assert.equal(readScore('Readiness score: 40 of 50').percent, 80);
   assert.equal(readScore('Readiness score: 5 of 50').percent, 10);
   assert.equal(readScore('Readiness score: 50 of 50').percent, 100);
+  assert.deepEqual(readScore('Readiness score:\n47.5 of 50'), { points: 47.5, outOf: 50, percent: 95, text: '47.5 of 50' }, 'the card gives one decimal');
+  assert.deepEqual(readScore('Readiness score: 94.3 %'), { points: 94.3, outOf: 100, percent: 94, text: '94.3 %' });
   assert.equal(readScore('Readiness score:'), undefined);
   assert.equal(readScore(''), undefined);
   assert.equal(readScore(undefined), undefined);

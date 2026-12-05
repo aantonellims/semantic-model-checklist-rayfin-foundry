@@ -55,6 +55,10 @@ the 79 checks is in the *Tier* column of [the task coverage](task-coverage.md#it
 answered correctly nine times in ten, and that has one showstopper left, is not in the same place as one that has not been tested and has four, and the card says so. Before the model has been
 tested with questions, the card shows the score **out of 50** (the checks earn up to 50 of the 100 points) and says that the evaluation adds the rest.
 
+![The card of a sample sales model before its evaluation (2026-12-05): Can be enabled, with caveats, 47.5 of 50 from the checks alone (High); the evaluation is worth the other 50 points, and what is worth a look says so; one showstopper (i57) has a warning that does not stop you and is worth about 1.3 points](img/rayfin-27-review-readiness.png)
+
+<sub>The other pictures of this page are of earlier reviews, taken on 2026-11-19 and 2026-11-20 with the weights of that day: the showstoppers were worth 45 points and the evaluation 35, where they are worth 30 and 50 today ([The score](#the-score)), so their numbers are not what the same reviews give now. What they show of the verdicts still holds.</sub>
+
 ![The card of a model prepared for AI that answered its test questions well (a picture of 2026-11-20, from a scratch copy of ManufacturingOpsAIReady on a Premium Per User capacity, reviewed and evaluated through a local rig with the real Foundry agents: no Fabric capacity was running to deploy the app to): Almost ready, 71 % (Medium); it leads with the 96 % of the evaluation, says that one showstopper still stops the final approval and what putting it right would lift the score to, and lists each showstopper with what it is worth](img/rayfin-24-readiness-almost-ready.png)
 
 A failing showstopper is mentioned even while the review is still running, so you can start on it. Marking a failing showstopper done is your own
