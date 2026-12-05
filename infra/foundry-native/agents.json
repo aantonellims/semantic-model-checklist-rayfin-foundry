@@ -65,7 +65,7 @@
     {
       "key": "improve",
       "name": "smc-native-improver",
-      "description": "Copilot-harness model improver: proposes copy-only TMDL edits and paste-ready drafts that follow the Semantic Model AI Readiness workflow; never changes the source model.",
+      "description": "Copilot-harness model improver: proposes copy-only TMDL edits and paste-ready drafts that follow the optimize-for-ai and modify-model workflows of Microsoft's semantic-model-authoring Skill; never changes the source model.",
       "instructions": ["native-common.md", "improver.md"],
       "toolSets": ["model", "improveEdit"],
       "skills": ["semantic-model-review", "powerbi-modeling", "semantic-model-authoring"],
