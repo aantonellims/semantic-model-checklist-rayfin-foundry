@@ -1689,7 +1689,7 @@ describe('applying the changes', () => {
     const alert = await bar().findByText('The changes were not applied. The model was put back as it was.');
     expect(alert).toBeVisible();
     expect(bar().getByText('The check found a difference, so the model was rolled back to the backup.')).toBeVisible();
-    expect(bar().getByText('The check found differences:')).toBeVisible();
+    expect(bar().getByText('What the check found:')).toBeVisible();
     expect(bar().getByText('definition/tables/Sales.tmdl differs from what was expected')).toBeVisible();
     expect(bar().getByText('Your backup is listed under Backups. You can download it or restore it from there.')).toBeVisible();
     expect(bar().queryByRole('button', { name: 'Re-run the affected checks' })).toBeNull();

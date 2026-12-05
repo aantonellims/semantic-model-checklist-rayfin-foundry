@@ -2456,6 +2456,16 @@ test('a check of the changed measures runs once on the model as Fabric holds it,
   assert.equal(op.validationFailed, false);
 });
 
+test('the check is given the model before the change too, and what it says about itself ends the message, cleaned and few', async () => {
+  const s = scenario();
+  let given;
+  s.deps.validate = async (input) => { given = input; return { ok: true, notes: [`The measure is valid in Fabric. ${TOKEN}`, 7, 'b'.repeat(400), 'third', 'fourth'] }; };
+  const op = await complete(s);
+  assert.equal(op.ok, true);
+  assert.equal(fingerprintParts(given.before), fingerprintParts(MODEL_PARTS), 'the backup: the model as it was');
+  assert.match(op.message, /identical to the backup \(backup-1\)\. The measure is valid in Fabric\. \[token removed\] b{299}… third$/);
+});
+
 const BAD_CHECKS = [
   ['says no and says why', async () => ({ ok: false, problems: ['[Margin] cannot be evaluated: column Profit was not found.', 5, null] }), /did not pass the check that runs them: \[Margin\] cannot be evaluated: column Profit was not found\.$/],
   ['says no without a reason', async () => ({ ok: false }), /did not pass the check that runs them: The changed measures did not pass the check that runs them\.$/],

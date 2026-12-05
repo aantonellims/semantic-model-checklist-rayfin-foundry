@@ -72,7 +72,7 @@ function VerificationLine({ verification }: { verification: Verification }) {
       <p>
         {verification.ok
           ? `Checked: ${plural(verification.changedPaths.length, 'changed file')} match${verification.changedPaths.length === 1 ? 'es' : ''} what was expected, and ${plural(verification.unchangedChecked, 'other file')} ${verification.unchangedChecked === 1 ? 'was' : 'were'} read back and found unchanged.`
-          : 'The check found differences:'}
+          : 'What the check found:'}
       </p>
       {!verification.ok && !!verification.problems.length && (
         <ul className="list-disc space-y-0.5 pl-5">{verification.problems.slice(0, 8).map((problem, index) => <li key={`${index}-${problem}`}>{problem}</li>)}</ul>

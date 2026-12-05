@@ -18,6 +18,11 @@ async function collect(dir, prefix) {
 }
 for (const name of ['checklist.md', 'checklist-extra.md']) embedded[name] = await readFile(path.join(resources, name), 'utf8');
 await collect(path.join(resources, 'skills'), 'skills');
+// Microsoft's semantic-model-authoring Skill, from the package the agents carry: the app quotes its workflow and knowledge sections into the
+// tasks (src/skillGuidance.ts), because the agents cannot open a Skill's reference files. One copy in the repository, embedded from there.
+const authoring = path.join(root, 'infra', 'foundry-native', 'smc-native-model-reviewer', 'skills', 'semantic-model-authoring');
+embedded['authoring/SKILL.md'] = (await readFile(path.join(authoring, 'SKILL.md'), 'utf8')).replace(/\r\n/g, '\n');
+await collect(path.join(authoring, 'references'), 'authoring/references');
 // The pipeline kit that an exported change bundle carries: the CLI, the apply code it imports and the templates (see src/ciKit.ts).
 for (const name of ['github-actions.yml', 'azure-pipelines.yml', 'README.md', 'apply-bundle.ps1.tpl', 'apply-bundle.sh.tpl', 'pr-body.md.tpl', 'bundle-readme.md.tpl']) {
   embedded[`ci/${name}`] = await readFile(path.join(root, 'infra', 'ci', name), 'utf8');

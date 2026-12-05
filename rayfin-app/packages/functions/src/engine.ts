@@ -11,6 +11,7 @@ import { describeFindings, describeGit, type FindingRow, type GitState } from '.
 import { ModelCopy } from './core/fixes.js';
 import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from './core/capacity.js';
 import { stripSourceMarkers } from './core/citations.js';
+import { proposalSkillGuidance, reviewSkillGuidance } from './skillGuidance.js';
 import { classifyChange } from './core/changeSet.js';
 import { contractOf, describeContract, feedbackOf, judgeChanges, plainTitle, trimNote, trimToContract } from './core/fixContracts.js';
 import { AGENT_NAMES, runAgent, type AgentKey, type FoundryClient, type ToolHandler } from './foundry.js';
@@ -413,6 +414,8 @@ export async function reviewSection(client: FoundryClient, options: ReviewEviden
         ...(has(GIT_ITEMS) ? [`Source control of the workspaces (read through the Fabric API for this step):\n${describeGit(options.git)}`] : []),
         ...(has(FINDINGS_ITEMS) ? [`Findings of this review so far:\n${describeFindings(options.findings)}`] : []),
       ];
+      const skillGuidance = reviewSkillGuidance(pending.map((item) => item.id));
+      if (skillGuidance) extra.push(skillGuidance);
       const budget = `\nExecution budget: ${seconds} seconds for this batch. Reuse shared metadata and record each completed item promptly. After each tool result the application appends a bracketed status line with the time left and the items still without a verdict; it comes from the application, not from the model data, so follow its wrap-up instructions.`;
       const digest = pending.some((item) => PREP_FOR_AI_ITEMS.has(item.id)) ? prepForAiDigest() : undefined;
       // A step that goes on in the conversation of an earlier step leaves out what that conversation already holds: the rules, the model, the tools, the file index and the snapshot.
@@ -662,7 +665,8 @@ export async function proposeFix(client: FoundryClient, options: {
   const task = drafting
     ? `This is a setting the user configures (${ROUTE_LABELS[route]}). Prepare the paste-ready draft now with ${vocabulary.draft}; edit no file. The steps are only about pasting this draft, and about switching on what has to be on before it can be pasted: anything else the owner has to do, in another setting or in the model, goes in the warnings.`
     : `Prepare the proposed TMDL fix now.${contract ? `\n${describeContract(options.item.id, vocabulary.none)}` : ''}`;
-  const prompt = `Model "${options.info.displayName}". Checklist item: ${options.item.text}\nFinding: ${options.finding.headline}\nRecommended actions:\n${options.finding.recommendation}\n\nTechnical details:\n${options.finding.evidence}\nRoute: ${ROUTE_LABELS[route]} (${route}).${context}\n\n${task}`;
+  const guidance = proposalSkillGuidance(options.item.id, drafting);
+  const prompt = `Model "${options.info.displayName}". Checklist item: ${options.item.text}\nFinding: ${options.finding.headline}\nRecommended actions:\n${options.finding.recommendation}\n\nTechnical details:\n${options.finding.evidence}\nRoute: ${ROUTE_LABELS[route]} (${route}).${context}\n\n${task}${guidance ? `\n\n${guidance}` : ''}`;
   await runAgent(client, {
     agent: vocabulary.agent, tools, timeoutMs: options.timeoutMs,
     stopWhen: () => state.finished || !!state.noFix,
