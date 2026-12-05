@@ -498,21 +498,34 @@ export function checksToRunAgain(findings: readonly Pick<Finding, 'status' | 'he
 const VALUE_CHECK = /^i(?:5[7-9]|6\d|7[0-7])$/;
 /** The kinds of change that change what a measure returns. */
 const VALUE_CHANGE = new Set(['dax', 'newMeasure', 'relationship']);
+/**
+ * The checks that judge how a question finds its field or measure (descriptions, terminology, the AI instructions, measures that questions reuse, questions
+ * answered badly or differently, business terms): a new name or description of an object that their finding names can resolve it.
+ */
+const ROUTING_CHECK = /^i(?:09|30|37|72|75|76|77)$/;
+/** The kinds of change that change how a question finds an object. */
+const WORDING_CHANGE = new Set(['description', 'rename']);
+/** A name as a finding writes it, without the quotes that a table name with a space takes: Store[Region], 'Sales Orders'[Amount] or [Total Sales]. */
+const plainName = (text: string) => text.replace(/'/g, '').trim().toLowerCase();
 
 /**
  * The checks to run again after these proposals are applied: the checks they were made for and, when they change what measures return, every open finding
  * of the checks that judge measure values that names a measure they change (a fixed prior-year measure also changes the totals under slicers and the
- * answers to the test questions that use it), so that the Review page does not keep reporting what the change fixed.
+ * answers to the test questions that use it), so that the Review page does not keep reporting what the change fixed. A new name or description does
+ * the same for the open findings of the checks that judge how questions find a field or a measure, when they name the column or measure it changes
+ * (the descriptions that one check adds can resolve an ambiguity that another check reported).
  */
 export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'ops'>[], findings: readonly Pick<Finding, 'itemId' | 'status' | 'headline' | 'evidence' | 'recommendation'>[]): string[] {
   const ids = new Set(proposals.map((proposal) => proposal.itemId));
-  const names = new Set(proposals.flatMap((proposal) => proposal.ops.filter((op) => VALUE_CHANGE.has(op.kind))
-    .flatMap((op) => [...op.object.matchAll(/\[([^\]]+)\]/g)].map((match) => match[1].trim().toLowerCase()))).filter((name) => name.length > 2));
-  if (!names.size) return [...ids];
+  const opsOf = (kinds: ReadonlySet<string>) => proposals.flatMap((proposal) => proposal.ops.filter((op) => kinds.has(op.kind)));
+  const names = new Set(opsOf(VALUE_CHANGE).flatMap((op) => [...op.object.matchAll(/\[([^\]]+)\]/g)].map((match) => match[1].trim().toLowerCase())).filter((name) => name.length > 2));
+  const worded = new Set(opsOf(WORDING_CHANGE).flatMap((op) => [...op.object.matchAll(/([\p{L}\p{N}_' ]*)\[([^\]]+)\]/gu)].map((match) => plainName(`${match[1]}[${match[2]}]`))).filter((name) => name.length > 4));
+  if (!names.size && !worded.size) return [...ids];
   for (const finding of findings) {
-    if (ids.has(finding.itemId) || !VALUE_CHECK.test(finding.itemId) || (finding.status !== 'fail' && finding.status !== 'warn')) continue;
+    if (ids.has(finding.itemId) || (finding.status !== 'fail' && finding.status !== 'warn')) continue;
     const text = `${finding.headline}\n${finding.evidence}\n${finding.recommendation}`.toLowerCase();
-    if ([...names].some((name) => text.includes(name))) ids.add(finding.itemId);
+    if (VALUE_CHECK.test(finding.itemId) && [...names].some((name) => text.includes(name))) ids.add(finding.itemId);
+    else if (ROUTING_CHECK.test(finding.itemId) && [...worded].some((name) => plainName(text).includes(name))) ids.add(finding.itemId);
   }
   return [...ids];
 }
@@ -632,7 +645,7 @@ const KIND_LABELS: Record<string, string> = {
   dataCategory: 'Data category', isDefaultLabel: 'Default label', isDefaultImage: 'Default image', newMeasure: 'New measure', dax: 'DAX change', rename: 'Rename',
   relationship: 'Relationship', dataType: 'Data type', sortByColumn: 'Sort by column', isKey: 'Key column', annotation: 'Annotation', other: 'Other change',
   partition: 'Data source', source: 'Data source', expression: 'Source query', role: 'Security role', tableChange: 'Table added or removed',
-  protectedPath: 'Protected file', sourceColumn: 'Source column', lineageTag: 'Lineage tag', filterDirection: 'Filter direction',
+  protectedPath: 'Protected file', sourceColumn: 'Source column', lineageTag: 'Lineage tag', filterDirection: 'Filter direction', syncMarker: 'Kept at schema sync',
 };
 /** A change kind in words; one this page does not know is spelled out from its name. */
 export function kindLabel(kind: string): string {

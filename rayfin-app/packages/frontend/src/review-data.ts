@@ -33,8 +33,8 @@ export type Draft = { target: string; title: string; text: string; steps: string
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
 export type Fix = { summary: string; warnings: string[]; noFix: string; html: string; draft?: Draft; proposalId?: string; reused?: boolean; risk?: string; grounding?: Grounding };
 
-/** Whether the model held data when the app last asked (see dataState.ts on the server): `unprocessed` and `empty` mean that it held none. */
-export type DataState = { state: 'ok' | 'unprocessed' | 'empty' | 'unknown'; table?: string; checkedAt: string };
+/** Whether the model held data when the app last asked (see dataState.ts on the server): `unprocessed` and `empty` mean that it held none. `facts` names the fact tables of a model whose other tables hold rows. */
+export type DataState = { state: 'ok' | 'unprocessed' | 'empty' | 'unknown'; table?: string; facts?: string; checkedAt: string };
 
 /** The data state of a review, or undefined when the server sent none or one that cannot be read: the page then says nothing about it. */
 export function dataStateFrom(value: unknown): DataState | undefined {
@@ -42,7 +42,12 @@ export function dataStateFrom(value: unknown): DataState | undefined {
   const entry = value as Record<string, unknown>;
   const state = entry.state;
   if ((state !== 'ok' && state !== 'unprocessed' && state !== 'empty' && state !== 'unknown') || typeof entry.checkedAt !== 'string') return undefined;
-  return { state, checkedAt: entry.checkedAt, ...(typeof entry.table === 'string' && entry.table.trim() ? { table: entry.table.trim().slice(0, 120) } : {}) };
+  const facts = state === 'empty' && typeof entry.detail === 'string' ? /^The fact tables hold no rows: (.+)$/.exec(entry.detail.trim())?.[1] : undefined;
+  return {
+    state, checkedAt: entry.checkedAt,
+    ...(typeof entry.table === 'string' && entry.table.trim() ? { table: entry.table.trim().slice(0, 120) } : {}),
+    ...(facts ? { facts: facts.slice(0, 200) } : {}),
+  };
 }
 
 /** Whether a data state says that the model holds no data, so that the checks that judge its values, and an evaluation, cannot run. */

@@ -44,6 +44,8 @@ interface Scope {
   measures: ScopedMeasure[];
   /** The in-scope tables on the one side of a relationship with another in-scope table, whatever the visibility of the key columns. */
   dimensions: string[];
+  /** The in-scope tables that a relationship joins to another in-scope table, on either side. */
+  connected: string[];
   total: { tables: number; columns: number; measures: number };
   discourageImplicitMeasures: boolean;
   /** Whether the definition has linguistic metadata (cultures/*.tmdl), where Q&A synonyms are stored. */
@@ -78,14 +80,16 @@ function computeScope(files: Map<string, string>, info: { displayName: string })
   // A relationship lists many side -> one side unless it says otherwise: the one side is the dimension. The key columns may be hidden or excluded (they usually are), so only the tables decide.
   const canonical = new Map(tables.map((table) => [key(table.name), table.name]));
   const oneSides = new Set<string>();
+  const joined = new Set<string>();
   for (const { from, to, fromCardinality, toCardinality } of scanned.relationships) {
     if (!from || !to || !canonical.has(key(from.table)) || !canonical.has(key(to.table))) continue;
     if (toCardinality !== 'many') oneSides.add(key(to.table));
     if (fromCardinality === 'one') oneSides.add(key(from.table));
+    if (key(from.table) !== key(to.table)) joined.add(key(from.table)).add(key(to.table));
   }
   const every = [...scanned.tables.values()];
   const scope: Scope = {
-    context, tables, columns, measures, dimensions: [...oneSides].map((side) => canonical.get(side) ?? side),
+    context, tables, columns, measures, dimensions: [...oneSides].map((side) => canonical.get(side) ?? side), connected: [...joined].map((side) => canonical.get(side) ?? side),
     total: { tables: every.length, columns: every.reduce((sum, table) => sum + table.columns.length, 0), measures: every.reduce((sum, table) => sum + table.measures.length, 0) },
     discourageImplicitMeasures: scanned.discourageImplicitMeasures,
     cultures: [...files.keys()].some((path) => /(^|[\\/])cultures[\\/][^\\/]+\.tmdl$/i.test(path)),
@@ -244,8 +248,12 @@ function implicitFact(scope: Scope): string {
   const numeric = scope.columns.filter(isNumeric);
   const summed = numeric.filter((column) => isSummed(column));
   const exposed = summed.filter((column) => !column.hidden && !column.isKey);
+  const joined = new Set(scope.connected.map(key));
+  // With several tables, one that no relationship joins to the others cannot be broken down by a dimension: a measure on it shows its total for every member.
+  const loose = scope.tables.length > 1 ? exposed.filter((column) => !joined.has(key(column.table))) : [];
+  const tied = exposed.filter((column) => !loose.includes(column));
   const noFormat = scope.measures.filter((measure) => !measure.formatString.trim());
-  return `- i12 implicit measures: the model ${scope.discourageImplicitMeasures ? 'sets discourageImplicitMeasures (report authors cannot add up a numeric column on their own, so the explicit measures are the way to aggregate)' : 'does not set discourageImplicitMeasures (a numeric column that is summed by default can be added up without a measure)'}. In-scope numeric columns: ${numeric.length}, of which ${summed.length} are summed (summarizeBy absent, default or sum) and ${exposed.length} of those are neither hidden in the model nor keys: ${names(exposed.map((column) => label(column.table, column.name)), SHOWN)}. In-scope measures without a format string: ${share(noFormat.length, scope.measures.length)}: ${names(noFormat.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}. Progress to report when the verdict is warn or fail: measures with a format string (of ${scope.measures.length}, done ${scope.measures.length - noFormat.length}), and a second part for the numeric columns that people would add up and that already have an explicit measure when you can count them.`;
+  return `- i12 implicit measures: the model ${scope.discourageImplicitMeasures ? 'sets discourageImplicitMeasures (report authors cannot add up a numeric column on their own, so the explicit measures are the way to aggregate)' : 'does not set discourageImplicitMeasures (a numeric column that is summed by default can be added up without a measure)'}. In-scope numeric columns: ${numeric.length}, of which ${summed.length} are summed (summarizeBy absent, default or sum) and ${exposed.length} of those are neither hidden in the model nor keys: ${names(tied.map((column) => label(column.table, column.name)), SHOWN)}.${loose.length ? ` On tables that no relationship joins to another table (${names([...new Set(loose.map((column) => column.table))], SHOWN)}), so that a measure there would show the same total for every member of a dimension, they need no explicit measure until the table is joined (the relationships check, i01): ${names(loose.map((column) => label(column.table, column.name)), SHOWN)}.` : ''} In-scope measures without a format string (the Best Practice Analyzer check's, i02): ${share(noFormat.length, scope.measures.length)}: ${names(noFormat.map((measure) => `[${measure.name}]`), MISSING_SHOWN)}. Progress to report when the verdict is warn or fail: the numeric columns that people would add up (on joined tables) and that already have an explicit measure.`;
 }
 
 function summarizationFact(scope: Scope): string {

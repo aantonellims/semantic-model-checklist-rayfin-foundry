@@ -15,7 +15,7 @@ import { AI_SCOPE_ITEMS } from './aiScope.js';
 import { verifyModelAccess } from './approval.js';
 import { ciResources } from './ciKit.js';
 import { PREP_FOR_AI_ITEMS } from './prepForAi.js';
-import { proposeFix } from './engine.js';
+import { proposeFix, type ProposedOp } from './engine.js';
 import { publicError } from './errors.js';
 import { foundryClient } from './foundry.js';
 import { bundleReportsOf, impactFor, readStoredUsage, saveStoredUsage, scanReportUsage, summaryOf, toStoredUsage } from './improveReports.js';
@@ -201,6 +201,17 @@ interface PlanItem {
 
 type ProposalFinding = { itemId: string; status: string; headline: string; evidence: string; recommendation: string; fixable: boolean; route?: Route };
 
+/** The checks that find what a measure or a column returns wrong, or a table the dimensions cannot filter: their open findings go with every other proposal, so that no fix writes the defect down, keeps the wrong value or builds on it. */
+const DEFECT_ITEMS: ReadonlySet<string> = new Set(['i01', 'i05', 'i57', 'i67', 'i69']);
+
+/** The open findings of the defect checks, other than the one being fixed, as short lines of data for the fix agent. */
+export function defectsFor(rows: readonly { itemId: string; status: string; headline?: string | null; recommendation?: string | null }[], itemId: string): string {
+  return rows
+    .filter((row) => row.itemId !== itemId && DEFECT_ITEMS.has(row.itemId) && (row.status === 'warn' || row.status === 'fail'))
+    .map((row) => `- ${row.itemId} (${row.status}): ${(row.headline ?? '').slice(0, 300)}. Its correction: ${(row.recommendation ?? '').replace(/\s+/g, ' ').trim().slice(0, 450)}`)
+    .join('\n');
+}
+
 function findingFingerprint(finding: ProposalFinding): string {
   return createHash('sha256').update(JSON.stringify([
     finding.itemId, finding.status, finding.headline, finding.evidence, finding.recommendation, finding.fixable, finding.route, FIX_RULES_VERSION,
@@ -310,6 +321,7 @@ export async function improvePropose(ctx: StoreContext, runId: string, itemId: s
   try {
     result = await proposeFix(foundryClient(ctx), {
       model: { loadDefinition: async () => files }, item, finding, info, route: finding.route, variant: 'improve', context: contextText(context),
+      defects: defectsFor(rows, itemId),
       skillsDir: join(resourceDir(), 'skills'), timeoutMs: agentBudget(startedAt),
     });
   } catch (error) {
@@ -460,6 +472,29 @@ async function chosenProposals(ctx: StoreContext, runId: string, ids: unknown, c
   return { chosen, skipped };
 }
 
+/** The expressions of the one-line measures that edits add (lines of the new text that the old text did not have), compared without spaces, quotes or case. */
+function addedMeasureExpressions(edits: readonly ProposedOp[]): string[] {
+  return edits.flatMap((edit) => edit.newStr.split(/\r?\n/).filter((line) => !edit.oldStr.includes(line))
+    .map((line) => /^\s*measure\s+(?:'[^']+'|[^\s=]+)\s*=\s*(\S.*)$/.exec(line)?.[1])
+    .filter((expression): expression is string => !!expression)
+    .map((expression) => expression.replace(/['"\s]/g, '').toLowerCase()));
+}
+
+/**
+ * What a proposal would do a second time on top of the ones before it: describe an object that one of them describes (two descriptions written from two findings would be
+ * joined into one that says two things), or add a measure whose expression one of them adds under another name. Such a proposal waits for the next round, where it is
+ * proposed again on the model as it then is.
+ */
+export function secondTime(files: Map<string, string>, replayed: Map<string, string>, next: Map<string, string>, earlier: readonly ProposedOp[], edits: readonly ProposedOp[]): string | undefined {
+  const paths = [...new Set(edits.map((edit) => edit.path))];
+  const pick = (map: Map<string, string>) => new Map(paths.map((path) => [path, map.get(path) ?? '']));
+  const described = new Set(classifyChange(pick(files), pick(replayed)).filter((change) => change.kind === 'description').map((change) => change.object));
+  const again = described.size ? classifyChange(pick(replayed), pick(next)).find((change) => change.kind === 'description' && described.has(change.object)) : undefined;
+  if (again) return `it would describe ${again.object} a second time`;
+  const added = new Set(addedMeasureExpressions(earlier));
+  return addedMeasureExpressions(edits).some((expression) => added.has(expression)) ? 'it adds a measure that another selected proposal already adds' : undefined;
+}
+
 /**
  * The edits of the chosen proposals replayed in order, as far as they fit together. Each proposal is made on its own, from the same version of the model, so one whose edits
  * touch lines that an earlier one changed cannot be replayed after it (the text it replaces is no longer there). It is left out, with its reason, and the others go through:
@@ -477,6 +512,8 @@ function fit(files: Map<string, string>, chosen: StoredProposal[]): { replayed: 
       const doubled = [...new Set(proposal.edits.map((edit) => edit.path))]
         .flatMap((path) => duplicatedProperties(next.get(path) ?? '').filter((entry) => !duplicatedProperties(files.get(path) ?? '').includes(entry)));
       if (doubled.length) throw new Error(`it would state ${doubled[0]} twice`);
+      const twice = secondTime(files, replayed, next, used.flatMap((entry) => entry.edits), proposal.edits);
+      if (twice) throw new Error(twice);
       replayed = next;
       used.push(proposal);
     } catch (error) {

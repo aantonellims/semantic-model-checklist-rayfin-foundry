@@ -8,7 +8,7 @@ import { parseE2eArgs } from '../scripts/e2e.mjs';
 import { refusalIn } from '../scripts/e2e/journey.mjs';
 import { settingsPageUrl } from '../scripts/e2e/portal.mjs';
 import { clock, createReport } from '../scripts/e2e/report.mjs';
-import { defaultEnvironment, envelope, parameterNames, preview, recordedEnvironments } from '../scripts/e2e/rig.mjs';
+import { defaultEnvironment, envelope, parameterNames, preview, recordedEnvironments, tokenKeptUntil } from '../scripts/e2e/rig.mjs';
 import { groupBy, judgeRerun, readScore, waitFor } from '../scripts/e2e/ui.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -274,4 +274,13 @@ test('a run that met a capacity that refuses is reported as blocked by the envir
   assert.match(report.toMarkdown(), /\| \*\*BLOCKED\*\* \| loads the model \|/);
   await report.step('a real failure', async () => { throw new Error('the page broke'); });
   assert.match(report.toMarkdown(), /\*\*1 of 4 steps failed\*\* \(and 1 blocked by the environment\)/);
+});
+
+test('the rig keeps a token of the Azure CLI eight minutes at most, and never past two minutes before it expires', () => {
+  const jwt = (exp) => `x.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.y`;
+  const now = Date.UTC(2026, 11, 5, 17, 16, 36);
+  assert.equal(tokenKeptUntil(jwt(now / 1000 + 3600), now), now + 8 * 60_000, 'a fresh token is kept eight minutes');
+  assert.equal(tokenKeptUntil(jwt(now / 1000 + 8 * 60), now), now + 6 * 60_000, 'a token that the Azure CLI handed out near its end is not sent after it');
+  assert.ok(tokenKeptUntil(jwt(now / 1000 + 60), now) < now, 'a token about to expire is asked for again at once');
+  assert.equal(tokenKeptUntil('not-a-jwt', now), now + 8 * 60_000);
 });

@@ -11,7 +11,9 @@ export function NoDataNotice({ state, modelName, modelUrl, where }: { state: Dat
   const page = settingsUrlOf(modelUrl);
   const cause = state.state === 'unprocessed'
     ? `Power BI says that its table ${state.table ? `'${state.table}' ` : ''}needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed.`
-    : 'Power BI counted no rows in any of its tables: the model was probably never refreshed after it was published, or its sources hold no data.';
+    : state.facts
+      ? `Power BI counted no rows in its fact tables (${state.facts}): its other tables hold rows, but every question about the business would return no value until the sources of those tables hold data and the model is refreshed.`
+      : 'Power BI counted no rows in any of its tables: the model was probably never refreshed after it was published, or its sources hold no data.';
   const effect = where === 'review'
     ? 'The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) run as usual. The checks that need its data (the values of the measures, the best practice rules, the date table, the speed and the memory) are not run until the model holds data, so they cannot call correct measures wrong.'
     : 'The questions of an evaluation are answered with the values the model returns, so an evaluation now would only measure the empty tables.';
