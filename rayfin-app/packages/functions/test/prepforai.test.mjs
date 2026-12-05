@@ -482,6 +482,7 @@ test('the authoring workflow notes reach the checks they belong to: descriptions
   assert.match(foundryGuidance('i34').how, /polarity .*clarification-asking rules.*prioritized tables.*visualization preferences/s);
   assert.match(foundryGuidance('i37').how, /not the place for rules the model itself should enforce/);
   assert.match(foundryGuidance('i17').how, /do not mirror the report visibility as an AI schema change/);
+  assert.match(foundryGuidance('i17').how, /The objects that a selected measure depends on .* are not noise.*never recommend excluding it/s, 'following the advice of i18 never makes i17 warn');
   assert.match(foundryGuidance('i17').how, /^Assess the AI data schema selection/, 'the override text is kept ahead of the appendix');
   assert.match(foundryGuidance('i03').how, /never present it as the output of the Semantic Model Memory Analyzer notebook/);
 });
