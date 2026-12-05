@@ -274,6 +274,7 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /wrong value only when a column of the dimension it ranks, clears or filters on groups or filters it .* is the finding of the check of filters \(i69\)/);
   assert.match(foundryGuidance('i69').how, /one that is right there and wrong only when a column of the dimension it ranks or clears groups or filters it is this check's, even when it is a key measure/);
   assert.match(foundryGuidance('i05').how, /Before you call a text column a date or a number, read its format from its values in one query: .* the type can only be changed in Power Query with the culture of the text/);
+  assert.match(foundryGuidance('i05').how, /When the values cannot be read in this run .* the type of each column is still a fact of the definition: .* is reported from its name and type, .* record not_applicable only when the definition itself gives nothing to judge/, 'a source that cannot be reached never hides what the definition shows');
   assert.match(foundryGuidance('i18').how, /Three kinds of hidden column are not dependencies to select/);
   assert.match(foundryGuidance('i54').how, /not_applicable = the Git state could not be read \(a limit of this run/);
   assert.match(foundryGuidance('i69').how, /A measure whose name or description fixes a period .* is its definition, not a defect\. Never count it in the status and never rewrite it with KEEPFILTERS/, 'a fixed-period measure keeps its meaning');
