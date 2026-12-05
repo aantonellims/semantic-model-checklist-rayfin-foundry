@@ -33,6 +33,7 @@ export const CHANGE_KINDS = Object.freeze({
   formatting: 'safe', description: 'safe', hidden: 'safe', formatString: 'safe', displayFolder: 'safe', summarizeBy: 'safe', dataCategory: 'safe', defaultLabel: 'safe', newMeasure: 'safe',
   dax: 'review', rename: 'review', relationship: 'review', dataType: 'review', sortByColumn: 'review', key: 'review', annotation: 'review', newColumn: 'review', hierarchy: 'review', other: 'review',
   partition: 'blocked', expression: 'blocked', dataSource: 'blocked', sourceColumn: 'blocked', lineageTag: 'blocked', role: 'blocked', tableChange: 'blocked', delete: 'blocked', protectedPath: 'blocked', fileChange: 'blocked', invalid: 'blocked',
+  filterDirection: 'blocked',
 });
 const riskOfKind = (kind) => CHANGE_KINDS[kind] ?? 'blocked';
 const rankOfKind = (kind) => rankOf(riskOfKind(kind));
@@ -51,7 +52,8 @@ export class ChangeSetError extends Error {
 const MAX_OPS = 1000;
 const MAX_TEXT = 200_000;
 const MAX_FILE_CHARS = 5_000_000;
-const MAX_FILE_LINES = 30_000;
+/** The linguistic metadata of a culture file is a JSON document of one line per property: a model of about 30 tables has one of 50,000 lines (1.3 MB), which a rename edits. */
+const MAX_FILE_LINES = 150_000;
 const MAX_EDIT_LENGTH = 2_000;
 const MAX_FOLD_LINES = 200;
 const MAX_LABEL = 120;
@@ -89,6 +91,32 @@ function applyOne(files, op, index, total) {
   if (text.length + (replaceAll ? count : 1) * (newStr.length - oldStr.length) > MAX_FILE_CHARS) throw fail('the file would become too large.', 'too_large');
   const after = replaceAll ? text.split(oldStr).join(newStr) : text.replace(oldStr, () => newStr);
   return { path, oldStr, newStr, replaceAll, before: text, after };
+}
+
+/** Properties that an object of TMDL states once: a second line of one of them (two proposals that set it through the same text) makes the definition invalid. */
+const SINGLE_PROPERTIES = /^(\t+)(isHidden|isKey|isDefaultLabel|isActive|isAvailableInMdx|summarizeBy|formatString|displayFolder|dataCategory|sortByColumn|dataType|crossFilteringBehavior|securityFilteringBehavior|lineageTag|sourceColumn|fromColumn|toColumn)\b/;
+
+/**
+ * The single-valued properties stated twice for one object of a TMDL file, as "object line: property" (empty when there are none). The object of a property line is
+ * the nearest line above it that is indented one tab less.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function duplicatedProperties(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const seen = new Set();
+  const twice = [];
+  lines.forEach((line, index) => {
+    const match = SINGLE_PROPERTIES.exec(line);
+    if (!match) return;
+    const depth = match[1].length;
+    let owner = index - 1;
+    while (owner >= 0 && !(lines[owner].trim() && (/^\t*/.exec(lines[owner])?.[0].length ?? 0) === depth - 1)) owner--;
+    const key = `${owner >= 0 ? lines[owner].trim() : '(file)'}: ${match[2]}`;
+    if (seen.has(`${owner}:${match[2]}`)) twice.push(key);
+    seen.add(`${owner}:${match[2]}`);
+  });
+  return twice;
 }
 
 /**
@@ -450,6 +478,7 @@ const KIND_NOTES = {
   sourceColumn: () => 'Changes which source column feeds a column: the app never changes this',
   lineageTag: () => 'Changes an internal identifier (lineage tag): the app never changes this',
   role: () => 'Changes row-level security: the app never changes this',
+  filterDirection: () => 'Makes a relationship filter both ways or many-to-many: results that cross it change and can turn ambiguous, so the app never does this (use CROSSFILTER or TREATAS in a measure)',
   tableChange: (e) => (e.file ? `${e.file === 'created' ? 'Adds' : 'Deletes'} a table: the app never does this` : 'Adds or removes a table: the app never does this'),
   delete: (e) => `Deletes a ${e.word || 'object'}: reports and queries that use it will break, so the app never does this`,
   protectedPath: () => 'Changes a protected file: the app never edits it',
@@ -567,6 +596,10 @@ function pairDeclarations(B, A, hunks) {
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const fold = (text) => text.replace(/['[\]]/g, '\u0001').replace(/\s+/g, ' ').trim();
 const NAME_TOKEN = /'(?:[^']|'')*'|\[[^\]]*\]|"(?:[^"]|"")*"/g;
+/** How a name is written where it stands alone in TMDL and DAX: bare when it is a plain identifier, between single quotes otherwise ('Internet Sales'). */
+const standalone = (name) => (/^[\p{L}_][\p{L}\p{N}_]*$/u.test(name) ? name : `'${name.replaceAll("'", "''")}'`);
+/** A plain identifier means the same with or without single quotes ('Sales' and Sales), so the quotes never decide whether two lines differ. */
+const unquotePlain = (text) => text.replace(/'([\p{L}_][\p{L}\p{N}_]*)'/gu, '$1');
 
 function unquoteToken(token) {
   const body = token.slice(1, -1);
@@ -578,7 +611,7 @@ function unquoteToken(token) {
 function renameText(text, rename) {
   if (!text.includes(rename.from)) return text;
   if (rename.bare === undefined) rename.bare = rename.from && !/\s/.test(rename.from) ? new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(rename.from)}(?![\\p{L}\\p{N}_])`, 'gu') : null;
-  const swap = (segment) => (rename.bare ? segment.replace(rename.bare, () => rename.to) : segment);
+  const swap = (segment) => (rename.bare ? segment.replace(rename.bare, () => standalone(rename.to)) : segment);
   const swapJsonNames = (inner) => inner.replace(/"(?:[^"]|"")*"/g, (token) => (unquoteToken(token) === rename.from ? `"${rename.to}"` : token));
   let out = '';
   let last = 0;
@@ -600,7 +633,7 @@ function explainByRenames(removed, added, renames) {
     const next = renameText(current, rename);
     if (next !== current) { used.push(rename); current = next; }
   }
-  return used.length && fold(current) === fold(added) ? used : null;
+  return used.length && fold(unquotePlain(current)) === fold(unquotePlain(added)) ? used : null;
 }
 
 const renameObject = (used) => used[0].label;
@@ -639,12 +672,25 @@ function ownerOf(info) {
   return info.owner ?? null;
 }
 
+/**
+ * A relationship line that an edit adds to make the relationship filter in both directions (for queries or for security) or many-to-many. Microsoft's modeling
+ * standards forbid that as a workaround (it changes every result that crosses the relationship, and can make paths ambiguous), so it is never applied: a measure
+ * that needs the other direction uses CROSSFILTER or TREATAS. Going back to one direction is an ordinary relationship change.
+ */
+function filterDirectionKind(info, side) {
+  if (side !== 'added') return null;
+  const { lower, value } = info.prop;
+  if ((lower === 'crossfilteringbehavior' || lower === 'securityfilteringbehavior') && /^bothdirections$/i.test(value)) return 'filterDirection';
+  if (lower === 'tocardinality' && /^many$/i.test(value)) return 'filterDirection';
+  return null;
+}
+
 function intrinsicKind(info, side) {
   switch (info.role) {
     case 'doc': return info.describes ? 'description' : 'other';
     case 'decl': return side === 'removed' ? removedKind(info.frame.type) : addedKind(info.frame.type);
     case 'expr': return info.owner?.type === 'annotation' ? 'annotation' : info.owner && DAX_TYPES.has(info.owner.type) ? 'dax' : 'other';
-    case 'prop': return PROP_KINDS.get(info.prop.lower) ?? 'other';
+    case 'prop': return filterDirectionKind(info, side) ?? PROP_KINDS.get(info.prop.lower) ?? 'other';
     default: return 'other';
   }
 }
@@ -707,10 +753,24 @@ function analyzeTmdl(path, policy, beforeText, afterText) {
     return root;
   };
   const corresponds = (fb, fa) => (!fb && !fa) || (!!fb && !!fa && (mapBA[fb.index] === fa.index || pairBA.get(fb.index) === fa.index));
+  // A lineage tag that belongs to the same object before and after is not a change of identity, whatever the line alignment says: an edit that rewrites a
+  // measure can write its properties again in another place. A tag that now belongs to another object, or to two, is still a change and stays blocked.
+  const tagOwners = (parsed) => {
+    const owners = new Map();
+    for (const info of parsed.infos) {
+      if (info.role !== 'prop' || info.prop.lower !== 'lineagetag' || !info.prop.value) continue;
+      owners.set(info.prop.value, [...(owners.get(info.prop.value) ?? []), ownerOf(info)]);
+    }
+    return owners;
+  };
+  const ownersBefore = tagOwners(B);
+  const keptTags = new Set([...tagOwners(A)].filter(([tag, owners]) => owners.length === 1 && ownersBefore.get(tag)?.length === 1 && !!owners[0] && corresponds(ownersBefore.get(tag)[0], owners[0])).map(([tag]) => tag));
+  const keptTag = (info) => info.role === 'prop' && info.prop.lower === 'lineagetag' && keptTags.has(info.prop.value);
 
   const lineKind = (info, side) => {
     const frame = ownerOf(info);
     const root = blockRoot(frame, side);
+    if (keptTag(info)) return { kind: 'formatting', frame, root };
     if (policy.family) return { kind: POLICY_KINDS[policy.family], frame, root };
     const family = familyOf(frame);
     if (family) return { kind: family, frame, root };

@@ -5,6 +5,7 @@ import { ModelCopy } from '../src/core/fixes.js';
 import {
   CHANGE_KINDS, ChangeJournal, ChangeSetError, RISK_ORDER, classifyChange, classifyOps, diffStats, isEditablePath, maxRisk, replayOps, summarizeRisk,
 } from '../src/core/changeSet.js';
+import { judgeChanges } from '../src/core/fixContracts.js';
 
 const tmdl = (...lines) => `${lines.join('\n')}\n`;
 const guid = (n) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
@@ -357,6 +358,7 @@ const CASES = [
   ['a relationship pointed at another column', edit('toColumn: Date.Date', 'toColumn: Date.Year', REL_PATH), 'relationship', 'review', 'Sales[Date] -> Date[Year]'],
   ['a relationship added', edit('toColumn: Date.Date\n', 'toColumn: Date.Date\n\nrelationship Extra\n\tfromColumn: A.x\n\ttoColumn: B.y\n', REL_PATH), 'relationship', 'review', 'A[x] -> B[y]'],
   ['a relationship removed', edit('\nrelationship 5c1a8e0e-1111-4222-8333-444455556666\n\tisActive: false\n\tfromColumn: Sales.\'Customer Name\'\n\ttoColumn: Customers.\'Customer Name\'\n', '', REL_PATH), 'relationship', 'review', 'Sales[Customer Name] -> Customers[Customer Name]'],
+  ['a relationship that goes back to filtering one way', edit('\tisActive: false\n', '\tisActive: false\n\tcrossFilteringBehavior: oneDirection\n', REL_PATH), 'relationship', 'review', 'Sales[Customer Name] -> Customers[Customer Name]'],
   ['a model setting changed', edit('en-US', 'fr-FR', MODEL_PATH), 'other', 'review', 'model Model'],
   ['a perspective added to the model', edit('ref table Date', 'ref table Date\nref perspective Short', MODEL_PATH), 'other', 'review', 'ref perspective Short'],
   // blocked
@@ -371,6 +373,10 @@ const CASES = [
   ['a description on a shared expression', edit('Where the files are.', 'Data location.', EXPR_PATH), 'expression', 'blocked', 'expression DataFolder'],
   ['a row-level security filter changed', edit('"EU"', '"US"', ROLE_PATH), 'role', 'blocked', /Readers|Sales/],
   ['row-level security switched off for a role', edit('modelPermission: read', 'modelPermission: none', ROLE_PATH), 'role', 'blocked', 'role Readers'],
+  ['a relationship made to filter both ways', edit('toColumn: Date.Date\n', 'toColumn: Date.Date\n\tcrossFilteringBehavior: bothDirections\n', REL_PATH), 'filterDirection', 'blocked', 'Sales[Date] -> Date[Date]', /never does this \(use CROSSFILTER or TREATAS in a measure\)/],
+  ['a relationship made to apply security both ways', edit('\tisActive: false\n', '\tisActive: false\n\tsecurityFilteringBehavior: bothDirections\n', REL_PATH), 'filterDirection', 'blocked', 'Sales[Customer Name] -> Customers[Customer Name]'],
+  ['a relationship made many-to-many', edit('toColumn: Date.Date\n', 'toColumn: Date.Date\n\ttoCardinality: many\n', REL_PATH), 'filterDirection', 'blocked', 'Sales[Date] -> Date[Date]'],
+  ['a relationship added that filters both ways', edit('toColumn: Date.Date\n', 'toColumn: Date.Date\n\nrelationship Extra\n\tcrossFilteringBehavior: bothDirections\n\tfromColumn: A.x\n\ttoColumn: B.y\n', REL_PATH), 'filterDirection', 'blocked', 'A[x] -> B[y]'],
   ['a column with a source added', edit('\tpartition Sales = m', '\tcolumn Extra\n\t\tdataType: string\n\t\tsourceColumn: Extra\n\n\tpartition Sales = m'), 'sourceColumn', 'blocked', 'Sales[Extra]'],
   ['a measure deleted with all its lines', edit(`\tmeasure 'Total Sales' = SUM(Sales[Amount])\n\t\tformatString: #,0\n\t\tlineageTag: ${guid(4)}\n\n`, ''), 'delete', 'blocked', '[Total Sales]', /Deletes a measure/],
   ['a column deleted with all its lines', edit(`\tcolumn Region\n\t\tdataType: string\n\t\tlineageTag: ${guid(3)}\n\t\tsummarizeBy: none\n\t\tsourceColumn: Region\n\n`, ''), 'delete', 'blocked', 'Sales[Region]'],
@@ -575,6 +581,24 @@ test('an object that is replaced by another one of the same kind with another id
   assert.equal(op.risk, 'blocked');
 });
 
+test('a measure rewritten with its lineage tag written again in its own block keeps its identity: the change is not blocked', () => {
+  // As an agent did on a review: the new expression and the properties of the measure written after its declaration, then a new measure that takes the old
+  // expression lines, and the old properties of the measure replaced by those of the new one.
+  const result = classify(
+    edit("\t/// Gross margin as a share of sales.\n\tmeasure 'Margin %' =\n",
+      `\t/// Gross margin at the latest date.\n\tmeasure 'Margin %' =\n\t\t\tCALCULATE([Margin All Dates], LASTDATE('Date'[Date]))\n\t\tformatString: 0.00%\n\t\tdisplayFolder: Sales\n\t\tlineageTag: ${guid(21)}\n\n\t/// Gross margin over every date.\n\tmeasure 'Margin All Dates' =\n`, MEASURES_PATH),
+    edit(`\t\tformatString: 0.00%\n\t\tdisplayFolder: Sales\n\t\tlineageTag: ${guid(21)}\n\n\tmeasure Ratio`, `\t\tformatString: 0.00%\n\t\tisHidden\n\t\tdisplayFolder: Sales\n\n\tmeasure Ratio`, MEASURES_PATH),
+  );
+  assert.notEqual(result.risk, 'blocked', JSON.stringify(result.ops.map((op) => [op.kind, op.risk, op.object])));
+  assert.ok(result.ops.every((op) => op.kind !== 'lineageTag'));
+  // The same rewrite that copies the tag to the new measure as well gives one tag to two objects: that stays blocked.
+  const copied = classify(
+    edit("\t/// Gross margin as a share of sales.\n\tmeasure 'Margin %' =\n",
+      `\tmeasure 'Margin %' = 1\n\t\tlineageTag: ${guid(21)}\n\n\tmeasure 'Margin All Dates' =\n`, MEASURES_PATH),
+  );
+  assert.equal(copied.risk, 'blocked');
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Several edits, and renames across files
 
@@ -625,6 +649,21 @@ test('a table renamed in several files is one rename, with the references folded
   assert.equal(entries.find((entry) => entry.path === SALES_PATH).added, 2);
   assert.match(entries.find((entry) => entry.path === SALES_PATH).note, /Renames a table/);
   assert.match(entries.find((entry) => entry.path === MODEL_PATH).note, /Updates references/);
+});
+
+test('a table renamed to a name that needs quotes keeps its references in the rename, and so does the way back', () => {
+  const quoted = new Map(MODEL_FILES);
+  quoted.set(SALES_PATH, SALES.replace('table Sales\n', "table 'Sales Orders'\n").replace('SUM(Sales[Amount])', "SUM('Sales Orders'[Amount])"));
+  quoted.set(MEASURES_PATH, MEASURES.replaceAll('Sales[', "'Sales Orders'["));
+  quoted.set(REL_PATH, REL.replaceAll('Sales.', "'Sales Orders'."));
+  quoted.set(MODEL_PATH, MODEL.replace('"Sales"', '"Sales Orders"').replace('ref table Sales', "ref table 'Sales Orders'"));
+  const there = classifyChange(MODEL_FILES, quoted);
+  assert.deepEqual(there.map((entry) => [entry.path, entry.kind, entry.object]), [
+    [MODEL_PATH, 'rename', 'Sales -> Sales Orders'], [REL_PATH, 'rename', 'Sales -> Sales Orders'], [MEASURES_PATH, 'rename', 'Sales -> Sales Orders'], [SALES_PATH, 'rename', 'Sales -> Sales Orders'],
+  ]);
+  assert.equal(judgeChanges('i08', there).ok, true, 'a rename to a business name with a space is a fix of the names check');
+  const back = classifyChange(quoted, MODEL_FILES);
+  assert.ok(back.every((entry) => entry.kind === 'rename'), JSON.stringify(back.map((entry) => [entry.path, entry.kind])));
 });
 
 test('a measure renamed in one file and used in another is one rename in each', () => {
@@ -881,8 +920,22 @@ test('a file that is too large to check is blocked, not guessed at', () => {
   const entries = classifyChange(new Map([[path, 'x'.repeat(5_000_001)]]), new Map([[path, 'y'.repeat(5_000_001)]]));
   assert.deepEqual(entries.map((entry) => [entry.kind, entry.risk]), [['fileChange', 'blocked']]);
   assert.match(entries[0].note, /too large/);
-  const many = 'a\n'.repeat(30_001);
+  const many = 'a\n'.repeat(150_001);
   assert.equal(classifyChange(new Map([[path, many]]), new Map([[path, `${many}b\n`]]))[0].kind, 'fileChange');
+});
+
+test('the large linguistic metadata of a culture file is checked: a rename binding in it is part of the rename, not a blocked file', () => {
+  const entity = (name, index) => ['  {', `    "ConceptualEntity": "${name}",`, `    "ConceptualProperty": "Column${index}"`, '  },'];
+  const json = ['{', '"Entities": [', ...Array.from({ length: 12_000 }, (_, index) => entity(index % 600 ? `Table${index % 40}` : 'Sales', index)).flat(), '  {}', ']', '}'];
+  const culture = ['cultureInfo en-US', '', '\tlinguisticMetadata =', ...json.map((line) => `\t\t\t${line}`), '\t\tcontentType: json', ''].join('\n');
+  assert.ok(culture.split('\n').length > 48_000);
+  const files = withFile(CULTURE_PATH, culture);
+  const renamed = new Map(files);
+  renamed.set(SALES_PATH, SALES.replace('table Sales', "table 'Internet Sales'"));
+  renamed.set(MODEL_PATH, MODEL.replace('ref table Sales', "ref table 'Internet Sales'"));
+  renamed.set(CULTURE_PATH, culture.replaceAll('"ConceptualEntity": "Sales"', '"ConceptualEntity": "Internet Sales"'));
+  const kinds = new Set(classifyChange(files, renamed).filter((entry) => entry.path === CULTURE_PATH).map((entry) => `${entry.kind}:${entry.risk}`));
+  assert.deepEqual([...kinds], ['rename:review']);
 });
 
 test('classifying the same thing twice gives the same answer', () => {

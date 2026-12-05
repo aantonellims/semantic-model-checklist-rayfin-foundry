@@ -18,7 +18,8 @@ const contract = (intent, resolves, { alongside = [], limits = '', cannot = '' }
   intent, resolves: Object.freeze([...resolves]), alongside: Object.freeze([...alongside]), limits, cannot,
 });
 
-const DAX_ONLY = (intent, extra = {}) => contract(intent, ['dax'], extra);
+/** A DAX fix may correct the description of the measure it changes: after the change, Copilot reads the description, never the old formula. */
+const DAX_ONLY = (intent, extra = {}) => contract(intent, ['dax'], { alongside: ['description'], ...extra });
 
 /** @type {Readonly<Record<string, FixContract>>} */
 export const FIX_CONTRACTS = Object.freeze({
@@ -26,9 +27,9 @@ export const FIX_CONTRACTS = Object.freeze({
     alongside: ['hidden'],
     cannot: 'Flattening a snowflake, merging or splitting tables, un-pivoting columns or changing a source needs Power Query or the data source, so the app does not propose it. A description does not change the schema.',
   }),
-  i02: contract('model hygiene that the Best Practice Analyzer flags (format strings, hidden keys, display folders, data categories, default summarization, sort-by columns)',
-    ['formatString', 'hidden', 'displayFolder', 'dataCategory', 'summarizeBy', 'defaultLabel', 'key', 'sortByColumn'], {
-      cannot: 'Names, descriptions, data types, relationships and DAX have a check of their own and are proposed there.',
+  i02: contract('model hygiene that the Best Practice Analyzer flags and no other check covers (format strings, hidden keys, display folders, data categories, sort-by columns)',
+    ['formatString', 'hidden', 'displayFolder', 'dataCategory', 'key', 'sortByColumn'], {
+      cannot: 'Names, descriptions, data types, default summarization, row labels, relationships and DAX have a check of their own and are proposed there.',
     }),
   i05: contract('columns stored with the wrong data type', ['dataType'], {
     alongside: ['summarizeBy', 'formatString', 'dataCategory', 'sortByColumn'],
@@ -55,12 +56,12 @@ export const FIX_CONTRACTS = Object.freeze({
     limits: 'Hiding or renaming does not delete a duplicate: removing it is never done by the app.',
   }),
   i28: contract('the fields that verified answers need being visible', ['hidden']),
-  i57: contract('measures that return wrong or empty results', ['dax', 'relationship']),
+  i57: contract('measures that return wrong or empty results', ['dax', 'newMeasure'], { alongside: ['description'] }),
   i58: DAX_ONLY('FILTER over entire tables inside measures'),
   i59: DAX_ONLY('repeated calculations that need variables'),
   i60: DAX_ONLY('divisions that can fail on zero or blank'),
   i61: DAX_ONLY('IFERROR and ISERROR in measures'),
-  i62: contract('expensive iterator patterns', ['dax', 'newMeasure']),
+  i62: contract('expensive iterator patterns', ['dax', 'newMeasure'], { alongside: ['description'] }),
   i63: DAX_ONLY('how columns and measures are referenced in DAX'),
   i64: DAX_ONLY('IF(HASONEVALUE(...)) patterns that SELECTEDVALUE replaces'),
   i65: contract('time intelligence: the Date table and the functions built on it', ['dataCategory', 'key', 'dax'], { alongside: ['relationship'] }),
@@ -69,9 +70,12 @@ export const FIX_CONTRACTS = Object.freeze({
   }),
   i67: DAX_ONLY('zero or text returned instead of BLANK, and hard-coded numbers'),
   i68: DAX_ONLY('query patterns such as SUMMARIZE with extension columns, FILTER with CONTAINS and LOOKUPVALUE'),
-  i69: DAX_ONLY('totals and subtotals that change when a measure is sliced'),
+  i69: contract('totals and subtotals that change when a measure is sliced', ['dax', 'hidden'], {
+    alongside: ['description'],
+    limits: 'Hiding a calendar column of a fact table takes it out of the field list, not out of an AI data schema that is already set up: deselect it in Prep data for AI as well.',
+  }),
   i72: contract('measures that questions can reuse without guessing', ['description', 'rename', 'newMeasure']),
-  i73: contract('results that differ between two ways of calculating them', ['dax', 'relationship']),
+  i73: contract('results that differ between two ways of calculating them', ['dax', 'relationship'], { alongside: ['description'] }),
   i74: DAX_ONLY('slow DAX patterns'),
   i75: contract('questions the model answers badly because a measure, a name or a description is missing', ['newMeasure', 'rename', 'description']),
   i76: contract('questions that get different answers depending on how they are worded', ['description', 'rename']),
@@ -79,7 +83,7 @@ export const FIX_CONTRACTS = Object.freeze({
 });
 
 /** Raise it when the rules above change in a way that makes a proposal made under the older rules worth making again: those proposals are then shown as out of date. */
-export const FIX_RULES_VERSION = 3;
+export const FIX_RULES_VERSION = 4;
 
 /** Plain words for a kind of change, for the places where a person reads what a check accepts. */
 export const KIND_WORDS = Object.freeze({

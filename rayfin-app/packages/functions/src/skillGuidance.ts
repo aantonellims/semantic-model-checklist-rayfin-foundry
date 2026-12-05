@@ -86,16 +86,16 @@ export const CHECK_SECTIONS: Readonly<Record<string, readonly SkillSection[]>> =
   i38: [ASSESS],
   i57: [DAX_CONTEXT, TEST_LAYERS, TEST_REFERENCE, TEST_SIGNALS],
   i58: [DAX_STANDARDS],
-  i59: [DAX_STANDARDS, DAX_CONTEXT],
+  i59: [DAX_STANDARDS, DAX_CONTEXT, RULES],
   i60: [DAX_STANDARDS],
-  i61: [DAX_STANDARDS],
+  i61: [DAX_STANDARDS, RULES],
   i62: [DAX_PERFORMANCE, DAX_CONTEXT],
-  i63: [DAX_STANDARDS],
-  i64: [DAX_STANDARDS, DAX_CONTEXT],
+  i63: [DAX_STANDARDS, RULES],
+  i64: [DAX_STANDARDS, DAX_CONTEXT, RULES],
   i65: [DATE_TABLE, DAX_CONTEXT],
   i66: [COLUMNS, DAX_CONTEXT],
-  i67: [DAX_STANDARDS],
-  i68: [DAX_QUERIES, DAX_STANDARDS],
+  i67: [DAX_STANDARDS, RULES],
+  i68: [DAX_QUERIES, DAX_STANDARDS, RULES],
   i69: [DAX_CONTEXT, TEST_LAYERS],
   i70: [DAX_QUERIES, AI_TEST],
   i71: [DAX_QUERIES, TEST_SIGNALS],
@@ -200,5 +200,5 @@ export function proposalSkillGuidance(itemId: string, drafting: boolean): string
     ? [RULES, ROUTE, ...standards]
     : [RULES, [MODIFY, '6. Apply'], [MODIFY, 'Gotchas'], [TMDL, 'Rules that break loading'], [TMDL, 'Edit safely'],
       ...(DAX_FIXES.has(itemId) ? [DAX_STANDARDS, DAX_CONTEXT] : []), ...(standards.includes(ASSESS) ? [AI_APPLY] : []), ...standards];
-  return quote(sections, PROPOSAL_LIMIT, `Microsoft's semantic-model-authoring Skill (${AUTHORING_RELEASE}), the sections this proposal follows, quoted because its files cannot be opened here: where the quoted text names another file of the Skill, what you need of it is quoted here too, so never try to open a file. Where they say to ask the user, to stop for approval, to deploy, refresh or test on the live model, this app does it: you only prepare the proposal on the working copy, and the person approves, applies and checks it. The rules of this task prevail.`);
+  return quote(sections, PROPOSAL_LIMIT, `Microsoft's semantic-model-authoring Skill (${AUTHORING_RELEASE}), the sections this proposal follows, quoted because its files cannot be opened here: where the quoted text names another file of the Skill, what you need of it is quoted here too, so never try to open a file. Where they say to ask the user, to stop for approval, to deploy, refresh or test on the live model, this app does it: you only prepare the proposal on the working copy, and the person approves, applies and checks it. The order of work they describe (the foundation before names and descriptions) is for planning, which the review report does: this proposal fixes its own finding on the model as it is, and another finding that is still open is never a reason to refuse it. The rules of this task prevail.`);
 }

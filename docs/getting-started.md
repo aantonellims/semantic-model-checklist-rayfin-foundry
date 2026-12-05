@@ -117,7 +117,7 @@ and what a fix looks like; the Improve page is the one place where a change is a
    - **Safe**: descriptions, visibility, formats and new measures. Reports keep working. Apply these first, together.
    - **Needs review**: DAX, names or relationships, which can change the numbers or break the reports that use them. Select
      **Check which reports use this model**, read which visuals would change, and take these one at a time.
-   - **Blocked**: roles, data sources and protected files. The app never changes them; make that change yourself.
+   - **Blocked**: roles, data sources, relationships that filter in both directions or many-to-many, and protected files. The app never changes them; make that change yourself.
 4. **Apply**, with the bar at the bottom of the page:
    - **Export for CI/CD** downloads the change with scripts that open a pull request, so that your pipeline applies it.
    - **Back up and apply**, when your administrator turned it on, saves a backup, writes the change with your own permissions, checks the result (every

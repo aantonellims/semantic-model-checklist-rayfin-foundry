@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings, shorten } from '../dist/engine.js';
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -249,14 +249,17 @@ test('the rules that decide a status say that a result which looks wrong only be
   const prompt = reviewPrompt(section, model, info, 'Workspace');
   assert.match(prompt, /A result that only looks unfavourable because the data is incomplete .* is a limit of the data, not a wrong measure: a warn at most\./);
   assert.match(prompt, /A figure that is wrong for dates the data does cover \(a year-to-date that does not add up the days up to the last date of the data, for instance\) is a wrong result, whether or not the period is over\./);
-  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure for a month or a year that is not over yet/);
+  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure compares a period that the data has not finished \(the last fact date falls inside it\)/);
   assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
   assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
   assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
   // A review that tested the end of February found that SAMEPERIODLASTYEAR compares a selection that ends on 28 February with a prior period that holds 29 February, called it a wrong value,
-  // and held a model that was built for AI at "Not ready yet, 39 of 50": the deeper the agent tested, the worse the model scored, for what the documentation of the function says.
-  assert.match(foundryGuidance('i57').how, /a built-in time-intelligence function that does only what its documentation says at an edge of the calendar \(a period that ends on the last day of a month is carried to the last day of that month a year earlier/);
-  assert.match(foundryGuidance('i57').how, /that is how the function works and not a wrong value, as long as the ordinary cases line up \(whole months, quarters and years, and single days away from that edge\)/, 'the edge is a warning, and only when the ordinary cases are right');
+  // and held a model that was built for AI at "Not ready yet, 39 of 50"; the next guidance made it a warning, which still cost a showstopper its points for what the
+  // documentation of the function says. A function that does what it is documented to do is now a pass, and a Date table cut inside a year a warning that names it.
+  assert.match(foundryGuidance('i57').how, /A built-in time-intelligence function that does what its documentation says is a pass, never a warn: whole months, quarters and years are compared with whole months, quarters and years \(February 2025 with all of February 2024, 29 February included\)/);
+  assert.match(foundryGuidance('i57').how, /When the Date table stops inside a month or a year, .*that is a warn here, never a fail, and its cause is the Date table \(i65\)/s, 'an unfinished year never blocks a model');
+  assert.match(foundryGuidance('i57').how, /When no key measure is wrong, every key measure counts as done in the progress/);
+  assert.match(foundryGuidance('i57').how, /turning BLANK into 0 \(COALESCE, \+ 0, IF\(ISBLANK\(\.\.\.\), 0\)\) changes the business definition/, 'a fix never changes BLANK to 0 silently');
   assert.match(foundryGuidance('i57').how, /does not line up the same dates in the ordinary cases, even for complete periods/, 'a year-over-year that is wrong in the ordinary case is still a failure');
   assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
@@ -588,6 +591,50 @@ test('question preparation records a validated reusable set and later checks rec
   // The step quotes the sections of Microsoft's Skill that its check uses (i71: writing DAX queries, and what an odd result shape means).
   assert.match(prompt, /--- From the DAX knowledge, "DAX Queries" ---/);
   assert.match(prompt, /--- From the test-model workflow, "5\. Fix failures and rerun" ---/);
+});
+
+test('a query of the question set that does not run is kept and named to the agent as its own slip to correct, and a service that does not answer is not', async () => {
+  const asked = [];
+  const slip = 'Power BI MCP: DAX query execution failed: Query (1, 12) The syntax for \'LastDate\' is incorrect.';
+  const queries = { ...model, executeDax: async (query) => {
+    asked.push(query);
+    if (/LastDate/.test(query)) throw new Error(slip);
+    if (/Busy/.test(query)) throw new Error('Power BI service error (HTTP 503).');
+    return { rowCount: 1, rows: [{ x: 1 }] };
+  } };
+  const set = cases.map((entry, index) => index === 2 ? { ...entry, query: 'DEFINE VAR LastDate = 1 EVALUATE ROW("x", LastDate)' } : index === 3 ? { ...entry, query: 'EVALUATE ROW("Busy", 1)' } : entry);
+  const bodies = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
+    bodies.push(String(init?.body ?? ''));
+    return respond(bodies.length === 1 ? [tool('record_validation_questions', { cases: set })] : [tool('record_item_result', { ...finding, item_id: 'i70', status: 'pass' })]);
+  };
+  const preparation = { ...section, id: 's8', items: [{ id: 'i70', text: 'Prepare questions', critical: false }] };
+  const result = await reviewSection(client, { section: preparation, itemIds: ['i70'], model: queries, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
+  assert.deepEqual(result.questions, set, 'the set is kept: a second call with the corrected queries replaces it');
+  assert.equal(asked.filter((query) => set.some((entry) => entry.query === query)).length, 8, 'every query of the set ran once');
+  const told = bodies.slice(1).join('\n');
+  assert.match(told, /Question set recorded, but 1 of its queries do not run \(q3: Power BI MCP: DAX query execution failed: Query \(1, 12\) The syntax for 'LastDate' is incorrect\.\)\. They are your own slips, never findings: correct them and call record_validation_questions once more with the whole set \(it replaces this one\), then call record_item_result for i70\./);
+  assert.doesNotMatch(told, /q4:/, 'a service that does not answer is not a slip of the query');
+});
+
+test('a question set whose slips are still there after a second attempt stands as it is, and the agent is told to record its verdict', async () => {
+  const slip = 'Power BI MCP: DAX query execution failed: Query (1, 12) The syntax for \'LastDate\' is incorrect.';
+  const queries = { ...model, executeDax: async (query) => {
+    if (/LastDate/.test(query)) throw new Error(slip);
+    return { rowCount: 1, rows: [{ x: 1 }] };
+  } };
+  const set = cases.map((entry, index) => index === 2 ? { ...entry, query: 'DEFINE VAR LastDate = 1 EVALUATE ROW("x", LastDate)' } : entry);
+  const bodies = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
+    bodies.push(String(init?.body ?? ''));
+    return respond(bodies.length <= 2 ? [tool('record_validation_questions', { cases: set }, `q${bodies.length}`)] : [tool('record_item_result', { ...finding, item_id: 'i70', status: 'pass' })]);
+  };
+  const preparation = { ...section, id: 's8', items: [{ id: 'i70', text: 'Prepare questions', critical: false }] };
+  const result = await reviewSection(client, { section: preparation, itemIds: ['i70'], model: queries, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 1000 });
+  assert.equal(result.findings.get('i70').status, 'pass');
+  assert.match(bodies.slice(2).join('\n'), /Question set recorded as it is: 1 of its queries still do not run \(q3: .*incorrect\.\); the next checks treat them as your own slips\. Now call record_item_result for i70\./);
 });
 
 test('a proposal is told the sections of Microsoft\'s Skill that it follows', async () => {
@@ -967,4 +1014,14 @@ test('every deployed function tool has a matching engine handler and review tool
   assert.deepEqual(new Set(IMPROVE_TOOLS), new Set(declaredImprove));
   assert.ok(!IMPROVE_TOOLS.includes('delete_model_file') && !IMPROVE_TOOLS.includes('run_dax'), 'the improver cannot delete a file or run a query');
   assert.ok(REVIEW_TOOLS.every((name) => !/replace|delete|update|refresh/.test(name)));
+});
+
+test('text that a person reads is shortened at a word, with an ellipsis, never in the middle of a word', () => {
+  const warning = 'Generated linguistic terms already overlap; adding these synonyms alone may not remove or override those terms, including French reporting and the simplified Chinese labels.';
+  const short = shorten(warning, 120);
+  assert.ok(short.length <= 120, short);
+  assert.match(short, /overlap; adding these synonyms alone may not remove or override those terms…$/, 'the comma before the cut goes too');
+  assert.equal(shorten('  Short enough.  ', 120), 'Short enough.');
+  assert.equal(shorten(undefined, 10), '');
+  assert.equal(shorten('x'.repeat(50), 20), `${'x'.repeat(19)}…`, 'one long word is cut where it must be');
 });

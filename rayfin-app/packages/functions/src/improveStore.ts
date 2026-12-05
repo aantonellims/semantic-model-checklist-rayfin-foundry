@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { pool, withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
 import type { DraftText, ProposedOp } from './engine.js';
+import { WARNING_LIMIT } from './engine.js';
 import type { Route } from './routes.js';
 
 export type Risk = 'safe' | 'review' | 'blocked';
@@ -133,7 +134,7 @@ function parseDraft(value: unknown): DraftText | undefined {
   return {
     target: text(value.target, 60), title: text(value.title, 100), text: value.text.slice(0, 10_000),
     steps: value.steps.filter((step): step is string => typeof step === 'string').slice(0, 6).map((step) => step.slice(0, 240)),
-    warnings: Array.isArray(value.warnings) ? value.warnings.filter((warning): warning is string => typeof warning === 'string').slice(0, 4).map((warning) => warning.slice(0, 200)) : [],
+    warnings: Array.isArray(value.warnings) ? value.warnings.filter((warning): warning is string => typeof warning === 'string').slice(0, 4).map((warning) => warning.slice(0, WARNING_LIMIT)) : [],
   };
 }
 
@@ -151,7 +152,7 @@ export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
   const grounding = parseGrounding(raw.grounding);
   return {
     id: raw.id, itemId: raw.itemId, title: text(raw.title, 200), summary: text(raw.summary, 300), route, risk,
-    warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((warning): warning is string => typeof warning === 'string').slice(0, 6).map((warning) => warning.slice(0, 200)) : [],
+    warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((warning): warning is string => typeof warning === 'string').slice(0, 6).map((warning) => warning.slice(0, WARNING_LIMIT)) : [],
     ops: parseOps(raw.ops),
     files: Array.isArray(raw.files) ? raw.files.flatMap((file): FileStat[] => isRecord(file) && typeof file.path === 'string'
       ? [{ path: file.path.slice(0, 400), added: Number(file.added) || 0, removed: Number(file.removed) || 0 }] : []).slice(0, 200) : [],
