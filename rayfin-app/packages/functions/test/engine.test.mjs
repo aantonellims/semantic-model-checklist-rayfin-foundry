@@ -925,6 +925,13 @@ test('the improver is told what counts as a fix of its check, and an ending that
   assert.equal(result.summary, 'Documents the key');
 });
 
+test('a DAX fix corrects a wrong grain only, and keeps each threshold at the level the original applies it', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('no_fix', { reason: 'Nothing to change.' })]); };
+  await proposeFix(client, proposal({ item: { id: 'i57', text: 'Measures return correct results', critical: true }, timeoutMs: 190_000 }));
+  assert.match(sent[0], /a measure that counts or adds up at the wrong grain \(sales lines instead of orders\) is corrected by changing the grain only: every threshold and filter keeps the level the original applies it at .* another business definition is a recommendation for the owner in the warnings, never the fix/);
+});
+
 const pathFinding = { headline: 'Shipping-date questions use the order date', evidence: '- Sales[ShpDt]–Calendar[Date] is inactive.', recommendation: '- **Add a shipping-date sales measure** (Sales): use `CALCULATE([Total Sales], USERELATIONSHIP(Sales[ShpDt], Calendar[Date]))` rather than activating the second date path.' };
 const measureEdit = { path: 'definition/tables/A.tmdl', old_str: '\tcolumn ID', new_str: '\t/// Rows counted by shipping date.\n\tmeasure \'Rows by Ship Date\' = CALCULATE(COUNTROWS(A), USERELATIONSHIP(A[ID], A[ID]))\n\t\tformatString: 0\n\n\tcolumn ID' };
 
