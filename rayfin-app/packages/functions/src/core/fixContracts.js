@@ -10,12 +10,12 @@ import { CHANGE_KINDS, classifyChange, classifyOps, replayOps } from './changeSe
  * `cannot`     what no edit of the definition can do for this check, shown when nothing acceptable can be proposed.
  *
  * An item without an entry cannot be fixed by an edit of the definition at all: the app never offers to propose one for it.
- * @typedef {{ intent: string, resolves: readonly string[], alongside: readonly string[], limits: string, cannot: string }} FixContract
+ * @typedef {{ intent: string, resolves: readonly string[], alongside: readonly string[], limits: string, limitsFor: string, cannot: string }} FixContract
  */
 
-/** @returns {FixContract} */
-const contract = (intent, resolves, { alongside = [], limits = '', cannot = '' } = {}) => Object.freeze({
-  intent, resolves: Object.freeze([...resolves]), alongside: Object.freeze([...alongside]), limits, cannot,
+/** @returns {FixContract} `limitsFor` names the kind of change the limits are about: they are then shown only for a proposal that makes it. */
+const contract = (intent, resolves, { alongside = [], limits = '', limitsFor = '', cannot = '' } = {}) => Object.freeze({
+  intent, resolves: Object.freeze([...resolves]), alongside: Object.freeze([...alongside]), limits, limitsFor, cannot,
 });
 
 /** A DAX fix may correct the description of the measure it changes: after the change, Copilot reads the description, never the old formula. */
@@ -23,7 +23,7 @@ const DAX_ONLY = (intent, extra = {}) => contract(intent, ['dax'], { alongside: 
 
 /** @type {Readonly<Record<string, FixContract>>} */
 export const FIX_CONTRACTS = Object.freeze({
-  i01: contract('how the facts connect to the dimensions (relationships and key columns)', ['relationship', 'key'], {
+  i01: contract('how the facts connect to the dimensions (relationships and key columns)', ['relationship', 'key', 'newMeasure'], {
     alongside: ['hidden'],
     cannot: 'Flattening a snowflake, merging or splitting tables, un-pivoting columns or changing a source needs Power Query or the data source, so the app does not propose it. A description does not change the schema.',
   }),
@@ -73,6 +73,7 @@ export const FIX_CONTRACTS = Object.freeze({
   i69: contract('totals and subtotals that change when a measure is sliced', ['dax', 'hidden'], {
     alongside: ['description'],
     limits: 'Hiding a calendar column of a fact table takes it out of the field list, not out of an AI data schema that is already set up: deselect it in Prep data for AI as well.',
+    limitsFor: 'hidden',
   }),
   i72: contract('measures that questions can reuse without guessing', ['description', 'rename', 'newMeasure']),
   i73: contract('results that differ between two ways of calculating them', ['dax', 'relationship'], { alongside: ['description'] }),
@@ -83,18 +84,18 @@ export const FIX_CONTRACTS = Object.freeze({
 });
 
 /** Raise it when the rules above change in a way that makes a proposal made under the older rules worth making again: those proposals are then shown as out of date. */
-export const FIX_RULES_VERSION = 4;
+export const FIX_RULES_VERSION = 5;
 
 /** Plain words for a kind of change, for the places where a person reads what a check accepts. */
 export const KIND_WORDS = Object.freeze({
   description: 'descriptions', hidden: 'showing or hiding fields', rename: 'names', dax: 'DAX expressions', newMeasure: 'new measures',
   summarizeBy: 'default summarization', formatString: 'format strings', displayFolder: 'display folders', dataCategory: 'data categories',
   defaultLabel: 'row labels', dataType: 'data types', sortByColumn: 'sort-by columns', key: 'key columns', relationship: 'relationships',
-  hierarchy: 'hierarchies', newColumn: 'new columns', annotation: 'annotations', other: 'other metadata',
+  hierarchy: 'hierarchies', newColumn: 'new columns', annotation: 'annotations', syncMarker: 'markers that keep a change across a schema sync', other: 'other metadata',
 });
 
-/** Spacing and line breaks change nothing: they never make a change off topic, and never count as a fix either. */
-const NEUTRAL = new Set(['formatting', 'none']);
+/** Spacing and line breaks change nothing, and a sync marker only keeps the change it goes with: they never make a change off topic, and never count as a fix either. */
+const NEUTRAL = new Set(['formatting', 'none', 'syncMarker']);
 
 /** The longest title a check is shown with: every title of the checklist fits (the longest is about 260 characters), as on the Review page. */
 const TITLE_MAX = 300;
@@ -130,10 +131,11 @@ export function judgeChanges(itemId, changes) {
   const counted = all.filter((change) => !NEUTRAL.has(change.kind) && change.risk !== 'blocked');
   const blocked = all.some((change) => change.risk === 'blocked');
   const found = contractOf(itemId);
-  if (!found) return { ok: false, blocked, resolving: [], offTopic: counted };
+  if (!found) return { ok: false, blocked, resolving: [], offTopic: counted, alongside: [] };
   const resolving = counted.filter((change) => found.resolves.includes(change.kind));
   const offTopic = counted.filter((change) => !found.resolves.includes(change.kind) && !found.alongside.includes(change.kind));
-  return { ok: resolving.length > 0 && offTopic.length === 0, blocked, resolving, offTopic };
+  const alongside = counted.filter((change) => !found.resolves.includes(change.kind) && found.alongside.includes(change.kind));
+  return { ok: resolving.length > 0 && offTopic.length === 0, blocked, resolving, offTopic, alongside };
 }
 
 /**
@@ -219,18 +221,32 @@ export function describeFixable(itemId) {
   return ` Set fixable to true when a change to ${wordsOf(found.resolves)} in the model definition resolves at least part of what you found, and say in the recommendation what such a change does, apart from what only the model owner can do.${found.cannot ? ` ${found.cannot}` : ''} Set fixable to false when no such change resolves any of it, or when the finding only says that something could not be verified; then say in the recommendation what the model owner has to do.`;
 }
 
+/** The kinds of change that add an object rather than change one. */
+const ADDITIONS = new Set(['newMeasure', 'newColumn']);
+/** What a group of changes does, in words: "adds new measures (2 objects)", "changes descriptions on 3 objects". */
+const doesWhat = (changes) => {
+  const kinds = unique(changes.map((change) => change.kind));
+  const objects = plural(unique(changes.map((change) => change.object)).length, 'object');
+  const adds = kinds.filter((kind) => ADDITIONS.has(kind));
+  const edits = kinds.filter((kind) => !ADDITIONS.has(kind));
+  if (!edits.length) return `adds ${wordsOf(adds)} (${objects})`;
+  return `${adds.length ? `adds ${wordsOf(adds)} and ` : ''}changes ${wordsOf(edits)} on ${objects}`;
+};
+
 /**
- * What the page shows about how a proposal answers the check, or nothing when it does not.
+ * What the page shows about how a proposal answers the check, or nothing when it does not. The changes that only come with the fix are named too, so that the text
+ * says everything the proposal changes.
  * @param {string} itemId
  * @param {ReturnType<typeof judgeChanges>} judgement
  */
 export function groundingOf(itemId, judgement) {
   const found = contractOf(itemId);
   if (!found || !judgement.ok) return undefined;
-  const objects = unique(judgement.resolving.map((change) => change.object)).length;
+  const also = judgement.alongside ?? [];
+  const limitApplies = !found.limitsFor || judgement.resolving.some((change) => change.kind === found.limitsFor);
   return {
-    fixes: `This check is about ${found.intent}. The proposal changes ${wordsOf(judgement.resolving.map((change) => change.kind))} on ${plural(objects, 'object')}.`,
-    limit: found.limits,
+    fixes: `This check is about ${found.intent}. The proposal ${doesWhat(judgement.resolving)}.${also.length ? ` It also ${doesWhat(also)}.` : ''}`,
+    limit: limitApplies ? found.limits : '',
   };
 }
 

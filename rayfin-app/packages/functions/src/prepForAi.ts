@@ -607,7 +607,7 @@ function noAnswers(config: PrepForAiConfig): string {
   const why = config.service?.state === 'unavailable'
     ? `Power BI's own export of them could not be read (${config.service.reason ?? 'it did not answer'})`
     : 'Power BI\'s own export of them was not read for this review (the model was loaded before the app read it: loading the model again reads it)';
-  return `- Verified answers: COULD NOT BE READ. The definition API does not return the verified answers that were created in Power BI, and ${why}. Whether the model has verified answers is therefore unknown: never state that none exist and never recommend creating them as if there were none. The check that assesses the verified answers says that they could not be read and asks the person to look at Prep data for AI > Verified answers; each of the other checks about them records not_applicable and says in one line that it could not be assessed for that reason.`;
+  return `- Verified answers: COULD NOT BE READ. The definition API does not return the verified answers that were created in Power BI, and ${why}. Whether the model has verified answers is therefore unknown: never state that none exist and never recommend creating them as if there were none. This is a limit of this run, never of the model: the check that assesses the verified answers records not_applicable, says that they could not be read and asks the person to look at Prep data for AI > Verified answers; each other check that is only about them records not_applicable and says in one line that it could not be assessed for that reason, and a check that also judges something else (the example prompts, the fields of the model) judges that and says in one line that the verified answers could not be included.`;
 }
 
 function describeAnswers(config: PrepForAiConfig, objects: ModelObjects, schema: SchemaIndex | undefined): string[] {
@@ -829,7 +829,7 @@ export function describePrepForAi(files: Map<string, string>, service?: ServiceC
         : ['- The definition has no Copilot/ part at all, and its linguistic schema holds no Prep for AI setting: Prep for AI has never been configured on this model.']),
       describeQna(config),
       describeStorageModes(objects),
-      `- Copilot/settings.json indexingEnabled: ${config.indexingEnabled === undefined ? 'not set' : config.indexingEnabled} (informational: Microsoft's documentation does not describe this flag).`,
+      ...(config.hasCopilotParts ? [`- Copilot/settings.json indexingEnabled: ${config.indexingEnabled === undefined ? 'not set' : config.indexingEnabled} (informational: Microsoft's documentation does not describe this flag).`] : []),
       ...describeInstructions(config),
       ...describeAnswers(config, objects, schema),
       `- Example prompts (Copilot/examplePrompts.json): ${config.examplePrompts.length ? `${config.examplePrompts.length}: ${config.examplePrompts.slice(0, 12).map((prompt) => quoted(prompt)).join('; ')}` : unreadable('Copilot/examplePrompts.json') ? 'the file could not be read' : 'none configured'}.`,

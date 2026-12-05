@@ -463,7 +463,7 @@ async function runStep(ctx: StoreContext, id: string, itemIds: string[], userTok
   const dataAgentFiles = async (): Promise<{ url: string; files: Map<string, string> } | undefined> => run.dataAgentUrl
     ? { url: run.dataAgentUrl, files: decodeFiles(JSON.parse(strFromU8(gunzipSync(Buffer.from(await readArtifact(ctx, id, 'data-agent-definition'), 'base64'))))) }
     : undefined;
-  const recorded = async () => (itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await saved()).filter((row) => valid.has(row.itemId)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline })) : undefined);
+  const recorded = async () => (itemIds.some((item) => /^i(47|53)$/.test(item)) ? (await saved()).filter((row) => valid.has(row.itemId)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline, recommendation: row.recommendation ?? undefined })) : undefined);
   const [questions, dataAgent, savedFindings] = await Promise.all([questionSet(), dataAgentFiles(), recorded()]);
   const data = ctx.getDataClient();
   // Evidence the agent cannot gather itself is collected with the signed-in user's own access before the agent starts, and counts against the invocation.

@@ -64,12 +64,15 @@ test('every checklist item is restated for this runtime: queries use run_dax, no
       assert.ok(foundryGuidance(id).how.includes(to), `${id}: rewrite not applied`);
     }
   }
-  assert.equal(foundryGuidance('i60').how, `${guidanceFor('i60').how}${describeFixable('i60')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
+  assert.equal(foundryGuidance('i64').how, `${guidanceFor('i64').how}${describeFixable('i64')}`, 'items without a conflict get no rewrite, only what fixable means for their check');
   assert.match(foundryGuidance('i74').how, /twice with run_dax/);
   // The prompt the agent actually receives uses the restated guidance, not the shared local-edition text.
   const dax = { id: 's8', title: 'DAX', scope: 'model', notes: [], items: [{ id: 'i74', text: 'Query speed', critical: false }, { id: 'i04', text: 'Partitions', critical: false }] };
   const prompt = reviewPrompt(dax, model, info, 'Workspace');
   assert.match(prompt, /twice with run_dax/);
+  // A workspace on no Fabric capacity is said once, by the check of the Copilot settings; a workspace on one, or one that was not read, says nothing.
+  assert.match(reviewPrompt(dax, { ...model, capacityId: '' }, info, 'Workspace'), /Workspace capacity: NONE\. .* the check of the Copilot settings \(i78\) says it in its headline \(warn\); every other check judges the model as usual/);
+  for (const capacityId of ['c8d06060-0532-4828-8d1a-684f1b94a1e9', undefined]) assert.doesNotMatch(reviewPrompt(dax, { ...model, capacityId }, info, 'Workspace'), /Workspace capacity/);
   assert.match(prompt, /partition definitions in the TMDL files/);
   assert.doesNotMatch(prompt, /ClearCache|partition_operations|dax_query_operations/);
 });
@@ -261,6 +264,43 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /When no key measure is wrong, every key measure counts as done in the progress/);
   assert.match(foundryGuidance('i57').how, /turning BLANK into 0 \(COALESCE, \+ 0, IF\(ISBLANK\(\.\.\.\), 0\)\) changes the business definition/, 'a fix never changes BLANK to 0 silently');
   assert.match(foundryGuidance('i57').how, /does not line up the same dates in the ordinary cases, even for complete periods/, 'a year-over-year that is wrong in the ordinary case is still a failure');
+  assert.match(foundryGuidance('i57').how, /A measure that does what its description says, the limits that the description states included .* is right: never a fail/, 'a documented caveat is not a wrong value');
+  assert.match(foundryGuidance('i57').how, /When the data itself cannot give the right value .* no measure can be judged wrong against it/, 'a reference the data cannot establish is a question for the source');
+  // The checks that read the verdicts of the others list them with their owner and never count them a second time.
+  for (const id of ['i47', 'i53']) assert.match(foundryGuidance(id).how, /Those checks already count their findings, so this check never warns or fails because of them/, id);
+  assert.match(foundryGuidance('i48').how, /A request time above 1 second without executionTimeMs .* says nothing about the model: when the speed of any query could not be established that way, record not_applicable/, 'a limit of the REST API never counts against the model');
+  assert.match(foundryGuidance('i48').how, /never state whether instructions exist or how long they are/, 'this check does not see the AI instructions');
+  for (const id of ['i60', 'i61']) assert.match(foundryGuidance(id).how, /the rewrite drops it \(DIVIDE without an alternate result, the expression that i67 proposes\).*corrected by the check of the key measures \(i57\): one line here/, id);
+  assert.match(foundryGuidance('i57').how, /wrong value only when a column of the dimension it ranks, clears or filters on groups or filters it .* is the finding of the check of filters \(i69\)/);
+  assert.match(foundryGuidance('i57').how, /When the name and the description leave the business definition open .* a value that is right for one plausible reading is not a wrong value: it is a warn .* a fail needs a value that is wrong under every plausible reading/, 'an undocumented basis is not a wrong measure');
+  assert.match(foundryGuidance('i33').how, /nor does a timestamp stored as text or as a number: the AI cannot filter or group by it as a date, and its type is the finding of the check of data types \(i05\)/, 'a text timestamp is not a second date role');
+  assert.match(foundryGuidance('i69').how, /one that is right there and wrong only when a column of the dimension it ranks or clears groups or filters it is this check's, even when it is a key measure/);
+  assert.match(foundryGuidance('i05').how, /Before you call a text column a date or a number, read its format from its values in one query: .* the type can only be changed in Power Query with the culture of the text/);
+  assert.match(foundryGuidance('i05').how, /When the values cannot be read in this run .* the type of each column is still a fact of the definition: .* is reported from its name and type, .* record not_applicable only when the definition itself gives nothing to judge/, 'a source that cannot be reached never hides what the definition shows');
+  assert.match(foundryGuidance('i18').how, /Three kinds of hidden column are not dependencies to select/);
+  assert.match(foundryGuidance('i54').how, /not_applicable = the Git state could not be read \(a limit of this run/);
+  assert.match(foundryGuidance('i69').how, /A measure whose name or description fixes a period .* is its definition, not a defect\. Never count it in the status and never rewrite it with KEEPFILTERS/, 'a fixed-period measure keeps its meaning');
+  assert.match(foundryGuidance('i69').how, /A measure named for a subset of the members of a column .* is meant to respect a selection on that column: .* its fix wraps that filter in KEEPFILTERS/, 'a subset measure respects the selection');
+  assert.match(foundryGuidance('i63').how, /A filter expression of a row-level security role is not a measure: never judge, count or recommend changing it/);
+  assert.match(foundryGuidance('i73').how, /a mismatch whose cause is a measure that returns a wrong value is the finding of the check of the key measures \(i57\) or of filters \(i69\)/);
+  assert.match(VERDICT_RULES, /a DirectQuery source that cannot be reached, a refused or blocked query\), record not_applicable/);
+  assert.match(VERDICT_RULES, /A limit of what the model holds .* never count it in several checks, and never recommend adding data or tables/);
+  assert.doesNotMatch(VERDICT_RULES, /Record warn for lack of evidence/);
+  // A comparison that names no period has one owner: the time-period check drafts the line, the others cite it.
+  assert.match(foundryGuidance('i31').how, /This check owns the comparisons that name no period: .* run the growth measure with no date filter and over the latest year of the data; when the two differ, record warn/);
+  assert.match(foundryGuidance('i37').how, /A default window that sends a comparison with an earlier period to all dates is the finding of the time-period check \(i31\): one line here, never a status or a draft of its own/);
+  // A rule that a description of the field it names completes is not vague wording.
+  assert.match(foundryGuidance('i37').how, /Read the descriptions of the fields a rule names before calling it vague: a rule whose exception or default the description of one of those fields states .* is clear/);
+  assert.match(foundryGuidance('i57').how, /A selection longer than the period compared .* is its documented behaviour, a pass with one line of the evidence; a comparison that names no period .* is the finding of the time-period check \(i31\)/);
+  assert.doesNotMatch(foundryGuidance('i57').how, /with that like-for-like measure in the model, counts as done/, 'a documented limit is done, as the documented-caveat rule says');
+  assert.match(foundryGuidance('i57').how, /built on the existing prior-period measure \(never a second prior-period measure that returns the same values\)/);
+  // An environment limit never counts against the model, and what the instructions already define is covered.
+  assert.match(foundryGuidance('i23').how, /COULD NOT BE READ, their trigger questions are unknown: judge the example prompts alone when there are five or more specific ones; otherwise record not_applicable/);
+  assert.match(foundryGuidance('i21').how, /COULD NOT BE READ, judge the example prompts and the availability of every measure and main label column as for a model without verified answers/);
+  assert.match(foundryGuidance('i10').how, /a term that the AI instructions or the object's own description already tie to that exact object is covered .* it is never a gap/);
+  assert.match(foundryGuidance('i02').how, /pass = no high-severity violation and at most two medium-severity ones; warn = three or more medium-severity violations or one high-severity one/);
+  assert.match(foundryGuidance('i75').how, /quote the line of the AI instructions, the description or the synonym you checked for it/);
+  assert.match(foundryGuidance('i77').how, /A term that equals one value of one column resolves, even when it also appears inside longer values of another column/);
   assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
   assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
@@ -331,7 +371,8 @@ test('every check that runs live queries is marked heavy, and the app receives t
   }
   for (const entry of sections) for (const item of entry.items) assert.equal(item.heavy === true, HEAVY_ITEMS.has(item.id), item.id);
   assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i03' && item.heavy === true));
-  assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i01' && !('heavy' in item)));
+  assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i01' && item.heavy === true), 'i01 measures keys and paths with live queries');
+  assert.ok(sections.flatMap((entry) => entry.items).some((item) => item.id === 'i04' && !('heavy' in item)));
 });
 
 test('the status line tells a native agent how much time is left, and nothing is held back while there is plenty', async () => {
@@ -415,6 +456,43 @@ test('a verdict that rests on evidence gathered before the final window is kept 
   assert.match(outputs[1], /^Time is up for investigating/);
   assert.equal(result.failures.size, 0);
   assert.match(result.findings.get('i01').evidence, /Concluded under time pressure/);
+});
+
+test('once the step is short of time, a check that "could not be read in this run" is left without a verdict and reported as not finished, while a real not applicable is kept', async (t) => {
+  const realNow = Date.now;
+  let skew = 0;
+  t.mock.method(Date, 'now', () => realNow() + skew);
+  const two = { ...section, items: [{ id: 'i01', text: 'Check schema', critical: true }, { id: 'i04', text: 'Check measures', critical: false }] };
+  const outputs = [];
+  let responses = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'native-conversation' }));
+    const input = JSON.parse(init.body).input;
+    if (Array.isArray(input)) outputs.push(...input.map((entry) => entry.output));
+    responses++;
+    return respond(responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : responses === 2
+      ? [tool('record_item_result', { ...finding, status: 'not_applicable', headline: 'Measure expressions could not be read in this run', recommendation: '' }, 'late')]
+      : [tool('record_item_result', { ...finding, item_id: 'i04', status: 'not_applicable', headline: 'The model holds no measures', recommendation: '' }, 'real')]);
+  };
+  const slow = { ...model, executeDax: async () => { skew = 40_000; return { rowCount: 1, rows: [{ value: 1 }] }; } };
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section: two, itemIds: ['i01', 'i04'], model: slow, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 140_000 });
+  assert.match(outputs[0], /Wrap up now/, 'the step is short of time when the verdicts come');
+  assert.match(outputs[1], /^Not recorded: a check that this step had no time to assess does not become not_applicable/);
+  assert.match(outputs[1], /items still without a verdict: i04\./, 'the check left for later is no longer asked for');
+  assert.equal(result.findings.has('i01'), false, 'a limit of the run does not take the check out of the score');
+  assert.match(result.failures.get('i01'), /ran out of time before the agent could assess this check\. Run it again on its own/);
+  assert.equal(result.findings.get('i04').status, 'not_applicable');
+  assert.equal(responses, 3, 'the step ends once the other check has its verdict');
+});
+
+test('a not applicable for a limit of the run outside time pressure is kept: a source that refused is never counted against the model', async () => {
+  let responses = 0;
+  globalThis.fetch = async (url) => String(url).includes('/conversations?')
+    ? new Response(JSON.stringify({ id: 'native-conversation' }))
+    : respond(++responses === 1 ? [tool('run_dax', { query: 'EVALUATE ROW("a", 1)' }, 'dax')] : [tool('record_item_result', { ...finding, status: 'not_applicable', headline: 'Verified answers could not be read in this run', recommendation: '' })]);
+  const result = await reviewSection({ ...client, runtime: 'copilot' }, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 300_000 });
+  assert.equal(result.findings.get('i01').status, 'not_applicable');
+  assert.equal(result.failures.size, 0);
 });
 
 test('the time-limit note never pushes a verdict past the evidence limit', async () => {
@@ -713,6 +791,17 @@ test('a setting the user configures is drafted, never edited: the draft comes ba
   assert.deepEqual(result.files, files);
 });
 
+test('the common questions are drafted as trigger phrases of verified answers, never pasted into an example-prompts editor that does not exist', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    return respond([tool('finish_draft', { ...draft, target: 'Verified answers' })]);
+  };
+  await proposeFix(client, proposal({ item: { id: 'i23', text: 'Common questions are captured', critical: false } }));
+  assert.match(sent[0], /Prep data for AI has no editor for example prompts .* never write a step that opens one/);
+  assert.match(sent[0], /choose Set up a verified answer in the three-dot menu of the visual, add the questions it answers as trigger phrases and select Apply/);
+});
+
 test('a draft must name where it is pasted and how: a malformed draft is refused and the agent can correct it', async () => {
   const sent = [];
   let round = 0;
@@ -827,15 +916,54 @@ test('the improver is told what counts as a fix of its check, and an ending that
     return round === 2 ? respond([tool('finish_proposal', { summary: 'Documents the key', warnings: [] })]) : respond([]);
   };
   const result = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 190_000 }));
-  assert.match(sent[0], /What counts as a fix of this check: changes to relationships and key columns and, where the change needs them, showing or hiding fields\. The check is about how the facts connect to the dimensions/);
+  assert.match(sent[0], /What counts as a fix of this check: changes to relationships, key columns and new measures and, where the change needs them, showing or hiding fields\. The check is about how the facts connect to the dimensions/);
   assert.match(sent[0], /A proposal without such a change is refused, and so is one that also changes anything else/);
   assert.match(sent[0], /call no_change with one sentence that says why and what the model owner has to do\./);
-  assert.match(sent[1], /Not accepted\. The edits only change descriptions \(A\[ID\]\), which does not resolve \\"Use star schema with clear fact and dimension tables\\"\. Only changes to relationships and key columns count for this check\./);
+  assert.match(sent[1], /Not accepted\. The edits only change descriptions \(A\[ID\]\), which does not resolve \\"Use star schema with clear fact and dimension tables\\"\. Only changes to relationships, key columns and new measures count for this check\./);
   assert.match(sent[1], /Flattening a snowflake, merging or splitting tables/);
   assert.match(sent[1], /Make a change of an accepted kind, or call no_change with one sentence/);
   assert.equal(round, 2, 'refused once, and accepted when the agent insists: improve.ts judges the result again whatever it says');
   assert.equal(result.ops.length, 1);
   assert.equal(result.summary, 'Documents the key');
+});
+
+test('a DAX fix corrects a wrong grain only, and keeps each threshold at the level the original applies it', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('no_fix', { reason: 'Nothing to change.' })]); };
+  await proposeFix(client, proposal({ item: { id: 'i57', text: 'Measures return correct results', critical: true }, timeoutMs: 190_000 }));
+  assert.match(sent[0], /a measure that counts or adds up at the wrong grain \(sales lines instead of orders\) is corrected by changing the grain only: every threshold and filter keeps the level the original applies it at .* another business definition is a recommendation for the owner in the warnings, never the fix/);
+});
+
+const pathFinding = { headline: 'Shipping-date questions use the order date', evidence: '- Sales[ShpDt]–Calendar[Date] is inactive.', recommendation: '- **Add a shipping-date sales measure** (Sales): use `CALCULATE([Total Sales], USERELATIONSHIP(Sales[ShpDt], Calendar[Date]))` rather than activating the second date path.' };
+const measureEdit = { path: 'definition/tables/A.tmdl', old_str: '\tcolumn ID', new_str: '\t/// Rows counted by shipping date.\n\tmeasure \'Rows by Ship Date\' = CALCULATE(COUNTROWS(A), USERELATIONSHIP(A[ID], A[ID]))\n\t\tformatString: 0\n\n\tcolumn ID' };
+
+test('a structural check whose recommendation spells out a measure for a path is asked for that measure once before nothing is proposed', async () => {
+  const sent = [];
+  let round = 0;
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    round += 1;
+    if (round === 1) return respond([tool('no_change', { reason: 'Activating the relationship would open a second date path.' })]);
+    return round === 2 ? respond([tool('replace_in_model_file', measureEdit), tool('finish_proposal', { summary: 'Adds a shipping-date measure', warnings: [] }, 'finish')]) : respond([]);
+  };
+  const result = await proposeFix(client, proposal({ item: starItem, finding: pathFinding, variant: 'improve', timeoutMs: 190_000 }));
+  assert.match(sent[1], /Not accepted yet\. The recommended actions spell out a measure that makes a path work without changing any relationship/);
+  assert.match(sent[1], /leave every relationship as it is, then call finish_proposal\. Call no_change again only if that measure would return wrong values/);
+  assert.equal(result.noFix, '');
+  assert.equal(result.ops.length, 1);
+  assert.equal(result.summary, 'Adds a shipping-date measure');
+});
+
+test('a second no_fix after the measure was asked for is accepted, and a recommendation without such a measure is never held back', async () => {
+  let round = 0;
+  globalThis.fetch = async () => ++round <= 2 ? respond([tool('no_change', { reason: 'The measure would count rows twice.' }, `none${round}`)]) : respond([]);
+  const insisted = await proposeFix(client, proposal({ item: starItem, finding: pathFinding, variant: 'improve', timeoutMs: 190_000 }));
+  assert.equal(round, 2);
+  assert.equal(insisted.noFix, 'The measure would count rows twice.');
+  round = 0;
+  const plain = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 190_000 }));
+  assert.equal(round, 1, 'nothing to ask for');
+  assert.equal(plain.noFix, 'The measure would count rows twice.');
 });
 
 test('the improver can end with no_change, which is what a structural check wants when nothing safe changes the structure', async () => {
@@ -940,18 +1068,26 @@ test('late in the step the improver is asked to wrap up with the edits it has ma
   assert.equal(result.changes.length, 1);
 });
 
-test('in the final window reading refuses and says how to end: finish what was edited, or say the change is too large when nothing was', async () => {
+test('late in the step an improver that has not edited anything yet is asked for the first complete part, not to give up on all of it', async () => {
+  const outputs = nativeProposal([[read], [tool('replace_in_model_file', edit, 'edit')], [finishProposal]]);
+  const result = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 100_000 }));
+  assert.match(outputs[0], /No edit made yet\. Wrap up now: stop investigating, make the first complete part of the change now \(the first object the recommendation lists, with every reference to it\), then call finish_proposal and say in warnings what is left for another proposal; call no_change .* only if no part can be made safely\.\]$/);
+  assert.doesNotMatch(outputs[0], /too large for one proposal/);
+  assert.equal(result.changes.length, 1);
+});
+
+test('in the final window reading refuses and says how to end: finish what was edited, or end without an ending when nothing was', async () => {
   const outputs = nativeProposal([
     [tool('list_model_files', {}, 'list'), read, tool('search_model', { pattern: 'column' }, 'search')],
-    [tool('no_change', { reason: 'Too large for one proposal: start with the measures.' })],
+    [],
   ]);
-  const none = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 60_000 }));
+  await assert.rejects(proposeFix(native, proposal({ variant: 'improve', timeoutMs: 60_000 })), /did not finish its proposal/, 'a proposal that ran out of time is reported as unfinished, never as a no-fix');
   assert.equal(outputs.length, 3);
   for (const output of outputs) {
-    assert.match(output, /^Time is up for reading: call no_change now with one sentence that says the change is too large for one proposal and names the part to ask for first\. No more files can be read in this step\./);
-    assert.match(output, /Final call: in your next response call no_change now .* Read nothing more\.\]$/);
+    assert.match(output, /^Time is up for reading: end your turn now without calling an ending tool: the application then reports that the proposal did not finish in time, .*\(the size of a change is never a reason for no_change\)\. No more files can be read in this step\./);
+    assert.match(output, /Final call: in your next response end your turn now without calling an ending tool: .* Read nothing more\.\]$/);
+    assert.doesNotMatch(output, /too large for one proposal/);
   }
-  assert.equal(none.noFix, 'Too large for one proposal: start with the measures.');
 
   const afterEdit = nativeProposal([[tool('replace_in_model_file', edit, 'edit'), read], [finishProposal]]);
   const finished = await proposeFix(native, proposal({ variant: 'improve', timeoutMs: 60_000 }));

@@ -64,7 +64,7 @@ test('what no edit of the definition can resolve is a process step even when the
 
 test('the reviewer is told, for each check an edit can resolve, which changes count, and nothing for a setting or a step', () => {
   const how = (id) => foundryGuidance(id).how;
-  assert.match(how('i01'), /Set fixable to true when a change to relationships and key columns in the model definition resolves at least part of what you found, and say in the recommendation what such a change does, apart from what only the model owner can do\./);
+  assert.match(how('i01'), /Set fixable to true when a change to relationships, key columns and new measures in the model definition resolves at least part of what you found, and say in the recommendation what such a change does, apart from what only the model owner can do\./);
   assert.match(how('i01'), /Flattening a snowflake, merging or splitting tables, un-pivoting columns or changing a source needs Power Query/);
   assert.match(how('i01'), /Set fixable to false when no such change resolves any of it, or when the finding only says that something could not be verified; then say in the recommendation what the model owner has to do\./);
   assert.match(how('i09'), /a change to descriptions in the model definition resolves at least part of what you found/);
@@ -82,7 +82,7 @@ test('a comment on a table is not a fix of the star schema check, and a change o
   assert.deepEqual(comment.resolving, []);
   assert.deepEqual(comment.offTopic.map((change) => change.kind), ['description']);
   const message = refusalOf('i01', 'Use star schema with clear fact and dimension tables', comment);
-  assert.match(message, /^The edits only change descriptions \(Plants\), which does not resolve "Use star schema with clear fact and dimension tables"\. Only changes to relationships and key columns count for this check\./);
+  assert.match(message, /^The edits only change descriptions \(Plants\), which does not resolve "Use star schema with clear fact and dimension tables"\. Only changes to relationships, key columns and new measures count for this check\./);
   assert.match(message, /Flattening a snowflake, merging or splitting tables/);
   const relationship = judgeChanges('i01', activated());
   assert.equal(relationship.ok, true, JSON.stringify(relationship));
@@ -132,21 +132,26 @@ test('a DAX fix may correct the description of the measure it changes, and hidin
   const rewritten = classifyChange(before(), files);
   assert.deepEqual([...new Set(rewritten.map((change) => change.kind))].sort(), ['dax', 'description']);
   for (const id of ['i57', 'i58', 'i69']) assert.equal(judgeChanges(id, rewritten).ok, true, id);
+  // The text that says how the proposal answers the check names everything it changes, the description that comes with the DAX included.
+  assert.match(groundingOf('i57', judgeChanges('i57', rewritten)).fixes, /The proposal changes DAX expressions on 1 object\. It also changes descriptions on 1 object\.$/);
+  const added = { ok: true, resolving: [{ kind: 'newMeasure', object: '[A]' }, { kind: 'newMeasure', object: '[B]' }], offTopic: [], alongside: [{ kind: 'formatString', object: '[A]' }] };
+  assert.match(groundingOf('i12', added).fixes, /The proposal adds new measures \(2 objects\)\. It also changes format strings on 1 object\.$/, 'a new measure is added, not changed');
   assert.equal(judgeChanges('i57', redescribed()).ok, false, 'a description alone is not a fix of a measure that returns wrong results');
   const hidden = changed('definition/tables/Plants.tmdl', '\tcolumn Name\n', '\tcolumn Name\n\t\tisHidden\n');
   assert.equal(judgeChanges('i69', hidden).ok, true);
   assert.match(groundingOf('i69', judgeChanges('i69', hidden)).limit, /deselect it in Prep data for AI as well/);
+  assert.equal(groundingOf('i69', judgeChanges('i69', rewritten)).limit, '', 'the note about hidden columns is shown only for a proposal that hides one');
 });
 
 test('whitespace changes and changes the app never applies do not decide whether the edits are a fix', () => {
   const spacing = new Map(before());
   spacing.set('definition/tables/Plants.tmdl', PLANTS.replace('\tcolumn Name', '    column Name'));
   const space = judgeChanges('i09', classifyChange(before(), spacing));
-  assert.deepEqual(space, { ok: false, blocked: false, resolving: [], offTopic: [] });
+  assert.deepEqual(space, { ok: false, blocked: false, resolving: [], offTopic: [], alongside: [] });
   assert.match(refusalOf('i09', 'Add descriptions', space), /^The edits change nothing that "Add descriptions" looks at\. Only changes to descriptions count/);
   const source = changed('definition/tables/Plants.tmdl', 'sourceColumn: Name', 'sourceColumn: PlantName');
   assert.equal(source.some((change) => change.risk === 'blocked'), true);
-  assert.deepEqual(judgeChanges('i09', source), { ok: false, blocked: true, resolving: [], offTopic: [] }, 'a blocked change is left to the risk of the proposal');
+  assert.deepEqual(judgeChanges('i09', source), { ok: false, blocked: true, resolving: [], offTopic: [], alongside: [] }, 'a blocked change is left to the risk of the proposal');
 });
 
 test('an item without a contract has no fix, and the words say so', () => {
@@ -159,7 +164,7 @@ test('an item without a contract has no fix, and the words say so', () => {
 
 test('the agent is told what counts, what is refused, and how to end when nothing can be done', () => {
   const text = describeContract('i01', 'no_change');
-  assert.match(text, /^What counts as a fix of this check: changes to relationships and key columns and, where the change needs them, showing or hiding fields\. The check is about how the facts connect to the dimensions/);
+  assert.match(text, /^What counts as a fix of this check: changes to relationships, key columns and new measures and, where the change needs them, showing or hiding fields\. The check is about how the facts connect to the dimensions/);
   assert.match(text, /A proposal without such a change is refused, and so is one that also changes anything else/);
   assert.match(text, /call no_change with one sentence that says why and what the model owner has to do\.$/);
   assert.match(describeContract('i09', 'no_fix'), /changes to descriptions\. The check is about descriptions of tables, columns and measures\./);

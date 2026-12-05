@@ -92,7 +92,7 @@ export function ui(page, { shotDir, downloadDir }) {
     const assessed = text.match(/(\d+) \/ (\d+) checks assessed/);
     return {
       assessed: assessed ? Number(assessed[1]) : NaN, total: assessed ? Number(assessed[2]) : NaN,
-      pass: pill('pass'), warn: pill('warn'), fail: pill('fail'), na: pill('n/a'), error: pill('error'),
+      pass: pill('pass'), warn: pill('warn'), fail: pill('fail'), na: pill('n/a'), error: pill('error'), again: pill('to run again'),
       status: (await texts('[role="status"]')).join(' | '), alerts: (await texts('[role="alert"]')).join(' | '),
       running: (await page.getByRole('button', { name: /^Stop after current batch/ }).count()) > 0,
     };

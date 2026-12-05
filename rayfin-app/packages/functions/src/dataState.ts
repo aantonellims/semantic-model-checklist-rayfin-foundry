@@ -27,7 +27,7 @@ export const DATA_STATE_ARTIFACT = 'data-state';
  * partitions, the cardinality of the keys) and the date table (whether its dates are continuous). Without data they can only report the empty tables, never
  * the model. The checks that read the definition (names, descriptions, relationships, DAX patterns, Prep for AI) are not affected.
  */
-export const DATA_ITEMS: ReadonlySet<string> = new Set(['i02', 'i03', 'i07', 'i57', 'i65', 'i69', 'i71', 'i73', 'i74', 'i75', 'i76', 'i77']);
+export const DATA_ITEMS: ReadonlySet<string> = new Set(['i02', 'i03', 'i07', 'i57', 'i65', 'i69', 'i70', 'i71', 'i72', 'i73', 'i74', 'i75', 'i76', 'i77']);
 
 /** What the query service says about a table that was never processed (or must be processed again after its definition changed). */
 const UNPROCESSED = /does not hold any data because it needs to be (?:recalculated|refreshed|processed)|needs to be (?:recalculated or refreshed|processed)|(?:has|have) not been processed|is not processed/i;
@@ -40,6 +40,33 @@ export const holdsNoData = (state: DataState | undefined): boolean => state?.sta
 
 /** The name of a TMDL table as DAX quotes it. */
 const quoted = (name: string) => `'${name.replace(/'/g, "''")}'`;
+
+/** The tables that Power BI Desktop generates for auto date/time: their rows are dates, not data. */
+const AUTO_DATE = /^(?:LocalDateTable_|DateTableTemplate_)/i;
+
+/** The table of a `fromColumn:` or `toColumn:` reference (`Sales.Amount`, `'Sales Lines'.'Net Amount'`). */
+function tableOfReference(reference: string): string | undefined {
+  const match = /^\s*(?:'((?:[^']|'')+)'|([^.'\s][^.]*))\./.exec(reference);
+  return match ? (match[1] !== undefined ? match[1].replace(/''/g, "'") : match[2]).trim() : undefined;
+}
+
+/**
+ * The fact tables of a definition: on the many side of a relationship and on the one side of none, auto date/time tables left out. A model whose facts are all
+ * empty answers no business question, however many rows its dimensions or generated tables hold.
+ */
+export function factTables(files: Map<string, string>): string[] {
+  const many = new Set<string>();
+  const one = new Set<string>();
+  const text = files.get('definition/relationships.tmdl') ?? '';
+  for (const block of text.split(/^relationship\s/m).slice(1)) {
+    const from = tableOfReference(/^\s*fromColumn:\s*(.+)$/m.exec(block)?.[1] ?? '');
+    const to = tableOfReference(/^\s*toColumn:\s*(.+)$/m.exec(block)?.[1] ?? '');
+    if (!from || !to || from === to) continue;
+    (/^\s*fromCardinality:\s*one\b/im.test(block) ? one : many).add(from);
+    (/^\s*toCardinality:\s*many\b/im.test(block) ? many : one).add(to);
+  }
+  return [...many].filter((name) => !one.has(name) && !AUTO_DATE.test(name)).sort((a, b) => a.localeCompare(b));
+}
 
 /**
  * The tables whose rows can be counted without a query to a source: import, calculated and Direct Lake tables. A DirectQuery or dual table would send the
@@ -83,9 +110,14 @@ export async function probeDataState(
   try {
     const { rows } = await run(countQuery(tables), AbortSignal.timeout(options.timeoutMs ?? 30_000));
     const first = rows[0];
-    const counts = first && typeof first === 'object' ? Object.values(first as Record<string, unknown>) : [];
-    if (!counts.length) return { state: 'unknown', checkedAt, detail: 'The count of the rows came back empty.' };
-    return counts.some((value) => typeof value === 'number' && value > 0) ? { state: 'ok', checkedAt } : { state: 'empty', checkedAt };
+    const entries = first && typeof first === 'object' ? Object.entries(first as Record<string, unknown>) : [];
+    if (!entries.length) return { state: 'unknown', checkedAt, detail: 'The count of the rows came back empty.' };
+    // Each column is named t<index> after the table it counts (see countQuery); the service may wrap the name in brackets.
+    const counts = new Map(entries.map(([name, value]) => [tables[Number(/t(\d+)/.exec(name)?.[1] ?? -1)], value]));
+    const holds = (table: string) => { const value = counts.get(table); return typeof value === 'number' && value > 0; };
+    const facts = factTables(files).filter((table) => counts.has(table));
+    if (facts.length && !facts.some(holds)) return { state: 'empty', checkedAt, detail: `The fact tables hold no rows: ${facts.slice(0, 8).join(', ')}${facts.length > 8 ? ` and ${facts.length - 8} more` : ''}` };
+    return tables.some((table) => !AUTO_DATE.test(table) && holds(table)) ? { state: 'ok', checkedAt } : { state: 'empty', checkedAt };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (UNPROCESSED.test(message)) {
@@ -116,8 +148,9 @@ export function parseDataState(text: string | undefined): DataState | undefined 
 
 /** What the model holds no data means, in a few words, for a finding and for the page. */
 export function noDataReason(state: DataState): string {
-  return state.state === 'unprocessed'
-    ? `Power BI says that the table ${state.table ? `'${state.table}' ` : ''}holds no data because it needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed`
+  if (state.state === 'unprocessed') return `Power BI says that the table ${state.table ? `'${state.table}' ` : ''}holds no data because it needs to be recalculated or refreshed: the model has not been refreshed since it was published or changed`;
+  return state.detail?.startsWith('The fact tables hold no rows')
+    ? `${state.detail}. The other tables hold rows, but every question about the business would return no value: the sources of those tables hold no data, or the model was not refreshed since they had some`
     : 'Power BI counted no rows in any table of the model: it was probably never refreshed after it was published, or its sources hold no data';
 }
 

@@ -49,7 +49,10 @@ export function describeGit(states: GitState[] | undefined): string {
   ].join('\n');
 }
 
-export interface FindingRow { itemId: string; status: string; headline: string }
+export interface FindingRow { itemId: string; status: string; headline: string; recommendation?: string }
+
+/** The first actions of a recommendation, on one line: what the checks that read the others (i47, i53) cite as the change, instead of writing one of their own. */
+const firstActions = (recommendation: string | undefined) => (recommendation ?? '').split('\n').map((line) => line.replace(/^\s*[-*\d.]+\s*/, '').trim()).filter(Boolean).slice(0, 2).join(' / ').slice(0, 260);
 
 /** The findings saved so far, warnings and failures in full and everything else as counts, so the agent can judge what is still open. */
 export function describeFindings(rows: FindingRow[] | undefined): string {
@@ -58,7 +61,10 @@ export function describeFindings(rows: FindingRow[] | undefined): string {
   const count = (status: string) => rows.filter((row) => row.status === status).length;
   return [
     `- ${rows.length} checks recorded: ${count('pass')} pass, ${count('warn')} warn, ${count('fail')} fail, ${count('not_applicable')} not applicable${count('error') ? `, ${count('error')} could not finish` : ''}.`,
-    ...open.slice(0, 70).map((row) => `- ${row.itemId} ${row.status}: ${row.headline.replace(/\s+/g, ' ').slice(0, 160)}`),
+    ...open.slice(0, 70).map((row) => {
+      const actions = row.status === 'error' ? '' : firstActions(row.recommendation);
+      return `- ${row.itemId} ${row.status}: ${row.headline.replace(/\s+/g, ' ').slice(0, 160)}${actions ? ` | Change: ${actions}` : ''}`;
+    }),
     ...(open.length > 70 ? [`- ... and ${open.length - 70} more open findings.`] : []),
   ].join('\n');
 }

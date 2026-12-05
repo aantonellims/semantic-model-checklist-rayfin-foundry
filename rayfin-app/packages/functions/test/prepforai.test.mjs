@@ -113,6 +113,8 @@ test('a definition without Copilot parts reads as not configured, except for the
     /no Copilot\/ part at all/, /settings\.qnaEnabled\): not set in the definition/, /AI instructions: NOT configured \(Copilot\/Instructions\/instructions\.md does not exist, and the linguistic schema of the model has no CustomInstructions\)/,
     /Verified answers: COULD NOT BE READ\./, /Example prompts \(Copilot\/examplePrompts\.json\): none configured/, /AI data schema: no selection was saved \(there is no Copilot\/schema\.json, and no field selection was saved in Prep data for AI in the Power BI service\)/,
   ]) assert.match(digest, expected);
+  assert.doesNotMatch(digest, /indexingEnabled/, 'a setting of a Copilot part is never reported for a model that has none');
+  assert.match(digest, /each other check that is only about them records not_applicable .*, and a check that also judges something else \(the example prompts, the fields of the model\) judges that/);
   // Only Power BI's own export can say that there are none: the definition does not return the verified answers that were created in Power BI.
   assert.match(describePrepForAi(bare, { state: 'read', verifiedAnswers: [], at: '' }), /Verified answers: none\. Power BI's own export of the verified answers lists none/);
 });
@@ -351,7 +353,8 @@ test('the Prep for AI items are restated for Foundry: nothing in them calls the 
     assert.notEqual(manual, true, `${id} manual flag`);
   }
   assert.match(foundryGuidance('i24').how, /When it says none exist \(Power BI's own export lists none\), that is a warn \(they are an optional shortcut, never a failure\)/);
-  assert.match(foundryGuidance('i24').how, /COULD NOT BE READ, record warn.*never say that none exist/);
+  assert.match(foundryGuidance('i24').how, /COULD NOT BE READ, that is a limit of this run, never of the model: record not_applicable with the headline "Verified answers could not be read in this run".*never say that none exist/, 'an environment limit never counts against the model');
+  assert.doesNotMatch(foundryGuidance('i24').how, /COULD NOT BE READ, record warn/);
   assert.match(foundryGuidance('i24').how, /only for a model that uses the large semantic model storage format; when Prep data for AI > Verified answers is greyed out under a banner that asks for it, the banner's button turns that format on first/, 'the prerequisite that stopped the first verified answers of the demo model');
   assert.match(foundryGuidance('i24').how, /no ranking phrase on a visual that lists every member when the instructions cap rankings\) and that cannot be read as a count when the visual shows a rate/, 'what the review of the first five answers of the demo model found');
   assert.match(foundryGuidance('i29').how, /^Test the verified answers yourself\. No verified answers \(the digest says none exist\) = not_applicable; when the digest says they COULD NOT BE READ, record not_applicable and say in one line that they could not be tested for that reason\./);

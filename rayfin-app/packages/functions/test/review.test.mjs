@@ -379,8 +379,8 @@ const firstInputs = () => requests.filter(({ target, init }) => target.includes(
 test('quick steps that ask for it go on in one conversation, one after the other, and say so in their trace', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   const first = sessionOf(rows);
   assert.deepEqual([first.steps, first.busy, first.tokens >= 0], [1, false, true]);
   assert.match(first.conversationId, /^conversation-\d+$/);
@@ -404,10 +404,10 @@ test('quick steps that ask for it go on in one conversation, one after the other
 test('a step that does not ask for it, and the checks that run live queries, keep a conversation of their own and leave the session as it was', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token);
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token);
   assert.equal(sessionOf(rows), undefined, 'a step that does not ask for it writes and reads no session');
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   const kept = sessionOf(rows);
   for (const [ids, why] of [[['i02'], 'i02 runs live queries'], [['i70'], 'i70 prepares the questions']]) {
     requests.length = 0;
@@ -423,8 +423,8 @@ test('a step that does not ask for it, and the checks that run live queries, kee
 test('a session that is busy, old, full or of another agent is not gone on in, and the step says why', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   const saved = () => rows.AgentArtifact.filter((row) => row.name === 'session-model-1');
   const stored = sessionOf(rows);
   const reasons = [
@@ -456,8 +456,8 @@ test('a session that is busy, old, full or of another agent is not gone on in, a
 test('a step that did not finish all its checks, or failed, does not leave a conversation to go on in', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   assert.ok(sessionOf(rows).conversationId);
   output = [];
   await runReviewItems(ctx, run.id, ['i04'], token, { session: true });
@@ -491,8 +491,8 @@ test('steps that run at the same time go on in conversations of their own lane, 
   };
   const until = async (done) => { for (let tries = 0; tries < 400 && !done(); tries++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(done(), 'the step started'); };
   // Two steps at the same time, each in a lane of its own: neither sees the other's conversation, and both keep theirs.
-  output = [verdict('i01', 'warn'), verdict('i04', 'warn')];
-  const first = runReviewItems(ctx, run.id, ['i01'], token, { session: 1 });
+  output = [verdict('i08', 'warn'), verdict('i04', 'warn')];
+  const first = runReviewItems(ctx, run.id, ['i08'], token, { session: 1 });
   await until(() => sessionOf(rows, 'model', 1)?.busy === true);
   const second = runReviewItems(ctx, run.id, ['i04'], token, { session: 2 });
   await until(() => sessionOf(rows, 'model', 2)?.busy === true);
@@ -534,10 +534,10 @@ test('only a whole lane number from 1 to 8 asks for a conversation to go on in, 
   assert.deepEqual([0, 9, -1, 1.5, '1', '2', null, undefined, false, {}, NaN].map(laneOf), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  for (const unusable of [0, 9, 1.5, '1', false]) await runReviewItems(ctx, run.id, ['i01'], token, { session: unusable });
+  output = [verdict('i08', 'warn')];
+  for (const unusable of [0, 9, 1.5, '1', false]) await runReviewItems(ctx, run.id, ['i08'], token, { session: unusable });
   assert.equal(rows.AgentArtifact.some((row) => /^session-/.test(row.name)), false, 'nothing is read or written for a request that names no lane');
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   assert.ok(sessionOf(rows, 'model', 1), 'the flag of the earlier page is lane 1');
   assert.equal(sessionOf(rows, 'model', 2), undefined);
 });
@@ -545,8 +545,8 @@ test('only a whole lane number from 1 to 8 asks for a conversation to go on in, 
 test('a step that Foundry cannot go on in the earlier conversation for starts a new one from the whole task, and keeps that', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   const earlier = sessionOf(rows).conversationId;
   const inner = globalThis.fetch;
   globalThis.fetch = async (target, init) => {
@@ -567,8 +567,8 @@ test('a step that Foundry cannot go on in the earlier conversation for starts a 
 test('a step does not go on in a conversation that read a copy of the model that the review has since replaced', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
-  await runReviewItems(ctx, run.id, ['i01'], token, { session: true });
+  output = [verdict('i08', 'warn')];
+  await runReviewItems(ctx, run.id, ['i08'], token, { session: true });
   const first = sessionOf(rows);
   assert.equal(first.stamp, (await loadSnapshot(ctx, run.id)).stamp, 'the session says which copy of the model its conversation read');
   // An applied change or a reload stores a new copy of the model.
@@ -594,7 +594,7 @@ test('a step does not go on in a conversation that read a copy of the model that
 test('a step whose closing round fails keeps its verdicts, starts no conversation for them and leaves no conversation to go on in', async () => {
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
-  output = [verdict('i01', 'warn')];
+  output = [verdict('i08', 'warn')];
   const inner = globalThis.fetch;
   globalThis.fetch = async (target, init) => {
     if (String(target).includes('/responses?') && typeof JSON.parse(init.body).input !== 'string') {
@@ -602,8 +602,8 @@ test('a step whose closing round fails keeps its verdicts, starts no conversatio
     }
     return inner(target, init);
   };
-  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
-  assert.equal(answer.results.find((result) => result.itemId === 'i01').status, 'warn', 'the verdict was recorded before the closing round');
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i08'], token, { session: true }));
+  assert.equal(answer.results.find((result) => result.itemId === 'i08').status, 'warn', 'the verdict was recorded before the closing round');
   assert.equal(conversationsStarted(), 1, 'no conversation is started for a task that has nothing left in it');
   assert.equal(sessionOf(rows).conversationId, '', 'a conversation whose results were not handed back is not kept');
   assert.equal(sessionOf(rows).busy, false);
@@ -614,8 +614,8 @@ test('a step whose verdicts the database refused still gives its conversation ba
   const { ctx, rows } = testStore();
   const { run } = JSON.parse(await prepareReview(ctx, url, '', token));
   failing(ctx, { onFindingSelect: () => refuses('HTTP Error 401')() });
-  output = [verdict('i01', 'warn')];
-  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i01'], token, { session: true }));
+  output = [verdict('i08', 'warn')];
+  const answer = JSON.parse(await runReviewItems(ctx, run.id, ['i08'], token, { session: true }));
   assert.match(answer.saveError, /HTTP Error 401/);
   const kept = sessionOf(rows);
   assert.match(kept.conversationId, /^conversation-\d+$/, 'the agent finished its work: it is the database that refused');

@@ -397,6 +397,25 @@ describe('the rules the page applies', () => {
     expect(affectedChecks([describe], findings)).toEqual(['i09']);
   });
 
+  it('runs again, after a new name or description, the open checks of how questions find a field that name the column or measure it changes', () => {
+    const describe = { itemId: 'i77', ops: [{ path: 'definition/tables/Store.tmdl', kind: 'description', risk: 'safe' as const, object: 'Salesperson[Region], Store[Region]', note: '' }] };
+    const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+    const findings = [
+      finding('i77', 'warn', 'Region does not resolve.'),
+      finding('i75', 'warn', 'Northeast sales are 34,416 by Store[Region] and 33,124 by Salesperson[Region].'),
+      finding('i76', 'pass', 'Store[Region] answers every wording the same way.'),
+      finding('i30', 'warn', "Terms differ: 'Store'[Region] is called area in the instructions."),
+      finding('i37', 'warn', 'The instructions never say which region to use.'),
+      finding('i10', 'warn', 'Store[Region] has no synonyms.'),
+      finding('i57', 'warn', 'Order Count by Store[Region] is ambiguous.'),
+    ];
+    expect(affectedChecks([describe], findings)).toEqual(['i77', 'i75', 'i30']);
+    const rename = { itemId: 'i08', ops: [{ path: 'definition/tables/Store.tmdl', kind: 'rename', risk: 'review' as const, object: 'Store[Region] -> Store[Store Region]', note: '' }] };
+    expect(affectedChecks([rename], findings)).toEqual(['i08', 'i75', 'i30']);
+    const hide = { itemId: 'i06', ops: [{ path: 'definition/tables/Store.tmdl', kind: 'hidden', risk: 'safe' as const, object: 'Store[Region]', note: '' }] };
+    expect(affectedChecks([hide], findings)).toEqual(['i06']);
+  });
+
   it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {
     const apply = '"Rename 2 columns" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Describe 4 measures" (the line is no longer there) Apply them one at a time.';
     expect(isOverlapError(apply)).toBe(true);

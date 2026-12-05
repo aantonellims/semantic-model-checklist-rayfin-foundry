@@ -308,7 +308,7 @@ test('summarizing risk counts the items and keeps the highest', () => {
 test('every kind of change has a known risk and the safe kinds are exactly the allowed ones', () => {
   for (const [kind, risk] of Object.entries(CHANGE_KINDS)) assert.ok(RISK_ORDER.includes(risk), kind);
   const safe = Object.entries(CHANGE_KINDS).filter(([, risk]) => risk === 'safe').map(([kind]) => kind).sort();
-  assert.deepEqual(safe, ['dataCategory', 'defaultLabel', 'description', 'displayFolder', 'formatString', 'formatting', 'hidden', 'newMeasure', 'summarizeBy']);
+  assert.deepEqual(safe, ['dataCategory', 'defaultLabel', 'description', 'displayFolder', 'formatString', 'formatting', 'hidden', 'newMeasure', 'summarizeBy', 'syncMarker']);
   for (const kind of ['partition', 'expression', 'sourceColumn', 'lineageTag', 'role', 'tableChange', 'protectedPath']) assert.equal(CHANGE_KINDS[kind], 'blocked');
   for (const kind of ['dax', 'rename', 'relationship', 'dataType', 'sortByColumn', 'key', 'annotation', 'other']) assert.equal(CHANGE_KINDS[kind], 'review');
 });
@@ -726,6 +726,41 @@ test('renaming a column and changing nothing else leaves one rename entry per fi
   assert.deepEqual(entries.map((entry) => [entry.kind, entry.object]), [['rename', 'Date[Year] -> Date[Yr]']]);
 });
 
+test('two columns of the same name renamed in two tables: each reference follows the rename of its own table and stays part of it', () => {
+  const STORE_PATH = 'definition/tables/Store.tmdl';
+  const SELLER_PATH = 'definition/tables/Salesperson.tmdl';
+  const store = tmdl(
+    'table Store', `\tlineageTag: ${guid(70)}`, '',
+    '\tmeasure \'West Stores\' = CALCULATE(COUNTROWS(Store), Store[Region] = "West")', `\t\tlineageTag: ${guid(71)}`, '',
+    '\tcolumn Store', '\t\tdataType: string', `\t\tlineageTag: ${guid(72)}`, '\t\tsourceColumn: Store', '',
+    '\tcolumn Region', '\t\tdataType: string', `\t\tlineageTag: ${guid(73)}`, '\t\tsourceColumn: Region', '',
+    '\thierarchy Geography', `\t\tlineageTag: ${guid(74)}`, '',
+    '\t\tlevel Region', `\t\t\tlineageTag: ${guid(75)}`, '\t\t\tcolumn: Region', '',
+    '\t\tlevel Store', `\t\t\tlineageTag: ${guid(76)}`, '\t\t\tcolumn: Store',
+  );
+  const seller = tmdl(
+    'table Salesperson', `\tlineageTag: ${guid(80)}`, '',
+    '\tmeasure \'West Sellers\' = CALCULATE(COUNTROWS(Salesperson), Salesperson[Region] = "West")', `\t\tlineageTag: ${guid(81)}`, '',
+    '\tcolumn Region', '\t\tdataType: string', `\t\tlineageTag: ${guid(82)}`, '\t\tsourceColumn: Region',
+  );
+  const files = new Map([[SELLER_PATH, seller], [STORE_PATH, store]]);
+  const ops = [
+    { path: SELLER_PATH, oldStr: '\tcolumn Region\n', newStr: "\tcolumn 'Salesperson Home Region'\n" },
+    { path: SELLER_PATH, oldStr: 'Salesperson[Region]', newStr: 'Salesperson[Salesperson Home Region]' },
+    { path: STORE_PATH, oldStr: '\tcolumn Region\n', newStr: "\tcolumn 'Store Region'\n" },
+    { path: STORE_PATH, oldStr: '\t\t\tcolumn: Region\n', newStr: "\t\t\tcolumn: 'Store Region'\n" },
+    { path: STORE_PATH, oldStr: 'Store[Region]', newStr: 'Store[Store Region]' },
+  ];
+  const classified = classifyOps(files, ops).ops;
+  assert.deepEqual(classified.map((op) => [op.kind, op.object]), [
+    ['rename', 'Salesperson[Region] -> Salesperson[Salesperson Home Region]'], ['rename', 'Salesperson[Region] -> Salesperson[Salesperson Home Region]'],
+    ['rename', 'Store[Region] -> Store[Store Region]'], ['rename', 'Store[Region] -> Store[Store Region]'], ['rename', 'Store[Region] -> Store[Store Region]'],
+  ], 'the level of the hierarchy and the DAX of each table follow the rename of their own table');
+  const entries = classifyChange(files, replayOps(files, ops).files);
+  assert.deepEqual([...new Set(entries.map((entry) => entry.kind))], ['rename']);
+  assert.equal(judgeChanges('i75', entries).ok, true, 'nothing in the renames is left for another check, so none of it would be left out');
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Whole definitions
 
@@ -962,4 +997,13 @@ test('a rewrite too big to compare precisely is classified line by line and neve
   const entries = classifyChange(new Map([[path, lines('A', 1)]]), new Map([[path, lines('B', 2)]]));
   assert.ok(performance.now() - started < 3000);
   assert.ok(entries.length > 0 && entries.every((entry) => entry.risk !== 'safe'));
+});
+
+test('a changedProperty line, which keeps a change of a composite or Direct Lake model across a schema sync, is safe bookkeeping that goes with the change', () => {
+  const before = new Map([['definition/tables/Sales.tmdl', 'table Sales\n\tlineageTag: t1\n\n\tcolumn Amount\n\t\tdataType: double\n\t\tlineageTag: c1\n\t\tsourceColumn: Amount\n\n\tpartition Sales = entity\n\t\tmode: directLake\n']]);
+  const after = new Map([['definition/tables/Sales.tmdl', 'table Sales\n\tlineageTag: t1\n\n\t/// Net amount of the sale line.\n\tcolumn Amount\n\t\tdataType: double\n\t\tlineageTag: c1\n\t\tsourceColumn: Amount\n\n\t\tchangedProperty = Description\n\n\tpartition Sales = entity\n\t\tmode: directLake\n']]);
+  const changes = classifyChange(before, after);
+  assert.deepEqual([...new Set(changes.map((change) => change.kind))].sort(), ['description', 'syncMarker']);
+  assert.ok(changes.every((change) => change.risk === 'safe'), JSON.stringify(changes));
+  assert.equal(judgeChanges('i09', changes).ok, true, 'the marker never makes a description fix off topic');
 });

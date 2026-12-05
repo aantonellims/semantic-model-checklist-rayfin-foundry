@@ -43,6 +43,13 @@ describe('the draft card', () => {
     expect(within(steps).getAllByRole('listitem').map((item) => item.textContent)).toEqual(draft().steps);
   });
 
+  it('sends a draft of the publishing description to the Data Agent too, without the reload step of the model', () => {
+    render(<DraftCard draft={draft({ target: 'Data Agent publishing description' })} settingsUrl={SETTINGS} dataAgentUrl={DATA_AGENT} />);
+    expect(screen.getByRole('link', { name: /Open the Data Agent/ })).toHaveAttribute('href', DATA_AGENT);
+    const steps = screen.getAllByRole('list').find((list) => list.tagName === 'OL') as HTMLElement;
+    expect(within(steps).getAllByRole('listitem').map((item) => item.textContent)).toEqual(draft().steps);
+  });
+
   it('has no diff and nothing to download', () => {
     render(<DraftCard draft={draft()} settingsUrl={SETTINGS} />);
     expect(screen.queryByRole('button', { name: /Download/ })).toBeNull();

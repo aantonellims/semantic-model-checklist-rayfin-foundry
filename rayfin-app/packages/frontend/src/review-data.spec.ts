@@ -297,6 +297,9 @@ describe('drafts and fix previews', () => {
     for (const value of [undefined, null, 'unprocessed', [], { state: 'gone', checkedAt: 'x' }, { state: 'ok' }]) expect(dataStateFrom(value), JSON.stringify(value)).toBeUndefined();
     expect([holdsNoData({ state: 'unprocessed', checkedAt: '' }), holdsNoData({ state: 'empty', checkedAt: '' }), holdsNoData({ state: 'ok', checkedAt: '' }), holdsNoData({ state: 'unknown', checkedAt: '' }), holdsNoData(undefined)])
       .toEqual([true, true, false, false, false]);
+    // A model whose dimensions hold rows and whose fact tables hold none: the notice names the fact tables.
+    expect(dataStateFrom({ state: 'empty', checkedAt: 'x', detail: 'The fact tables hold no rows: Sales, Returns' })).toEqual({ state: 'empty', checkedAt: 'x', facts: 'Sales, Returns' });
+    expect(dataStateFrom({ state: 'empty', checkedAt: 'x', detail: 'something else' })).toEqual({ state: 'empty', checkedAt: 'x' });
   });
 
   it('gives a draft no diff, whether or not the server sent one', () => {

@@ -362,7 +362,7 @@ To run checks against a deployed environment from your machine without the brows
   read-only DAX through the REST query API instead, so the checks and the evaluation go on. The REST API answers no storage or dependency function and gives no engine time, so the memory check (`i03`)
   then judges the size from row counts, the timing checks (`i07`, `i74`) pass a query whose request time is under a second and otherwise say that the speed could not be measured (the request time
   includes the service's own overhead), and the dependency checks (`i18`, `i19`) read the DAX of the definition; the verified
-  answers (which only the MCP server exports) are reported as "could not be read" by the verified-answers check (`i24`), and the other checks about them are not assessed. Run one review at a time with
+  answers (which only the MCP server exports) are reported as "could not be read" by the verified-answers check (`i24`), which, like the other checks about them, is then not applicable: none of these limits counts against the model. Run one review at a time with
   the same account: parallel reviews are what triggers the block. See [Troubleshooting](docs/troubleshooting.md#in-the-app).
 - The experimental **Apply automatically** of *Copilot and Microsoft's MCP tools* does not work from the deployed app: Power BI answers the app's own sign-in with HTTP 401 (on 2026-11-18 the same request was accepted
   with the Azure CLI's token, and the portal then showed the setting on), so the app says so, and you turn the setting on in the model's settings page and confirm it in the app. See

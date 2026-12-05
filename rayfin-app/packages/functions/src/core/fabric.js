@@ -124,7 +124,11 @@ export class SemanticModelClient {
     try {
       const token = await this.getToken('https://api.fabric.microsoft.com');
       const res = await http(`${FABRIC_API}/workspaces/${this.workspaceId}`, token, { signal: this.signal });
-      return res.ok ? (await res.json()).displayName : this.workspaceId;
+      if (!res.ok) return this.workspaceId;
+      const workspace = await res.json();
+      // The same answer says whether the workspace is on a Fabric capacity: Copilot and Data Agents need one.
+      this.capacityId = typeof workspace.capacityId === 'string' ? workspace.capacityId : '';
+      return workspace.displayName;
     } catch {
       return this.workspaceId;
     }

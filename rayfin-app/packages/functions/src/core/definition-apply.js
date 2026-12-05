@@ -816,15 +816,23 @@ export function verifyApplied({ before, after, target, changedPaths, strict = fa
   const same = (a, b) => a !== undefined && b !== undefined && Buffer.compare(a, b) === 0;
 
   let unchangedChecked = 0;
+  // A changed file missing from the model, and a file that appeared in it, can be one file that Fabric moved: it names the file of a table (or a role, a
+  // culture) after the object it declares, so a renamed table is stored under its new name. They are paired by their content after the update.
+  const missing = [];
+  const appeared = [];
   for (const path of [...new Set([...was.keys(), ...actualFiles.keys(), ...wanted.keys()])].sort()) {
     const isChanged = changed.has(path);
     const expected = isChanged ? wanted.get(path) : was.get(path);
     const actual = actualFiles.get(path);
     if (!isChanged && (was.has(path) !== wanted.has(path) || (was.has(path) && !same(was.get(path), wanted.get(path))))) flag(path, 'differs between the original and the intended definition but was not listed as changed.');
     if (expected === undefined && actual === undefined) continue;
-    if (expected === undefined) flag(path, isChanged ? 'should have been removed but is still in the model.' : 'appeared in the model although nothing was sent for it.');
-    else if (actual === undefined) flag(path, isChanged ? 'is missing from the model after the update.' : 'disappeared from the model although it was not meant to change.');
-    else if (!same(expected, actual)) {
+    if (expected === undefined) {
+      if (isChanged) flag(path, 'should have been removed but is still in the model.');
+      else appeared.push(path);
+    } else if (actual === undefined) {
+      if (isChanged) missing.push(path);
+      else flag(path, 'disappeared from the model although it was not meant to change.');
+    } else if (!same(expected, actual)) {
       const accepted = isChanged && !strict && (
         (isTmdlPath(path) && tmdlEquivalent(expected.toString('utf8'), actual.toString('utf8'), true))
         || (isCopilotJsonPath(path) && jsonEquivalent(expected.toString('utf8'), actual.toString('utf8')))
@@ -834,6 +842,15 @@ export function verifyApplied({ before, after, target, changedPaths, strict = fa
     }
     if (!isChanged && was.has(path) && actualFiles.has(path)) unchangedChecked += 1;
   }
+  for (const path of missing) {
+    const sent = wanted.get(path);
+    const movedTo = !strict && isTmdlPath(path)
+      ? appeared.find((other) => isTmdlPath(other) && (same(sent, actualFiles.get(other)) || tmdlEquivalent(sent.toString('utf8'), actualFiles.get(other).toString('utf8'), true)))
+      : undefined;
+    if (movedTo) appeared.splice(appeared.indexOf(movedTo), 1);
+    else flag(path, 'is missing from the model after the update.');
+  }
+  for (const path of appeared) flag(path, 'appeared in the model although nothing was sent for it.');
   const more = problems.length >= MAX_PROBLEMS && flagged.size > problems.length ? ['More differences were found but are not listed.'] : [];
   return { ok: flagged.size === 0, problems: [...problems, ...more], changedPaths: [...changed].sort(), unchangedChecked };
 }

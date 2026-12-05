@@ -51,7 +51,8 @@ test('an agent cannot record manual: it is told to verify the check itself, and 
   const result = await reviewSection(client, { section, itemIds: ['i01'], model, info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000 });
   assert.equal(outputs[0], NO_MANUAL_ANSWER);
   assert.match(NO_MANUAL_ANSWER, /record pass, warn, fail or not_applicable/);
-  assert.match(NO_MANUAL_ANSWER, /record warn and state in the evidence exactly what could not be verified and why/);
+  assert.match(NO_MANUAL_ANSWER, /stated in the evidence \(what could not be verified and why\)/);
+  assert.match(NO_MANUAL_ANSWER, /could not be read in this run, never a warn or a fail of the model/, 'it says what the verdict rules say about a limit of the run');
   assert.equal(result.findings.get('i01').status, 'warn');
   assert.equal(result.failures.size, 0);
 });

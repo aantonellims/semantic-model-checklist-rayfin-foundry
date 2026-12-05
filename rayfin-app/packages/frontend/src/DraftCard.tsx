@@ -5,7 +5,8 @@ import { button, callout, field, iconTile } from '@/ui';
 
 /** How long "Copied" stays on screen. */
 const CONFIRMATION_MS = 3_000;
-const DATA_AGENT_TARGET = 'Data Agent instructions';
+/** The fields of the Data Agent itself: they are pasted in the Data Agent, and the model does not have to be read again. */
+const DATA_AGENT_TARGETS: ReadonlySet<string> = new Set(['Data Agent instructions', 'Data Agent publishing description']);
 
 type Outcome = 'idle' | 'copied' | 'failed';
 
@@ -35,7 +36,7 @@ async function copyText(text: string, source: HTMLTextAreaElement | null): Promi
 
 /** Where the person pastes the draft: the Data Agent for its own instructions, Prep data for AI for everything else. */
 function destination(target: string, settingsUrl: string, dataAgentUrl: string): { href: string; text: string } | undefined {
-  if (target === DATA_AGENT_TARGET) {
+  if (DATA_AGENT_TARGETS.has(target)) {
     const href = httpsLink(dataAgentUrl);
     return href ? { href, text: 'Open the Data Agent' } : undefined;
   }
@@ -68,7 +69,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel 
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const link = destination(draft.target, settingsUrl, dataAgentUrl);
-  const steps = draft.target === DATA_AGENT_TARGET ? draft.steps : [...draft.steps, RELOAD_STEP];
+  const steps = DATA_AGENT_TARGETS.has(draft.target) ? draft.steps : [...draft.steps, RELOAD_STEP];
 
   async function copy() {
     clearTimeout(timer.current);

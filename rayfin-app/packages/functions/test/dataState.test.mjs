@@ -54,6 +54,21 @@ test('a check that needs data, on a model that holds none, is an execution error
   assert.match(verdict.evidence, /the table 'Sales' holds no data because it needs to be recalculated or refreshed/);
   assert.match(verdict.recommendation, /Refresh the model.*Retry failed checks/);
   assert.match(noDataVerdict('i71', { state: 'empty', checkedAt: '' }).evidence, /Power BI counted no rows in any table of the model: it was probably never refreshed after it was published/);
-  for (const itemId of ['i02', 'i57', 'i65', 'i69', 'i71', 'i74', 'i77']) assert.ok(DATA_ITEMS.has(itemId), itemId);
-  for (const itemId of ['i01', 'i08', 'i09', 'i17', 'i30', 'i70', 'i72']) assert.ok(!DATA_ITEMS.has(itemId), `${itemId} reads the definition`);
+  for (const itemId of ['i02', 'i57', 'i65', 'i69', 'i70', 'i71', 'i72', 'i74', 'i77']) assert.ok(DATA_ITEMS.has(itemId), itemId);
+  for (const itemId of ['i01', 'i08', 'i09', 'i17', 'i30']) assert.ok(!DATA_ITEMS.has(itemId), `${itemId} reads the definition`);
+});
+
+test('a model whose fact tables are empty holds no business data, whatever its dimensions and generated date tables hold', async () => {
+  const modelled = new Map([
+    ...files,
+    ['definition/tables/LocalDateTable_1.tmdl', 'table LocalDateTable_1\n\tcolumn Date\n'],
+    ['definition/relationships.tmdl', "relationship r1\n\tfromColumn: Sales.'Order Date'\n\ttoColumn: 'Date Table'.Date\n\nrelationship r2\n\tfromColumn: 'Date Table'.Date\n\ttoColumn: LocalDateTable_1.Date\n"],
+  ]);
+  assert.deepEqual(countableTables(modelled), ['Date Table', 'Lake', 'LocalDateTable_1', "O'Brien", 'Sales']);
+  const empty = await probeDataState(modelled, answering([{ '[t0]': 730, '[t1]': 0, '[t2]': 730, '[t3]': 0, '[t4]': 0 }]), { now: fixed });
+  assert.deepEqual(empty, { state: 'empty', checkedAt: '2026-12-04T18:00:00.000Z', detail: 'The fact tables hold no rows: Sales' });
+  assert.ok(holdsNoData(empty));
+  assert.match(noDataVerdict('i70', empty).evidence, /The fact tables hold no rows: Sales\. The other tables hold rows, but every question about the business would return no value/);
+  assert.equal((await probeDataState(modelled, answering([{ '[t0]': 730, '[t1]': 0, '[t2]': 730, '[t3]': 0, '[t4]': 12 }]))).state, 'ok', 'a fact with rows holds data');
+  assert.equal((await probeDataState(files, answering([{ '[t0]': 0, '[t1]': 0, '[t2]': 0, '[t3]': 0 }]))).state, 'empty', 'without relationships every table counts');
 });

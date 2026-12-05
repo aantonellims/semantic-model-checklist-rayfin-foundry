@@ -200,7 +200,7 @@ test('synonyms, row labels and summarization are counted for the objects in scop
   const implicit = describeAiFacts(prepared, info, ['i12']);
   assert.match(implicit, /the model sets discourageImplicitMeasures/);
   assert.match(implicit, /In-scope numeric columns: 5, of which 4 are summed .* and 3 of those are neither hidden in the model nor keys: ProductionLog\[Qty\], ProductionLog\[ScrapRate\], ProductionLog\[Year\]/);
-  assert.match(implicit, /In-scope measures without a format string: 0 of 2 \(0 %\): none\./);
+  assert.match(implicit, /In-scope measures without a format string \(the Best Practice Analyzer check's, i02\): 0 of 2 \(0 %\): none\./);
   assert.match(describeAiFacts(unrestricted, info, ['i12']), /\[sls_amt_x\]/, 'a measure without a format string is named');
 
   const summarization = describeAiFacts(prepared, info, ['i13']);
@@ -225,7 +225,8 @@ test('the checks that count something tell the agent what to report as progress,
   assert.match(facts, /- i08 names: .* Progress to report when the verdict is warn or fail: tables, columns and measures \(the kinds that exist\), of = the in-scope count \(tables 3, columns 7, measures 2\)/);
   assert.match(facts, /- i09 descriptions: .* Progress to report for this check when the verdict is warn or fail \(it is required, and the score follows it\): one part for each kind that exists, tables \(of 3, done at most 2\), columns \(of 7, done at most 5\), measures \(of 2, done at most 1\)\. of is the number in scope, and done is how many of them have a description that says what the object is and that the model does not contradict/);
   assert.match(facts, /- i11 row labels: .* Progress to report when the verdict is warn: dimension tables, of = those that need a label \(1 at most\) and done = those that have one \(1 so far\)\./);
-  assert.match(facts, /- i12 implicit measures: .* Progress to report when the verdict is warn or fail: measures with a format string \(of 2, done 2\)/);
+  assert.match(facts, /- i12 implicit measures: .* Progress to report when the verdict is warn or fail: the numeric columns that people would add up \(on joined tables\) and that already have an explicit measure\./);
+  assert.match(facts, /In-scope measures without a format string \(the Best Practice Analyzer check's, i02\)/, 'format strings are counted by one check');
   assert.match(facts, /- i13 default summarization: .* Progress to report when the verdict is warn or fail: numeric columns, of = 5 and done = 5 minus the ones you judge wrongly summed\./);
   assert.doesNotMatch(describeAiFacts(prepared, info, ['i10']), /Progress to report/, 'a judgement about synonyms has nothing to count');
 });
@@ -379,7 +380,7 @@ test('the hygiene checks that could never pass now say what a pass, a warn and a
   const how = (id) => foundryGuidance(id).how;
   assert.match(how('i01'), /A model that is not a strict star schema but answers correctly is a warn at most/);
   assert.match(how('i03'), /pass = the model is small for its content/);
-  assert.match(how('i05'), /How the source system formats a value cannot be seen from here: that is not a gap/);
+  assert.match(how('i05'), /How the source system formats values beyond what the model holds cannot be seen from here: that is not a gap/);
   assert.match(how('i11'), /pass or warn only/);
   assert.match(how('i12'), /discourageImplicitMeasures/);
   assert.match(how('i13'), /When the model sets discourageImplicitMeasures a wrong default matters less: a warn at most/);
@@ -388,11 +389,19 @@ test('the hygiene checks that could never pass now say what a pass, a warn and a
   assert.match(how('i17'), /Helper measures and duplicate measures are judged by the checks of their own \(i19, i20\): at most one line here, never counted/, 'one helper measure is never counted by two checks');
   assert.match(how('i21'), /Judge it by the questions that can no longer be answered/);
   assert.match(how('i65'), /Whether a time-intelligence measure returns the right value belongs to the check of the key measures \(i57\)/);
-  assert.match(how('i69'), /A measure that is wrong for another reason .* belongs to the check of the key measures \(i57\): do not repeat it here/);
+  assert.match(how('i69'), /A measure that is wrong at the grand total or under the Date table .* belongs to the check of the key measures \(i57\): do not repeat it here/);
   assert.match(how('i69'), /a Year or Month column next to the Date table\) that is in scope, that column too/);
   assert.match(how('i72'), /a term that is ambiguous or undefined .* belongs to the checks about synonyms, questions the model answers poorly and business terms/);
   assert.match(how('i74'), /pass = every query is under 1 second on its faster run by that evidence, and none timed out/);
   assert.match(how('i74'), /A request time above 1 second without executionTimeMs .* says nothing about the engine/s, 'the overhead of the REST API is never taken for a slow model');
   assert.match(how('i74'), /When the speed of a query could not be established by that evidence, record not_applicable with the headline "Query speed could not be measured in this run"/, 'a missing timing is never a warning');
   assert.match(how('i74'), /The cold cache cannot be tested here: it is never a finding/);
+});
+
+test('a numeric column of a table that no relationship joins is listed apart: a measure there would show one total for every member of a dimension', () => {
+  const loose = new Map(prepared);
+  loose.set('definition/tables/Summary.tmdl', 'table Summary\n\tlineageTag: s1\n\n\tcolumn Profit\n\t\tdataType: double\n\t\tlineageTag: s2\n\t\tsummarizeBy: sum\n\t\tsourceColumn: Profit\n\n\tpartition Summary = m\n\t\tmode: import\n');
+  const facts = describeAiFacts(loose, info, ['i12']);
+  assert.match(facts, /On tables that no relationship joins to another table \(Summary\), .* they need no explicit measure until the table is joined \(the relationships check, i01\): Summary\[Profit\]\./);
+  assert.doesNotMatch(describeAiFacts(prepared, info, ['i12']), /no relationship joins/, 'nothing is listed apart when every table is joined');
 });

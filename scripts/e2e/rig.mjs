@@ -17,6 +17,20 @@ const POWER_BI = 'https://analysis.windows.net/powerbi/api';
 // The app checks that a user token was issued to the sign-in app it declares; for the rig that is the Azure CLI itself.
 export const AZURE_CLI_APP = '04b07795-8ddb-461a-bbee-02f9e1bf7b46';
 const TOKEN_MINUTES = 8;
+
+/**
+ * How long the rig keeps a token of the Azure CLI: eight minutes, and never past two minutes before it expires. The Azure CLI hands out its cached token
+ * until a few minutes before its expiry, so a token kept a fixed time from when it was asked for could be sent after it expired: the app then refuses
+ * every step with "Sign in again".
+ */
+export function tokenKeptUntil(token, now) {
+  let expires = Infinity;
+  try {
+    const exp = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8')).exp;
+    if (Number.isFinite(exp)) expires = exp * 1000 - 120_000;
+  } catch { /* not a JWT: kept the usual time */ }
+  return Math.min(now + TOKEN_MINUTES * 60_000, expires);
+}
 const MAX_BODY = 32 * 1024 * 1024;
 const MAX_CALLS = 5000;
 const TYPES = {
@@ -96,7 +110,7 @@ export async function startRig({
     const cached = tokens.get(resource);
     if (cached && cached.until > Date.now()) return cached.value;
     const value = azureToken(resource);
-    tokens.set(resource, { value, until: Date.now() + TOKEN_MINUTES * 60_000 });
+    tokens.set(resource, { value, until: tokenKeptUntil(value, Date.now()) });
     return value;
   };
   const account = () => {

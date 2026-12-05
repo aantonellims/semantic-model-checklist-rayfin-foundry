@@ -1308,6 +1308,16 @@ test('a caller may accept more, but only for a changed file that the built-in co
   assert.deepEqual(seen, []);
 });
 
+test('a renamed table that Fabric stores under its new name is the file that was sent, not a missing one and a new one', () => {
+  const renamed = BEFORE_TEXT.replace(/^table Sales$/m, "table 'Sales Orders'");
+  const target = swapIn(MODEL, SALES_PATH, renamed);
+  const moved = swapIn(without(MODEL, SALES_PATH), "definition/tables/Sales Orders.tmdl", renamed);
+  assert.deepEqual(check({ target, after: moved, changedPaths: [SALES_PATH] }), { ok: true, problems: [], changedPaths: [SALES_PATH], unchangedChecked: MODEL.length - 1 });
+  const other = swapIn(without(MODEL, SALES_PATH), "definition/tables/Sales Orders.tmdl", renamed.replace(/Sales\[Amount\]/g, 'Sales[Cost]'));
+  assert.deepEqual(check({ target, after: other, changedPaths: [SALES_PATH] }).problems, [`${SALES_PATH} is missing from the model after the update.`, 'definition/tables/Sales Orders.tmdl appeared in the model although nothing was sent for it.'], 'another content under the new name is not the file that was sent');
+  assert.equal(check({ target, after: moved, changedPaths: [SALES_PATH], strict: true }).ok, false, 'a strict check accepts no move');
+});
+
 test('verification copes with what it is given', () => {
   for (const input of [
     { before: null, after: null, target: null, changedPaths: null },

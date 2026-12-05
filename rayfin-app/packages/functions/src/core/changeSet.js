@@ -30,7 +30,7 @@ export function summarizeRisk(items) {
 /** What a kind of change is allowed to do. The risk of a change is a function of its kind alone. */
 export const CHANGE_KINDS = Object.freeze({
   none: 'none',
-  formatting: 'safe', description: 'safe', hidden: 'safe', formatString: 'safe', displayFolder: 'safe', summarizeBy: 'safe', dataCategory: 'safe', defaultLabel: 'safe', newMeasure: 'safe',
+  formatting: 'safe', description: 'safe', hidden: 'safe', formatString: 'safe', displayFolder: 'safe', summarizeBy: 'safe', dataCategory: 'safe', defaultLabel: 'safe', newMeasure: 'safe', syncMarker: 'safe',
   dax: 'review', rename: 'review', relationship: 'review', dataType: 'review', sortByColumn: 'review', key: 'review', annotation: 'review', newColumn: 'review', hierarchy: 'review', other: 'review',
   partition: 'blocked', expression: 'blocked', dataSource: 'blocked', sourceColumn: 'blocked', lineageTag: 'blocked', role: 'blocked', tableChange: 'blocked', delete: 'blocked', protectedPath: 'blocked', fileChange: 'blocked', invalid: 'blocked',
   filterDirection: 'blocked',
@@ -255,6 +255,8 @@ const PROP_KINDS = new Map(Object.entries({
   datatype: 'dataType', sortbycolumn: 'sortByColumn', iskey: 'key',
   sourcecolumn: 'sourceColumn', lineagetag: 'lineageTag', mode: 'partition', source: 'partition', expression: 'expression',
   filterexpression: 'role', modelpermission: 'role', tablepermission: 'role',
+  // `changedProperty = Name` tells a schema sync of a composite or Direct Lake model to keep a property the model changed: bookkeeping that goes with the change it names.
+  changedproperty: 'syncMarker',
 }));
 
 const LEADING_SPACE = /^[ \t]*/;
@@ -462,6 +464,7 @@ const KIND_NOTES = {
   dataCategory: () => 'Changes the data category',
   defaultLabel: () => 'Changes the default label or default image',
   newMeasure: () => 'Adds a new measure',
+  syncMarker: () => 'Marks a property as changed in this model, so that a sync with its source keeps the change',
   dax: (e) => (e.word === 'measure' ? 'Changes the DAX of a measure: reports that use it will show different numbers' : `Changes DAX in a ${e.word || 'object'}: reports that use it can show different numbers`),
   rename: (e) => (e.decl ? `Renames a ${e.word || 'object'}: reports and DAX that use the old name can break` : 'Updates references to a renamed object'),
   relationship: () => 'Changes a relationship: results that depend on it can change',
@@ -625,15 +628,36 @@ function renameText(text, rename) {
   return out + swap(text.slice(last));
 }
 
-/** The renames (longest name first) that turn `removed` into `added`, or null when the two lines differ in any other way. */
-function explainByRenames(removed, added, renames) {
-  let current = removed;
-  const used = [];
-  for (const rename of renames) {
-    const next = renameText(current, rename);
-    if (next !== current) { used.push(rename); current = next; }
-  }
-  return used.length && fold(unquotePlain(current)) === fold(unquotePlain(added)) ? used : null;
+/** How many ways of reading a line through the renames are tried before the line counts as a change of its own: a line names few renamed objects. */
+const MAX_EXPLANATIONS = 256;
+
+/** Renames by old name, longest first. Renames that share an old name (a Region column renamed in two tables) are alternatives for a line. */
+function groupRenames(renames) {
+  const groups = new Map();
+  for (const rename of [...renames].sort((x, y) => y.from.length - x.from.length)) groups.set(rename.from, [...(groups.get(rename.from) ?? []), rename]);
+  return [...groups.values()];
+}
+
+/**
+ * The renames that turn `removed` into `added`, or null when the two lines differ in any other way. Of renames that share an old name, a line follows
+ * the one that makes it what it became, never just the first one listed; an old name can also stay, when it names another object.
+ */
+function explainByRenames(removed, added, groups) {
+  const target = fold(unquotePlain(added));
+  let budget = MAX_EXPLANATIONS;
+  const search = (start, current, used) => {
+    for (let index = start; index < groups.length; index += 1) {
+      for (const rename of groups[index]) {
+        const next = renameText(current, rename);
+        if (next === current) continue;
+        if (budget-- <= 0) return null;
+        const found = search(index + 1, next, [...used, rename]);
+        if (found) return found;
+      }
+    }
+    return used.length && fold(unquotePlain(current)) === target ? used : null;
+  };
+  return search(0, removed, []);
 }
 
 const renameObject = (used) => used[0].label;
@@ -784,8 +808,8 @@ function analyzeTmdl(path, policy, beforeText, afterText) {
   return {
     renames,
     entries(allRenames) {
-      const sortedRenames = [...allRenames].sort((x, y) => y.from.length - x.from.length);
-      const explain = (removed, added) => (sortedRenames.length ? explainByRenames(removed, added, sortedRenames) : null);
+      const renameGroups = groupRenames(allRenames);
+      const explain = (removed, added) => (renameGroups.length ? explainByRenames(removed, added, renameGroups) : null);
       const acc = new Accumulator(path);
       const handledB = new Set();
       const handledA = new Set();
@@ -823,7 +847,7 @@ function analyzeTmdl(path, policy, beforeText, afterText) {
       }
 
       // A line that only differs by a rename is an update of a reference, not a separate change.
-      if (sortedRenames.length) {
+      if (renameGroups.length) {
         const mild = (info, side) => rankOfKind(lineKind(info, side).kind) <= rankOf('review');
         for (const hunk of hunks) {
           if (hunk.removed.length > MAX_FOLD_LINES || hunk.added.length > MAX_FOLD_LINES) continue;

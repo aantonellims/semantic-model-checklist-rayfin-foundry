@@ -8,11 +8,11 @@ import { resourceDir } from '../dist/resources.js';
 import { deterministicId, readArtifact } from '../dist/store.js';
 import { prepareReview, reviewState, setReviewScope } from '../dist/review.js';
 import {
-  hooks, improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore, improveSaveContext,
+  defectsFor, secondTime, hooks, improveAdvance, improveApply, improveBackup, improveBackupZip, improveDiscard, improveExport, improvePropose, improveReload, improveRestore, improveSaveContext,
   improveState, modelWrites, previewSharedProposal,
 } from '../dist/improve.js';
 import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js';
-import { duplicatedProperties } from '../dist/core/changeSet.js';
+import { duplicatedProperties, replayOps } from '../dist/core/changeSet.js';
 import { loadSnapshot } from '../dist/review.js';
 import { listProposals, listBackups, loadOperation, saveOperation } from '../dist/improveStore.js';
 
@@ -233,7 +233,7 @@ test('a change that does not resolve the check is never offered as its fix, and 
   const refused = comment.state.proposals.find((entry) => entry.itemId === 'i01');
   assert.deepEqual([refused.risk, refused.ops, refused.files, refused.diffHtml, refused.grounding], ['none', [], [], '', undefined]);
   assert.match(refused.noChange, /^The edits only change descriptions \(\[Total Sales\]\), which does not resolve "Use star schema with clear fact and dimension tables/);
-  assert.match(refused.noChange, /Only changes to relationships and key columns count for this check\./);
+  assert.match(refused.noChange, /Only changes to relationships, key columns and new measures count for this check\./);
   assert.match(refused.noChange, /Flattening a snowflake, merging or splitting tables/);
   assert.equal(refused.noChange.length <= 700, true);
   const preview = JSON.parse(await previewSharedProposal(ctx, runId, 'i01'));
@@ -1046,4 +1046,35 @@ test('the review is read in one round of database calls when no question set has
 
   rows.ReviewRun[0].status = 'error';
   await assert.rejects(reviewState(ctx, runId), /Load the semantic model successfully before running checks\./);
+});
+
+test('every proposal is told what the checks of wrong values found elsewhere in the review, but not its own finding nor what passed', () => {
+  const rows = [
+    { itemId: 'i57', status: 'fail', headline: 'Margin % averages row margins', recommendation: '- Compute the ratio of totals:\n- DIVIDE([Profit], [Sales])' },
+    { itemId: 'i67', status: 'warn', headline: 'Growth % returns 0 instead of BLANK', recommendation: '- Drop the 0 alternate result' },
+    { itemId: 'i69', status: 'pass', headline: 'Measures behave under slicers', recommendation: '' },
+    { itemId: 'i09', status: 'warn', headline: 'Descriptions missing', recommendation: '- Describe the measures' },
+  ];
+  const forDescriptions = defectsFor(rows, 'i09');
+  assert.match(forDescriptions, /^- i57 \(fail\): Margin % averages row margins\. Its correction: - Compute the ratio of totals: - DIVIDE\(\[Profit\], \[Sales\]\)$/m);
+  assert.match(forDescriptions, /^- i67 \(warn\): Growth % returns 0 instead of BLANK\./m);
+  assert.doesNotMatch(forDescriptions, /i69|i09/, 'a passed check and the finding being fixed are left out');
+  assert.doesNotMatch(defectsFor(rows, 'i57'), /i57/, 'a check is never told its own finding as a defect of another');
+  assert.equal(defectsFor([], 'i09'), '');
+});
+
+test('two selected proposals that describe the same object, or add the same measure under two names, are not applied together', () => {
+  const path = 'definition/tables/Sales.tmdl';
+  const files = new Map([[path, 'table Sales\n\tlineageTag: t1\n\n\tcolumn Amount\n\t\tdataType: double\n\t\tlineageTag: c1\n\t\tsummarizeBy: sum\n\t\tsourceColumn: Amount\n\n\tpartition Sales = m\n\t\tmode: import\n']]);
+  const op = (newStr, oldStr = '\tcolumn Amount\n') => ({ path, oldStr, newStr, replaceAll: false });
+  const first = [op('\t/// Net amount of the sale line.\n\tcolumn Amount\n')];
+  const second = [op('\t/// Sales amount in US dollars.\n\tcolumn Amount\n')];
+  const replayed = replayOps(files, first).files;
+  const next = replayOps(replayed, second).files;
+  assert.match(secondTime(files, replayed, next, first, second) ?? '', /describe .*Amount.* a second time/);
+  assert.equal(secondTime(files, files, replayed, [], first), undefined, 'the first description goes in');
+  const total = [op("\tmeasure 'Total Amount' = SUM(Sales[Amount])\n\n\tpartition Sales = m\n", '\tpartition Sales = m\n')];
+  const again = [op("\tmeasure 'Amount Sum' = SUM( Sales[Amount] )\n\n\tpartition Sales = m\n", '\tpartition Sales = m\n')];
+  const withTotal = replayOps(files, total).files;
+  assert.equal(secondTime(files, withTotal, replayOps(withTotal, again).files, total, again), 'it adds a measure that another selected proposal already adds');
 });

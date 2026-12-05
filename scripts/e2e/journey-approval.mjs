@@ -137,21 +137,23 @@ export async function approvalPhase(world) {
 
     // A restore puts the model back and, with it, leaves the checks that the change was about to be run again: the panel says "must be re-run" and a person chooses Retry failed checks.
     await step('A check that must be run again (the restore leaves it so) is run again with Retry failed checks, as the panel says', async (entry) => {
+      // The page counts a check that a change made out of date apart from one that could not run ("to run again"): Retry failed checks runs both.
+      const waiting = (numbers) => (numbers.error || 0) + (numbers.again || 0);
       const before = await view.reviewNumbers();
-      if (!before.error) { entry.detail = 'no check is waiting for a re-run'; return; }
-      expect(/must be re-run|could not finish: run (it|them) again/.test(await panel.innerText()), 'the panel says that the checks must be run again');
+      if (!waiting(before)) { entry.detail = 'no check is waiting for a re-run'; return; }
+      expect(/must be re-run|could not finish: run (it|them) again|run again/.test(await panel.innerText()), 'the panel says that the checks must be run again');
       const began = Date.now();
       await page.getByRole('button', { name: /^Retry failed checks/ }).click();
       let numbers = before;
       await waitFor(async () => {
         numbers = await view.reviewNumbers();
-        if (numbers.error === 0 && !numbers.running) return true;
-        expect(numbers.running || Date.now() - began < 60_000, `the re-run left ${numbers.error} checks in error (the page says: ${(numbers.alerts || numbers.status).slice(0, 200)})`);
+        if (waiting(numbers) === 0 && !numbers.running) return true;
+        expect(numbers.running || Date.now() - began < 60_000, `the re-run left ${waiting(numbers)} checks without a result (the page says: ${(numbers.alerts || numbers.status).slice(0, 200)})`);
         return false;
       }, { timeout: 15 * 60_000, every: 5_000, label: 'the re-run to finish' });
       expect(numbers.assessed === numbers.total, `all ${numbers.total} checks have a result again (${numbers.assessed} have)`);
-      entry.detail = `${before.error} check${before.error === 1 ? '' : 's'} re-run in ${Math.round((Date.now() - began) / 1000)} s: ${numbers.assessed}/${numbers.total} assessed, pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}`;
-      report.metric('Approval: checks re-run before the approval', before.error);
+      entry.detail = `${waiting(before)} check${waiting(before) === 1 ? '' : 's'} re-run in ${Math.round((Date.now() - began) / 1000)} s: ${numbers.assessed}/${numbers.total} assessed, pass ${numbers.pass}, warn ${numbers.warn}, fail ${numbers.fail}, n/a ${numbers.na}`;
+      report.metric('Approval: checks re-run before the approval', waiting(before));
     });
 
     // The approval does not wait for 100 %, nor for anything else: marking the showstoppers that fail as done is the reviewer's own record that clears the advice about them, and every other item that needs action can stay open.

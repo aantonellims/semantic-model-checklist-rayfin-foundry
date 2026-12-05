@@ -40,7 +40,7 @@ test('the coverage lists every item once, each with the evidence it gets, and no
 test('each item says what the Improve page can propose for it, from the same contracts the proposals are judged by', () => {
   const text = renderCoverage(checklist());
   const fix = (id) => text.split('\n').find((line) => line.startsWith(`| ${id} |`)).split(' | ').at(-2);
-  assert.equal(fixOf('i01'), 'Changes to relationships and key columns (and showing or hiding fields where the change needs them)');
+  assert.equal(fixOf('i01'), 'Changes to relationships, key columns and new measures (and showing or hiding fields where the change needs them)');
   assert.equal(fix('i01'), fixOf('i01'));
   assert.equal(fixOf('i09'), 'Changes to descriptions');
   assert.equal(fixOf('i58'), 'Changes to DAX expressions (and descriptions where the change needs them)');
