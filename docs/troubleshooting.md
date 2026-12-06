@@ -47,6 +47,7 @@ The preflight (`node scripts/preflight.mjs --subscription <id>`) finds most of t
 
 | Symptom | Action |
 |---|---|
+| Which version is deployed? | The header shows **Version** and the commit the page was built from (with `+changes` when the build had uncommitted changes). When the functions were deployed from another commit it adds **· functions** and theirs: deploy both again (`node scripts/deploy-rayfin.mjs`) so that they match. |
 | "Microsoft sign-in is not configured for this deployment" | The `USER_AUTH_CLIENT_ID` secret or the sign-in app registration is missing. Run step 2 again (`node scripts/deploy-rayfin.mjs`) without `--skip-signin`. |
 | Sign-in asks for consent / fails with AADSTS65001, AADSTS65004, AADSTS90094 or AADSTS90095 | Your tenant needs consent for the sign-in app's delegated Power BI permissions. Approve on the Microsoft page the app sends you to (inside Fabric, open the app in its own tab first), or have a tenant administrator approve once (tick **Consent on behalf of your organisation**, use the admin-consent URL the deployment printed, or run step 2 again with `--grant-admin-consent`). |
 | Inside Fabric the page says Microsoft needs a one-time approval that cannot be shown inside Fabric | Expected until the sign-in app has been approved (see Consent), or when the browser blocks third-party cookies for the hidden request. Open the app in its own tab once; after a tenant-wide consent it should not appear in a normal browser window. |

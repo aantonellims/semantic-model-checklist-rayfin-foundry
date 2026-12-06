@@ -325,6 +325,8 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /because the Date table is not marked as a date table .* its cause is the marking, the finding of the check of the Date table \(i65\), whose fix corrects every time-intelligence measure at once without changing its DAX\./);
   assert.match(foundryGuidance('i57').how, /recommend marking it first \(i65\), and give a DAX change only for what stays wrong once it is marked .*: never a REMOVEFILTERS of the Date table added to each measure as the fix\./);
   assert.match(foundryGuidance('i65').how, /say that marking the table fixes that measure without a change of its DAX \(the numbers stay in i57\), so that the owner applies the marking first/);
+  // The same first-year change of the sample sales copy was a warn on one build and a fail on the next (2026-12-06): a showstopper's status must not depend on the run.
+  assert.match(foundryGuidance('i57').how, /A change measure that subtracts a BLANK prior period as zero where that period lies before the first date of the data .* is an edge case of the first period: a warn, never a fail on its own, whose fix returns BLANK when the prior period is BLANK/);
   assert.match(foundryGuidance('i79').how, /No connected report = not_applicable/);
   // The reason for selecting the dependencies is Microsoft's guidance for data agents, not the engine, which computes the measures anyway.
   assert.match(foundryGuidance('i18').how, /semantic model best practices for data agents \(https:\/\/learn\.microsoft\.com\/fabric\/data-science\/semantic-model-best-practices\) ask to include the dependent objects .* never present the engine's behaviour as a reason that the gap does not matter/);
@@ -859,10 +861,10 @@ test('synonyms are drafted for the Synonyms box of Power BI Desktop, never for a
   const sent = [];
   globalThis.fetch = async (_url, init) => {
     sent.push(JSON.stringify(JSON.parse(init.body).input));
-    return respond([tool('finish_draft', { ...draft, target: 'Synonyms' })]);
+    return respond([tool('finish_draft', { ...draft, target: 'Other' })]);
   };
   const synonyms = await proposeFix(client, proposal({ item: { id: 'i10', text: 'Add synonyms in Power BI Desktop for commonly used alternative terms the users may use', critical: false } }));
-  assert.equal(synonyms.draft.target, 'Synonyms', 'a draft of synonyms names where they go');
+  assert.equal(synonyms.draft.target, 'Synonyms', 'a draft of synonyms names where they go, whatever the agent called it (the agent answered "Other" on 2026-12-06)');
   assert.match(sent[0], /Prep data for AI has no synonyms editor .* and neither has the Properties pane of the Power BI service: never write a step that opens one there\./);
   assert.match(sent[0], /in Model view, select the table, column or measure and type the terms, separated by commas, in the Synonyms box of the Properties pane/);
   assert.match(foundryGuidance('i10').how, /Recommend synonyms where Power BI lets the owner add them: the Synonyms box of the Properties pane in Power BI Desktop's Model view/);

@@ -746,7 +746,9 @@ export async function proposeFix(client: FoundryClient, options: {
     [vocabulary.draft]: async (args) => {
       ensureOpen();
       if (!drafting) throw new Error(wrongKind);
-      state.draft = readDraft(args);
+      const draft = readDraft(args);
+      // Synonyms go to Power BI Desktop whatever the agent called the target: the page then sends the person there, not to Prep data for AI.
+      state.draft = options.item.id === SYNONYMS_ITEM ? { ...draft, target: 'Synonyms' } : draft;
       state.finished = true;
       return 'ok';
     },
