@@ -686,7 +686,7 @@ test('a question of an earlier set that asks for an order its reference query do
   const defined = await prepared({ list: [question({ text: 'Top two regions?', category: 'ranking', ordered: true, referenceDax: Q.top2sorted })] });
   defined.env.agent = submits(Q.top2ascending);
   const checked = (await defined.env.run(defined.evalRunId, 'q01')).result;
-  assert.deepEqual([checked.verdict, checked.score, checked.tags], ['partial', 0.5, ['value-mismatch']], 'a defined order is still checked');
+  assert.deepEqual([checked.verdict, checked.score, checked.tags], ['fail', 0, ['value-mismatch']], 'a defined order is still checked, and a top two in the wrong order is a wrong ranking');
 });
 
 test('a question that repeats another, or comes beyond what the batch asks for, is not added', async () => {
