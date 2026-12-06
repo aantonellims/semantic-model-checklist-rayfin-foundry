@@ -917,13 +917,13 @@ test('reloading adopts AI instructions saved in Prep data for AI, and marks only
   const reloaded = JSON.parse(await improveReload(ctx, runId, token));
   assert.equal(reloaded.matched, 'prep');
   assert.deepEqual(reloaded.items, ['i30', 'i78']);
-  assert.match(reloaded.message, /Prep data for AI changed in Power BI \(Copilot\/Instructions\/instructions\.md\)\. Power BI also wrote its own markers in 2 other files \(lineage tags, the tooling annotation\), which change nothing the model answers\. The review now reads them\. 2 checks that read them need to be run again\./);
+  assert.match(reloaded.message, /Prep data for AI or the synonyms changed in Power BI \(Copilot\/Instructions\/instructions\.md\)\. Power BI also wrote its own markers in 2 other files \(lineage tags, the tooling annotation\), which change nothing the model answers\. The review now reads them\. 2 checks that read them need to be run again\./);
   const status = (itemId) => reloaded.review.results.find((row) => row.itemId === itemId).status;
   assert.deepEqual(['i30', 'i78'].map(status), ['error', 'error']);
   assert.deepEqual(['i01', 'i04', 'i09', 'i13'].map(status), ['pass', 'warn', 'warn', 'warn'], 'the AI scope did not change, so the checks of the model keep their result');
   assert.match((await loadSnapshot(ctx, runId)).files.get('Copilot/Instructions/instructions.md'), /Net sales means/);
   assert.equal(fingerprintFiles((await loadSnapshot(ctx, runId)).files), fingerprintParts(partsOf(model.files)));
-  assert.deepEqual(reloaded.state.changes.map((entry) => [entry.kind, entry.summary]), [['reload', 'Reloaded the model after a change in Prep data for AI']]);
+  assert.deepEqual(reloaded.state.changes.map((entry) => [entry.kind, entry.summary]), [['reload', 'Reloaded the model after a change in Prep data for AI or the synonyms']]);
   assert.equal(rows.ModelChange.length, 1);
   assert.equal(JSON.parse(await improveReload(ctx, runId, token)).matched, 'unchanged');
   assert.equal(model.updates.length, 0, 'nothing is written to the model');
@@ -1071,12 +1071,13 @@ test('the review is read in one round of database calls when no question set has
   const { ctx, runId, rows } = await reviewed();
   const { slow, asked, answerRound } = slowDatabase(ctx);
   const loading = reviewState(slow, runId);
-  // The review, its findings, the sign-offs, the approvals, for the evaluation gate the runs and the acknowledgments, and whether the model held data.
-  await answerRound(7);
+  // The review, its findings, the sign-offs, the approvals, for the evaluation gate the runs and the acknowledgments, what the checks earned when the review was
+  // first complete, and whether the model held data.
+  await answerRound(8);
   const body = JSON.parse(await loading);
   assert.equal(body.results.length, 6);
   assert.equal(body.approval.evaluation.state, 'none');
-  assert.deepEqual(asked.slice().sort(), ['AgentArtifact:data-state', 'EvalRun', 'ReviewApproval', 'ReviewApproval', 'ReviewFinding', 'ReviewRun', 'ReviewSignoff']);
+  assert.deepEqual(asked.slice().sort(), ['AgentArtifact:data-state', 'AgentArtifact:score-baseline', 'EvalRun', 'ReviewApproval', 'ReviewApproval', 'ReviewFinding', 'ReviewRun', 'ReviewSignoff']);
 
   rows.ReviewRun[0].status = 'error';
   await assert.rejects(reviewState(ctx, runId), /Load the semantic model successfully before running checks\./);

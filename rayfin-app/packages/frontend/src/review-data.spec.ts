@@ -551,6 +551,15 @@ describe('the readiness', () => {
     expect([scoreText(38), scoreText(38.3)]).toEqual(['38', '38.3']);
   });
 
+  it('reads what was earned underneath a held score and what each check gained since the review was first complete, and leaves out what it cannot use', () => {
+    const read = approvalFrom(approval({ readiness: rawReadiness({
+      earned: 43.2, since: '2026-12-06T10:00:00.000Z', gains: [{ itemId: 'i11', points: 0.2 }, { itemId: 'i65', points: -0.3 }, { itemId: 'x', points: 1 }, { itemId: 'i02', points: 'a' }, { itemId: 'i03', points: 0 }],
+    }) })).readiness as Readiness;
+    expect([read.earned, read.since, read.gains]).toEqual([43.2, '2026-12-06T10:00:00.000Z', [{ itemId: 'i11', points: 0.2 }, { itemId: 'i65', points: -0.3 }]]);
+    const older = approvalFrom(approval({ readiness: rawReadiness({ earned: -1, gains: [{ itemId: 'i11', points: 0.2 }] }) })).readiness as Readiness;
+    expect([older.earned, older.since, older.gains], 'gains without the date of the baseline are left out').toEqual([undefined, undefined, undefined]);
+  });
+
   it('orders the checks of a section by what their results cost, then by what they weigh, then as in the checklist', () => {
     const items = ['i01', 'i02', 'i03', 'i04', 'i05'].map((id) => ({ id, text: `Check ${id}`, critical: false }));
     const impact = { i01: { weight: 0.5, cost: 0.3, gain: 0 }, i02: { weight: 4.3, cost: 0, gain: 0 }, i03: { weight: 0.5, cost: 0.3, gain: 0.3 }, i04: { weight: 4.3, cost: 4.3, gain: 2.1 } };

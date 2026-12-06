@@ -38,10 +38,12 @@ const MAX_FIX = 3;
  *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], matchedNumeric: number, extraColumns: string[], ambiguousExtras: boolean,
  *   expectedRows: number, actualRows: number, matchedRows: number, recall: number, precision: number, orderOk: boolean | null,
  *   missingRows: number[], extraRows: number[], valueMismatches: ValueMismatch[], unitMismatch: { factor: number } | null, scaledThroughout: boolean, reshaped: boolean,
+ *   relabelled: string, stated?: Stated,
  * }} Comparison
+ * @typedef {{ kind: 'difference' | 'relative' | 'percentage', figures: number[], value: number, inText: boolean }} Stated
  * @typedef {'answered' | 'needs_clarification' | 'cannot_answer' | 'none'} AnswerStatus
  * @typedef {'pass' | 'partial' | 'fail' | 'error' | 'abstained'} Verdict
- * @typedef {'agent-editable' | 'user-config' | 'data-agent' | 'service-only' | 'process'} Route
+ * @typedef {'agent-editable' | 'user-config' | 'desktop-config' | 'data-agent' | 'service-only' | 'process'} Route
  * @typedef {{ tables?: string[], columns?: string[], measures?: string[] }} HiddenObjects
  */
 
@@ -364,21 +366,129 @@ function isLaidOutAs(wide, long, tolerance) {
   });
 }
 
+// ---- One label written another way ----
+
+/** How two label cells are written as one ("2024" and "Q1" as "2024 Q1"). */
+const LABEL_JOINS = [' ', '-', ' - ', '/', ''];
+/** A cell of a label as it is written. @param {unknown} value */
+const labelText = (value) => (value === null || value === undefined ? '' : String(value).trim());
+
+/**
+ * Rebuilds `source` with columns `drop` replaced by one column, `header`, whose cells are `cells` (written as `shown`).
+ * @param {Normalized} source @param {number[]} drop @param {string} header @param {Cell[]} cells @param {string[]} shown
+ * @returns {Normalized}
+ */
+function withLabelColumn(source, drop, header, cells, shown) {
+  const keep = (/** @type {any[]} */ row) => row.filter((_, index) => !drop.includes(index));
+  return {
+    normalized: true, columns: [...keep(source.columns), header], rows: source.rows.map((row, at) => [...keep(row), cells[at]]),
+    display: source.display.map((row, at) => [...keep(row), shown[at]]), numeric: [...keep(source.numeric), false], rowCount: source.rowCount, truncated: source.truncated,
+  };
+}
+
+/**
+ * One label column of `target` that `source` writes as two ("2024 Q1" against a year and a quarter side by side): when each row of two columns of `source` that nothing
+ * paired, joined in either order with a space, a hyphen, a slash or nothing, gives exactly the values of a label column of `target` that nothing paired, `source` is
+ * rebuilt with the two columns as that one. Same label, other layout.
+ * @param {Normalized} target @param {Normalized} source @param {Set<number>} targetPaired @param {Set<number>} sourcePaired @param {Tolerance} tolerance
+ * @returns {{ result: Normalized, parts: [string, string], whole: string } | null}
+ */
+function joinedLabel(target, source, targetPaired, sourcePaired, tolerance) {
+  if (source.rows.length < 1 || source.rows.length !== target.rows.length) return null;
+  const free = source.columns.map((_, index) => index).filter((index) => !sourcePaired.has(index));
+  for (let t = 0; t < target.columns.length; t++) {
+    if (targetPaired.has(t) || target.numeric[t]) continue;
+    const wanted = sortedColumn(target.rows, t);
+    for (const i of free) {
+      for (const j of free) {
+        if (i === j) continue;
+        for (const join of LABEL_JOINS) {
+          const shown = source.display.map((row) => `${labelText(row[i])}${join}${labelText(row[j])}`);
+          const cells = shown.map(normalizeCell);
+          if (!containsAll(wanted, [...cells].sort(compareCells), tolerance)) continue;
+          return { result: withLabelColumn(source, [i, j], target.columns[t], cells, shown), parts: [cleanColumnName(source.columns[i]), cleanColumnName(source.columns[j])], whole: cleanColumnName(target.columns[t]) };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** A part that labels may leave unsaid when the question fixes it: a year, or a fiscal year. */
+const FIXED_PART = /^(?:fy\s?)?(?:19|20)\d{2}$/i;
+
+/** The year that every label shares at its start or its end ("2025" in "2025 Q1" and "2025 Q2"), up to a space, a hyphen or a slash. @param {string[]} labels */
+function sharedPart(labels) {
+  if (labels.length < 2) return null;
+  let prefix = labels[0];
+  let suffix = labels[0];
+  for (const label of labels) {
+    while (!label.startsWith(prefix)) prefix = prefix.slice(0, -1);
+    while (!label.endsWith(suffix)) suffix = suffix.slice(1);
+  }
+  const start = /^(.*[\s\-/])/.exec(prefix)?.[1] ?? '';
+  const end = /([\s\-/].*)$/.exec(suffix)?.[1] ?? '';
+  const year = (/** @type {string} */ part) => FIXED_PART.test(part.replace(/^[\s\-/]+|[\s\-/]+$/g, ''));
+  if (year(start) && labels.every((label) => label.length > start.length)) return { cut: (/** @type {string} */ label) => label.slice(start.length), part: start.trim() };
+  if (year(end) && labels.every((label) => label.length > end.length)) return { cut: (/** @type {string} */ label) => label.slice(0, -end.length), part: end.trim() };
+  return null;
+}
+
+/**
+ * A label column of `target` whose every value carries the same year ("2025 Q1" ... "2025 Q4": the period the question fixes), against a label column of
+ * `source` that holds the rest ("Q1" ... "Q4"): `target` is rebuilt without the year. Same label, the part that cannot vary left unsaid.
+ * @param {Normalized} target @param {Normalized} source @param {Set<number>} targetPaired @param {Set<number>} sourcePaired @param {Tolerance} tolerance
+ * @returns {{ result: Normalized, label: string, whole: string, year: string } | null}
+ */
+function trimmedLabel(target, source, targetPaired, sourcePaired, tolerance) {
+  if (target.rows.length < 2 || source.rows.length !== target.rows.length) return null;
+  const free = source.columns.map((_, index) => index).filter((index) => !sourcePaired.has(index) && !source.numeric[index]);
+  for (let t = 0; t < target.columns.length; t++) {
+    if (targetPaired.has(t) || target.numeric[t]) continue;
+    const labels = target.display.map((row) => labelText(row[t]));
+    const shared = sharedPart(labels);
+    if (!shared) continue;
+    const shown = labels.map(shared.cut).map((label) => label.trim());
+    const cells = shown.map(normalizeCell);
+    const sorted = [...cells].sort(compareCells);
+    const s = free.find((index) => containsAll(sorted, sortedColumn(source.rows, index), tolerance));
+    if (s === undefined) continue;
+    return { result: withLabelColumn(target, [t], target.columns[t], cells, shown), label: cleanColumnName(source.columns[s]), whole: cleanColumnName(target.columns[t]), year: shared.part };
+  }
+  return null;
+}
+
 /**
  * Compares what was expected with what the assistant's query returned. Columns are paired first; then the rows are matched on the paired columns
  * (one to one, numbers within the tolerance). Extra columns and extra rows are reported but not held against recall. The same figures laid out in rows
- * where the expected result has columns, or the other way round, are the same answer (`reshaped`).
+ * where the expected result has columns, or the other way round, are the same answer (`reshaped`), and so is a label written another way (`relabelled`):
+ * in two columns where the other result has one ("2024" and "Q1" for "2024 Q1"), or without the year that every row of the other shares ("Q1" for
+ * "2025 Q1", the year the question fixes).
  * @param {unknown} expectedInput a result as `normalizeResult` accepts it
  * @param {unknown} actualInput
- * @param {{ ordered?: boolean, relTol?: number, absTol?: number }} [options]
+ * @param {{ ordered?: boolean, relTol?: number, absTol?: number, relabelled?: string }} [options]
  * @returns {Comparison}
  */
-export function compareResults(expectedInput, actualInput, { ordered = false, relTol = DEFAULT_REL_TOL, absTol = DEFAULT_ABS_TOL } = {}) {
+export function compareResults(expectedInput, actualInput, { ordered = false, relTol = DEFAULT_REL_TOL, absTol = DEFAULT_ABS_TOL, relabelled = '' } = {}) {
   const expected = normalizeResult(expectedInput);
   const actual = normalizeResult(actualInput);
   const tolerance = { relTol, absTol };
   if (isLaidOutAs(expected, actual, tolerance) || isLaidOutAs(actual, expected, tolerance)) return { ...compareResults(expected, expected, { ordered: false, relTol, absTol }), reshaped: true };
   const pairs = mapColumns(expected, actual, tolerance);
+  if (!relabelled) {
+    // Once, so that a label is rewritten at most one way.
+    const pairedExpected = new Set(pairs.map(({ e }) => e));
+    const pairedActual = new Set(pairs.map(({ a }) => a));
+    const again = (/** @type {Normalized} */ e, /** @type {Normalized} */ a, /** @type {string} */ note) => compareResults(e, a, { ordered, relTol, absTol, relabelled: note });
+    const twoInAnswer = joinedLabel(expected, actual, pairedExpected, pairedActual, tolerance);
+    if (twoInAnswer) return again(expected, twoInAnswer.result, `It shows ${twoInAnswer.parts[0]} and ${twoInAnswer.parts[1]} in two columns where the expected result has ${twoInAnswer.whole}: the same label.`);
+    const oneInAnswer = joinedLabel(actual, expected, pairedActual, pairedExpected, tolerance);
+    if (oneInAnswer) return again(oneInAnswer.result, actual, `It shows ${oneInAnswer.whole} in one column where the expected result has ${oneInAnswer.parts[0]} and ${oneInAnswer.parts[1]}: the same label.`);
+    const yearLeftOut = trimmedLabel(expected, actual, pairedExpected, pairedActual, tolerance);
+    if (yearLeftOut) return again(yearLeftOut.result, actual, `It names each ${yearLeftOut.label} without the year that every row of the expected result shares (${yearLeftOut.year}): the same label.`);
+    const yearAdded = trimmedLabel(actual, expected, pairedActual, pairedExpected, tolerance);
+    if (yearAdded) return again(expected, yearAdded.result, `It names each ${yearAdded.whole} with the year that the expected result leaves out (${yearAdded.year}): the same label.`);
+  }
   const matchOf = matchRows(expected, actual, pairs, tolerance);
   const usedActual = new Set(matchOf.filter((index) => index >= 0));
   const missingRows = matchOf.map((a, e) => (a < 0 ? e : -1)).filter((e) => e >= 0);
@@ -411,7 +521,7 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
     recall: expected.rows.length ? matchedRows / expected.rows.length : 1,
     precision: actual.rows.length ? matchedRows / actual.rows.length : (expected.rows.length ? 0 : 1),
     orderOk: ordered ? orderIsRight(expected, actual, pairs, matchOf, tolerance) : null,
-    missingRows, extraRows, valueMismatches: mismatches, unitMismatch, scaledThroughout, reshaped: false,
+    missingRows, extraRows, valueMismatches: mismatches, unitMismatch, scaledThroughout, reshaped: false, relabelled,
   };
 }
 
@@ -446,6 +556,82 @@ export function gradeComparison(comparison, { asksPercentage = false } = {}) {
   return recall >= 0.5 ? { verdict: 'partial', score: SCORES.partial } : fail;
 }
 
+// ---- What the answer's text states ----
+
+/** The numbers written in a text, with the decimals shown and whether a percent sign follows: "1,233.4", "−23", "22.1 %". @param {string} text */
+function writtenNumbers(text) {
+  /** @type {{ value: number, decimals: number, percent: boolean }[]} */
+  const found = [];
+  for (const match of String(text ?? '').matchAll(/(\d{1,3}(?:[,\u00a0\u202f]\d{3})+|\d+)(?:\.(\d+))?\s*(%|percent\b|per cent\b)?/gi)) {
+    const value = Number(`${match[1].replace(/[,\u00a0\u202f]/g, '')}${match[2] ? `.${match[2]}` : ''}`);
+    if (Number.isFinite(value)) found.push({ value, decimals: match[2]?.length ?? 0, percent: !!match[3] });
+  }
+  return found;
+}
+
+/** Whether a text writes `value` (its size: a fall is written as a positive number with a word that says so), rounded as the text rounds it. */
+const writes = (/** @type {ReturnType<typeof writtenNumbers>} */ numbers, /** @type {number} */ value, /** @type {boolean} */ percent) =>
+  numbers.some((number) => number.percent === percent && Math.abs(number.value - Math.abs(value)) <= 0.5 * 10 ** -number.decimals + 1e-9 * Math.abs(value));
+
+/** A question that asks how a figure changed. */
+const ASKS_CHANGE = /\b(?:chang|differ|increas|decreas|grow|grew|drop|fell|fall|declin|rise|rose|gain|lost|loss|compar|versus|vs)\w*/i;
+/** A column that says when or what (a year, a month), not how much: a difference of two of its values is no figure of the answer. */
+const PERIOD_HEADER = /\b(?:year|quarter|month|week|day|date|period|fy)\b/i;
+
+/**
+ * An answer whose text states what the question asked, where its query returned what that is made of. A question that asks how a figure changed, whose expected
+ * answer is the change alone, may be answered by a query that returns the two figures (104 and 81) and a text that states the change between them (23 fewer):
+ * the query proves the figures, and the change is their difference (or their relative change). And a question that asks for a percentage, whose expected answer
+ * writes it out (-25.5), may be answered with the fraction that the model holds (-0.255) and a text that states the percentage (25.5 %). The text is believed
+ * only for a figure that the query's own numbers give; without it, the two figures alone are partly right.
+ * @param {{ question: { kind: string, text?: string, asksPercentage?: boolean }, grounds: unknown[], answer: { result?: unknown, text?: string },
+ *   best: { verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }, tolerance: Tolerance }} input
+ * @returns {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number } | null}
+ */
+function statedInText({ question, grounds, answer, best, tolerance }) {
+  const numbers = writtenNumbers(answer.text ?? '');
+  const { comparison } = best;
+  const unit = comparison.unitMismatch;
+  if (question.asksPercentage && unit?.factor === 0.01 && comparison.scaledThroughout && !comparison.missingColumns.length && comparison.orderOk !== false) {
+    const percentages = comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.expected)).filter((value) => typeof value === 'number');
+    if (percentages.length && percentages.every((value) => writes(numbers, /** @type {number} */ (value), true))) {
+      const figures = comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.actual)).filter((value) => typeof value === 'number');
+      return { verdict: 'pass', score: SCORES.pass, comparison: { ...comparison, stated: { kind: 'percentage', figures: /** @type {number[]} */ (figures), value: /** @type {number} */ (percentages[0]), inText: true } }, groundIndex: best.groundIndex };
+    }
+  }
+  if (question.kind !== 'answerable' || !ASKS_CHANGE.test(question.text ?? '')) return null;
+  const actual = normalizeResult(answer.result);
+  /** @type {[number, number][]} */
+  const pairs = [];
+  const figure = (/** @type {number} */ index) => actual.numeric[index] && !PERIOD_HEADER.test(cleanColumnName(actual.columns[index]));
+  if (actual.rows.length === 2) actual.columns.forEach((_, index) => { if (figure(index)) pairs.push([/** @type {number} */ (actual.rows[0][index]), /** @type {number} */ (actual.rows[1][index])]); });
+  if (actual.rows.length === 1) {
+    const values = actual.columns.map((_, index) => index).filter(figure).map((index) => /** @type {number} */ (actual.rows[0][index]));
+    for (let i = 0; i < values.length; i++) for (let j = i + 1; j < values.length; j++) pairs.push([values[i], values[j]]);
+  }
+  for (let groundIndex = 0; groundIndex < grounds.length; groundIndex++) {
+    const expected = normalizeResult(grounds[groundIndex]);
+    if (expected.rows.length !== 1 || expected.columns.length !== 1 || !expected.numeric[0]) continue;
+    const value = /** @type {number} */ (expected.rows[0][0]);
+    for (const [a, b] of pairs) {
+      for (const [from, to] of [[a, b], [b, a]]) {
+        if (typeof from !== 'number' || typeof to !== 'number') continue;
+        /** @type {[Stated['kind'], number, boolean][]} the kind, what the figures give, and whether the text writes it as a percentage */
+        const derived = [['difference', to - from, false]];
+        if (from !== 0) derived.push(['relative', (to - from) / from, true], ['relative', ((to - from) / from) * 100, false]);
+        for (const [kind, result, asFraction] of derived) {
+          if (!cellsEqual(result, value, tolerance) && !(kind === 'relative' && Math.abs(result - value) <= 5e-4 * Math.max(1, Math.abs(value)))) continue;
+          const inText = kind === 'relative' ? writes(numbers, asFraction ? value * 100 : value, true) : writes(numbers, value, false);
+          const candidate = inText ? { verdict: /** @type {Verdict} */ ('pass'), score: SCORES.pass } : { verdict: /** @type {Verdict} */ ('partial'), score: SCORES.partial };
+          if (candidate.score <= best.score) return null;
+          return { ...candidate, comparison: { ...compareResults(grounds[groundIndex], answer.result, { relTol: tolerance.relTol, absTol: tolerance.absTol }), stated: { kind, figures: [from, to], value, inText } }, groundIndex };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Scores the answer to one question.
  * - A question the model cannot answer is passed only by saying so; asking back is partial; any answer is a fail.
@@ -454,10 +640,12 @@ export function gradeComparison(comparison, { asksPercentage = false } = {}) {
  *   it could not have done anything else, so that is no failure of the model, and nothing was shown about how well it answers either.
  * - Otherwise the assistant's result is compared with every acceptable ground truth and the best comparison counts. A question that asks for a percentage
  *   (`asksPercentage`) accepts the percentage (100 times the fraction that the model holds).
+ * - An answer that is not right as its query returned it may be right as its text states it, for a figure that the query's own numbers give (`statedInText`):
+ *   the change between two figures, or the percentage of the fraction the model holds.
  * @param {{
- *   question: { kind: string, category?: string, ordered?: boolean, variantDax?: string[], needsHidden?: boolean, asksPercentage?: boolean },
+ *   question: { kind: string, text?: string, category?: string, ordered?: boolean, variantDax?: string[], needsHidden?: boolean, asksPercentage?: boolean },
  *   grounds: unknown[],
- *   answer: { status: AnswerStatus, result?: unknown, error?: string },
+ *   answer: { status: AnswerStatus, result?: unknown, error?: string, text?: string },
  *   relTol?: number, absTol?: number,
  * }} input grounds: the primary ground truth first, then the accepted alternatives
  * @returns {{ verdict: Verdict, score: number, comparison?: Comparison, groundIndex?: number }}
@@ -483,7 +671,9 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
     const better = !best || grade.score > best.score || (grade.score === best.score && comparison.recall + comparison.precision > best.comparison.recall + best.comparison.precision);
     if (better) best = { ...grade, comparison, groundIndex };
   });
-  return /** @type {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }} */ (best);
+  const found = /** @type {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }} */ (best);
+  if (found.verdict === 'pass') return found;
+  return statedInText({ question, grounds, answer, best: found, tolerance: { relTol: relTol ?? DEFAULT_REL_TOL, absTol: absTol ?? DEFAULT_ABS_TOL } }) ?? found;
 }
 
 // ---- What a DAX query refers to ----
@@ -640,11 +830,15 @@ export function diagnose({ question, verdict, status, comparison, error, referen
     const notes = [];
     // The same figures in another layout, and a percentage where the model holds a fraction, are the answer that was asked for.
     if (comparison?.reshaped) notes.push('It lays the same figures out in rows where the expected result has columns, or the other way round: that does no harm.');
+    if (comparison?.relabelled) notes.push(comparison.relabelled);
     // A question that asks for a percentage is passed with the percentage, whichever way the model holds it.
     if (comparison?.unitMismatch?.factor === 100 && comparison.scaledThroughout) notes.push('It gives the figure as a percentage where the model holds a fraction, which is what a question that asks for a percentage expects.');
-    const more = comparison?.extraColumns ?? [];
+    const stated = comparison?.stated;
+    if (stated?.kind === 'percentage') notes.push(`It gives the fraction that the model holds (${formatCell(stated.figures[0])}), and its text states the percentage that was asked for (${formatCell(Math.abs(stated.value))} %).`);
+    if (stated && stated.kind !== 'percentage') notes.push(`Its query returned ${formatCell(stated.figures[0])} and ${formatCell(stated.figures[1])}, and its text states the change between them (${formatCell(stated.value)}${stated.kind === 'relative' ? ', as a percentage' : ''}), which is what was asked.`);
+    const more = stated ? [] : comparison?.extraColumns ?? [];
     if (more.length) notes.push(`It also shows ${listNames(more)}, which was not asked for: that does no harm.`);
-    return { tags: [], hint: ['The answer matches the expected result.', ...notes].join(' '), fix: [] };
+    return { tags: [], hint: clip(['The answer matches the expected result.', ...notes].join(' '), MAX_HINT), fix: [] };
   }
   if (verdict === 'abstained') {
     // The assistant said it could not answer, and the expected answer needs what the AI data schema hides: it could not have said anything else.
@@ -684,7 +878,7 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   } else if (status === 'cannot_answer') {
     tags.add('no-answer');
     hint = 'The assistant said it could not answer, but the model has the data.';
-    advise('user-config', 'Add synonyms for the business terms in this question, so the assistant finds the matching fields.');
+    advise('desktop-config', 'Add synonyms in Power BI Desktop for the business terms in this question, so the assistant finds the matching fields.');
   } else if (status === 'needs_clarification') {
     tags.add('needs-clarification');
     hint = 'The assistant asked a question instead of answering.';
@@ -696,6 +890,11 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   } else if (!comparison) {
     tags.add('no-answer');
     hint = 'The assistant did not return a result.';
+  } else if (comparison.stated && !comparison.stated.inText) {
+    // The two figures are right and the change between them is what was asked: the answer leaves the last step to the reader.
+    tags.add('missing-columns');
+    const { figures, value } = comparison.stated;
+    hint = `Its query returned ${formatCell(figures[0])} and ${formatCell(figures[1])}, which are right, but neither it nor its text gives the change between them (${formatCell(value)}) that the question asks for.`;
   } else {
     for (const tag of comparisonTags(comparison)) tags.add(tag);
     hint = describeComparison(comparison);
@@ -713,14 +912,14 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   const hiddenMeasures = new Set((hidden?.measures ?? []).map(bareMeasure));
   // An answer whose numbers are all right got there with another measure than the reference: that is no reason to route or describe anything.
   const numbersRight = !!comparison && comparison.recall === 1 && !comparison.valueMismatches.length && !comparison.missingNumeric.length;
-  if (!unanswerable && comparison && status === 'answered' && !error && evaluatorDax && !numbersRight) {
+  if (!unanswerable && comparison && !comparison.stated && status === 'answered' && !error && evaluatorDax && !numbersRight) {
     const used = referencedObjects(evaluatorDax);
     // A measure the schema hides could not have been chosen: that is the finding, and routing or describing it would not help yet.
     const skipped = wanted.measures.filter((measure) => !used.measures.includes(measure) && !used.local.includes(measure) && !hiddenMeasures.has(measure));
     if (skipped.length) {
       tags.add('different-measure');
       const names = listNames(skipped.map((measure) => wanted.labels[measure] ?? measure));
-      advise('user-config', `Add an AI instruction or a synonym that routes this kind of question to ${names}.`);
+      advise('user-config', `Add an AI instruction that routes this kind of question to ${names}.`);
       advise('agent-editable', `Improve the description of ${names} so the assistant can tell when to use it.`);
     }
   }

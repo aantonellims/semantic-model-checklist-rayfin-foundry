@@ -4,7 +4,7 @@ import { AI_FACT_ITEMS, AI_SCOPE_ITEMS } from './aiScope.js';
 import { DATA_AGENT_ITEMS, FINDINGS_ITEMS, GIT_ITEMS, REPORT_ITEMS, VISUAL_ITEMS, type Item, type Section } from './engine.js';
 import { contractOf, wordsOf } from './core/fixContracts.js';
 import { TIER_LABELS, recommendedWhy, tierOf, type Tier } from './readiness.js';
-import { routeOf, type Route } from './routes.js';
+import { isDraftable, routeOf, type Route } from './routes.js';
 
 /**
  * How each checklist item is verified in this edition: the evidence it gets and the limit its finding states. The table in
@@ -59,6 +59,7 @@ export interface CoverageRow { id: string; section: string; critical: boolean; t
 const OTHER_FIXES: Record<Route, string> = {
   'agent-editable': '',
   'user-config': 'A draft to paste in Prep data for AI',
+  'desktop-config': 'A draft to type in Power BI Desktop (the Synonyms box of the Properties pane)',
   'data-agent': 'A draft to paste in the Data Agent',
   'service-only': 'None: only the Power BI service or a report can change it',
   process: 'None: a step for people, not a change to the model',
@@ -70,7 +71,7 @@ export function fixOf(id: string): string {
   const route = routeOf(id, false);
   if (!found) return OTHER_FIXES[route];
   const counts = `Changes to ${wordsOf(found.resolves)}${found.alongside.length ? ` (and ${wordsOf(found.alongside)} where the change needs them)` : ''}`;
-  const draft = route === 'user-config' || route === 'data-agent' ? OTHER_FIXES[route] : '';
+  const draft = isDraftable(route) ? OTHER_FIXES[route] : '';
   return draft ? `${counts}; otherwise ${draft.charAt(0).toLowerCase()}${draft.slice(1)}` : counts;
 }
 

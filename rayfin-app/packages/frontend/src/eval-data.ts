@@ -2,7 +2,7 @@ import { array, functionOutput, object, percentText, string } from '@/review-dat
 
 /** Types and defensive parsers for the Evaluate page. Everything the server sends is untrusted: shapes are checked and text is bounded. */
 
-export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
+export const ROUTES = ['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process'] as const;
 export type Route = (typeof ROUTES)[number];
 export const DIFFICULTIES = ['simple', 'medium', 'complex', 'very-complex'] as const;
 /** The sizes a person may ask for and the levels they may keep: the server writes the questions to match (core/questions.js). */

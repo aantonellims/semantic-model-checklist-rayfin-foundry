@@ -2,7 +2,9 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROUTES, ROUTE_LABELS, isDraftable, isProposable, routeOf, withRoute } from '../dist/routes.js';
+import { ROUTES, ROUTE_LABELS, ROUTE_PLACES, isDraftable, isProposable, routeOf, withRoute } from '../dist/routes.js';
+import { foundryGuidance } from '../dist/foundryGuidance.js';
+import { fixOf } from '../dist/coverage.js';
 import { INSTRUCTION_ITEMS, OUTSIDE_DEFINITION_ITEMS, SERVICE_ONLY_ITEMS, EXAMPLE_PROMPTS_ITEM } from '../dist/prepForAi.js';
 import { loadChecklist } from '../dist/core/checklist.js';
 import { resourceDir } from '../dist/resources.js';
@@ -36,9 +38,42 @@ test('a check that no edit of the definition can resolve is a process step whate
   assert.equal(isProposable(routeOf('i03', true), true), false);
 });
 
-test('what Microsoft says the user configures in Prep data for AI is never a definition edit: synonyms, AI data schema, verified answers, AI instructions', () => {
-  for (const id of ['i10', 'i17', 'i18', 'i19', 'i20', 'i21', 'i23', 'i24', 'i25', 'i26', 'i27', 'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38']) {
+test('what Microsoft says the user configures in Prep data for AI is never a definition edit: AI data schema, verified answers, AI instructions', () => {
+  for (const id of ['i17', 'i18', 'i19', 'i20', 'i21', 'i23', 'i24', 'i25', 'i26', 'i27', 'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38']) {
     for (const fixable of [true, false]) assert.equal(routeOf(id, fixable), 'user-config', `${id} fixable=${fixable}`);
+  }
+});
+
+test('synonyms are typed in Power BI Desktop, never in Prep data for AI, which has no synonyms editor: the check of synonyms has a route and a label of its own', () => {
+  for (const fixable of [true, false]) assert.equal(routeOf('i10', fixable), 'desktop-config', `fixable=${fixable}`);
+  assert.equal(ROUTE_LABELS['desktop-config'], 'You configure in Power BI Desktop');
+  assert.deepEqual(withRoute({ itemId: 'i10', status: 'warn', fixable: true, headline: 'h', evidence: 'e', recommendation: 'r' }), {
+    itemId: 'i10', status: 'warn', fixable: false, headline: 'h', evidence: 'e', recommendation: 'r', route: 'desktop-config', draftable: true,
+  });
+  assert.match(fixOf('i10'), /Power BI Desktop \(the Synonyms box of the Properties pane\)/);
+  assert.doesNotMatch(foundryGuidance('i10').how, /(?:in|open|opens|to|at) Prep data for AI|Prep (?:data )?for AI ?>/, 'the guidance never sends the owner to Prep data for AI');
+});
+
+/** What sends the owner to a place: a check never sends the owner to the place of another route than its own. */
+const SENDS_TO = {
+  'user-config': /(?:in|open|opens|to|at) Prep data for AI|Prep (?:data )?for AI ?>/,
+  'desktop-config': /Synonyms box/,
+  'data-agent': /in the Data Agent\b/,
+};
+
+test('every route badge agrees with the text of its checks: the guidance, the note to the agent and the coverage table name the place of the badge, never another', () => {
+  for (const item of items()) {
+    for (const fixable of [true, false]) {
+      const route = routeOf(item.id, fixable);
+      const place = ROUTE_PLACES[route];
+      if (!place) continue;
+      assert.ok(ROUTE_LABELS[route].includes(place), `the label of ${route} names ${place}`);
+      if (route === routeOf(item.id, true)) assert.ok(foundryGuidance(item.id).how.includes(place), `${item.id}: its guidance names ${place}, the place of its badge`);
+      if (route === routeOf(item.id, false)) assert.ok(fixOf(item.id).includes(place), `${item.id}: the coverage table names ${place}`);
+      for (const [other, sends] of Object.entries(SENDS_TO)) {
+        if (other !== route && route === routeOf(item.id, true)) assert.doesNotMatch(foundryGuidance(item.id).how, sends, `${item.id} (${ROUTE_LABELS[route]}) never sends the owner to the place of ${ROUTE_LABELS[other]}`);
+      }
+    }
   }
 });
 
@@ -66,6 +101,7 @@ test('an unknown or malformed item id is a process step, never a change the app 
 
 test('only definition edits and drafts can be proposed, and drafts are for settings the user configures', () => {
   assert.equal(isDraftable('user-config'), true);
+  assert.equal(isDraftable('desktop-config'), true);
   assert.equal(isDraftable('data-agent'), true);
   for (const route of ['agent-editable', 'service-only', 'process']) assert.equal(isDraftable(route), false, route);
   assert.equal(isProposable('agent-editable', true), true);

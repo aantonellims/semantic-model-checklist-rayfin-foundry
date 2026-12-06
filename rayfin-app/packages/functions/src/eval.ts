@@ -36,7 +36,7 @@ import { readContext } from './improveStore.js';
 
 // ---- What the page receives ----
 
-type Route = 'agent-editable' | 'user-config' | 'data-agent' | 'service-only' | 'process';
+type Route = 'agent-editable' | 'user-config' | 'desktop-config' | 'data-agent' | 'service-only' | 'process';
 export type GateState = 'none' | 'stale' | 'low' | 'ok';
 export interface EvaluationGate {
   state: GateState; score?: number; threshold: number; runId?: string; finishedAt?: string; ackRequired: boolean; acknowledged: boolean;
@@ -1538,7 +1538,7 @@ async function evaluateQuestion(
     const ordered = question.ordered && (!!question.expectedAnswer || orderIsDefined(question.referenceDax, grounds[0]?.rows.length ?? 0));
     // A question whose expected answer needs what the AI data schema hides is one that the assistant could only decline: that is no failure of the model.
     const needsHidden = question.kind === 'answerable' && hiddenUsed(referencedObjects(question.referenceDax), aiContext.hidden).length > 0;
-    const scored = scoreQuestion({ question: { ...question, ordered, needsHidden, asksPercentage: asksPercentage(question.text) }, grounds, answer: { status, result: actual, error } });
+    const scored = scoreQuestion({ question: { ...question, ordered, needsHidden, asksPercentage: asksPercentage(question.text) }, grounds, answer: { status, result: actual, error, text: submission?.answer ?? '' } });
     const why = diagnose({
       question, verdict: scored.verdict, status, comparison: scored.comparison, error, referenceDax: question.referenceDax, evaluatorDax: submission?.dax ?? '', hidden: aiContext.hidden,
       periodUnnamed: !namesPeriod(question.text), assumptions: submission?.assumptions ?? '',

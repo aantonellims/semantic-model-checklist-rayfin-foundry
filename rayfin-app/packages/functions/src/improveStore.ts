@@ -145,7 +145,7 @@ function parseGrounding(value: unknown): StoredProposal['grounding'] {
 
 export function parseStoredProposal(raw: unknown): StoredProposal | undefined {
   if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.itemId !== 'string' || typeof raw.baseFingerprint !== 'string') return undefined;
-  const route = oneOf(raw.route, ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const);
+  const route = oneOf(raw.route, ['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process'] as const);
   const risk = oneOf(raw.risk, ['none', 'safe', 'review', 'blocked'] as const);
   if (!route || !risk) return undefined;
   const draft = parseDraft(raw.draft);

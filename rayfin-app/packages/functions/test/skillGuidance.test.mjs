@@ -36,6 +36,13 @@ test('a proposal quotes the rules for any change and the workflow of its kind, a
   assert.match(descriptions, /this proposal fixes its own finding on the model as it is, and another finding that is still open is never a reason to refuse it/, 'that order never blocks the fix of this finding');
 });
 
+test('the Skill\'s routing table puts synonyms in Prep data for AI, which Microsoft Learn contradicts: the quote stays verbatim and the app\'s note follows it, wherever it is quoted', () => {
+  assert.match(skillSection(['references/optimize-for-ai.md', '3. Route the findings']), /\| AI data schema, synonyms, AI instructions, verified answers \| \*\*User-configured\*\* in the Power BI "Prep data for AI" experience/, 'the vendored text is not edited');
+  for (const text of [reviewSkillGuidance(['i10']), proposalSkillGuidance('i10', true), proposalSkillGuidance('i30', true)]) {
+    assert.match(text, /verified answers \| \*\*User-configured\*\* in the Power BI "Prep data for AI" experience[^]*?\n--- The app's note on this section, which prevails ---\nSynonyms are not a setting of Prep data for AI[^]*Synonyms box of the Properties pane in Model view/);
+  }
+});
+
 test('a section ends at the next heading of its level, and a heading inside a code block is not one', () => {
   const markdown = '# A\n## One\ntext\n```\n## not a heading\n```\nmore\n### Sub\nx\n## Two\ny';
   assert.equal(sectionText(markdown, 'One'), '## One\ntext\n```\n## not a heading\n```\nmore\n### Sub\nx');

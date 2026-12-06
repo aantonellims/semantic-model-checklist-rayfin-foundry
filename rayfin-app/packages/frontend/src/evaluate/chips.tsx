@@ -8,6 +8,7 @@ const TONES = {
   sky: 'bg-sky-50 text-sky-900 ring-sky-200',
   indigo: 'bg-indigo-50 text-indigo-900 ring-indigo-200',
   violet: 'bg-violet-50 text-violet-900 ring-violet-200',
+  fuchsia: 'bg-fuchsia-50 text-fuchsia-900 ring-fuchsia-200',
   emerald: 'bg-emerald-50 text-emerald-800 ring-emerald-200',
   amber: 'bg-amber-50 text-amber-900 ring-amber-300',
   rose: 'bg-rose-50 text-rose-800 ring-rose-200',
@@ -57,7 +58,7 @@ export function LabelChip({ label }: { label: ConfidenceLabel }) {
   return <Chip tone={tone} icon={icon}>{text}{' '}<span className="sr-only">confidence</span></Chip>;
 }
 
-const ROUTE_TONE: Record<Route, ChipTone> = { 'agent-editable': 'emerald', 'user-config': 'sky', 'data-agent': 'violet', 'service-only': 'slate', process: 'amber' };
+const ROUTE_TONE: Record<Route, ChipTone> = { 'agent-editable': 'emerald', 'user-config': 'sky', 'desktop-config': 'fuchsia', 'data-agent': 'violet', 'service-only': 'slate', process: 'amber' };
 /** Who can make a suggested fix: the app, or the person in another place. */
 export const RouteTag = ({ route }: { route: Route }) => <Chip tone={ROUTE_TONE[route]}>{ROUTE_LABEL[route]}</Chip>;
 

@@ -136,6 +136,15 @@ const LABELS: Readonly<Record<string, string>> = {
 };
 const labelOf = ([file, heading]: SkillSection) => `${LABELS[file] ?? file}, "${heading}"`;
 
+/**
+ * Where a quoted section says something that Microsoft Learn contradicts today, the app adds its own note after the verbatim text, never an edit of it: the
+ * Skill's routing table puts synonyms with the settings of Prep data for AI, while Learn's Prep data for AI page lists only the AI data schema, verified
+ * answers and AI instructions, and its Q&A pages put synonyms in Power BI Desktop (docs/architecture.md, "Routes"). The vendored Skill is not edited.
+ */
+export const APP_NOTES: Readonly<Record<string, string>> = {
+  [ROUTE.join('#')]: 'Synonyms are not a setting of Prep data for AI: Microsoft Learn\'s Prep data for AI page lists three features (the AI data schema, verified answers and AI instructions), and its Q&A best practices say to type synonyms in Power BI Desktop, in the Synonyms box of the Properties pane in Model view (Q&A setup > Synonyms is in Power BI Desktop only, too). Prep data for AI and the Properties pane of the Power BI service have no synonyms box. Route synonyms to Power BI Desktop, never to Prep data for AI.',
+};
+
 /** The text of a section, from its heading to the next heading of the same or a higher level (headings inside code blocks are not headings). */
 export function sectionText(markdown: string, heading: string): string | undefined {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
@@ -170,7 +179,8 @@ function quote(sections: readonly SkillSection[], limit: number, intro: string):
   for (const section of unique) {
     const text = skillSection(section);
     if (!text) continue;
-    const block = `--- From ${labelOf(section)} ---\n${text}`;
+    const note = APP_NOTES[section.join('#')];
+    const block = `--- From ${labelOf(section)} ---\n${text}${note ? `\n--- The app's note on this section, which prevails ---\n${note}` : ''}`;
     if (size + block.length > limit) { left.push(labelOf(section)); continue; }
     quoted.push(block);
     size += block.length;

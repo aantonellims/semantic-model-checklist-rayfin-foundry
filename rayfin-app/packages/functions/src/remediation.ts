@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseModelUrl } from './core/fabric.js';
 import { ACTIONABLE_STATUSES, SETTINGS, copilotSettingsUrl, evaluateGate, requestCopilotMcpAccess, settingStates, settingsUrl, verifyModelAccess, type SettingKey } from './approval.js';
 import { evaluationGate } from './eval.js';
-import { DECISIONS, decisionOf, percentText, scoreText as shownScore, TIER_LABELS, verdictTitle, type Decision, type Readiness, type ShowstopperEntry, type ShowstopperState } from './readiness.js';
+import { DECISIONS, decisionOf, percentText, scoreText as shownScore, TIER_LABELS, verdictTitle, type Decision, type Readiness, type ScoreBaseline, type ShowstopperEntry, type ShowstopperState } from './readiness.js';
 import { findings, loadRun, scoped, skippedCounts } from './runs.js';
 import { withRetry } from './resilience.js';
 import { deterministicId, ownerId, readArtifact, writeArtifact, type StoreContext } from './store.js';
@@ -60,20 +60,53 @@ export async function approvalSummary(
 ) {
   // None of these reads depends on another, so they are asked for together: a throttled capacity delays every round of requests by 20 s. A caller that
   // is reading the review and its findings itself hands them over, so that they are read once.
-  const [run, results, signoffs, approvals, evaluation] = await Promise.all([
+  const [run, results, signoffs, approvals, evaluation, stored] = await Promise.all([
     known.run ?? loadRun(ctx, runId), known.results ?? findings(ctx, runId), signoffRows(ctx, runId),
     withRetry('read the approvals', () => ctx.getDataClient().ReviewApproval.select(['id', 'setting', 'outcome', 'method', 'message', 'createdAt'])
       .where({ runId: { eq: runId } }).first(200).execute()),
-    evaluationGate(ctx, runId),
+    evaluationGate(ctx, runId), readBaseline(ctx, runId),
   ]);
   // A tick only counts for the finding it was made against: a re-run that changed the verdict needs a fresh confirmation.
   const statusOf = new Map(results.map((result) => [result.itemId, result.status]));
   const current = signoffs.map((row) => ({ ...row, done: row.done && row.statusAtSignoff === statusOf.get(row.itemId) }));
   const { workspaceId, modelId } = parseModelUrl(run.modelUrl);
+  const gate = evaluateGate({
+    sections: scoped(run.dataAgentUrl, run.scope), findings: results, signoffs: current, evaluation, skipped: skippedCounts(run.dataAgentUrl, run.scope),
+    ...(stored.state === 'found' ? { baseline: stored.baseline } : {}),
+  });
+  // The first read that finds every check with a result keeps what each one earned then, once: what a fix earns later is measured against it.
+  const { readiness } = gate;
+  if (stored.state === 'none' && run.status === 'complete' && !readiness.missing && !readiness.errored && Object.keys(readiness.impact).length) {
+    const credits = Object.fromEntries(Object.entries(readiness.impact).map(([itemId, impact]) => [itemId, impact.credit]));
+    await writeArtifact(ctx, runId, SCORE_BASELINE, JSON.stringify({ at: new Date().toISOString(), credits } satisfies ScoreBaseline)).catch(() => undefined);
+  }
   return {
-    ...evaluateGate({ sections: scoped(run.dataAgentUrl, run.scope), findings: results, signoffs: current, evaluation, skipped: skippedCounts(run.dataAgentUrl, run.scope) }),
-    evaluation, settingsUrl: settingsUrl(workspaceId, modelId), copilotSettingsUrl: copilotSettingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
+    ...gate, evaluation, settingsUrl: settingsUrl(workspaceId, modelId), copilotSettingsUrl: copilotSettingsUrl(workspaceId, modelId), settings: settingStates(approvals), signoffs: signoffMap(current),
   };
+}
+
+const SCORE_BASELINE = 'score-baseline';
+
+/**
+ * What the checks earned when the review was first complete (see `ScoreBaseline`). `none` when it was never written, which lets the next complete read write
+ * it; `unknown` when the database did not answer, which writes nothing, so that a baseline that exists is never replaced.
+ */
+async function readBaseline(ctx: StoreContext, runId: string): Promise<{ state: 'found'; baseline: ScoreBaseline } | { state: 'none' | 'unknown' }> {
+  let raw: string;
+  try {
+    raw = await readArtifact(ctx, runId, SCORE_BASELINE);
+  } catch (error) {
+    return { state: error instanceof Error && /artifact is not available\.$/.test(error.message) ? 'none' : 'unknown' };
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    const { at, credits } = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+    if (typeof at !== 'string' || !credits || typeof credits !== 'object') return { state: 'unknown' };
+    const numbers = Object.entries(credits as Record<string, unknown>).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]));
+    return { state: 'found', baseline: { at, credits: Object.fromEntries(numbers) } };
+  } catch {
+    return { state: 'unknown' };
+  }
 }
 
 export async function remediationState(ctx: StoreContext, runId: string, known?: Parameters<typeof approvalSummary>[2]) {
@@ -138,9 +171,17 @@ export function readinessReport(
   sections: { items: { id: string; text: string }[] }[], readiness: Readiness, evaluation: Awaited<ReturnType<typeof evaluationGate>> | undefined, summarised = false,
 ): { markdown: string; html: string } {
   const text = new Map(sections.flatMap((section) => section.items).map((item) => [item.id, plainTitle(item.text)]));
-  const held = readiness.cap ? ` The score is held at ${readiness.cap.at} ${HELD_TEXT[readiness.cap.reason]}.` : '';
   // The card says "40 of 50" before an evaluation counts, so the report does too, rather than "40 %"; both show the score with one decimal (38.3 of 50).
   const scoreText = (value: number) => (readiness.checksOnly ? `${shownScore(value)} of ${readiness.checksMax ?? 50}` : `${shownScore(value)} %`);
+  // A held score says what was earned underneath: a fix still adds to it while the number does not move.
+  const underneath = readiness.cap && readiness.earned > readiness.cap.at ? ` Underneath, the points earned are ${scoreText(readiness.earned)}: every fix still adds to them, and the score shows them once nothing holds it.` : '';
+  const held = readiness.cap ? ` The score is held at ${scoreText(readiness.cap.at)} ${HELD_TEXT[readiness.cap.reason]}${readiness.cap.reason === 'blocked' && readiness.blocking.length ? ` (${readiness.blocking.join(', ')})` : ''}.${underneath}` : '';
+  const signed = (points: number) => `${points > 0 ? '+' : '−'}${shownScore(Math.abs(points))}`;
+  const gains = readiness.gains ?? [];
+  const total = Math.round(gains.reduce((sum, entry) => sum + entry.points, 0) * 10) / 10;
+  const gained = gains.length && readiness.since
+    ? `Since the review was first complete (${readiness.since.slice(0, 16).replace('T', ' ')} UTC), the checks ${total >= 0 ? 'gained' : 'lost'} ${shownScore(Math.abs(total))} ${Math.abs(total) === 1 ? 'point' : 'points'}${readiness.cap ? ', underneath the hold' : ''}: ${gains.map((entry) => `${entry.itemId} ${signed(entry.points)}`).join(', ')}.`
+    : '';
   const shown = readiness.exact;
   const worth = readiness.potential === undefined || readiness.potential <= shown ? ''
     : ` Putting ${readiness.blocking.length === 1 ? 'that showstopper' : `those ${readiness.blocking.length} showstoppers`} right would lift it to about ${scoreText(readiness.potential)}.`;
@@ -158,6 +199,7 @@ export function readinessReport(
   const dated = summarised ? 'The summary at the top of this report was written when the checks finished. This section says where the model stands now, with your sign-offs and the evaluation.' : '';
   const markdown = [
     '## Copilot readiness', '', `**${headline}**`, '',
+    ...(gained ? [gained, ''] : []),
     ...(decided ? [decided, ''] : []),
     ...(dated ? [`_${dated}_`, ''] : []),
     '| Part | Result | Points |', '| --- | --- | ---: |', ...parts.map((part) => `| ${part.name} | ${part.result.replace(/\|/g, '\\|')} | ${part.points} |`), '',
@@ -165,7 +207,7 @@ export function readinessReport(
     ...(rows.length ? ['| Showstopper | Status | State |', '| --- | --- | --- |', ...rows.map((row) => `| ${row.title.replace(/\|/g, '\\|')} | ${row.status} | ${row.state} |`), ''] : []),
     `_${note}_`, '',
   ].join('\n');
-  const html = `<section><h2>Copilot readiness</h2><p><strong>${escapeHtml(headline)}</strong></p>${decided ? `<p>${escapeHtml(decided)}</p>` : ''}${dated ? `<p><em>${escapeHtml(dated)}</em></p>` : ''}<table><thead><tr><th>Part</th><th>Result</th><th>Points</th></tr></thead><tbody>${parts.map((part) => `<tr><td>${escapeHtml(part.name)}</td><td>${escapeHtml(part.result)}</td><td>${escapeHtml(part.points)}</td></tr>`).join('')}</tbody></table>${readiness.caveats.length
+  const html = `<section><h2>Copilot readiness</h2><p><strong>${escapeHtml(headline)}</strong></p>${gained ? `<p>${escapeHtml(gained)}</p>` : ''}${decided ? `<p>${escapeHtml(decided)}</p>` : ''}${dated ? `<p><em>${escapeHtml(dated)}</em></p>` : ''}<table><thead><tr><th>Part</th><th>Result</th><th>Points</th></tr></thead><tbody>${parts.map((part) => `<tr><td>${escapeHtml(part.name)}</td><td>${escapeHtml(part.result)}</td><td>${escapeHtml(part.points)}</td></tr>`).join('')}</tbody></table>${readiness.caveats.length
     ? `<p>Caveats:</p><ul>${readiness.caveats.map((caveat) => `<li>${escapeHtml(caveat)}</li>`).join('')}</ul>` : ''}${rows.length
     ? `<table><thead><tr><th>Showstopper</th><th>Status</th><th>State</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.state)}</td></tr>`).join('')}</tbody></table>` : ''}<p><em>${escapeHtml(note)}</em></p></section>`;
   return { markdown, html };

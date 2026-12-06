@@ -232,7 +232,7 @@ export function checkDescriptionProgress(progress: Progress, counts: Description
 
 function synonymsFact(scope: Scope): string {
   const withSynonyms = <T extends { synonyms: number }>(objects: T[]) => objects.filter((object) => object.synonyms > 0).length;
-  return `- i10 synonyms in the AI data schema: tables ${share(withSynonyms(scope.tables), scope.tables.length)}; columns ${share(withSynonyms(scope.columns), scope.columns.length)}; measures ${share(withSynonyms(scope.measures), scope.measures.length)} have at least one. ${scope.cultures ? 'The definition also has linguistic metadata (cultures/*.tmdl): synonyms stored there are not counted above, read them.' : 'The definition has no linguistic metadata (cultures/*.tmdl).'}`;
+  return `- i10 synonyms stored with the AI data schema (Copilot/schema.json; the owner adds them in Power BI Desktop's Synonyms box): tables ${share(withSynonyms(scope.tables), scope.tables.length)}; columns ${share(withSynonyms(scope.columns), scope.columns.length)}; measures ${share(withSynonyms(scope.measures), scope.measures.length)} have at least one. ${scope.cultures ? 'The definition also has linguistic metadata (cultures/*.tmdl): synonyms stored there are not counted above, read them.' : 'The definition has no linguistic metadata (cultures/*.tmdl).'}`;
 }
 
 function rowLabelFact(scope: Scope): string {

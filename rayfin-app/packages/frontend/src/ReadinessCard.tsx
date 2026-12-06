@@ -55,10 +55,52 @@ function lead(readiness: Readiness): string {
 }
 
 const CAP_NOTES: Record<NonNullable<Readiness['cap']>['reason'], string> = {
-  blocked: 'while a showstopper fails.',
-  confirmed: 'while a showstopper that still fails counts as handled only by your decision.',
-  evaluation: 'while the last evaluation is below its threshold.',
+  blocked: 'while a showstopper fails',
+  confirmed: 'while a showstopper that still fails counts as handled only by your decision',
+  evaluation: 'while the last evaluation is below its threshold',
 };
+
+/** "of 50" before an evaluation counts, "%" after: the scale of the score. */
+const outOf = (readiness: Readiness) => (readiness.checksOnly ? ` of ${readiness.checksMax ?? 50}` : ' %');
+
+/**
+ * Why the number does not move: what holds it, and what was earned underneath, so that a fix that adds points while a showstopper still fails is not read
+ * as a fix that did nothing (39, 39, 39, while the points underneath went 42.7, 42.9, 43.2).
+ */
+function HeldNote({ readiness }: { readiness: Readiness }) {
+  const cap = readiness.cap!;
+  const underneath = readiness.earned !== undefined && readiness.earned > cap.at;
+  const which = cap.reason === 'blocked' && readiness.blocking.length ? ` (${readiness.blocking.join(', ')})` : cap.reason === 'confirmed' && readiness.confirmed.length ? ` (${readiness.confirmed.join(', ')})` : '';
+  return (
+    <div className="space-y-1 text-sm text-slate-600">
+      <p>Held at {scoreText(cap.at)}{outOf(readiness)} {CAP_NOTES[cap.reason]}{which}.</p>
+      {underneath && <p>Underneath, the points earned are <strong className="font-semibold text-slate-900">{scoreText(readiness.earned!)}{outOf(readiness)}</strong>: every fix still adds to them, and the score shows them once nothing holds it.</p>}
+    </div>
+  );
+}
+
+const signed = (points: number) => `${points > 0 ? '+' : '−'}${scoreText(Math.abs(points))}`;
+
+/** What each check gained or lost since the review was first complete: what the fixes earned, check by check, even while the score is held. */
+function GainsNote({ readiness, titles }: { readiness: Readiness; titles: Map<string, string> }) {
+  const gains = readiness.gains ?? [];
+  const total = Math.round(gains.reduce((sum, entry) => sum + entry.points, 0) * 10) / 10;
+  const when = readiness.since ? new Date(readiness.since) : undefined;
+  const date = when && !Number.isNaN(when.getTime()) ? ` (${when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })})` : '';
+  return (
+    <div className="space-y-1 text-sm text-slate-600">
+      <p>Since the review was first complete{date}, the checks {total >= 0 ? 'gained' : 'lost'} {scoreText(Math.abs(total))} {Math.abs(total) === 1 ? 'point' : 'points'}{readiness.cap ? ', underneath the hold' : ''}:</p>
+      <ul aria-label="What each check gained or lost since the review was first complete" className="space-y-0.5 text-xs">
+        {gains.map((entry) => (
+          <li key={entry.itemId} className="flex gap-2">
+            <span className={`w-10 shrink-0 text-right font-medium tabular-nums ${entry.points > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{signed(entry.points)}</span>
+            <span className="min-w-0"><span className="text-slate-500">{entry.itemId}</span> {titles.get(entry.itemId) ?? ''}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /** "14 of 36 pass, 8 warn, 2 fail": how a tier stands, and how far along its open checks are when some of them counted what is already in place. */
 function tierResult(tier: TierSummary): string {
@@ -156,7 +198,8 @@ export function ReadinessCard({ readiness, sections, onOpenItem, onOpenEvaluate 
               <li key={zone.label} className="flex items-center gap-1.5"><span className={`size-2.5 rounded-full ${zone.tone}`} aria-hidden /><span><strong className="font-semibold">{zone.label}:</strong> {zone.text}</span></li>
             ))}
           </ul>
-          {readiness.cap && <p className="text-sm text-slate-600">Held at {readiness.cap.at} {CAP_NOTES[readiness.cap.reason]}</p>}
+          {readiness.cap && <HeldNote readiness={readiness} />}
+          {!!readiness.gains?.length && <GainsNote readiness={readiness} titles={titles} />}
         </div>
         <div className="min-w-0 space-y-5">
           <div className="space-y-3">

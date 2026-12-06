@@ -188,7 +188,7 @@ test('names that look technical are candidates by their form, and business names
 
 test('synonyms, row labels and summarization are counted for the objects in scope', () => {
   const synonyms = describeAiFacts(prepared, info, ['i10']);
-  assert.match(synonyms, /- i10 synonyms in the AI data schema: tables 1 of 3 \(33 %\); columns 1 of 7 \(14 %\); measures 1 of 2 \(50 %\) have at least one\./);
+  assert.match(synonyms, /- i10 synonyms stored with the AI data schema \(Copilot\/schema\.json; the owner adds them in Power BI Desktop's Synonyms box\): tables 1 of 3 \(33 %\); columns 1 of 7 \(14 %\); measures 1 of 2 \(50 %\) have at least one\./);
   assert.match(synonyms, /linguistic metadata \(cultures\/\*\.tmdl\): synonyms stored there are not counted above, read them/);
   assert.match(describeAiFacts(new Map([...prepared].filter(([path]) => !path.includes('cultures'))), info, ['i10']), /The definition has no linguistic metadata/);
 

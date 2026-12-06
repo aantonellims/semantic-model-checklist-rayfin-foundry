@@ -1,4 +1,4 @@
-import { Bot, CircleAlert, CircleCheck, CircleX, ClipboardList, Cloud, Hand, Minus, SlidersHorizontal, TriangleAlert, WandSparkles, type LucideIcon } from 'lucide-react';
+import { Bot, CircleAlert, CircleCheck, CircleX, ClipboardList, Cloud, Hand, Minus, Monitor, SlidersHorizontal, TriangleAlert, WandSparkles, type LucideIcon } from 'lucide-react';
 import type { EvaluationChip, Route } from '@/review-data';
 
 export type Tone = { label: string; icon: LucideIcon; badge: string; dot: string; bar: string };
@@ -28,6 +28,10 @@ export const ROUTE_TONES: Record<Route, RouteTone> = {
   'user-config': {
     label: 'You configure in Prep data for AI', icon: SlidersHorizontal, badge: 'bg-violet-50 text-violet-900 ring-violet-200',
     hint: 'This is a setting you configure in Prep data for AI in Power BI. The app can draft the text for you to paste there.',
+  },
+  'desktop-config': {
+    label: 'You configure in Power BI Desktop', icon: Monitor, badge: 'bg-fuchsia-50 text-fuchsia-900 ring-fuchsia-200',
+    hint: 'Synonyms are typed in Power BI Desktop: in Model view, the Synonyms box of the Properties pane (Prep data for AI has no synonyms editor). The app can draft them for you to type there.',
   },
   'data-agent': {
     label: 'Data Agent setting', icon: Bot, badge: 'bg-cyan-50 text-cyan-900 ring-cyan-200',

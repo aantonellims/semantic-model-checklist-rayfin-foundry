@@ -3,7 +3,7 @@ import { CAPACITY_LIMIT_TEXT, isCapacityLimit } from '@/capacity';
 import { isSessionLost, SESSION_ENDED } from '@/session-recovery';
 
 /** Where the change a finding asks for has to be made, which decides who can make it. */
-export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
+export const ROUTES = ['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process'] as const;
 export type Route = (typeof ROUTES)[number];
 export const isRoute = (value: unknown): value is Route => typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 
@@ -161,6 +161,11 @@ export type Readiness = {
   /** Only when true: no evaluation counts yet, so the score is what the checks earned out of `checksMax`, and the band judges it against that. */
   checksOnly?: true; checksMax?: number;
   cap?: ScoreCap;
+  /** The points earned with one decimal, on the scale of the score: what the checks and the evaluation earned underneath a cap. Absent from an older server. */
+  earned?: number;
+  /** Only once the review has been complete: when it first was, and the checks whose result gained or lost points since, the largest first. */
+  since?: string;
+  gains?: { itemId: string; points: number }[];
   /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes. */
   potential?: number;
   /** Only when true: the model is blocked, yet its evaluation shows that it answers well and few showstoppers stand in the way. */
@@ -585,6 +590,7 @@ export function readinessFrom(value: unknown): Readiness | undefined {
       blocking: array(readiness.blocking).map(string), confirmed: array(readiness.confirmed).map(string),
       ...decisionsFrom(readiness.decisions),
       ...exactFrom(readiness.exact),
+      ...earnedFrom(readiness.earned, readiness.since, readiness.gains),
       ...impactFrom(readiness.impact),
       missing: count(readiness.missing), errored: count(readiness.errored), caveats: array(readiness.caveats).map(string),
     };
@@ -596,6 +602,19 @@ export function readinessFrom(value: unknown): Readiness | undefined {
 /** The score with one decimal only decorates the card: a value that cannot be used is left out, and the card shows the whole score. */
 function exactFrom(value: unknown): { exact?: number } {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? { exact: value } : {};
+}
+
+/** What was earned underneath a cap, and what each check gained since the review was first complete, only decorate the card: what cannot be used is left out. */
+function earnedFrom(earned: unknown, since: unknown, gains: unknown): Pick<Readiness, 'earned' | 'since' | 'gains'> {
+  const usable = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+  const list = Array.isArray(gains)
+    ? gains.filter((entry) => isObject(entry) && typeof entry.itemId === 'string' && /^i\d{1,3}$/.test(entry.itemId) && usable(entry.points) && entry.points !== 0)
+      .map((entry) => ({ itemId: (entry as { itemId: string }).itemId, points: (entry as { points: number }).points })).slice(0, 20)
+    : undefined;
+  return {
+    ...(usable(earned) && earned >= 0 ? { earned } : {}),
+    ...(typeof since === 'string' && list ? { since, gains: list } : {}),
+  };
 }
 
 /** What each check weighs only decorates the rows and their order, so an entry that cannot be used is left out, and so is a map that is not one. */

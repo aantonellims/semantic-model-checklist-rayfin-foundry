@@ -608,18 +608,19 @@ describe('step 2: the plan', () => {
     expect(within(rowOf('AI instructions are set')).getByText('You configure in Prep data for AI')).toBeVisible();
   });
 
-  it('explains who can act on each finding in a disclosure that starts closed, with a chip and a sentence for each of the five routes', async () => {
+  it('explains who can act on each finding in a disclosure that starts closed, with a chip and a sentence for each of the six routes', async () => {
     await ready();
     const summary = plan().getByText('Who can act on each finding');
     const legend = summary.closest('details')!;
     expect(legend).not.toHaveAttribute('open');
     expect(within(legend).getByText(/Changes to the model definition, such as descriptions, visibility and formats/)).not.toBeVisible();
     const entries = within(legend).getAllByRole('listitem');
-    expect(entries).toHaveLength(5);
-    ['App can fix', 'You configure in Prep data for AI', 'Data Agent setting', 'Power BI service only', 'Process'].forEach((chip, index) => expect(entries[index], chip).toHaveTextContent(new RegExp(`^${chip}`)));
+    expect(entries).toHaveLength(6);
+    ['App can fix', 'You configure in Prep data for AI', 'You configure in Power BI Desktop', 'Data Agent setting', 'Power BI service only', 'Process'].forEach((chip, index) => expect(entries[index], chip).toHaveTextContent(new RegExp(`^${chip}`)));
     fireEvent.click(summary);
     expect(legend).toHaveAttribute('open');
     expect(within(legend).getByText(/Changes to the model definition, such as descriptions, visibility and formats/)).toBeVisible();
+    expect(within(legend).getByText(/Synonyms are typed in Power BI Desktop, in the Synonyms box of the Properties pane/)).toBeVisible();
     expect(within(legend).getByText('These cannot be changed from here. Open the finding to see the steps.')).toBeVisible();
     expect(within(legend).getByText('These need a decision or an owner, not a change to the model.')).toBeVisible();
   });

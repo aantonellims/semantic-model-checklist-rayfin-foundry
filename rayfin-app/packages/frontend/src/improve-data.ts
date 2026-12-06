@@ -2,7 +2,7 @@ import { array, functionOutput, groundingFrom, object, string, type Finding, typ
 
 /** Types and parsers for the Improve page: what the improve functions return (see the contracts of the improve* functions) and the pure rules the page applies to it. */
 
-export const ROUTES = ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'] as const;
+export const ROUTES = ['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process'] as const;
 export type Route = (typeof ROUTES)[number];
 export type Risk = 'safe' | 'review' | 'blocked';
 export type ProposalRisk = Risk | 'none';
@@ -367,6 +367,11 @@ export const ROUTE_TEXT: Record<Route, { chip: string; note: string; whyNot: str
     note: 'These settings live in Power BI. The agent writes a draft that you paste in yourself.',
     whyNot: 'The agent has no draft for this check.',
   },
+  'desktop-config': {
+    chip: 'You configure in Power BI Desktop',
+    note: 'Synonyms are typed in Power BI Desktop, in the Synonyms box of the Properties pane: Prep data for AI has no synonyms editor. The agent writes a draft that you type in yourself.',
+    whyNot: 'The agent has no draft for this check.',
+  },
   'data-agent': {
     chip: 'Data Agent setting',
     note: 'Settings of your Data Agent. The agent writes a draft that you paste in yourself.',
@@ -385,7 +390,7 @@ export const ROUTE_TEXT: Record<Route, { chip: string; note: string; whyNot: str
 };
 
 /** Routes whose items the agent works on: it edits a copy of the model, or drafts text to paste. */
-export const QUICK_ROUTES: readonly Route[] = ['agent-editable', 'user-config', 'data-agent'];
+export const QUICK_ROUTES: readonly Route[] = ['agent-editable', 'user-config', 'desktop-config', 'data-agent'];
 
 export type SectionGroup<T> = { section: Section; items: T[] };
 

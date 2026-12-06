@@ -81,8 +81,8 @@ function canonicalFingerprint(parts: Part[]): string {
 }
 
 /**
- * The parts a save in Prep data for AI writes: the Copilot/ parts (Power BI Desktop) or the linguistic schema of a culture (the Power BI service, which keeps the
- * AI instructions, the AI data schema and the synonyms there).
+ * The parts a save in Prep data for AI or of the synonyms writes: the Copilot/ parts (Power BI Desktop) or the linguistic schema of a culture (the Power BI service,
+ * which keeps the AI instructions, the AI data schema and the synonyms there).
  */
 const PREP_FOR_AI_PART = /^(copilot\/|definition\/cultures\/[^/]+\.tmdl$)/i;
 /**
@@ -864,14 +864,14 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
     const changed = liveChanges(files, live);
     if (changed.other.length) {
       const named = `${changed.other.slice(0, 3).join(', ')}${changed.other.length > 3 ? ` and ${changed.other.length - 3} more` : ''}`;
-      return await answer('different', `The model in Fabric was changed by something other than the proposals you exported or a setting of Prep data for AI (${named}), so the checks no longer describe it. Load the model again to start a new review.`);
+      return await answer('different', `The model in Fabric was changed by something other than the proposals you exported, a setting of Prep data for AI or the synonyms (${named}), so the checks no longer describe it. Load the model again to start a new review.`);
     }
     const prepChanged = changed.prep.length + changed.markers.length > 0;
     const addressed = prepChanged ? checksAfterPrepChange(files, live, info, (await findings(ctx, runId)).map((row) => row.itemId)) : [];
     await rebaseline(ctx, runId, identity, info, live, addressed);
     await addChange(ctx, runId, {
       kind: 'reload', outcome: 'succeeded', actor: identity.name,
-      summary: prepChanged ? 'Reloaded the model after a change in Prep data for AI' : 'Reloaded the model as Fabric stores it',
+      summary: prepChanged ? 'Reloaded the model after a change in Prep data for AI or the synonyms' : 'Reloaded the model as Fabric stores it',
       detail: addressed.length ? `items:${addressed.join(',')}` : '', fingerprintBefore: current, fingerprintAfter: liveCanonical,
     });
     const rerun = addressed.length ? ` ${addressed.length} check${addressed.length === 1 ? '' : 's'} that read ${addressed.length === 1 ? 'it' : 'them'} need to be run again.` : '';
@@ -882,7 +882,7 @@ export async function improveReload(ctx: StoreContext, runId: string, userToken:
     return JSON.stringify({
       state: await buildState(ctx, runId), review: JSON.parse(await reviewState(ctx, runId)), matched: prepChanged ? 'prep' : 'unchanged', items: addressed,
       message: prepChanged
-        ? `The settings of Prep data for AI changed in Power BI (${named.slice(0, 4).join(', ')}${named.length > 4 ? ` and ${named.length - 4} more` : ''}).${others} The review now reads them.${rerun}`
+        ? `The settings of Prep data for AI or the synonyms changed in Power BI (${named.slice(0, 4).join(', ')}${named.length > 4 ? ` and ${named.length - 4} more` : ''}).${others} The review now reads them.${rerun}`
         : 'The model in Fabric is the one that was reviewed, stored in Fabric\'s own form. The review now reads it as stored.',
     });
   }
