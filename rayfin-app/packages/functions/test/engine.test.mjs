@@ -859,10 +859,10 @@ test('synonyms are drafted for the Synonyms box of Power BI Desktop, never for a
   const sent = [];
   globalThis.fetch = async (_url, init) => {
     sent.push(JSON.stringify(JSON.parse(init.body).input));
-    return respond([tool('finish_draft', { ...draft, target: 'Synonyms' })]);
+    return respond([tool('finish_draft', { ...draft, target: 'Other' })]);
   };
   const synonyms = await proposeFix(client, proposal({ item: { id: 'i10', text: 'Add synonyms in Power BI Desktop for commonly used alternative terms the users may use', critical: false } }));
-  assert.equal(synonyms.draft.target, 'Synonyms', 'a draft of synonyms names where they go');
+  assert.equal(synonyms.draft.target, 'Synonyms', 'a draft of synonyms names where they go, whatever the agent called it (the agent answered "Other" on 2026-12-06)');
   assert.match(sent[0], /Prep data for AI has no synonyms editor .* and neither has the Properties pane of the Power BI service: never write a step that opens one there\./);
   assert.match(sent[0], /in Model view, select the table, column or measure and type the terms, separated by commas, in the Synonyms box of the Properties pane/);
   assert.match(foundryGuidance('i10').how, /Recommend synonyms where Power BI lets the owner add them: the Synonyms box of the Properties pane in Power BI Desktop's Model view/);
