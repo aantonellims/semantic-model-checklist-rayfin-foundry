@@ -253,7 +253,10 @@ test('the rules that decide a status say that a result which looks wrong only be
   const prompt = reviewPrompt(section, model, info, 'Workspace');
   assert.match(prompt, /A result that only looks unfavourable because the data is incomplete .* is a limit of the data, not a wrong measure: a warn at most\./);
   assert.match(prompt, /A figure that is wrong for dates the data does cover \(a year-to-date that does not add up the days up to the last date of the data, for instance\) is a wrong result, whether or not the period is over\./);
-  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure compares a period that the data has not finished \(the last fact date falls inside it\)/);
+  assert.match(foundryGuidance('i57').how, /a prior-period or growth measure compares a period that the data has not finished \(the Date table ends inside it, or the facts stop weeks before its end; never only because its last days have no facts\)/);
+  // The sample sales data ends on 29 December under a calendar that ends on the 31st: one run warned that 2025 was "compared with all of 2024" and counted
+  // three right measures as not done, against the rule that days without facts at the end of a covered period do not make it incomplete.
+  assert.match(foundryGuidance('i57').how, /\(a period that the Date table covers whole is finished even when its last days, a weekend or a holiday, have no facts\)/);
   assert.match(foundryGuidance('i57').how, /fail = a measure that people ask about returns a wrong value for dates that the data does cover, whether or not the period is over/);
   assert.match(foundryGuidance('i57').how, /a year-to-date or as-of figure does not add up the days up to the last date of the data/, 'a wrong as-of figure is a failure although the year is not over');
   assert.match(foundryGuidance('i57').how, /even for complete periods/, 'a formula that is wrong on complete periods is a failure, whatever the data');
