@@ -31,7 +31,7 @@ export const NO_MANUAL_ANSWER = 'manual is not an option: you execute every chec
 /** A warning or a failure that says nothing about what to do leaves the person with a red mark and no way forward. */
 export const NEEDS_RECOMMENDATION = 'A warning or a failure needs a recommendation: 2 to 6 short action bullets that say what to change, on which exact objects, and where. Call record_item_result for this item again with them.';
 /** A warning or a failure whose progress says that everything is in place contradicts itself: the check is either complete (pass) or something is still missing (and is not counted as done). */
-export const PROGRESS_COMPLETE = 'The progress says that everything is in place, which is a pass. If something is still missing, count it: done is only what really meets the criterion. If nothing is, record pass. Call record_item_result for this item again.';
+export const PROGRESS_COMPLETE = 'The progress says that everything is in place, which is a pass. If something that this check\'s own criterion applies to is still missing, count it: done is only what really meets the criterion. A point that another check judges (a description is the description check\'s, i09) is a line of the recommendation, never a part of this progress. If nothing of this check is missing, record pass. Call record_item_result for this item again.';
 /**
  * How every item is decided, so that the same model gets the same status from one run to the next. Before this, an item that only said "find examples"
  * could not return pass (an agent that finds one example reports it), and what cannot be verified from here counted as a gap. The text of an item that has a
