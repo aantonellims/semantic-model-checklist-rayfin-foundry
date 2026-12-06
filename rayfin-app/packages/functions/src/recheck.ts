@@ -16,6 +16,9 @@ const DATE_TABLE_CHANGE = new Set(['key', 'dataCategory']);
 const ROUTING_CHECK = /^i(?:09|30|37|72|75|76|77)$/;
 /** The kinds of change that change how a question finds an object. */
 const WORDING_CHANGE = new Set(['description', 'rename']);
+/** The check that writes the validation questions, and the checks that validate them: writing them again puts every one of those out of date. */
+const PREPARES_QUESTIONS = 'i70';
+const VALIDATES_QUESTIONS = /^i7[1-5]$/;
 const plainName = (text: string) => text.replace(/'/g, '').trim().toLowerCase();
 
 export function affectedChecks(proposals: readonly { itemId: string; ops: readonly RecheckOp[] }[], findings: readonly RecheckFinding[]): string[] {
@@ -32,5 +35,7 @@ export function affectedChecks(proposals: readonly { itemId: string; ops: readon
     if (VALUE_CHECK.test(finding.itemId) && ((open && dateTable) || ((open || finding.status === 'pass') && [...names].some((name) => text.includes(name))))) ids.add(finding.itemId);
     else if (open && ROUTING_CHECK.test(finding.itemId) && [...worded].some((name) => plainName(text).includes(name))) ids.add(finding.itemId);
   }
+  // The question set is written again when its check (i70) runs, and every check that validates it is then out of date: they run again with it.
+  if (ids.has(PREPARES_QUESTIONS)) for (const finding of findings) if (VALIDATES_QUESTIONS.test(finding.itemId)) ids.add(finding.itemId);
   return [...ids];
 }

@@ -515,6 +515,9 @@ const DATE_TABLE_CHANGE = new Set(['key', 'dataCategory']);
 const ROUTING_CHECK = /^i(?:09|30|37|72|75|76|77)$/;
 /** The kinds of change that change how a question finds an object. */
 const WORDING_CHANGE = new Set(['description', 'rename']);
+/** The check that writes the validation questions, and the checks that validate them: writing them again puts every one of those out of date. */
+const PREPARES_QUESTION_SET = 'i70';
+const VALIDATES_QUESTIONS = /^i7[1-5]$/;
 /** A name as a finding writes it, without the quotes that a table name with a space takes: Store[Region], 'Sales Orders'[Amount] or [Total Sales]. */
 const plainName = (text: string) => text.replace(/'/g, '').trim().toLowerCase();
 
@@ -525,7 +528,9 @@ const plainName = (text: string) => text.replace(/'/g, '').trim().toLowerCase();
  * the Review page neither keeps reporting what the change fixed nor keeps a pass that the change may have broken. A new name or description does the same
  * for the open findings of the checks that judge how questions find a field or a measure, when they name the column or measure it changes (the descriptions
  * that one check adds can resolve an ambiguity that another check reported). Marking a date table (its key, its data category) changes what the
- * time-intelligence measures return without touching their DAX, so it runs again every open finding of the checks of measure values.
+ * time-intelligence measures return without touching their DAX, so it runs again every open finding of the checks of measure values. When the check that
+ * writes the validation questions (i70) runs again, it writes a new set, which puts every check that validates the set (i71 to i75) out of date: they all
+ * run again with it, or the review would end with them in error.
  */
 export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'ops'>[], findings: readonly Pick<Finding, 'itemId' | 'status' | 'headline' | 'evidence' | 'recommendation'>[]): string[] {
   const ids = new Set(proposals.map((proposal) => proposal.itemId));
@@ -541,6 +546,7 @@ export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'op
     if (VALUE_CHECK.test(finding.itemId) && ((open && dateTable) || ((open || finding.status === 'pass') && [...names].some((name) => text.includes(name))))) ids.add(finding.itemId);
     else if (open && ROUTING_CHECK.test(finding.itemId) && [...worded].some((name) => plainName(text).includes(name))) ids.add(finding.itemId);
   }
+  if (ids.has(PREPARES_QUESTION_SET)) for (const finding of findings) if (VALIDATES_QUESTIONS.test(finding.itemId)) ids.add(finding.itemId);
   return [...ids];
 }
 

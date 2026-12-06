@@ -434,6 +434,26 @@ describe('the rules the page applies', () => {
     expect(affectedChecks([hide], findings)).toEqual(['i06']);
   });
 
+  it('runs again every check that validates the question set when the check that writes it runs again: a new set puts all of them out of date', () => {
+    // As on the sample sales model: the guard of Sales Year over Year is named by the questions of i70 and by i71, so i70 writes a new set, and i72 and i74,
+    // which name nothing that changed, were left in error ("The question set changed") until they also ran again.
+    const guard = { itemId: 'i57', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'dax', risk: 'review' as const, object: '[Sales Year over Year]', note: '' }] };
+    const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+    const findings = [
+      finding('i57', 'warn', 'Sales Year over Year shows 48,432 for 2024.'),
+      finding('i70', 'pass', 'Ten questions, one about Sales Year over Year.'),
+      finding('i71', 'pass', 'Sales Year over Year returns plausible values.'),
+      finding('i72', 'pass', 'Every question reuses an existing measure.'),
+      finding('i73', 'pass', 'Three answers match their cross-checks.'),
+      finding('i74', 'pass', 'Every query ran in under a second.'),
+      finding('i75', 'not_applicable', 'No question was answered badly.'),
+      finding('i09', 'pass', 'Every measure has a description.'),
+    ];
+    expect(affectedChecks([guard], findings)).toEqual(['i57', 'i70', 'i71', 'i72', 'i73', 'i74', 'i75']);
+    const elsewhere = { itemId: 'i57', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'dax', risk: 'review' as const, object: '[Order Count]', note: '' }] };
+    expect(affectedChecks([elsewhere], findings), 'without i70, the question set stays and so do the checks that name nothing that changed').toEqual(['i57']);
+  });
+
   it('recognises the error of the server for proposals that change the same lines, for apply and for export', () => {
     const apply = '"Rename 2 columns" cannot be combined with the proposals chosen before it: it changes lines that they also change after "Describe 4 measures" (the line is no longer there) Apply them one at a time.';
     expect(isOverlapError(apply)).toBe(true);
