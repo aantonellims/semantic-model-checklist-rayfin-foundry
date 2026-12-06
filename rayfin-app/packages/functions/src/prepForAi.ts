@@ -542,8 +542,8 @@ export function scanModelObjects(files: Map<string, string>): ModelObjects {
 // ---- The digest. ----
 
 /**
- * Whether a warn or fail verdict can become a file edit in the fix preview. Only TOM metadata can: AI instructions, the AI data schema
- * with its synonyms, verified answers and example prompts are configured by the user in Power BI's "Prep data for AI", so the app drafts
+ * Whether a warn or fail verdict can become a file edit in the fix preview. Only TOM metadata can: AI instructions, the AI data schema, verified answers
+ * and example prompts are configured by the user in Power BI's "Prep data for AI", and synonyms in Power BI Desktop, so the app drafts
  * them as paste-ready text instead of editing their stored form. The files argument is kept for callers that pass the definition.
  */
 export function fixableInDefinition(itemId: string, _files: Map<string, string>): boolean {

@@ -162,7 +162,7 @@ export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' | 'evalu
  * the evidence alone (what a pass would add, before any decision of the person); `gain` is what it would still add if it passed, once the person's decision
  * is counted. The page orders the checks of a section by `cost`, so that a decision never moves a row, and says what a decision added (`cost - gain`).
  */
-export interface CheckImpact { weight: number; cost: number; gain: number }
+export interface CheckImpact { weight: number; cost: number; gain: number; /** What its result alone earned of its share, 0 to 1, three decimals. */ credit: number }
 export interface Readiness {
   verdict: ReadinessVerdict;
   /** 0 to 100, whole points (0 to `checksMax` while `checksOnly`). */
@@ -179,6 +179,14 @@ export interface Readiness {
   checksMax?: number;
   /** The score was held at a cap instead of the points earned; it keeps the score out of the high band and nothing more. */
   cap?: ScoreCap;
+  /**
+   * The points earned, with one decimal, on the scale of the score: the score itself when nothing holds it, and what the checks and the evaluation earned
+   * underneath a cap, so that the page can say that the fixes count even while the number shown does not move.
+   */
+  earned: number;
+  /** Only once the review has been complete: when it first was (`since`), and the checks whose result gained or lost points since, on the scale of the score, the largest first. */
+  since?: string;
+  gains?: { itemId: string; points: number }[];
   /** Only while a showstopper stops the approval: the score once those showstoppers pass and nothing else changes (the caps that would still hold are kept), so that the number says what the fixes are worth. */
   potential?: number;
   /** Only when true: the model is blocked, yet its evaluation shows that it answers well and few showstoppers stand in the way. Said "almost ready", never "ready". */
@@ -215,7 +223,15 @@ export interface ReadinessInput {
    * score is read out of what was checked, and the review can no longer be called ready, because something was not looked at.
    */
   skipped?: Partial<Record<Tier, number>>;
+  /**
+   * What each check's result earned of its share (0 to 1, before any decision of the person) when the review was first complete, and when that was: the
+   * readiness then says what each check gained or lost since (`gains`), so that a fix shows what it earned even while a cap holds the score.
+   */
+  baseline?: ScoreBaseline;
 }
+
+/** What the checks' results earned when the review was first complete: see `ReadinessInput.baseline`. */
+export interface ScoreBaseline { at: string; credits: Record<string, number> }
 
 const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
 const tenth = (value: number) => Math.round(value * 10) / 10;
@@ -331,8 +347,16 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   // What every check that applies weighs, on the scale of the score: the page orders the checks by what their result costs and says what a decision added.
   const shareOf = (tier: Tier) => (tiers[tier].applicable && tiers[tier].max ? tiers[tier].max / tiers[tier].applicable : 0) * factor;
   const impact: Record<string, CheckImpact> = Object.fromEntries([...evidenceBy].map(([itemId, { tier, credit: evidence }]) => [itemId, {
-    weight: tenth(shareOf(tier)), cost: tenth(shareOf(tier) * (1 - evidence)), gain: tenth(shareOf(tier) * (1 - (earnedBy.get(itemId) ?? 0))),
+    weight: tenth(shareOf(tier)), cost: tenth(shareOf(tier) * (1 - evidence)), gain: tenth(shareOf(tier) * (1 - (earnedBy.get(itemId) ?? 0))), credit: Math.round(evidence * 1000) / 1000,
   }]));
+  // What each check gained or lost since the review was first complete, on today's scale: the result alone, so that a decision of the person is not counted as a fix.
+  const baseline = input.baseline;
+  const gains = baseline ? [...evidenceBy].flatMap(([itemId, { tier, credit: now }]) => {
+    const before = baseline.credits[itemId];
+    if (typeof before !== 'number' || !Number.isFinite(before)) return [];
+    const points = tenth(shareOf(tier) * (now - before));
+    return Math.abs(points) >= 0.1 ? [{ itemId, points }] : [];
+  }).sort((a, b) => Math.abs(b.points) - Math.abs(a.points) || a.itemId.localeCompare(b.itemId)) : undefined;
 
   const blocking = showstoppers.filter((entry) => entry.state === 'failing').map((entry) => entry.itemId);
   const confirmed = showstoppers.filter((entry) => entry.state === 'confirmed').map((entry) => entry.itemId);
@@ -381,7 +405,8 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const close = verdict === 'blocked' && gate.state === 'ok' && blocking.length <= CLOSE_BLOCKERS && !missing && !errored;
 
   return {
-    verdict, score, exact, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    verdict, score, exact, earned: value, band, ...(checksOnly ? { checksOnly: true as const, checksMax } : {}), ...(cap ? { cap } : {}), ...(potential !== undefined ? { potential } : {}), ...(close ? { close: true as const } : {}),
+    ...(baseline && gains ? { since: baseline.at, gains } : {}),
     tiers, evaluation, showstoppers, blocking, confirmed, ...(decisions ? { decisions } : {}), impact, missing, errored, caveats,
   };
 }

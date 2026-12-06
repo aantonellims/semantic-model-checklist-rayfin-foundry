@@ -177,7 +177,7 @@
     {
       "type": "function",
       "name": "propose_draft",
-      "description": "For a setting the user configures in Power BI (AI instructions, AI data schema and synonyms, verified answers, example prompts) or in the Data Agent: return a paste-ready draft instead of editing files. Terminal.",
+      "description": "For a setting the user configures in Power BI (AI instructions, AI data schema, synonyms in Power BI Desktop, verified answers, example prompts) or in the Data Agent: return a paste-ready draft instead of editing files. Terminal.",
       "parameters": {
         "type": "object",
         "properties": {

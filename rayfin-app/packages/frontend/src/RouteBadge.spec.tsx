@@ -1,12 +1,15 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { ROUTES } from '@/review-data';
+import { ROUTE_LABEL } from '@/evaluate/labels';
+import { ROUTE_TEXT } from '@/improve-data';
+import { ROUTES, type Route } from '@/review-data';
 import { RouteBadge } from '@/RouteBadge';
 import { ROUTE_TONES } from '@/status-tones';
 
 const LABELS = {
   'agent-editable': 'App can fix',
   'user-config': 'You configure in Prep data for AI',
+  'desktop-config': 'You configure in Power BI Desktop',
   'data-agent': 'Data Agent setting',
   'service-only': 'Power BI service only',
   process: 'Process',
@@ -44,5 +47,20 @@ describe('the route badge', () => {
     expect(new Set(looks).size).toBe(ROUTES.length);
     const icons = ROUTES.map((route) => ROUTE_TONES[route].icon);
     expect(new Set(icons).size).toBe(ROUTES.length);
+  });
+
+  it('says the same thing wherever a route is shown: the badge, its tooltip, the chip of the Improve plan and the chip of the Evaluate page name one place', () => {
+    const places: Partial<Record<Route, string>> = { 'user-config': 'Prep data for AI', 'desktop-config': 'Power BI Desktop', 'data-agent': 'Data Agent' };
+    for (const route of ROUTES) {
+      const { label, hint } = ROUTE_TONES[route];
+      expect(ROUTE_TEXT[route].chip, route).toBe(label);
+      expect(ROUTE_LABEL[route], route).toBe(label);
+      const place = places[route];
+      if (!place) continue;
+      expect(label, route).toContain(place);
+      expect(hint, route).toContain(place);
+      for (const [other, elsewhere] of Object.entries(places)) if (other !== route) expect(label, `${route} never names ${elsewhere}`).not.toContain(elsewhere);
+    }
+    expect(ROUTE_TONES['desktop-config'].hint).toMatch(/Synonyms box of the Properties pane/);
   });
 });

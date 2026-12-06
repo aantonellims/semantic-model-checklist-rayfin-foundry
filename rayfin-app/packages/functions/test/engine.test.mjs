@@ -1218,7 +1218,7 @@ test('the summary prompt gives the route of every finding that asks for action a
   assert.doesNotMatch(prompt, /stops the approval|once that is done the model can be enabled/);
   assert.match(prompt, /What this run could not read or assess .* is a limit of the run, not an action: leave it out of the actions and the quick wins\./);
   assert.match(prompt, /a calm and practical tone: say what already works before what to fix/);
-  for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
+  for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set yourself in Power BI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);
   }
   assert.match(prompt, /the names and descriptions of the model are showstoppers because Copilot reads them before anything else and they are quick to write; then a weak star schema \(strongly recommended, never required\), wrong data types or missing measures/);

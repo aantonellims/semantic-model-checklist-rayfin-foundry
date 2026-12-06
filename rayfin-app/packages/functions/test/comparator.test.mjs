@@ -452,10 +452,31 @@ test('an assistant that gave nothing, declined or asked back is told apart', () 
   const declined = diagnoseCase({ question: answerable, verdict: 'fail', status: 'cannot_answer' });
   assert.deepEqual(declined.tags, ['no-answer']);
   assert.match(declined.fix[0].text, /synonyms/);
+  assert.equal(declined.fix[0].route, 'desktop-config', 'synonyms are typed in Power BI Desktop, not in Prep data for AI');
   const asked = diagnoseCase({ question: answerable, verdict: 'fail', status: 'needs_clarification' });
   assert.deepEqual(asked.tags, ['needs-clarification']);
   assert.match(asked.fix[0].text, /which reading to use by default/);
   assert.deepEqual(diagnoseCase({ question: answerable, verdict: 'error' }).tags, ['no-answer']);
+});
+
+test('every change the grader suggests carries the route of the place where it is made: synonyms in Power BI Desktop, AI instructions and the AI data schema in Prep data for AI', () => {
+  const cases = [
+    { question: answerable, verdict: 'fail', status: 'cannot_answer' },
+    { question: answerable, verdict: 'fail', status: 'needs_clarification' },
+    { question: { kind: 'unanswerable' }, verdict: 'fail', status: 'answered' },
+    { ...finish(table(['[Total]'], [100]), table(['[Total]'], [90])), referenceDax: 'EVALUATE ROW("Total", [Net Sales])', evaluatorDax: 'EVALUATE ROW("Total", [Gross Sales])' },
+    { question: answerable, verdict: 'abstained', status: 'cannot_answer', referenceDax: 'EVALUATE ROW("m", [Margin])', hidden: { measures: ['Sales[Margin]'] } },
+  ];
+  let seen = 0;
+  for (const input of cases) {
+    for (const entry of diagnoseCase(input).fix) {
+      seen += 1;
+      if (/synonym/i.test(entry.text)) assert.equal(entry.route, 'desktop-config', entry.text);
+      if (entry.route === 'user-config') assert.match(entry.text, /AI instruction|AI data schema|verified answer/, entry.text);
+      if (entry.route === 'desktop-config') assert.match(entry.text, /Power BI Desktop/, entry.text);
+    }
+  }
+  assert.ok(seen >= 6);
 });
 
 test('a comparison turns into tags and a sentence about what is wrong', () => {
@@ -539,6 +560,85 @@ test('a question that asks for a percentage is passed with the percentage, and o
   assert.equal(note.hint, 'The answer matches the expected result. It gives the figure as a percentage where the model holds a fraction, which is what a question that asks for a percentage expects.');
 });
 
+// ---- the same answer in another form gets the same grade ----
+
+const quarters = [['2024 Q1', 5786.79], ['2024 Q2', 4853.81], ['2025 Q1', 4341.85], ['2025 Q2', 3904.85]];
+
+test('a label written in two columns where the expected result has one, or the other way round, is the same label', () => {
+  const ordered = { kind: 'answerable', ordered: true };
+  const expected = table(['Year Quarter', 'Gross profit'], ...quarters);
+  const split = table(['Year', 'Quarter', 'Gross Profit'], ...quarters.map(([label, value]) => [Number(label.slice(0, 4)), label.slice(5), value]));
+  const one = grade(expected, split, ordered);
+  assert.deepEqual([one.verdict, one.score], ['pass', 1], 'a year and a quarter side by side');
+  assert.equal(one.comparison.relabelled, 'It shows Year and Quarter in two columns where the expected result has Year Quarter: the same label.');
+  assert.equal(diagnose({ question: ordered, verdict: one.verdict, status: 'answered', comparison: one.comparison }).hint, 'The answer matches the expected result. It shows Year and Quarter in two columns where the expected result has Year Quarter: the same label.');
+  assert.equal(grade(split, expected, ordered).verdict, 'pass', 'and the other way round');
+  assert.equal(grade(expected, table(['Quarter', 'Year', 'Gross Profit'], ...quarters.map(([label, value]) => [label.slice(5), Number(label.slice(0, 4)), value])), ordered).verdict, 'pass', 'whichever comes first');
+  assert.equal(grade(expected, table(['Year', 'Quarter', 'Gross Profit'], ...[...quarters].reverse().map(([label, value]) => [Number(label.slice(0, 4)), label.slice(5), value])), ordered).verdict, 'partial', 'the order is still checked');
+  const wrongQuarter = table(['Year', 'Quarter', 'Gross Profit'], ...quarters.map(([label, value], at) => [Number(label.slice(0, 4)), at === 3 ? 'Q3' : label.slice(5), value]));
+  assert.equal(grade(expected, wrongQuarter, ordered).comparison.relabelled, '', 'labels that do not join into the expected ones are not the same label');
+});
+
+test('a label without the year that every row of the other result shares is the same label; a part that is not a year is never left out', () => {
+  const expected = table(['Year Quarter', 'Total Discount'], ['2025 Q1', 721.16], ['2025 Q2', 775.13], ['2025 Q3', 854.74]);
+  const short = table(['Quarter', 'Total Discount'], ['Q1', 721.16], ['Q2', 775.13], ['Q3', 854.74]);
+  const found = grade(expected, short);
+  assert.deepEqual([found.verdict, found.comparison.relabelled], ['pass', 'It names each Quarter without the year that every row of the expected result shares (2025): the same label.']);
+  assert.equal(grade(short, expected).verdict, 'pass', 'and the year that the answer adds');
+  const regions = grade(table(['Region', 'Sales'], ['North East', 10.5], ['North West', 20.5]), table(['Region', 'Sales'], ['East', 10.5], ['West', 20.5]));
+  assert.deepEqual([regions.verdict, regions.comparison.relabelled], ['fail', ''], 'East is not North East');
+  assert.equal(grade(table(['Year Quarter', 'Sales'], ['2024 Q1', 10.5], ['2025 Q1', 20.5]), table(['Quarter', 'Sales'], ['Q1', 10.5], ['Q1', 20.5])).comparison.relabelled, '', 'two years are not one that the question fixes');
+});
+
+test('a question about a change, answered with the two figures and a text that states the change between them, is answered; without the text it is partly answered', () => {
+  const question = { kind: 'answerable', text: 'How did the number of distinct orders change from 2024 to 2025?' };
+  const expected = table(['Order count change'], [-23]);
+  const figures = table(['Year', 'Distinct Orders'], [2024, 104], [2025, 81]);
+  const ask = (text, result = figures, asked = question) => scoreQuestion({ question: asked, grounds: [expected], answer: { status: 'answered', result, text } });
+  const stated = ask('Distinct orders decreased from 104 in 2024 to 81 in 2025, a decline of 23 orders, or 22.1%.');
+  assert.deepEqual([stated.verdict, stated.score], ['pass', 1]);
+  assert.deepEqual(stated.comparison.stated, { kind: 'difference', figures: [104, 81], value: -23, inText: true });
+  assert.equal(diagnose({ question, verdict: stated.verdict, status: 'answered', comparison: stated.comparison }).hint,
+    'The answer matches the expected result. Its query returned 104 and 81, and its text states the change between them (-23), which is what was asked.');
+  const computed = ask('Distinct orders fell by 23.', table(['Orders 2024', 'Orders 2025', 'Change'], [104, 81, -23]));
+  assert.equal(computed.verdict, 'pass', 'the same answer with the change computed by the query');
+  const silent = ask('Distinct orders were 104 in 2024 and 81 in 2025.');
+  assert.deepEqual([silent.verdict, silent.score], ['partial', 0.5], 'the figures are right, the change is left to the reader');
+  const why = diagnose({ question, verdict: silent.verdict, status: 'answered', comparison: silent.comparison });
+  assert.deepEqual(why.tags, ['missing-columns']);
+  assert.match(why.hint, /returned 104 and 81, which are right, but neither it nor its text gives the change between them \(-23\)/);
+  assert.equal(ask('Distinct orders fell by 32.').verdict, 'partial', 'a text that states another change is not believed');
+  assert.equal(ask('Distinct orders fell by 23.', table(['Year', 'Distinct Orders'], [2024, 104], [2025, 82])).verdict, 'fail', 'figures that do not give the change are wrong, whatever the text says');
+  assert.equal(ask('Distinct orders fell by 23.', figures, { kind: 'answerable', text: 'How many distinct orders were there in 2025?' }).verdict, 'fail', 'only a question about a change');
+  const percent = scoreQuestion({ question, grounds: [table(['Change %'], [-0.2211538])], answer: { status: 'answered', result: figures, text: 'They fell by 22.1%.' } });
+  assert.deepEqual([percent.verdict, percent.comparison.stated.kind], ['pass', 'relative'], 'a relative change, stated as a percentage');
+});
+
+test('a question that asks for a percentage, answered with the fraction that the model holds and a text that states the percentage, is answered', () => {
+  const question = { kind: 'answerable', text: 'What was the percentage change in net sales in 2025 compared with 2024?', asksPercentage: true };
+  const expected = table(['Year-over-year sales change %'], [-25.516435381873492]);
+  const fraction = table(['Percentage change'], [-0.2551643538187349]);
+  const ask = (text) => scoreQuestion({ question, grounds: [expected], answer: { status: 'answered', result: fraction, text } });
+  const stated = ask('Net sales decreased by **25.52%** in 2025 compared with 2024.');
+  assert.deepEqual([stated.verdict, stated.score, stated.comparison.stated.kind], ['pass', 1, 'percentage']);
+  const why = diagnose({ question, verdict: stated.verdict, status: 'answered', comparison: stated.comparison, referenceDax: 'EVALUATE ROW("x", DIVIDE([Sales Year over Year], [Sales Previous Year]) * 100)', evaluatorDax: 'EVALUATE ROW("x", [Sales Year over Year %])' });
+  assert.deepEqual(why.tags, [], 'no different measure is blamed for the unit');
+  assert.equal(ask('Net sales decreased in 2025 compared with 2024.').verdict, 'partial', 'without the percentage in the text, the fraction is still partly right');
+  assert.equal(ask('Net sales decreased by 31%.').verdict, 'partial', 'a text that states another percentage is not believed');
+});
+
+test('the same answer, in each form the assistant gave it, gets the same grade every time', () => {
+  const change = { kind: 'answerable', text: 'How did the number of distinct orders change from 2024 to 2025?' };
+  const text = 'Distinct orders decreased from 104 in 2024 to 81 in 2025, a decline of 23 orders (22.1%).';
+  const forms = [
+    table(['Year', 'Distinct Orders'], [2024, 104], [2025, 81]),
+    table(['Orders 2024', 'Orders 2025', 'Change', 'Change %'], [104, 81, -23, -0.22115384615384615]),
+  ];
+  const grades = new Set();
+  for (let run = 0; run < 3; run++) for (const result of forms) grades.add(scoreQuestion({ question: change, grounds: [table(['Order count change'], [-23])], answer: { status: 'answered', result, text } }).verdict);
+  assert.deepEqual([...grades], ['pass']);
+});
+
 test('the explanation stays within its limits for every kind of answer', () => {
   const verdicts = [];
   for (const [, expected, actual] of CASES) verdicts.push(diagnoseCase({ ...finish(expected, actual), referenceDax: 'EVALUATE ROW("x", [A])', evaluatorDax: 'EVALUATE ROW("x", [B])' }));
@@ -546,7 +646,7 @@ test('the explanation stays within its limits for every kind of answer', () => {
     assert.ok(found.tags.every((tag) => TAGS.includes(tag)), found.tags.join());
     assert.ok(found.hint.length > 0 && found.hint.length <= 300);
     assert.ok(found.fix.length <= 3);
-    assert.ok(found.fix.every((entry) => ['agent-editable', 'user-config', 'data-agent', 'service-only', 'process'].includes(entry.route) && entry.text.length <= 220));
+    assert.ok(found.fix.every((entry) => ['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process'].includes(entry.route) && entry.text.length <= 220));
   }
   assert.ok(diagnoseCase({ question: answerable, verdict: 'error', error: 'x'.repeat(5000) }).hint.length <= 300);
 });

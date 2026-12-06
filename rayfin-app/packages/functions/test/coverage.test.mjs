@@ -45,7 +45,7 @@ test('each item says what the Improve page can propose for it, from the same con
   assert.equal(fixOf('i09'), 'Changes to descriptions');
   assert.equal(fixOf('i58'), 'Changes to DAX expressions (and descriptions where the change needs them)');
   assert.equal(fixOf('i03'), 'None: a step for people, not a change to the model');
-  assert.equal(fixOf('i10'), 'A draft to paste in Prep data for AI');
+  assert.equal(fixOf('i10'), 'A draft to type in Power BI Desktop (the Synonyms box of the Properties pane)');
   assert.equal(fixOf('i22'), 'A draft to paste in the Data Agent');
   assert.equal(fixOf('i78'), 'None: only the Power BI service or a report can change it');
   assert.equal(fixOf('i28'), 'Changes to showing or hiding fields; otherwise a draft to paste in Prep data for AI');

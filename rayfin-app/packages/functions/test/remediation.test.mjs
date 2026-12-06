@@ -7,7 +7,7 @@ import { applyCopilotApproval, approvalState, invalidateStaleSignoff, readinessR
 import { assessReadiness, percentText } from '../dist/readiness.js';
 import { evalAcknowledge } from '../dist/eval.js';
 import { reviewReport, reviewState } from '../dist/review.js';
-import { writeArtifact } from '../dist/store.js';
+import { readArtifact, writeArtifact } from '../dist/store.js';
 import { validateUserToken } from '../dist/userAuth.js';
 import { TENANT, SIGN_IN_CLIENT, testStore, userToken } from './helpers/store.mjs';
 
@@ -101,7 +101,7 @@ test('a finding can be kept as it is: it counts as handled, the report says so, 
   assert.match(report.markdown, /\| i02 .* \| warn \| Done 20\d\d-\d\d-\d\d \(not re-verified\) \|/);
   assert.match(report.markdown, /\| i57 .* \| fail \| Fails, kept as it is by the reviewer \|/);
   assert.match(report.markdown, /Your decisions count as handled: 2 findings kept as they are and 1 finding marked done add [\d.]+ points to the score\./);
-  assert.match(report.markdown, /The score is held at 39 while a showstopper that still fails counts as handled only by the reviewer's decision\./);
+  assert.match(report.markdown, /The score is held at 39 of 50 while a showstopper that still fails counts as handled only by the reviewer's decision\./);
   assert.match(report.markdown, /_A done or keep mark is the reviewer's own decision/);
 
   const none = JSON.parse(await setItemDecision(ctx, runId, 'i01', 'none'));
@@ -315,6 +315,28 @@ test('a report never says that a score under the threshold is the threshold', ()
   assert.equal(percentText(0.864), '86 %');
 });
 
+test('the first complete read keeps what each check earned, once: a later fix says what it earned, on the page and in the report, while the score stays held', async () => {
+  const { ctx, rows, runId } = await seed({ i57: 'fail', i02: 'warn' });
+  const partial = JSON.parse(await approvalState(ctx, runId)).readiness;
+  assert.equal(partial.since, undefined);
+  await assert.rejects(readArtifact(ctx, runId, 'score-baseline'), /not available/, 'a review that is not complete yet keeps nothing');
+  rows.ReviewRun[0].status = 'complete';
+  const first = JSON.parse(await approvalState(ctx, runId)).readiness;
+  assert.deepEqual([first.cap?.reason, first.gains], ['blocked', undefined], 'the read that keeps the baseline has nothing to compare with yet');
+  const baseline = await readArtifact(ctx, runId, 'score-baseline');
+  assert.equal(JSON.parse(baseline).credits.i02, 0.5, 'a warning that counted nothing earned half of its share');
+  rows.ReviewFinding.find((row) => row.itemId === 'i02').status = 'pass';
+  const fixed = JSON.parse(await approvalState(ctx, runId)).readiness;
+  assert.deepEqual([fixed.cap?.reason, fixed.exact, fixed.gains.map((entry) => entry.itemId)], ['blocked', first.exact, ['i02']], 'the number shown does not move, and the fix of i02 is named');
+  assert.ok(fixed.gains[0].points > 0 && fixed.earned > first.earned);
+  await writeArtifact(ctx, runId, 'summary', '### Verdict\nThe summary written when the checks finished.');
+  const report = JSON.parse(await reviewReport(ctx, runId));
+  assert.match(report.markdown, /Underneath, the points earned are [\d.]+ of 50: every fix still adds to them/);
+  assert.match(report.markdown, /Since the review was first complete \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\), the checks gained [\d.]+ points?, underneath the hold: i02 \+[\d.]+\./);
+  assert.match(report.html, /Since the review was first complete/);
+  assert.equal(await readArtifact(ctx, runId, 'score-baseline'), baseline, 'the baseline is kept once, never replaced');
+});
+
 test('a report that opens with the executive summary says that the summary is older than the readiness that follows it', async () => {
   const { ctx, rows, runId } = await seed({ i57: 'fail' });
   rows.ReviewRun[0].status = 'complete';
@@ -322,7 +344,7 @@ test('a report that opens with the executive summary says that the summary is ol
   const before = JSON.parse(await reviewReport(ctx, runId));
   assert.match(before.markdown, /should not be enabled for Copilot yet/);
   assert.match(before.markdown, /## Copilot readiness\n\n\*\*Not ready yet: 39 of 50 from the checks alone \(medium\)\.[^\n]*\*\*\n\n_The summary at the top of this report was written when the checks finished\. This section says where the model stands now, with your sign-offs and the evaluation\._\n/);
-  assert.match(before.markdown, /\*\*Not ready yet: 39 of 50 from the checks alone \(medium\)\. The score is held at 39 while a showstopper still fails\. Putting that showstopper right would lift it to about \d+ of 50\.\*\*/, 'the report says what the fix is worth, in the points the card shows, and that a failing showstopper keeps the score out of the high band');
+  assert.match(before.markdown, /\*\*Not ready yet: 39 of 50 from the checks alone \(medium\)\. The score is held at 39 of 50 while a showstopper still fails \(i57\)\.(?: Underneath, the points earned are [\d.]+ of 50: every fix still adds to them, and the score shows them once nothing holds it\.)? Putting that showstopper right would lift it to about \d+ of 50\.\*\*/, 'the report says what the fix is worth, in the points the card shows, and that a failing showstopper keeps the score out of the high band');
   assert.match(before.html, /<p><em>The summary at the top of this report was written when the checks finished\. This section says where the model stands now/);
 
   await setItemSignoff(ctx, runId, 'i57', true);
@@ -337,13 +359,13 @@ test('the report says "Almost ready" for a blocked model that answers well, with
   const evaluation = (score, state = 'ok') => ({ state, score, threshold: 0.8, ackRequired: false, acknowledged: true });
   const close = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.9) });
   const report = readinessReport(sections, close, evaluation(0.9));
-  assert.match(report.markdown, /\*\*Almost ready: \d+ % \(medium\)\. The score is held at 79 while a showstopper still fails\. Putting that showstopper right would lift it to about \d+ %\.\*\*/);
+  assert.match(report.markdown, /\*\*Almost ready: \d+ % \(medium\)\. The score is held at 79 % while a showstopper still fails \(i57\)\. Underneath, the points earned are [\d.]+ %: every fix still adds to them, and the score shows them once nothing holds it\. Putting that showstopper right would lift it to about \d+ %\.\*\*/);
   assert.match(report.html, /<strong>Almost ready: \d+ % \(medium\)\./);
   const far = assessReadiness({ sections, findings, signoffs: [], evaluation: evaluation(0.5, 'low') });
   assert.match(readinessReport(sections, far, evaluation(0.5, 'low')).markdown, /\*\*Not ready yet: [\d.]+ % \(\w+\)\./);
   const low = assessReadiness({ sections, findings: findings.map((entry) => ({ ...entry, status: 'pass' })), signoffs: [], evaluation: evaluation(0.62, 'low') });
   assert.equal(low.cap?.reason, 'evaluation');
-  assert.match(readinessReport(sections, low, evaluation(0.62, 'low')).markdown, /The score is held at 79 while the last evaluation is below its threshold\./);
+  assert.match(readinessReport(sections, low, evaluation(0.62, 'low')).markdown, /The score is held at 79 % while the last evaluation is below its threshold\./);
 });
 
 test('the exported report lists what was remediated, what is pending, the approval trail and the evaluation', async () => {

@@ -44,7 +44,7 @@ export function isLocalOnly(path) {
 }
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ROUTES = new Set(['agent-editable', 'user-config', 'data-agent', 'service-only', 'process']);
+const ROUTES = new Set(['agent-editable', 'user-config', 'desktop-config', 'data-agent', 'service-only', 'process']);
 const RISKS = new Set(['safe', 'review']);
 const EFFECTS = new Set(['breaks', 'numbers', 'order', 'other']);
 const RESERVED_NAMES = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
@@ -66,6 +66,7 @@ const REVIEW_NOTES = {
 const ROUTE_LABELS = {
   'agent-editable': 'App change',
   'user-config': 'You configure',
+  'desktop-config': 'You configure in Power BI Desktop',
   'data-agent': 'Data Agent setting',
   'service-only': 'Power BI service only',
   process: 'Process',

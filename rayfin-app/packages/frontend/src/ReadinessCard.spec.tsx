@@ -111,7 +111,7 @@ describe('the readiness card', () => {
     expect(card.getByText('On its test questions the model scored 90 %. One showstopper is still open: fix it, or check it and mark it done. You can enable the model at any time. Putting it right would lift the score to about 92 %.')).toBeVisible();
     expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('79 %');
     expect(card.getByText('Medium')).toBeVisible();
-    expect(card.getByText('Held at 79 while a showstopper fails.')).toBeVisible();
+    expect(card.getByText('Held at 79 % while a showstopper fails (i57).')).toBeVisible();
     expect(card.getByText(/Fails: worth fixing first · worth about 7\.5 points/)).toBeVisible();
   });
 
@@ -161,7 +161,7 @@ describe('the readiness card', () => {
 
   it('says that a score is held while a showstopper that still fails counts as handled only by the person\'s decision, or while the evaluation is below its threshold', () => {
     const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'confirmed' }, confirmed: ['i57'], showstoppers: [entry('i57', 'confirmed', 'fail')] }));
-    expect(card.getByText('Held at 79 while a showstopper that still fails counts as handled only by your decision.')).toBeVisible();
+    expect(card.getByText('Held at 79 % while a showstopper that still fails counts as handled only by your decision (i57).')).toBeVisible();
     expect(card.queryByText(/while a showstopper fails/)).toBeNull();
   });
 
@@ -196,7 +196,33 @@ describe('the readiness card', () => {
 
   it('says that a score is held while the last evaluation is below its threshold', () => {
     const { card } = setup(readinessOf({ score: 79, band: 'medium', cap: { at: 79, reason: 'evaluation' }, evaluation: { state: 'low', score: 0.6, counted: true, points: 21, max: 35 } }));
-    expect(card.getByText('Held at 79 while the last evaluation is below its threshold.')).toBeVisible();
+    expect(card.getByText('Held at 79 % while the last evaluation is below its threshold.')).toBeVisible();
+  });
+
+  it('says what was earned underneath a held score and what each check gained, so that fixes that do not move the number are seen to count', () => {
+    const { card } = setup(readinessOf({
+      verdict: 'blocked', score: 39, exact: 39, earned: 43.2, band: 'medium', checksOnly: true, checksMax: 50, cap: { at: 39, reason: 'blocked' }, blocking: ['i57'], caveats: [],
+      since: '2026-12-06T10:00:00.000Z', gains: [{ itemId: 'i01', points: 0.3 }, { itemId: 'i70', points: -0.1 }],
+      showstoppers: [entry('i01', 'passed', 'pass'), entry('i57', 'failing', 'fail', 'Why.', 6), entry('i70', 'warning', 'warn', 'Why.', 1)],
+    }));
+    expect(card.getByText('Readiness score:').parentElement).toHaveTextContent('39 of 50');
+    expect(card.getByText('Held at 39 of 50 while a showstopper fails (i57).')).toBeVisible();
+    expect(card.getByText(/^Underneath, the points earned are/)).toHaveTextContent('Underneath, the points earned are 43.2 of 50: every fix still adds to them, and the score shows them once nothing holds it.');
+    expect(card.getByText(/^Since the review was first complete \(.+\), the checks gained 0\.2 points, underneath the hold:$/)).toBeVisible();
+    const gains = within(card.getByRole('list', { name: 'What each check gained or lost since the review was first complete' })).getAllByRole('listitem');
+    expect(gains.map((row) => row.textContent)).toEqual(['+0.3i01 Use star schema with clear fact and dimension tables', '−0.1i70 Write 8-10 realistic business questions']);
+  });
+
+  it('says what the fixes earned without speaking of a hold when nothing holds the score', () => {
+    const { card } = setup(readinessOf({ since: '2026-12-06T10:00:00.000Z', gains: [{ itemId: 'i57', points: 6 }] }));
+    expect(card.getByText(/^Since the review was first complete \(.+\), the checks gained 6 points:$/)).toBeVisible();
+    expect(card.queryByText(/Underneath, the points earned/)).toBeNull();
+  });
+
+  it('says nothing about what was earned underneath or since when an older server does not tell it', () => {
+    const { card } = setup(readinessOf({ cap: { at: 79, reason: 'evaluation' }, score: 79 }));
+    expect(card.queryByText(/Underneath, the points earned/)).toBeNull();
+    expect(card.queryByText(/Since the review was first complete/)).toBeNull();
   });
 
   it('never writes an evaluation under its threshold as the threshold: 79.6 % is not "80 %"', () => {

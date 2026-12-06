@@ -33,6 +33,7 @@ export const tagLabel = (tag: string) => TAG_INFO[tag]?.label ?? tag;
 export const ROUTE_LABEL: Record<Route, string> = {
   'agent-editable': 'App can fix',
   'user-config': 'You configure in Prep data for AI',
+  'desktop-config': 'You configure in Power BI Desktop',
   'data-agent': 'Data Agent setting',
   'service-only': 'Power BI service only',
   process: 'Process',

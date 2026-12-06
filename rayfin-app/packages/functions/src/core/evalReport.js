@@ -13,8 +13,8 @@ import { UNANSWERABLE_EXPECTED, renderResultText, toCsv, toDataAgentEvaluationCs
  */
 
 const ROUTE_WORDS = {
-  'agent-editable': 'The app can fix', 'user-config': 'You configure in Prep data for AI', 'data-agent': 'Data Agent setting',
-  'service-only': 'Power BI service only', process: 'Process',
+  'agent-editable': 'The app can fix', 'user-config': 'You configure in Prep data for AI', 'desktop-config': 'You configure in Power BI Desktop',
+  'data-agent': 'Data Agent setting', 'service-only': 'Power BI service only', process: 'Process',
 };
 
 /** A name that is safe in a file name on every platform. @param {string} text @param {string} [fallback] */

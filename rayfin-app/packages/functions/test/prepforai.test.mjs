@@ -476,9 +476,9 @@ test('an AI schema entry whose id matches no lineage tag is matched by name, and
   assert.match(digest, /- Lines: columns 2\/2 \(Manufacturer, LineID\)/);
 });
 
-test('a definition edit is only offered for model metadata: Prep data for AI and Data Agent settings are drafted, never edited', () => {
-  const userConfig = ['i10', 'i17', 'i18', 'i19', 'i20', 'i21', 'i23', 'i24', 'i25', 'i26', 'i27', 'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38'];
-  for (const id of userConfig) {
+test('a definition edit is only offered for model metadata: Prep data for AI, synonyms and Data Agent settings are drafted, never edited', () => {
+  const userConfig = ['i17', 'i18', 'i19', 'i20', 'i21', 'i23', 'i24', 'i25', 'i26', 'i27', 'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38'];
+  for (const id of [...userConfig, 'i10']) {
     assert.equal(fixableInDefinition(id, configured), false, `${id} is configured by the user, with or without a Copilot/ part`);
     assert.equal(fixableInDefinition(id, bare), false, id);
   }
@@ -489,6 +489,7 @@ test('a definition edit is only offered for model metadata: Prep data for AI and
   for (const id of ['i03', 'i70', 'i71']) assert.equal(fixableInDefinition(id, bare), false, `${id}: no change of the definition resolves it`);
   const settingNote = /Set fixable to false: this is a setting the user configures in Prep data for AI, not an edit of the model definition\. The app turns your recommendation into a paste-ready draft/;
   for (const id of userConfig) assert.match(foundryGuidance(id).how, settingNote, id);
+  assert.match(foundryGuidance('i10').how, /Set fixable to false: synonyms are a setting the user configures in Power BI Desktop \(in Model view, the Synonyms box of the Properties pane\), not an edit of the model definition, and Prep data for AI has no synonyms editor\./);
   assert.match(foundryGuidance('i22').how, /Set fixable to false: this is a setting of the Data Agent/);
   assert.match(foundryGuidance('i78').how, /Set fixable to false: the setting is changed in the semantic model settings/);
   assert.match(foundryGuidance('i79').how, /Set fixable to false: titles are edited in the reports/);

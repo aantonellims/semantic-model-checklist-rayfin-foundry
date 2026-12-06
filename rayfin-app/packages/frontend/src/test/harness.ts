@@ -76,7 +76,7 @@ export const finding = (itemId: string, status = 'warn'): Finding => ({
 });
 /** A finding that asks for action, as the server sends it: with its route, and `draftable` for a setting the user configures. */
 export const routed = (itemId: string, route: Route, status = 'warn'): Finding => ({
-  ...finding(itemId, status), fixable: route === 'agent-editable', route, ...(route === 'user-config' || route === 'data-agent' ? { draftable: true } : {}),
+  ...finding(itemId, status), fixable: route === 'agent-editable', route, ...(route === 'user-config' || route === 'desktop-config' || route === 'data-agent' ? { draftable: true } : {}),
 });
 /** The evaluation gate the server reports: `state` decides the score and whether an acknowledgment is asked for, unless overridden. */
 export const evaluation = (state: EvaluationGate['state'], extra: Partial<EvaluationGate> = {}): EvaluationGate => ({
