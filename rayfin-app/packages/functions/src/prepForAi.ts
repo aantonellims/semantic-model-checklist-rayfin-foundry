@@ -64,12 +64,19 @@ export interface ModelObjects {
   tagged: Map<string, TaggedObject>;
 }
 
-/** The checks that need the Prep for AI configuration: synonyms, the AI data schema, verified answers and AI instructions, the Data Agent table comparison, the checks that write DAX from the AI data schema and the instructions (i76, i77), the Q&A setting (i78), and the Data Agent tests that start from the AI data schema or the verified answers. */
+/**
+ * The checks that need the Prep for AI configuration: synonyms, the AI data schema, verified answers and AI instructions, the Data Agent table comparison, the checks that
+ * write DAX from the AI data schema and the instructions (i76, i77), the Q&A setting (i78), the Data Agent tests that start from the AI data schema or the verified answers,
+ * the scope of the model (i16), which is looked for in the AI instructions and the example prompts, and the checks whose verdict an AI instruction or a synonym can settle
+ * (the date field a question picks, i72; the questions the model answers badly, i75). Each of them gets the digest even when it runs alone (a re-run), since instructions
+ * saved in the Power BI service sit in the linguistic schema of a culture, where an agent that reads the files can take them for something else; and a change in
+ * Prep data for AI makes all of them out of date.
+ */
 export const PREP_FOR_AI_ITEMS: ReadonlySet<string> = new Set([
-  'i10', 'i17', 'i18', 'i19', 'i20', 'i21', 'i22',
+  'i10', 'i16', 'i17', 'i18', 'i19', 'i20', 'i21', 'i22',
   'i23', 'i24', 'i25', 'i26', 'i27', 'i28', 'i29',
   'i30', 'i31', 'i32', 'i33', 'i34', 'i35', 'i36', 'i37', 'i38', 'i39',
-  'i40', 'i45', 'i49', 'i50', 'i76', 'i77', 'i78',
+  'i40', 'i45', 'i49', 'i50', 'i72', 'i75', 'i76', 'i77', 'i78',
 ]);
 
 /**

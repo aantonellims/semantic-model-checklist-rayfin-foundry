@@ -536,6 +536,28 @@ test('the AI readiness checks that judge the configuration get its digest, and a
   assert.deepEqual(['i76', 'i77', 'i78'].map((id) => verdicts.get(id)), [true, true, false]);
 });
 
+test('the checks that look in the AI instructions get the digest when they run alone, as on a re-run: the scope of the model and the routing of questions', async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/conversations?')) return new Response(JSON.stringify({ id: 'conversation' }));
+    const body = JSON.parse(init.body);
+    requests.push(body.input);
+    const ids = [...String(body.input).matchAll(/^- (i\d+)[ :]/gm)].map((match) => match[1]);
+    return new Response(JSON.stringify({
+      id: 'r', status: 'completed',
+      output: ids.map((id) => ({ type: 'function_call', name: 'record_item_result', arguments: JSON.stringify({ ...finding(id), status: 'warn' }), call_id: id })),
+    }));
+  };
+  for (const id of ['i16', 'i72', 'i75']) {
+    assert.ok(PREP_FOR_AI_ITEMS.has(id), id);
+    const section = { id: 's9', title: 'AI Readiness', scope: 'model', notes: [], items: [{ id, text: id, critical: false }] };
+    await reviewSection({ endpoint: 'https://test.services.ai.azure.com/api/projects/test', getToken: async () => 'token', runtime: 'copilot' }, {
+      section, itemIds: [id], model: model(configured), info, skillsDir: join(resourceDir(), 'skills'), timeoutMs: 5_000,
+    });
+    assert.match(requests.at(-1), /Prep for AI configuration of this model/, id);
+  }
+});
+
 test('a verdict on a setting the user configures is never marked fixable, whatever the agent says; model metadata stays fixable', async () => {
   const run = async (files, ids) => {
     globalThis.fetch = async (url) => {

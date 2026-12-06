@@ -93,8 +93,6 @@ const SAVE_MARKERS = [
   /^[ \t]*ref[ \t]+cultureInfo[ \t][^\r\n]*\r?\n?/gim,
   /^[ \t]*lineageTag[ \t]*:[^\r\n]*\r?\n?/gim,
 ];
-/** The check that looks for the scope of the model in the AI instructions and the example prompts. */
-const SCOPE_CHECK = 'i16';
 
 /**
  * A part as it is compared to tell a change made in Prep data for AI from any other: TMDL in Fabric's canonical form, the model settings as JSON, anything else as it is.
@@ -155,12 +153,13 @@ function aiScopeOf(files: Map<string, string>, info: { displayName: string }): s
 }
 
 /**
- * The checks a change in Prep data for AI makes out of date in this review: every check that reads that configuration and, when the change also changed what the
- * AI can use, the checks that judge the model within that scope. Only checks that have a result count: the others have not run yet.
+ * The checks a change in Prep data for AI makes out of date in this review: every check that reads that configuration (among them the scope of the model and the checks
+ * whose verdict an AI instruction or a synonym can settle) and, when the change also changed what the AI can use, the checks that judge the model within that scope.
+ * Only checks that have a result count: the others have not run yet.
  */
 function checksAfterPrepChange(files: Map<string, string>, live: Part[], info: { displayName: string }, assessed: Iterable<string>): string[] {
   const scopeChanged = aiScopeOf(files, info) !== aiScopeOf(new Map(definition.partsToFiles(live as definition.Part[]) as Map<string, string>), info);
-  const reads = (itemId: string) => PREP_FOR_AI_ITEMS.has(itemId) || itemId === SCOPE_CHECK || (scopeChanged && AI_SCOPE_ITEMS.has(itemId));
+  const reads = (itemId: string) => PREP_FOR_AI_ITEMS.has(itemId) || (scopeChanged && AI_SCOPE_ITEMS.has(itemId));
   return [...new Set(assessed)].filter(reads).sort();
 }
 
