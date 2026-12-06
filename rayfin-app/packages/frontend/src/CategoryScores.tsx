@@ -46,10 +46,17 @@ export function CategoryScores({ sections, results, impact }: { sections: Sectio
         {scores.map((score) => {
           const title = shortTitle(score.section.title);
           if (score.max <= 0) {
+            // Every check of it is not applicable: either it does not apply, or it could not be assessed in this run (verified answers that Power BI would
+            // not export). Its checks say which, so the tile does not claim either and leads to them.
             return (
               <li key={score.section.id} className="flex flex-col justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-4" data-category={score.section.id}>
                 <p className="text-sm font-semibold text-slate-700" title={score.section.title}>{title}</p>
-                <p className="text-xs text-slate-500">{score.open ? 'No result yet' : 'Does not apply to this model'}</p>
+                <p className="text-xs text-slate-500">{score.open ? 'No result yet' : 'Not scored: its checks do not apply here, or could not be assessed in this run'}</p>
+                {!score.open && (
+                  <div className="mt-auto flex justify-end pt-1">
+                    <button type="button" className={`${button} ${compact}`} aria-label={`Show the checks of ${title}`} onClick={() => jumpToSection(score.section)}>Checks<ArrowDown className="size-3.5" aria-hidden /></button>
+                  </div>
+                )}
               </li>
             );
           }

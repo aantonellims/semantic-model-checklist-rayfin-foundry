@@ -313,9 +313,16 @@ describe('the readiness card', () => {
     const base = readinessOf();
     const { card } = setup(readinessOf({ tiers: { ...base.tiers, important: { ...base.tiers.important, counted: 3, inPlace: 88 } } }));
     const rows = within(card.getByRole('list', { name: 'Where the score comes from' })).getAllByRole('listitem').map((row) => row.textContent);
-    expect(rows[2]).toContain('6 of 10 pass, 2 warn, 2 fail · 3 counted what is in place: 88 % on average');
-    expect(rows[0]).not.toContain('counted what is in place');
-    expect(rows[3]).not.toContain('counted what is in place');
+    expect(rows[2]).toContain('6 of 10 pass, 2 warn, 2 fail · already in place: 88 % on average in the 3 open checks that measure it');
+    expect(rows[0]).not.toContain('already in place');
+    expect(rows[3]).not.toContain('already in place');
+  });
+
+  it('says it of one open check without an average', () => {
+    const base = readinessOf();
+    const { card } = setup(readinessOf({ tiers: { ...base.tiers, important: { ...base.tiers.important, counted: 1, inPlace: 75 } } }));
+    const rows = within(card.getByRole('list', { name: 'Where the score comes from' })).getAllByRole('listitem').map((row) => row.textContent);
+    expect(rows[2]).toContain('· already in place: 75 % in the open check that measures it');
   });
 });
 

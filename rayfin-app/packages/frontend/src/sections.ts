@@ -36,12 +36,30 @@ export type CategoryScore = {
 };
 
 /**
- * The score of each category: every check that applies is worth its share of the score (`weight` in the readiness), and earns that share less what is still
- * to earn (`gain`, which counts the person's decisions), so the categories add up to the score of the checks. A check that does not apply has no share.
+ * Rounds each value to a tenth so that the rounded values add up to the rounded total, as a person adding up the categories expects: each is rounded down,
+ * and the tenths left over go to the values that lost the most to that (largest remainder).
+ */
+function tenthsAddingUp(values: readonly number[]): number[] {
+  const tenths = values.map((value) => value * 10);
+  const floors = tenths.map((value) => Math.floor(value + 1e-9));
+  let left = Math.round(tenths.reduce((sum, value) => sum + value, 0)) - floors.reduce((sum, value) => sum + value, 0);
+  const order = tenths.map((value, index) => ({ index, rest: value - floors[index] })).sort((a, b) => b.rest - a.rest || a.index - b.index);
+  for (const { index } of order) {
+    if (left <= 0) break;
+    floors[index] += 1;
+    left -= 1;
+  }
+  return floors.map((value) => value / 10);
+}
+
+/**
+ * The score of each category: every check that applies is worth its share of the score (`share` in the readiness, or `weight` in one saved before it), and earns
+ * what its result and the person's decision earn (`earns`, or `weight - gain`), so the categories add up to the score of the checks: they are summed unrounded
+ * and rounded together. A check that does not apply has no share.
  */
 export function categoryScores(sections: readonly Section[], results: readonly Finding[], impact: Readonly<Record<string, CheckImpact>>): CategoryScore[] {
   const statusOf = new Map(results.map((result) => [result.itemId, result.status]));
-  return sections.map((section) => {
+  const scores = sections.map((section) => {
     const score: CategoryScore = { section, earned: 0, max: 0, passed: 0, warned: 0, failed: 0, notApplicable: 0, open: 0 };
     for (const item of section.items) {
       const status = statusOf.get(item.id);
@@ -52,10 +70,14 @@ export function categoryScores(sections: readonly Section[], results: readonly F
       else score.open += 1;
       const share = impact[item.id];
       if (share) {
-        score.max += share.weight;
-        score.earned += Math.max(0, share.weight - share.gain);
+        const exact = share.share !== undefined && share.earns !== undefined;
+        score.max += exact ? share.share as number : share.weight;
+        score.earned += exact ? share.earns as number : Math.max(0, share.weight - share.gain);
       }
     }
-    return { ...score, earned: Math.round(score.earned * 10) / 10, max: Math.round(score.max * 10) / 10 };
+    return score;
   });
+  const max = tenthsAddingUp(scores.map((score) => score.max));
+  const earned = tenthsAddingUp(scores.map((score) => score.earned));
+  return scores.map((score, index) => ({ ...score, max: max[index], earned: Math.min(earned[index], max[index]) }));
 }

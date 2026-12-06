@@ -162,7 +162,16 @@ export interface ScoreCap { at: number; reason: 'blocked' | 'confirmed' | 'evalu
  * the evidence alone (what a pass would add, before any decision of the person); `gain` is what it would still add if it passed, once the person's decision
  * is counted. The page orders the checks of a section by `cost`, so that a decision never moves a row, and says what a decision added (`cost - gain`).
  */
-export interface CheckImpact { weight: number; cost: number; gain: number; /** What its result alone earned of its share, 0 to 1, three decimals. */ credit: number }
+export interface CheckImpact {
+  weight: number; cost: number; gain: number;
+  /** What its result alone earned of its share, 0 to 1, three decimals. */
+  credit: number;
+  /**
+   * Its share and what it earns now (the person's decisions counted), on the scale of the score, unrounded (six decimals): the shares of the checks add up to
+   * what the checks can earn and what they earn to the points of the checks, where `weight` and `weight - gain`, rounded check by check, would not.
+   */
+  share: number; earns: number;
+}
 export interface Readiness {
   verdict: ReadinessVerdict;
   /** 0 to 100, whole points (0 to `checksMax` while `checksOnly`). */
@@ -235,6 +244,7 @@ export interface ScoreBaseline { at: string; credits: Record<string, number> }
 
 const bandOf = (score: number): ReadinessBand => (score >= HIGH_AT ? 'high' : score >= MEDIUM_AT ? 'medium' : 'low');
 const tenth = (value: number) => Math.round(value * 10) / 10;
+const millionth = (value: number) => Math.round(value * 1e6) / 1e6;
 /** A score as it is shown: "38" when it is whole, "38.3" otherwise. */
 export const scoreText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 const percent = (fraction: number) => `${Math.round(fraction * 100)} %`;
@@ -348,6 +358,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   const shareOf = (tier: Tier) => (tiers[tier].applicable && tiers[tier].max ? tiers[tier].max / tiers[tier].applicable : 0) * factor;
   const impact: Record<string, CheckImpact> = Object.fromEntries([...evidenceBy].map(([itemId, { tier, credit: evidence }]) => [itemId, {
     weight: tenth(shareOf(tier)), cost: tenth(shareOf(tier) * (1 - evidence)), gain: tenth(shareOf(tier) * (1 - (earnedBy.get(itemId) ?? 0))), credit: Math.round(evidence * 1000) / 1000,
+    share: millionth(shareOf(tier)), earns: millionth(shareOf(tier) * (earnedBy.get(itemId) ?? 0)),
   }]));
   // What each check gained or lost since the review was first complete, on today's scale: the result alone, so that a decision of the person is not counted as a fix.
   const baseline = input.baseline;

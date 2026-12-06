@@ -166,8 +166,10 @@ or fix the relationship, so that Copilot cannot give those wrong answers, and ru
 Under the readiness card, **Readiness by category** shows each section of the checklist (*Semantic Model Optimization*, *DAX Best Practices*, *AI Data Schema* and the
 others) with the share of its points that its checks earn, in the bands of the score (**High** from 80 %, **Medium** from 60 %), its verdicts ("5 pass · 2 warn · 1 fail")
 and its points ("3.6 of 4.5 pts"). Every check counts in its category with what it weighs in the score and what it earns (a decision counts as it does in the score), so the
-categories add up to the score of the checks: the card shows where the points are lost at a glance, and **Checks** goes to that section. A section whose checks do not apply
-to the model (the verified answers of a model that has none, say) says *Does not apply to this model*, and earns and costs nothing.
+categories add up to the score of the checks: the shares are added up unrounded and the categories are rounded together, so that their points add up to the 50 points of
+the checks and to what the card says they earned (rounding each check's share to a tenth first made them add up to 51 on a model with 27 important checks). The card shows
+where the points are lost at a glance, and **Checks** goes to that section. A section with no check that counts says *Not scored: its checks do not apply here, or could not
+be assessed in this run* (the verified answers when Power BI would not export them, say: its checks say which), and earns and costs nothing.
 
 ### How steady the score is between two runs
 
@@ -197,7 +199,7 @@ a failure never less than nothing, and a review that counted nothing (or was sav
 states are therefore: *not done* (a failure, up to 45 %), *partly done* (a warning, half) and *almost done* (a warning that is mostly in place, up to 95 %).
 
 What was counted is shown: a small *92 % in place* next to the verdict of every check that has it, the counts in the details of the finding (*In place: tables 7 of 8, columns 51 of 52, measures 21 of 23 (92 %).
-This check earns 92 % of its points.*) and in the exported report, and the readiness card says how far along the open checks of each kind are (*3 counted what is in place: 88 % on average*).
+This check earns 92 % of its points.*) and in the exported report, and the readiness card says how far along the open checks of each kind are (*already in place: 88 % on average in the 3 open checks that measure it*).
 A check that counts several kinds of objects takes the average of them, so that a small kind (the tables) weighs as much as a big one (the columns).
 
 ![Five rows of the Review page of a real model: the names pass; the descriptions, a showstopper, is a warning that is 92 % in place; the synonyms 65 %; the row labels 0 %; the default summarization 67 %](img/rayfin-26-progress-credit.png)

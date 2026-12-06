@@ -390,15 +390,32 @@ test('the score that is shown has one decimal, and the band and the caps judge t
 test('every check that applies says what it weighs, what its result costs and what is still to earn, and a decision never changes what it costs', () => {
   // `small`: two showstoppers (15 points each), four important checks (3.75 each) and two nice-to-have ones (5 each when one of them does not apply).
   const open = assess({ i02: 'fail', i04: 'not_applicable', i17: 'warn' });
-  assert.deepEqual(open.impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8, credit: 0 });
-  assert.deepEqual(open.impact.i17, { weight: 15, cost: 7.5, gain: 7.5, credit: 0.5 }, 'a warning that counted nothing has earned half');
-  assert.deepEqual(open.impact.i01, { weight: 15, cost: 0, gain: 0, credit: 1 }, 'a pass costs nothing');
+  assert.deepEqual(open.impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8, credit: 0, share: 3.75, earns: 0 });
+  assert.deepEqual(open.impact.i17, { weight: 15, cost: 7.5, gain: 7.5, credit: 0.5, share: 15, earns: 7.5 }, 'a warning that counted nothing has earned half');
+  assert.deepEqual(open.impact.i01, { weight: 15, cost: 0, gain: 0, credit: 1, share: 15, earns: 15 }, 'a pass costs nothing');
   assert.equal(open.impact.i04, undefined, 'a check that does not apply weighs nothing');
   assert.equal(open.impact.i03.weight, 5, 'the share of a nice-to-have check is read out of the ones that apply');
   const decided = assess({ i02: 'fail', i04: 'not_applicable', i17: 'fail' }, { signoffs: [{ itemId: 'i02', done: true, decision: 'kept' }, { itemId: 'i17', done: true, decision: 'kept' }] });
-  assert.deepEqual(decided.impact.i02, { weight: 3.8, cost: 3.8, gain: 0, credit: 0 }, 'kept: what the result costs does not change (the row stays where it is), and nothing is left to earn');
-  assert.deepEqual(decided.impact.i17, { weight: 15, cost: 15, gain: 7.5, credit: 0 }, 'a showstopper that still fails and is kept: half counts now, the rest when a run confirms it');
-  assert.deepEqual(assess({ i02: 'not run' }).impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8, credit: 0 }, 'a check without a result costs its whole share');
+  assert.deepEqual(decided.impact.i02, { weight: 3.8, cost: 3.8, gain: 0, credit: 0, share: 3.75, earns: 3.75 }, 'kept: what the result costs does not change (the row stays where it is), and nothing is left to earn');
+  assert.deepEqual(decided.impact.i17, { weight: 15, cost: 15, gain: 7.5, credit: 0, share: 15, earns: 7.5 }, 'a showstopper that still fails and is kept: half counts now, the rest when a run confirms it');
+  assert.deepEqual(assess({ i02: 'not run' }).impact.i02, { weight: 3.8, cost: 3.8, gain: 3.8, credit: 0, share: 3.75, earns: 0 }, 'a check without a result costs its whole share');
+});
+
+test('the unrounded shares of the checks add up to what the checks can earn, and what they earn to the points of the checks', () => {
+  // 6 showstoppers, 27 important and 12 nice-to-have checks: 15 / 27 rounds to 0.6 and 5 / 12 to 0.4, so the rounded weights add up to 51, not 50.
+  const many = [{ items: [
+    ...Array.from({ length: 6 }, (_, n) => item(`i${101 + n}`, { critical: true })),
+    ...Array.from({ length: 27 }, (_, n) => item(`i${201 + n}`)),
+    ...Array.from({ length: 12 }, (_, n) => item(`i${301 + n}`, { tier: 'nice' })),
+  ] }];
+  const status = (id) => ({ i101: 'fail', i102: 'warn', i201: 'warn', i202: 'fail', i203: 'warn', i301: 'warn', i302: 'warn' })[id] ?? 'pass';
+  const readiness = assessReadiness({ sections: many, signoffs: [], findings: many[0].items.map(({ id }) => ({ itemId: id, status: status(id) })) });
+  const sum = (pick) => Object.values(readiness.impact).reduce((total, impact) => total + pick(impact), 0);
+  assert.equal(Math.round(sum((impact) => impact.weight) * 10) / 10, 51, 'the rounded weights do not add up');
+  assert.ok(Math.abs(sum((impact) => impact.share) - 50) < 0.01, 'the shares add up to the 50 points of the checks');
+  const tiers = readiness.tiers.showstopper.points + readiness.tiers.important.points + readiness.tiers.nice.points;
+  assert.ok(Math.abs(sum((impact) => impact.earns) - tiers) < 0.1, 'what the checks earn adds up to the points of the tiers');
+  assert.equal(readiness.earned, Math.round(tiers * 10) / 10);
 });
 
 test('while a showstopper holds the score, the points earned underneath are said, and what each check gained or lost since the review was first complete', () => {
