@@ -114,6 +114,12 @@ Three rules keep the number honest:
 While a showstopper fails, the card also says what fixing it is worth: each showstopper that applies is worth the same share of the 30 points (5 points of 30 when six apply), and the
 score the model would have once they pass is shown. The showstoppers are listed with the ones that fail first.
 
+**A held score still shows what every fix earns.** While the number is held, the card says **what holds it** (the failing showstopper by its id) and **the points earned underneath**:
+"Held at 39 of 50 while a showstopper fails (i57). Underneath, the points earned are 43.2 of 50". The first time a review has a result for every check, the app keeps what each check earned then,
+and from then on the card lists **what each check gained or lost since**, on the scale of the score ("+0.2 i11", "+0.3 i65"), with the total. So a series of fixes that leaves the number at
+39, 39 and 39 reads as 42.7, 42.9 and 43.2 underneath, check by check, until the showstopper is put right and the score shows them. A fix that made another check worse shows as a loss. A decision
+(*Done* or *Keep as is*) is not a fix: it is counted by its own line ("Your decisions count as handled…"), never as a gain. The exported report says the same under *Copilot readiness*.
+
 Two examples, for a review of 61 checks without a Data Agent (six of the eight showstoppers apply: a model without verified answers or a Data Agent has nothing for `i22` and `i25` to compare):
 
 - All six showstoppers pass, the evaluation scores 90 %, and half of the important and nice-to-have checks pass or warn: 30 + 45 + 7.5 + 2.5 = 85, shown

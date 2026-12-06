@@ -93,6 +93,7 @@ For each finding:
    |---|---|
    | **App can fix** | **Preview fix** shows the change, made on a copy of the model, read-only. To apply it or export it, select **Apply or export in Improve**: the Improve page opens on the same proposal ([step 5](#5-improve-the-model)). |
    | **You configure in Prep data for AI** | **Draft it** gives you the text to paste and the steps to follow in Power BI (AI instructions, the AI data schema, verified answers). The app never writes these settings. |
+   | **You configure in Power BI Desktop** | Synonyms. **Draft it** gives you the terms, object by object, to type in the **Synonyms** box of the Properties pane in Power BI Desktop's Model view: Prep data for AI has no synonyms editor. The app never writes them. |
    | **Data Agent setting**, **Power BI service only** or **Process** | The finding says where and how to make the change; the app cannot make it. |
 
 3. **Decide**, in the **Done / keep** column:

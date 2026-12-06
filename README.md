@@ -209,8 +209,8 @@ and **AI Readiness** (the prerequisites that Microsoft Learn's
 [best practices for Data Agent](https://learn.microsoft.com/en-us/fabric/data-science/semantic-model-best-practices) name). 61 checks apply to any model; 18 more apply when you also paste
 the URL of an existing Data Agent. **Prep for AI is included**: AI instructions, the AI data schema and the example prompts are read from the model definition, and the verified
 answers from Power BI's own export of them (the definition does not return the ones created in Power BI). What only you can configure
-there is **drafted** for you to paste, never written. **Every finding has a route**: *the app can fix it*, *you configure it in Prep data for AI*, *it is a Data Agent setting*, *it is
-changed in the Power BI service*, or *it is a process*, so you always see who can act on it.
+there is **drafted** for you to paste, never written. **Every finding has a route**: *the app can fix it*, *you configure it in Prep data for AI*, *you configure it in Power BI Desktop* (synonyms),
+*it is a Data Agent setting*, *it is changed in the Power BI service*, or *it is a process*, so you always see who can act on it.
 
 **2. Copilot readiness: you do not need 100 %.** The review ends with a verdict and a score out of 100, so that a long
 list of findings does not worry anyone. A few checks are **showstoppers**, and they are the basics: clear names and descriptions, the AI data
