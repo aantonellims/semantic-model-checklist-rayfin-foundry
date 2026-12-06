@@ -628,6 +628,34 @@ test('a question that asks for a percentage, answered with the fraction that the
   assert.equal(ask('Net sales increased by 25.52% in 2025.').verdict, 'partial', 'nor one that states it going the other way');
 });
 
+test('the order of two periods is the order of time, never of their text: months by name, a quarter across a new year, a month and its year', () => {
+  const question = (text) => ({ kind: 'answerable', text, referenceDax: 'EVALUATE ROW("Change", [Sales])' });
+  const dax = 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Period], "Sales", [Sales])';
+  const ask = (labels, figures, expected, text) => scoreQuestion({
+    question: question('How did sales change between the two periods?'), grounds: [table(['Change'], [expected])],
+    answer: { status: 'answered', result: table(['Period', 'Sales'], [labels[0], figures[0]], [labels[1], figures[1]]), text, dax },
+  }).verdict;
+  assert.equal(ask(['January', 'February'], [100, 120], 20, 'Sales rose by 20.'), 'pass', 'February comes after January');
+  assert.equal(ask(['January', 'February'], [100, 120], -20, 'Sales fell by 20.'), 'fail', 'figures that rose do not give a fall');
+  assert.equal(ask(['February', 'January'], [120, 100], 20, 'Sales rose by 20.'), 'pass', 'whatever the order of the rows');
+  assert.equal(ask(['Q4 2024', 'Q1 2025'], [2000, 1500], -500, 'Sales fell by 500.'), 'pass', 'the first quarter of a new year comes after the last of the old one');
+  assert.equal(ask(['Q4 2024', 'Q1 2025'], [2000, 1500], 500, 'Sales rose by 500.'), 'fail');
+  assert.equal(ask(['March 2025', 'April 2025'], [100, 130], 30, 'Sales rose by 30.'), 'pass', 'April comes after March');
+  assert.equal(ask(['2025-01-31', '2024-12-31'], [90, 100], -10, 'Sales fell by 10.'), 'pass', 'dates by their date');
+  assert.equal(ask(['East', 'West'], [100, 120], 20, 'Sales rose by 20.'), 'fail', 'labels that say no period give no order');
+});
+
+test('a share or a margin that the text states passes without a direction; a change and a value below zero need theirs', () => {
+  const ask = (text, expected, actual, question = 'What was the gross margin percentage for 2025?') => scoreQuestion({
+    question: { kind: 'answerable', text: question, asksPercentage: true }, grounds: [table(['Margin %'], ...expected.map((value) => [value]))],
+    answer: { status: 'answered', result: table(['Margin'], ...actual.map((value) => [value])), text },
+  }).verdict;
+  assert.equal(ask('The gross margin for 2025 is 25.5%.', [25.5], [0.255]), 'pass', 'a margin has no direction');
+  assert.equal(ask('The gross margin for 2025 is 25.5%.', [-25.5], [-0.255]), 'partial', 'a value below zero must say so');
+  assert.equal(ask('The margin was -25.5% in 2025.', [-25.5], [-0.255]), 'pass');
+  assert.equal(ask('Net sales changed by 25.5%.', [-25.5], [-0.255], 'What was the percentage change in net sales in 2025?'), 'partial', 'a change must say which way');
+});
+
 test('a change is believed from the text only in the right direction, from the right periods and the right measure: never a guess', () => {
   const question = { kind: 'answerable', text: 'How did the number of distinct orders change from 2024 to 2025?', referenceDax: 'EVALUATE ROW("Order count change", CALCULATE([Order Count], \'Date\'[Year] = 2025) - CALCULATE([Order Count], \'Date\'[Year] = 2024))' };
   const dax = 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], TREATAS({2024, 2025}, \'Date\'[Year]), "Distinct Orders", [Order Count])';
