@@ -636,6 +636,7 @@ test('a failed agent becomes an execution error that survives reload and cannot 
   assert.match(report.html, /Execution error/);
   assert.match(report.markdown, /Execution errors: 1/);
   assert.match(report.markdown, /Technical evidence/);
+  assert.match(report.markdown, /Pass 0 · Warn 0 · Fail 0 · N\/A 0/, 'the counter of manual verdicts, which no check gives any more, is left out when there is none');
   await assert.rejects(summarizeReview(ctx, id), /Run all checklist items/);
   assert.equal(rows.ReviewRun[0].status, 'partial');
 });

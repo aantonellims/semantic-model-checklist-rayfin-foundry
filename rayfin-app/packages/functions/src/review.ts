@@ -30,6 +30,7 @@ import { describeUsage, type TokenUsage } from './usage.js';
 import { claimSession, laneOf, releaseSession } from './session.js';
 import { DATA_ITEMS, DATA_STATE_ARTIFACT, holdsNoData, noDataVerdict, parseDataState, probeDataState, type DataState } from './dataState.js';
 import { noUsage } from './usage.js';
+import { BUILD_INFO } from './resources.generated.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
@@ -114,18 +115,19 @@ async function earlierReviews<T extends { id: string; status: string; modelUrl: 
   }
 }
 
-/** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential. */
+/** Reports whether Foundry is reachable and which checklist agents exist, without exposing any credential, and the commit these functions were built from. */
 export async function foundryStatus(ctx: StoreContext): Promise<string> {
   let model = '';
+  const build = { commit: BUILD_INFO.commit, time: BUILD_INFO.time };
   try {
     model = configuredModel(ctx);
     const client = foundryClient(ctx);
     const found = await existingAgents(client);
     const missing = Object.values(AGENT_NAMES).filter((name) => !found.includes(name));
-    return JSON.stringify({ ready: missing.length === 0, model, agents: found, missing, message: missing.length ? `Missing Foundry agents: ${missing.join(', ')}. Run the deployment script.` : '' });
+    return JSON.stringify({ ready: missing.length === 0, model, agents: found, missing, message: missing.length ? `Missing Foundry agents: ${missing.join(', ')}. Run the deployment script.` : '', build });
   } catch (error) {
     console.error('Foundry health check failed.');
-    return JSON.stringify({ ready: false, model, agents: [], missing: [], message: publicError(error) });
+    return JSON.stringify({ ready: false, model, agents: [], missing: [], message: publicError(error), build });
   }
 }
 

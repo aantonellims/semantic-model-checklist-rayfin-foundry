@@ -10,6 +10,9 @@ import { defineConfig } from 'vitest/config';
 import { resolve } from 'path';
 
 export default defineConfig({
+  define: {
+    __APP_BUILD__: JSON.stringify({ commit: 'abc1234', time: '2026-01-01T00:00:00.000Z' }),
+  },
   plugins: [
     react({
       useAtYourOwnRisk_mutateSwcOptions(options) {

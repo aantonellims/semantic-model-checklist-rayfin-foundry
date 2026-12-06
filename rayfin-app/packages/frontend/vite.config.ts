@@ -10,10 +10,22 @@ import { rayfinLocalDev } from '@microsoft/rayfin-local-dev/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type PluginOption } from 'vite';
 import license from 'rollup-plugin-license';
+import { spawnSync } from 'node:child_process';
 
 import { resolve } from 'path';
 
 const projectRoot = process.env.PROJECT_ROOT || import.meta.dirname;
+
+/** The commit the page is built from, shown in its header so that anyone can tell which version is deployed (the functions report theirs). */
+function buildStamp() {
+  const git = (args: string[]) => {
+    const result = spawnSync('git', args, { cwd: projectRoot, encoding: 'utf8' });
+    return result.status === 0 ? result.stdout.trim() : '';
+  };
+  const commit = git(['rev-parse', '--short=7', 'HEAD']);
+  const changed = commit !== '' && git(['status', '--porcelain', '--untracked-files=no']) !== '';
+  return { commit: commit ? `${commit}${changed ? '+changes' : ''}` : 'unknown', time: new Date().toISOString() };
+}
 
 // Dev-only middleware: makes the local Vite server compatible with browsers that
 // enforce Local Network Access (LNA) checks when a public origin (the Fabric portal)
@@ -50,6 +62,9 @@ const localNetworkAccessPlugin: PluginOption = {
 
 // https://vite.dev/config/
 export default defineConfig({
+  define: {
+    __APP_BUILD__: JSON.stringify(buildStamp()),
+  },
   plugins: [
     react(),
     tailwindcss(),

@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ReadinessCard } from '@/ReadinessCard';
 import { ProgressChip } from '@/ProgressChip';
-import { describeProgress, type Readiness, type ShowstopperEntry } from '@/review-data';
+import { describeProgress, earnsReason, type Readiness, type ShowstopperEntry } from '@/review-data';
 import { TierBadge } from '@/TierBadge';
 import { readiness as readinessOf } from '@/test/harness';
 
@@ -292,6 +292,15 @@ describe('what a warning or a failure counted as in place', () => {
     const chip = screen.getByText('95 % in place');
     expect(chip).toHaveAttribute('title', 'In place: tables 12 of 13, columns 81 of 83. This check earns 95 % of its points.');
     expect(describeProgress(progress)).toBe('tables 12 of 13, columns 81 of 83');
+  });
+
+  it('says why a check earns another share than what is in place: the half a warning keeps, or the most a warning or a failure earns', () => {
+    expect(earnsReason({ percent: 0, earns: 50 })).toBe(': a warning keeps at least half of them');
+    expect(earnsReason({ percent: 99, earns: 95 })).toBe(': a warning earns 95 % of them at most');
+    expect(earnsReason({ percent: 75, earns: 45 })).toBe(': a failure earns 45 % of them at most');
+    expect(earnsReason({ percent: 80, earns: 80 })).toBe('');
+    render(<ProgressChip progress={{ parts: [{ what: 'dimension tables', done: 0, of: 4 }], percent: 0, earns: 50 }} />);
+    expect(screen.getByText('0 % in place')).toHaveAttribute('title', 'In place: dimension tables 0 of 4. This check earns 50 % of its points: a warning keeps at least half of them.');
   });
 });
 

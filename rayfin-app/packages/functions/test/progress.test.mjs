@@ -100,6 +100,10 @@ test('the page and the reports say what was counted and what it earns, for a war
   assert.equal(progressLine('warn', stored), 'In place: tables 12 of 13, columns 81 of 83 (95 %). This check earns 95 % of its points.');
   assert.deepEqual(progressView('fail', serializeProgress([columns(3, 4)])), { parts: [columns(3, 4)], percent: 75, earns: 45 });
   assert.equal(progressView('warn', serializeProgress([columns(1, 4)])).earns, 50, 'and a warning that is little in place still earns its half');
+  // A share that differs from what is in place says why, so that "0 % in place, earns 50 %" does not read as a mistake.
+  assert.equal(progressLine('warn', serializeProgress([columns(0, 4)])), 'In place: columns 0 of 4 (0 %). This check earns 50 % of its points: a warning keeps at least half of them.');
+  assert.equal(progressLine('fail', serializeProgress([columns(3, 4)])), 'In place: columns 3 of 4 (75 %). This check earns 45 % of its points: a failure earns 45 % of them at most.');
+  assert.equal(progressLine('warn', serializeProgress([columns(99, 100)])), 'In place: columns 99 of 100 (99 %). This check earns 95 % of its points: a warning earns 95 % of them at most.');
   for (const status of ['pass', 'not_applicable', 'error', 'manual']) assert.equal(progressView(status, stored), undefined, status);
   assert.equal(progressView('warn', ''), undefined);
   assert.equal(progressLine('warn', null), '');

@@ -113,8 +113,16 @@ export function progressView(status: string, value: unknown): ProgressView | und
   return progress ? { parts: progress.map((part) => ({ ...part })), percent: progressPercent(progress), earns: Math.round(creditOf(status, progress) * 100) } : undefined;
 }
 
+/** Why a check earns another share than what is in place: a warning keeps at least half of its points and earns 95 % at most, a failure earns 45 % at most. */
+export function earnsReason(status: string, percent: number, earns: number): string {
+  if (status === 'warn' && earns > percent) return ': a warning keeps at least half of them';
+  if (status === 'warn' && earns < percent) return `: a warning earns ${Math.round(WARN_CEIL * 100)} % of them at most`;
+  if (status === 'fail' && earns < percent) return `: a failure earns ${Math.round(FAIL_CEIL * 100)} % of them at most`;
+  return '';
+}
+
 /** The same in one line, for the details of a finding and for the exported report. */
 export function progressLine(status: string, value: unknown): string {
   const view = progressView(status, value);
-  return view ? `In place: ${describeProgress(view.parts)} (${view.percent} %). This check earns ${view.earns} % of its points.` : '';
+  return view ? `In place: ${describeProgress(view.parts)} (${view.percent} %). This check earns ${view.earns} % of its points${earnsReason(status, view.percent, view.earns)}.` : '';
 }
