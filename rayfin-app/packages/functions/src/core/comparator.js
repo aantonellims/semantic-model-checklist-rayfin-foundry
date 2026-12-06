@@ -604,13 +604,14 @@ function directionOf(text, number) {
 
 /**
  * Whether a text states `value`, rounded as the text rounds it, and in the right direction: `right`, `wrong` (it states the size, but going the other way),
- * or `unstated` (it does not state it, or does not say which way).
- * @param {string} text @param {ReturnType<typeof writtenNumbers>} numbers @param {number} value @param {boolean} percent
+ * or `unstated` (it does not state it, or does not say which way). A value that has no direction (`directed` false: a share, a margin) only has to be stated.
+ * @param {string} text @param {ReturnType<typeof writtenNumbers>} numbers @param {number} value @param {boolean} percent @param {boolean} [directed]
  * @returns {'right' | 'wrong' | 'unstated'}
  */
-function statement(text, numbers, value, percent) {
+function statement(text, numbers, value, percent, directed = true) {
   const size = Math.abs(value);
   const candidates = numbers.filter((number) => number.percent === percent && Math.abs(number.value - size) <= 0.5 * 10 ** -number.decimals + 1e-9 * size);
+  if (!directed) return candidates.length ? 'right' : 'unstated';
   const ways = candidates.map((number) => directionOf(text, number));
   if (ways.some((way) => value === 0 || way === Math.sign(value))) return 'right';
   return ways.some((way) => way === -Math.sign(value)) ? 'wrong' : 'unstated';
@@ -622,6 +623,26 @@ const ASKS_CHANGE = /\b(?:chang|differ|increas|decreas|grow|grew|drop|fell|fall|
 const PERIOD_HEADER = /\b(?:year|quarter|month|week|day|date|period|fy)\b/i;
 const YEAR = /\b(?:19|20)\d{2}\b/g;
 const yearsOf = (/** @type {unknown} */ text) => [...new Set(String(text ?? '').match(YEAR) ?? [])];
+const MONTH_IN_LABEL = new RegExp(`\\b${MONTH_WORD}`, 'i');
+
+/**
+ * Where a period label sits in time, as a number that sorts the periods ("2024" 2024, "Q4 2024" before "Q1 2025", "March 2025" before "April 2025", a month
+ * name alone in the order of the year, a date by its date), or nothing for a label that says no period: the order of two periods is never the order of their text.
+ * @param {unknown} label
+ */
+function periodKey(label) {
+  const cell = normalizeCell(label);
+  if (typeof cell === 'number') return Number.isFinite(cell) ? cell * 10000 : null;
+  if (cell === null) return null;
+  const iso = /^(\d{4})-(\d{2})(?:-(\d{2}))?/.exec(cell);
+  if (iso) return Number(iso[1]) * 10000 + Number(iso[2]) * 100 + Number(iso[3] ?? 0);
+  const year = /\b((?:19|20)\d{2})\b/.exec(cell)?.[1];
+  const quarter = /\bq([1-4])\b/.exec(cell)?.[1];
+  const monthName = MONTH_IN_LABEL.exec(cell)?.[1];
+  const month = monthName ? MONTH_NAMES.findIndex((full) => full.slice(0, 3) === monthName.toLowerCase().slice(0, 3)) + 1 : 0;
+  if (!year && !quarter && !month) return null;
+  return Number(year ?? 0) * 10000 + (quarter ? Number(quarter) * 300 : month * 100);
+}
 
 /**
  * The two figures of a change, from the earlier period to the later one, as the query returned them: two rows with a period column (a year, a quarter), or one
@@ -631,7 +652,6 @@ const yearsOf = (/** @type {unknown} */ text) => [...new Set(String(text ?? '').
  * @returns {{ from: number, to: number, column: string }[]}
  */
 function changeFigures(actual, asked) {
-  const natural = (/** @type {string} */ a, /** @type {string} */ b) => a.localeCompare(b, undefined, { numeric: true });
   const namesAsked = (/** @type {string} */ label) => asked.length < 2 || asked.some((year) => label.includes(year));
   /** @type {{ from: number, to: number, column: string }[]} */
   const found = [];
@@ -639,8 +659,9 @@ function changeFigures(actual, asked) {
     const period = actual.columns.findIndex((header) => PERIOD_HEADER.test(cleanColumnName(header)));
     if (period < 0) return found;
     const labels = actual.display.map((row) => labelText(row[period]));
-    if (labels[0] === labels[1] || !labels.every(namesAsked)) return found;
-    const [first, second] = natural(labels[0], labels[1]) <= 0 ? [0, 1] : [1, 0];
+    const keys = labels.map(periodKey);
+    if (keys[0] === null || keys[1] === null || keys[0] === keys[1] || !labels.every(namesAsked)) return found;
+    const [first, second] = /** @type {number} */ (keys[0]) < /** @type {number} */ (keys[1]) ? [0, 1] : [1, 0];
     actual.columns.forEach((header, index) => {
       if (index === period || !actual.numeric[index] || PERIOD_HEADER.test(cleanColumnName(header))) return;
       const from = actual.rows[first][index];
@@ -654,9 +675,9 @@ function changeFigures(actual, asked) {
       .filter(({ index }) => actual.numeric[index] && typeof actual.rows[0][index] === 'number');
     // Only the two figures: a third number next to them (a change of its own) is the answer's to give, and the comparison above has judged it.
     if (figures.length !== 2) return found;
-    const periods = figures.map(({ header }) => yearsOf(header));
-    if (!periods.every((years) => years.length === 1) || periods[0][0] === periods[1][0] || !figures.every(({ header }) => namesAsked(header))) return found;
-    const [first, second] = natural(periods[0][0], periods[1][0]) <= 0 ? [figures[0], figures[1]] : [figures[1], figures[0]];
+    const keys = figures.map(({ header }) => periodKey(header.replace(/[^\p{L}\p{N}\s-]/gu, ' ')));
+    if (keys[0] === null || keys[1] === null || keys[0] === keys[1] || !figures.every(({ header }) => namesAsked(header))) return found;
+    const [first, second] = /** @type {number} */ (keys[0]) < /** @type {number} */ (keys[1]) ? [figures[0], figures[1]] : [figures[1], figures[0]];
     found.push({ from: /** @type {number} */ (actual.rows[0][first.index]), to: /** @type {number} */ (actual.rows[0][second.index]), column: `${first.header}, ${second.header}` });
   }
   return found;
@@ -682,7 +703,10 @@ function statedInText({ question, grounds, answer, best, tolerance }) {
   const unit = comparison.unitMismatch;
   if (question.asksPercentage && unit?.factor === 0.01 && comparison.scaledThroughout && !comparison.missingColumns.length && comparison.orderOk !== false) {
     const percentages = /** @type {number[]} */ (comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.expected)).filter((value) => typeof value === 'number'));
-    if (percentages.length && percentages.every((value) => statement(text, numbers, value, true) === 'right')) {
+    // A share or a margin has no direction: only a change, or a value below zero, has to be stated going the right way.
+    const directed = ASKS_CHANGE.test(question.text ?? '');
+    const said = (/** @type {number} */ value) => statement(text, numbers, value, true, directed || value < 0);
+    if (percentages.length && percentages.every((value) => said(value) === 'right')) {
       const figures = /** @type {number[]} */ (comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.actual)).filter((value) => typeof value === 'number'));
       return { verdict: 'pass', score: SCORES.pass, comparison: { ...comparison, stated: { kind: 'percentage', figures, value: percentages[0], inText: true } }, groundIndex: best.groundIndex };
     }
