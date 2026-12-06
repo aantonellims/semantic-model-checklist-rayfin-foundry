@@ -594,6 +594,8 @@ const TERM_FIX_RULE = 'A term resolves when the model says what to do with it; a
 const VERIFIED_ANSWER_DRAFTS: ReadonlySet<string> = new Set(['i24', 'i25', 'i26', 'i27']);
 /** The check of the common questions: they are kept as trigger phrases of verified answers, because no editor of the service writes example prompts. */
 const COMMON_QUESTIONS_ITEM = 'i23';
+/** The check of synonyms: Power BI Desktop's Properties pane has the Synonyms box; Prep data for AI and the service's Properties pane have none (seen 2026-12-06). */
+const SYNONYMS_ITEM = 'i10';
 
 /**
  * What a rule for the assistant (a description that says how to use an object, or a line of the AI instructions) does when a question leaves a choice open: an assistant
@@ -620,6 +622,9 @@ function draftRules(itemId: string, route: Route): string {
   if (itemId === COMMON_QUESTIONS_ITEM) {
     return ' Prep data for AI has no editor for example prompts (its features are the AI data schema, verified answers and AI instructions): never write a step that opens one. Draft the common questions as trigger phrases of verified answers (target Verified answers): the steps say to open a report on this model in edit mode, select the visual that answers a question, choose Set up a verified answer in the three-dot menu of the visual, add the questions it answers as trigger phrases and select Apply. A question that no visual of the model\'s reports answers yet goes in the warnings: it needs a visual first. When the verified answers could not be read, the questions are a list to compare with the trigger phrases that may already exist: the first step says to open Prep data for AI > Verified answers and add only the questions that no existing answer covers.';
   }
+  if (itemId === SYNONYMS_ITEM) {
+    return ' Prep data for AI has no synonyms editor (its features are the AI data schema, verified answers and AI instructions), and neither has the Properties pane of the Power BI service: never write a step that opens one there. Synonyms are added in Power BI Desktop: in Model view, select the table, column or measure and type the terms, separated by commas, in the Synonyms box of the Properties pane, then save the model or publish it again. Draft the terms object by object (target Synonyms), with those steps; never Q&A setup or linguistic tuning.';
+  }
   if (route === 'data-agent') {
     return ' For a semantic model, a Data Agent supports table selection and agent-level instructions only: never draft data source instructions, a data source description or example queries for it, and never put a rule about this model (a measure to use, a column, a date default, a term tied to a measure) in the Data Agent instructions, which its DAX generation does not read: say in the warnings that such a rule belongs in Prep data for AI. A draft of the agent-level instructions or of the publishing description is the complete text of that one field when the technical details quote all of its current text: keep what it says that is right (audience, tone, response rules, out-of-scope message) and add what the finding needs. When they quote only some of its lines, draft the change as exact edits instead (each line to delete, as it is, then each line to add), with steps that say to keep every other line: never a step that replaces the whole field. A draft of the publishing description (the checks of the description and of the publishing instructions) uses the target Data Agent publishing description, never Data Agent instructions, which is another field.';
   }
@@ -635,7 +640,7 @@ export interface DraftText { target: string; title: string; text: string; steps:
 /** One exact-string replacement made on the working copy: the proposal is these, replayed on the live definition by whoever applies it. */
 export interface ProposedOp { path: string; oldStr: string; newStr: string; replaceAll: boolean }
 
-const DRAFT_TARGETS = ['AI instructions', 'AI data schema', 'Verified answers', 'Example prompts', 'Data Agent instructions', 'Data Agent publishing description', 'Other'];
+const DRAFT_TARGETS = ['AI instructions', 'AI data schema', 'Synonyms', 'Verified answers', 'Example prompts', 'Data Agent instructions', 'Data Agent publishing description', 'Other'];
 
 function readDraft(args: Record<string, unknown>): DraftText {
   const target = requiredText(args.target, 'target', 60);

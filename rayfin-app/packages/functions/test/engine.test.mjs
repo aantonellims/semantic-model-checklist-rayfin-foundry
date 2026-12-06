@@ -855,6 +855,20 @@ test('the common questions are drafted as trigger phrases of verified answers, n
   assert.match(sent[0], /choose Set up a verified answer in the three-dot menu of the visual, add the questions it answers as trigger phrases and select Apply/);
 });
 
+test('synonyms are drafted for the Synonyms box of Power BI Desktop, never for a Prep data for AI screen that has no synonyms editor', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    return respond([tool('finish_draft', { ...draft, target: 'Synonyms' })]);
+  };
+  const synonyms = await proposeFix(client, proposal({ item: { id: 'i10', text: 'Add synonyms in Power BI Desktop for commonly used alternative terms the users may use', critical: false } }));
+  assert.equal(synonyms.draft.target, 'Synonyms', 'a draft of synonyms names where they go');
+  assert.match(sent[0], /Prep data for AI has no synonyms editor .* and neither has the Properties pane of the Power BI service: never write a step that opens one there\./);
+  assert.match(sent[0], /in Model view, select the table, column or measure and type the terms, separated by commas, in the Synonyms box of the Properties pane/);
+  assert.match(foundryGuidance('i10').how, /Recommend synonyms where Power BI lets the owner add them: the Synonyms box of the Properties pane in Power BI Desktop's Model view/);
+  assert.doesNotMatch(foundryGuidance('i10').how, /Recommend synonyms for the AI data schema in Prep data for AI/);
+});
+
 test('a draft must name where it is pasted and how: a malformed draft is refused and the agent can correct it', async () => {
   const sent = [];
   let round = 0;
@@ -867,7 +881,7 @@ test('a draft must name where it is pasted and how: a malformed draft is refused
     return respond([tool('finish_draft', draft)]);
   };
   const result = await proposeFix(client, proposal({ item: settingItem }));
-  assert.match(sent[1], /target must be one of: AI instructions, AI data schema, Verified answers/);
+  assert.match(sent[1], /target must be one of: AI instructions, AI data schema, Synonyms, Verified answers/);
   assert.match(sent[2], /needs 2 to 5 short steps/);
   assert.match(sent[3], /text must be non-empty text of at most 10000 characters/);
   assert.deepEqual(result.draft, draft);

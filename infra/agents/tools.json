@@ -144,11 +144,11 @@
     {
       "type": "function",
       "name": "finish_draft",
-      "description": "For a setting the user configures in Power BI (AI instructions, AI data schema and synonyms, verified answers, example prompts) or in the Data Agent: return a paste-ready draft instead of editing files. Terminal: do not edit anything afterwards.",
+      "description": "For a setting the user configures in Power BI (AI instructions, AI data schema, synonyms in Power BI Desktop, verified answers, example prompts) or in the Data Agent: return a paste-ready draft instead of editing files. Terminal: do not edit anything afterwards.",
       "parameters": {
         "type": "object",
         "properties": {
-          "target": { "type": "string", "enum": ["AI instructions", "AI data schema", "Verified answers", "Example prompts", "Data Agent instructions", "Other"], "description": "Where the user pastes it" },
+          "target": { "type": "string", "enum": ["AI instructions", "AI data schema", "Synonyms", "Verified answers", "Example prompts", "Data Agent instructions", "Data Agent publishing description", "Other"], "description": "Where the user pastes it" },
           "title": { "type": "string", "description": "Short title, max 100 characters" },
           "text": { "type": "string", "description": "The complete text to paste (AI instructions: at most 10,000 characters)" },
           "steps": { "type": "array", "items": { "type": "string" }, "maxItems": 6, "description": "2 to 5 short steps that say where to paste it in Power BI" },

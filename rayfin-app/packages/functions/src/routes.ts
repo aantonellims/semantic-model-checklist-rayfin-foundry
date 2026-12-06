@@ -29,8 +29,8 @@ function itemNumber(itemId: string): number {
 
 /**
  * The route of a checklist item. Names, descriptions, summarization and measures are TOM metadata that a definition edit can change.
- * AI instructions, the AI data schema with its synonyms, verified answers and example prompts are configured by the user in Power BI's
- * "Prep data for AI", and the Data Agent's own settings in the Data Agent: the app may only draft them.
+ * AI instructions, the AI data schema, verified answers and example prompts are configured by the user in Power BI's "Prep data for AI" (synonyms in
+ * the Synonyms box of Power BI Desktop's Properties pane), and the Data Agent's own settings in the Data Agent: the app may only draft them.
  * A check whose fix is a definition change but which the agent judged not fixable that way is a process step, and so is a check
  * for which no definition change counts as a fix at all (see core/fixContracts.js): the agent's word is never enough.
  */

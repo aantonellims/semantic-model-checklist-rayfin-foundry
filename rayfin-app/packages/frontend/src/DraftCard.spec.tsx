@@ -50,6 +50,12 @@ describe('the draft card', () => {
     expect(within(steps).getAllByRole('listitem').map((item) => item.textContent)).toEqual(draft().steps);
   });
 
+  it('sends synonyms to Power BI Desktop, never to Prep data for AI, which has no synonyms editor', () => {
+    render(<DraftCard draft={draft({ target: 'Synonyms' })} settingsUrl={SETTINGS} />);
+    expect(screen.queryByRole('link', { name: /Open Prep data for AI/ })).toBeNull();
+    expect(screen.getByText('Add them in Power BI Desktop: in Model view, the Synonyms box of the Properties pane. Prep data for AI has no synonyms editor.')).toBeVisible();
+  });
+
   it('has no diff and nothing to download', () => {
     render(<DraftCard draft={draft()} settingsUrl={SETTINGS} />);
     expect(screen.queryByRole('button', { name: /Download/ })).toBeNull();
