@@ -1480,6 +1480,14 @@ describe('the confirmation before the app writes to the model', () => {
     expect(within(dialog).getByText(/Some of these can change numbers or break reports that use these names\. You agreed to this when you selected them\./)).toBeVisible();
     expect(within(within(dialog).getByRole('list', { name: 'Changes that will be applied' })).getAllByRole('listitem')).toHaveLength(2);
     expect(within(dialog).getByText('It writes your 2 changes to the model.')).toBeVisible();
+    expect(within(dialog).queryByText(/go(es)? out of date/)).toBeNull();
+  });
+
+  it('says before the apply which other proposals of the page it puts out of date, those that are already out of date left out', async () => {
+    await ready(withProposals(proposal(), reviewProposal(), draftProposal(), proposal({ id: 'p-i11', itemId: 'i11', title: 'Set default labels', stale: true })));
+    fireEvent.click(bar().getByRole('button', { name: 'Back up and apply 1 change' }));
+    const dialog = screen.getByRole('dialog', { name: 'Back up and apply 1 change to “Sales model”?' });
+    expect(within(dialog).getByText('Afterwards the model is a new version, so the other 2 proposals on this page (i17, i30) go out of date: propose them again before you use them.')).toBeVisible();
   });
 
   it('keeps the confirm button off until the name is typed exactly, capital letters included, and ignores spaces around it', async () => {

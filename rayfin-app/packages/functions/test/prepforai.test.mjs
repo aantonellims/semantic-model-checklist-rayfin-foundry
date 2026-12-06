@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { PREP_FOR_AI_ITEMS, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects, triggerOverlaps, usesCopilotTooling } from '../dist/prepForAi.js';
+import { PREP_FOR_AI_ITEMS, aiSchemaSelection, describePrepForAi, fixableInDefinition, readPrepForAi, scanModelObjects, triggerOverlaps, usesCopilotTooling } from '../dist/prepForAi.js';
 import { FOUNDRY_OVERRIDES, foundryGuidance } from '../dist/foundryGuidance.js';
 import { reviewPrompt, reviewSection } from '../dist/engine.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -293,7 +293,19 @@ test('the AI schema is summarised with its exclusions, synonym coverage and the 
   assert.match(digest, /Tables without synonyms: Business Measures, Date\./);
   assert.match(digest, /- Lines: columns 2\/2 \(Manufacturer, LineID\); measures 0\/0/);
   assert.match(digest, /- Business Measures: columns 0\/0; measures 2\/3 \(Total Sales, Quantity\)/);
-  assert.match(digest, /Hidden in the model \(isHidden\) but not excluded from the AI schema: Lines\[Manufacturer\], Business Measures\[Total Sales\]\./);
+  assert.match(digest, /Hidden in the model \(isHidden\) and selected for the AI all the same \(Visible in this selection, so the AI uses them although reports do not show them\): Lines\[Manufacturer\], Business Measures\[Total Sales\]\./);
+  assert.doesNotMatch(digest, /left to the default in this selection \(Auto/, 'nothing hidden in the model is left to the default here');
+});
+
+test('a field hidden in the model is said apart by how the selection keeps it: selected, or left to the default', () => {
+  const files = new Map(configured);
+  files.set('Copilot/schema.json', json({ ...schema, tables: schema.tables.map((table) => (table?.id === 't1'
+    ? { ...table, columns: [{ name: 'Manufacturer', visibility: 'Auto', synonyms: [] }, { name: 'LineID', visibility: 'Visible', synonyms: [] }] } : table)) }));
+  const digest = describePrepForAi(files);
+  assert.match(digest, /Hidden in the model \(isHidden\) and selected for the AI all the same \(Visible in this selection, so the AI uses them although reports do not show them\): Business Measures\[Total Sales\]\./);
+  assert.match(digest, /Hidden in the model \(isHidden\) and left to the default in this selection \(Auto, not excluded\): Lines\[Manufacturer\]\./);
+  assert.match(digest, /- Lines: columns 2\/2 \(Manufacturer, LineID\); measures 0\/0/, 'what is not excluded is read as before, as the AI context reads it');
+  assert.equal(aiSchemaSelection(files).tables.get('lines').columns.get('manufacturer').excluded, false);
 });
 
 test('the TMDL scan reads hidden flags in every spelling, quoted names, fenced expressions and CRLF files, and finds the model features', () => {
@@ -447,7 +459,7 @@ test('objects renamed after the AI schema was saved are matched by id: current n
   assert.match(digest, /3 objects have an older name in the file than in the model \(renamed since the selection was saved; matched by id\)/);
   assert.match(digest, /table Factories is now Plants/);
   assert.match(digest, /Factories\[Name\] is now Plants\[Plant Name\]/);
-  assert.match(digest, /Hidden in the model \(isHidden\) but not excluded from the AI schema: Plants\[Plant Name\]\./);
+  assert.match(digest, /Hidden in the model \(isHidden\) and selected for the AI all the same \(Visible in this selection, so the AI uses them although reports do not show them\): Plants\[Plant Name\]\./);
   assert.match(digest, /- Plants: columns 1\/2 \(Plant Name\); measures 1\/1 \(Plant Count\)/);
   assert.doesNotMatch(digest, /- Factories:/);
   const problems = /Field problems: (.*)/.exec(digest)?.[1] ?? '';

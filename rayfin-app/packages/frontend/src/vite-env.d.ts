@@ -16,3 +16,6 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
+
+/** The commit the page was built from (`unknown` outside a Git checkout, `+changes` with uncommitted changes) and when: set by vite.config.ts. */
+declare const __APP_BUILD__: { readonly commit: string; readonly time: string };

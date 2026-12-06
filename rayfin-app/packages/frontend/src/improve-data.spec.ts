@@ -381,7 +381,7 @@ describe('the rules the page applies', () => {
     expect(checksToRunAgain([left, { status: 'pass', headline: 'Fine' }, left, { status: 'error', headline: 'The check could not run.' }])).toBe(2);
   });
 
-  it('runs again, after a change of a measure, the open checks of measure values that name it, and only those', () => {
+  it('runs again, after a change of a measure, the checks of measure values that name it, passing ones included, and only those', () => {
     const fix = { itemId: 'i57', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'dax', risk: 'review' as const, object: '[Sales Previous Year], [Sales Year over Year]', note: '' }] };
     const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
     const findings = [
@@ -389,12 +389,30 @@ describe('the rules the page applies', () => {
       finding('i69', 'fail', 'Year filters break `Sales Previous Year` and both year-over-year measures.'),
       finding('i73', 'warn', 'The prior-year comparison is wrong: SALES PREVIOUS YEAR returns blank.'),
       finding('i71', 'pass', 'Sales Previous Year returns plausible values.'),
+      finding('i67', 'pass', 'Total Sales returns BLANK where there are no sales.'),
+      finding('i58', 'not_applicable', 'Sales Previous Year divides nothing.'),
       finding('i74', 'warn', 'Total Sales took 2 seconds.'),
       finding('i32', 'fail', 'Sales Previous Year overlaps with Sales Year over Year.'),
     ];
-    expect(affectedChecks([fix], findings)).toEqual(['i57', 'i69', 'i73']);
+    // A pass measured on the old expression no longer says anything about the new one; a check that names another measure, or that is not about values, stays.
+    expect(affectedChecks([fix], findings)).toEqual(['i57', 'i69', 'i73', 'i71']);
     const describe = { itemId: 'i09', ops: [{ path: 'definition/tables/Sales.tmdl', kind: 'description', risk: 'safe' as const, object: '[Sales Previous Year]', note: '' }] };
     expect(affectedChecks([describe], findings)).toEqual(['i09']);
+  });
+
+  it('runs again, after the date table is marked, every open check of measure values: time intelligence returns other values without a change of its DAX', () => {
+    const finding = (itemId: string, status: string, evidence: string) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+    const findings = [
+      finding('i57', 'fail', 'Sales Previous Year is blank for 2025.'),
+      finding('i65', 'warn', 'Date[Date] is not marked as the key of the Date table.'),
+      finding('i69', 'pass', 'Ratios recompute at totals.'),
+      finding('i77', 'warn', 'Northeast is in two columns.'),
+      finding('i09', 'warn', 'Three measures have no description.'),
+    ];
+    const mark = { itemId: 'i65', ops: [{ path: 'definition/tables/Date.tmdl', kind: 'key', risk: 'review' as const, object: 'Date[Date]', note: '' }] };
+    expect(affectedChecks([mark], findings)).toEqual(['i65', 'i57', 'i77']);
+    const category = { itemId: 'i65', ops: [{ path: 'definition/tables/Date.tmdl', kind: 'dataCategory', risk: 'safe' as const, object: "'Date'", note: '' }] };
+    expect(affectedChecks([category], findings)).toEqual(['i65', 'i57', 'i77']);
   });
 
   it('runs again, after a new name or description, the open checks of how questions find a field that name the column or measure it changes', () => {

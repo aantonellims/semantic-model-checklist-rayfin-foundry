@@ -306,6 +306,28 @@ test('the rules that decide a status say that a result which looks wrong only be
   // A measure and a column of a dimension that share a meaning are routed by what the question is about, never by asking.
   assert.match(foundryGuidance('i75').how, /When the candidates are a measure and a column of a dimension that share a meaning .* the fix is a route in their two descriptions: the measure answers the questions about the facts .* the column the questions about the member itself .*; never recommend that the assistant ask about it\./);
   assert.match(foundryGuidance('i77').how, /A term that equals one value of one column resolves, even when it also appears inside longer values of another column/);
+  // The same model text is judged the same way by every check: a description that names a column for a use is the default for it (i75, i77, the fix rules).
+  assert.match(foundryGuidance('i77').how, /or a description of one of the columns that names it for the use the question makes, such as a region "used for regional sales reporting": that column is the default, and the term resolves to it, as in the check of questions answered badly, i75\)/);
+  assert.match(foundryGuidance('i77').how, /never recommend asking about a choice that a default settles, nor both a default and a question for the same choice/);
+  assert.match(foundryGuidance('i34').how, /clarification-asking rules \(only for a choice that changes the answer and that nothing settles: .* state that default instead of asking, and never recommend both a default and a question for the same choice\)/);
+  assert.doesNotMatch(foundryGuidance('i34').how, /for example for the location when asked about product sales/);
+  // An overlap of measures is one that nothing settles: names and descriptions that say what each is for settle it, as for the duplicate measures (i15).
+  assert.match(foundryGuidance('i32').how, /a name or a description that says what each one is for .* settles it, as in the check of duplicate measures \(i15\), and so does a sensible default .*; instructions that only repeat such descriptions add nothing\. pass = a preference is stated for every overlap, or the names and descriptions settle them all/);
+  assert.match(foundryGuidance('i32').how, /draft the mapping with real measure names, for the overlaps that nothing settles only/);
+  // No report connected: nothing to move, as nothing to title (i79).
+  assert.match(foundryGuidance('i14').how, /No report connected to this model = not_applicable \(say how many reports were inspected\), as for the check of visual titles \(i79\)/);
+  // A template without data called "not applicable" by the check of metric preferences (2026-12-06): an overlap is in the definitions, so the DAX decides when no query can.
+  assert.match(foundryGuidance('i32').how, /When a query cannot tell \(the tables hold no rows, or both measures return BLANK\), compare their DAX instead: the same calculation is a duplicate, and a different filter, date window, aggregation, base column or table makes an overlap; a model without data is never a reason for not_applicable/);
+  // The fallback of Direct Lake, as Microsoft Learn describes it (How Direct Lake works): none on OneLake, and Automatic is the production setting on SQL endpoints.
+  assert.match(foundryGuidance('i04').how, /Direct Lake on OneLake .* never falls back to DirectQuery: fallback and the DirectLakeBehavior setting concern Direct Lake on SQL analytics endpoints only, where Automatic, the default, is what Microsoft recommends in production and DirectLakeOnly is for development, so neither setting is a gap\./);
+  assert.match(foundryGuidance('i04').how, /V-Order and the sizes of the files are properties of the Delta tables, outside the model: when nothing in this run shows them, .*record not_applicable with a headline that says they could not be read here/);
+  // A time-intelligence measure broken by an unmarked Date table: the marking (i65) is the fix of the cause, and DAX only for what stays wrong once it is marked.
+  assert.match(foundryGuidance('i57').how, /because the Date table is not marked as a date table .* its cause is the marking, the finding of the check of the Date table \(i65\), whose fix corrects every time-intelligence measure at once without changing its DAX\./);
+  assert.match(foundryGuidance('i57').how, /recommend marking it first \(i65\), and give a DAX change only for what stays wrong once it is marked .*: never a REMOVEFILTERS of the Date table added to each measure as the fix\./);
+  assert.match(foundryGuidance('i65').how, /say that marking the table fixes that measure without a change of its DAX \(the numbers stay in i57\), so that the owner applies the marking first/);
+  assert.match(foundryGuidance('i79').how, /No connected report = not_applicable/);
+  // The reason for selecting the dependencies is Microsoft's guidance for data agents, not the engine, which computes the measures anyway.
+  assert.match(foundryGuidance('i18').how, /semantic model best practices for data agents \(https:\/\/learn\.microsoft\.com\/fabric\/data-science\/semantic-model-best-practices\) ask to include the dependent objects .* never present the engine's behaviour as a reason that the gap does not matter/);
   assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
   assert.match(foundryGuidance('i71').how, /warn = at least one but fewer than half of them end in an error, come back empty or are implausible/, 'no bad query at all is a pass, not a warning');
@@ -803,6 +825,8 @@ test('an AI-instructions draft asks only about what changes the answer and nothi
   const clarify = /A rule that tells the assistant what to do with a term \(in a description or in the AI instructions\) asks for clarification only about a choice that changes the answer and that nothing settles: when a description of the model already names the field or the measure for a use .* that is the default for the use, and the other one is named for the questions about it\. Never make the assistant ask about what a sensible default settles: a growth rate is a percentage unless the question asks for an amount, \\"how much did it change\\" asks for an amount, a top N includes the ties at its edge/;
   assert.match(sent[0], clarify);
   assert.match(sent[0], /never restate a rule of another theme in other words \(a time-period default, a metric route\): follow it, so that the instructions never say one thing two ways/);
+  // The draft that asked about the region next to the region default it set (2026-12-06): a default answers its choice, and a rule names the choice it is about.
+  assert.match(sent[0], /A line that states a default never comes with a question about the same choice \(\\"ask whether \.\.\. only when \.\.\.\\"\): the default is the answer to it\. Never write a general line that tells the assistant to ask whenever something is ambiguous: a clarification rule names the one choice it is about\./);
   assert.doesNotMatch(sent[0], /A rolling window that a line defines/, 'the example of a rolling window belongs to the time-period draft');
   sent.length = 0;
   await proposeFix(client, proposal({ item: { id: 'i31', text: 'Specify time period definitions', critical: false } }));
@@ -1169,7 +1193,12 @@ test('the summary prompt gives the route of every finding that asks for action a
   assert.match(prompt, /The tier says how much a check weighs on enabling the model for Copilot: SHOWSTOPPER/);
   assert.match(prompt, /strongly recommended \(important, and worth doing early, but never required: many models answer well without it/);
   assert.match(prompt, /It can when no SHOWSTOPPER fails, even if other items still need work/);
-  assert.match(prompt, /it has to be fixed first, or checked and marked done by the reviewer once they are sure of it/, 'a showstopper that fails can be fixed, or checked by the person: the summary says both');
+  assert.match(prompt, /each is worth fixing first \(that is, fixed, or checked and marked done by the reviewer once they are sure of it\)/, 'a showstopper that fails can be fixed, or checked by the person: the summary says both');
+  // The approval never blocks (readiness.ts): the summary must not say otherwise next to a card that says "nothing here stops you".
+  assert.match(prompt, /SHOWSTOPPER \(a showstopper that fails is worth fixing first, because the answers it touches can be wrong or misleading; it never blocks the approval, which stays the owner's decision\)/);
+  assert.match(prompt, /nor that a showstopper "must" be fixed before the model can be enabled/);
+  assert.doesNotMatch(prompt, /stops the approval|once that is done the model can be enabled/);
+  assert.match(prompt, /What this run could not read or assess .* is a limit of the run, not an action: leave it out of the actions and the quick wins\./);
   assert.match(prompt, /a calm and practical tone: say what already works before what to fix/);
   for (const heading of ['### Verdict', '### Top 5 actions', '### Quick wins', '### What the app can fix for you', '### What you set in Prep data for AI', '### Changes only the Power BI service can make']) {
     assert.ok(prompt.includes(heading), heading);

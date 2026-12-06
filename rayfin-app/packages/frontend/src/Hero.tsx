@@ -1,6 +1,6 @@
 import { BadgeCheck, Eye, ListChecks, LoaderCircle, ShieldCheck } from 'lucide-react';
 import { useId } from 'react';
-import type { FoundryHealth } from '@/review-data';
+import { versionLine, type FoundryHealth } from '@/review-data';
 
 type Props = { health?: FoundryHealth; ready: boolean; total: number };
 
@@ -81,6 +81,7 @@ export function Hero({ health, ready, total }: Props) {
             </p>
           )}
           <p className="mt-2.5 text-xs leading-relaxed text-sky-100/80">No GitHub account or Copilot subscription is needed. The agents, model, and skills are provisioned by the deployment.</p>
+          <p className="mt-1.5 font-mono text-[11px] text-sky-100/70" title={`Page built ${__APP_BUILD__.time}${health?.build ? `, functions built ${health.build.time}` : ''}`}>{versionLine(__APP_BUILD__, health?.build)}</p>
         </section>
       </div>
     </header>

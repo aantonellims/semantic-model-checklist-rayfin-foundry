@@ -25,7 +25,7 @@ The app builds one task per step of at most three items of a checklist section, 
 
 The column *What the Improve page can propose* says which changes to the model definition count as a fix of the item (see [What counts as a fix of a check](architecture.md#what-counts-as-a-fix-of-a-check)): a proposal that changes anything else, or nothing of the kind, is not offered.
 
-The column *Tier* says how much the item weighs on enabling the model for Copilot: a **showstopper** must be right and stops the final approval while it fails, **important** and **nice to have** items only move the score, and a few important ones are **strongly recommended**, never required. See [Copilot readiness](readiness.md).
+The column *Tier* says how much the item weighs on enabling the model for Copilot: a **showstopper** is worth fixing first (while it fails it holds the score below High, but it never stops the final approval), **important** and **nice to have** items only move the score, and a few important ones are **strongly recommended**, never required. See [Copilot readiness](readiness.md).
 
 | Item | Section | Tier | Checklist item (as served) | How the agent verifies it | Evidence source | What the Improve page can propose | Limit stated in the finding |
 |---|---|:---:|---|---|---|---|---|

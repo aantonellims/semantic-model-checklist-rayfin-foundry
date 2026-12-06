@@ -703,12 +703,17 @@ function describeSchema(tables: SchemaTable[], objects: ModelObjects, source: Pr
   if (measures.length) lines.push(`  Measures without synonyms: ${noSynonyms.length ? names(noSynonyms, 25) : 'none'}.`);
   const tablesWithoutSynonyms = view.filter((entry) => notExcluded(entry.table) && !entry.table.synonyms).map((entry) => entry.name);
   lines.push(`  Tables without synonyms: ${tablesWithoutSynonyms.length ? names(tablesWithoutSynonyms, 20) : 'none'}.`);
-  const modelHidden = view.flatMap((entry) => [
-    ...(entry.hidden && notExcluded(entry.table) ? [`table ${entry.name}`] : []),
-    ...entry.columns.filter((column) => notExcluded(column.object) && column.hidden).map((column) => label({ table: entry.name, name: column.name })),
-    ...entry.measures.filter((measure) => notExcluded(measure.object) && measure.hidden).map((measure) => label({ table: entry.name, name: measure.name })),
+  // Hidden in the model and kept in the selection, said by how it is kept: one line that called them all "not excluded", next to a line about what
+  // follows the model, let an agent read five selected columns as unselected on one run in three of an unchanged model (2026-12-06).
+  const hiddenWith = (keep: (object: SchemaObject) => boolean) => view.flatMap((entry) => [
+    ...(entry.hidden && keep(entry.table) ? [`table ${entry.name}`] : []),
+    ...entry.columns.filter((column) => column.hidden && keep(column.object)).map((column) => label({ table: entry.name, name: column.name })),
+    ...entry.measures.filter((measure) => measure.hidden && keep(measure.object)).map((measure) => label({ table: entry.name, name: measure.name })),
   ]);
-  lines.push(`  Hidden in the model (isHidden) but not excluded from the AI schema: ${modelHidden.length ? names(modelHidden, 25) : 'none'}.`);
+  const selectedHidden = hiddenWith((object) => object.visibility === 'Visible');
+  const defaultHidden = hiddenWith((object) => object.visibility === 'Auto');
+  lines.push(`  Hidden in the model (isHidden) and selected for the AI all the same (Visible in this selection, so the AI uses them although reports do not show them): ${selectedHidden.length ? names(selectedHidden, 25) : 'none'}.`);
+  if (defaultHidden.length) lines.push(`  Hidden in the model (isHidden) and left to the default in this selection (Auto, not excluded): ${names(defaultHidden, 25)}.`);
   // An object that the selection does not list follows the model: a measure that is visible in the model is available to the AI, and never in doubt.
   const listed = new Set(view.flatMap((entry) => [
     `table|${lower(entry.name)}`,

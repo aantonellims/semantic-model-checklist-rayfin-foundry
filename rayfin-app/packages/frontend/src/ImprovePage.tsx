@@ -1,7 +1,7 @@
 import { LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import {
-  affectedChecks, checksToRunAgain, choiceKey, groupProposalsBySection, isOutOfDateCheck, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
+  affectedChecks, afterApply, checksToRunAgain, choiceKey, groupProposalsBySection, isOutOfDateCheck, isSelected, keptChoices, plural, proposalAnchor, reportsCaution, RISK_TEXT, selectedProposals, settingsUrlOf, type BackupInfo, type Choices, type Proposal,
 } from '@/improve-data';
 import { ApplyBar } from '@/improve/ApplyBar';
 import { BackupsCard } from '@/improve/BackupsCard';
@@ -198,6 +198,7 @@ function ImproveContent(props: ImprovePageProps) {
             `It writes your ${plural(dialog.proposals.length, 'change')} to the model.`,
             'It reads the model back and compares every file with what was expected.',
             'If anything differs, it puts the backup back by itself and tells you.',
+            ...afterApply(state.proposals, dialog.proposals),
           ]}
           items={dialog.proposals.map((proposal) => ({ label: proposal.title, risk: proposal.risk }))} itemsLabel="Changes that will be applied"
           caution={dialog.proposals.some((proposal) => proposal.risk === 'review')

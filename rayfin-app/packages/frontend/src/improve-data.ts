@@ -499,6 +499,11 @@ const VALUE_CHECK = /^i(?:5[7-9]|6\d|7[0-7])$/;
 /** The kinds of change that change what a measure returns. */
 const VALUE_CHANGE = new Set(['dax', 'newMeasure', 'relationship']);
 /**
+ * The kinds of change that can make a table the marked date table (its date column as the key, its data category): time-intelligence measures then return
+ * other values without any change of their DAX, so the open findings about measure values are run again whatever they name.
+ */
+const DATE_TABLE_CHANGE = new Set(['key', 'dataCategory']);
+/**
  * The checks that judge how a question finds its field or measure (descriptions, terminology, the AI instructions, measures that questions reuse, questions
  * answered badly or differently, business terms): a new name or description of an object that their finding names can resolve it.
  */
@@ -509,23 +514,27 @@ const WORDING_CHANGE = new Set(['description', 'rename']);
 const plainName = (text: string) => text.replace(/'/g, '').trim().toLowerCase();
 
 /**
- * The checks to run again after these proposals are applied: the checks they were made for and, when they change what measures return, every open finding
- * of the checks that judge measure values that names a measure they change (a fixed prior-year measure also changes the totals under slicers and the
- * answers to the test questions that use it), so that the Review page does not keep reporting what the change fixed. A new name or description does
- * the same for the open findings of the checks that judge how questions find a field or a measure, when they name the column or measure it changes
- * (the descriptions that one check adds can resolve an ambiguity that another check reported).
+ * The checks to run again after these proposals are applied: the checks they were made for and, when they change what measures return, every finding of
+ * the checks that judge measure values that names a measure they change, passing ones included (a fixed prior-year measure also changes the totals under
+ * slicers and the answers to the test questions that use it, and a pass measured on the old expression no longer says anything about the new one), so that
+ * the Review page neither keeps reporting what the change fixed nor keeps a pass that the change may have broken. A new name or description does the same
+ * for the open findings of the checks that judge how questions find a field or a measure, when they name the column or measure it changes (the descriptions
+ * that one check adds can resolve an ambiguity that another check reported). Marking a date table (its key, its data category) changes what the
+ * time-intelligence measures return without touching their DAX, so it runs again every open finding of the checks of measure values.
  */
 export function affectedChecks(proposals: readonly Pick<Proposal, 'itemId' | 'ops'>[], findings: readonly Pick<Finding, 'itemId' | 'status' | 'headline' | 'evidence' | 'recommendation'>[]): string[] {
   const ids = new Set(proposals.map((proposal) => proposal.itemId));
   const opsOf = (kinds: ReadonlySet<string>) => proposals.flatMap((proposal) => proposal.ops.filter((op) => kinds.has(op.kind)));
   const names = new Set(opsOf(VALUE_CHANGE).flatMap((op) => [...op.object.matchAll(/\[([^\]]+)\]/g)].map((match) => match[1].trim().toLowerCase())).filter((name) => name.length > 2));
   const worded = new Set(opsOf(WORDING_CHANGE).flatMap((op) => [...op.object.matchAll(/([\p{L}\p{N}_' ]*)\[([^\]]+)\]/gu)].map((match) => plainName(`${match[1]}[${match[2]}]`))).filter((name) => name.length > 4));
-  if (!names.size && !worded.size) return [...ids];
+  const dateTable = opsOf(DATE_TABLE_CHANGE).length > 0;
+  if (!names.size && !worded.size && !dateTable) return [...ids];
   for (const finding of findings) {
-    if (ids.has(finding.itemId) || (finding.status !== 'fail' && finding.status !== 'warn')) continue;
+    if (ids.has(finding.itemId)) continue;
+    const open = finding.status === 'fail' || finding.status === 'warn';
     const text = `${finding.headline}\n${finding.evidence}\n${finding.recommendation}`.toLowerCase();
-    if (VALUE_CHECK.test(finding.itemId) && [...names].some((name) => text.includes(name))) ids.add(finding.itemId);
-    else if (ROUTING_CHECK.test(finding.itemId) && [...worded].some((name) => plainName(text).includes(name))) ids.add(finding.itemId);
+    if (VALUE_CHECK.test(finding.itemId) && ((open && dateTable) || ((open || finding.status === 'pass') && [...names].some((name) => text.includes(name))))) ids.add(finding.itemId);
+    else if (open && ROUTING_CHECK.test(finding.itemId) && [...worded].some((name) => plainName(text).includes(name))) ids.add(finding.itemId);
   }
   return [...ids];
 }
@@ -621,6 +630,19 @@ export function includeText(proposal: Pick<Proposal, 'risk' | 'impact'>, summary
   }
   if (targets.length && !unmapped && !scanGaps(summary).total) return 'Include this change. No report in this workspace uses these names, and I understand that reports elsewhere may.';
   return general;
+}
+
+/** What the confirmation before an apply says about the other proposals of the page: any change makes the model a new version, and every proposal made on
+ * the version before, a draft to paste included, goes out of date (the server compares each one with the fingerprint of the whole model). Nothing when none is left. */
+export function afterApply(all: readonly Proposal[], applied: readonly Proposal[]): string[] {
+  const chosen = new Set(applied.map((proposal) => proposal.id));
+  const others = all.filter((proposal) => !proposal.stale && !chosen.has(proposal.id));
+  if (!others.length) return [];
+  const checks = [...new Set(others.map((proposal) => proposal.itemId))];
+  const named = checks.length > 8 ? `${checks.slice(0, 8).join(', ')} and ${checks.length - 8} more` : checks.join(', ');
+  return [others.length === 1
+    ? `Afterwards the model is a new version, so the other proposal on this page (${named}) goes out of date: propose it again before you use it.`
+    : `Afterwards the model is a new version, so the other ${others.length} proposals on this page (${named}) go out of date: propose them again before you use them.`];
 }
 
 /** What the confirmation before an apply says about the reports that the selected changes reach (nothing, when none of them needs review). */

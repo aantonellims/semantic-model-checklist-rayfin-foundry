@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import { versionLine } from '@/review-data';
 import type { ImprovePageProps } from '@/ImprovePage';
 import type { PageProps } from '@/page-contracts';
 import { peekInterruptedReview, reloadApp, SESSION_ENDED } from '@/session-recovery';
@@ -803,6 +804,14 @@ describe('the pages of a loaded review', () => {
   it('keeps the hero counting the agents the server found, now that there are more of them', async () => {
     await openSavedReview();
     expect(screen.getByText(/Microsoft Foundry agents ready · model test-deployment · 8 agents\./)).toBeVisible();
+  });
+
+  it('says which version is deployed: the build of the page, and the build of the functions only when it is another one', async () => {
+    api.foundryStatus.invoke.mockResolvedValue({ ...health, build: { commit: 'abc1234', time: '2026-01-01T00:00:00.000Z' } });
+    await openSavedReview();
+    expect(screen.getByText('Version abc1234')).toBeVisible();
+    expect(versionLine({ commit: 'abc1234' }, { commit: 'def5678' })).toBe('Version abc1234 · functions def5678');
+    expect(versionLine({ commit: 'abc1234' })).toBe('Version abc1234');
   });
 });
 

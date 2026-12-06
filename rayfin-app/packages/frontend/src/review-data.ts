@@ -26,8 +26,27 @@ export type ProgressPart = { what: string; done: number; of: number };
 export type Progress = { parts: ProgressPart[]; percent: number; earns: number };
 /** "tables 12 of 13, columns 81 of 83": what was counted, in the words the server recorded. */
 export const describeProgress = (progress: Progress) => progress.parts.map((part) => `${part.what} ${part.done} of ${part.of}`).join(', ');
+/**
+ * Why a check earns another share than what is in place, in words (the server says the same in the details of a finding): a warning keeps at least half
+ * of its points and earns 95 % at most, a failure earns 45 % at most. Empty when it earns what is in place.
+ */
+export function earnsReason(progress: Pick<Progress, 'percent' | 'earns'>): string {
+  if (progress.earns > progress.percent) return ': a warning keeps at least half of them';
+  if (progress.earns < progress.percent) return progress.earns === 95 ? ': a warning earns 95 % of them at most' : ': a failure earns 45 % of them at most';
+  return '';
+}
 export type Run = { id: string; displayName: string; modelUrl: string; dataAgentUrl: string; agentModel: string; status: string; createdAt?: string };
-export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string };
+/** `build` is the commit the functions were built from; the page compares it with its own build. */
+export type FoundryHealth = { ready: boolean; model: string; agents: string[]; missing: string[]; message: string; build?: { commit: string; time: string } };
+
+/**
+ * Which version of the app is running, in the words of the header: the commit the page was built from, and the commit of the functions when they report
+ * another one (a deployment that went through in part).
+ */
+export function versionLine(page: { commit: string }, functions?: { commit: string }): string {
+  const other = functions?.commit && functions.commit !== page.commit ? ` · functions ${functions.commit}` : '';
+  return `Version ${page.commit}${other}`;
+}
 /** Paste-ready text for a setting the user configures (AI instructions, a Data Agent's instructions...), and where it goes. */
 export type Draft = { target: string; title: string; text: string; steps: string[]; warnings: string[] };
 /** A fix preview: a diff on a copy of the model, or (when `draft` is set) text to paste, which has no diff, patch or ZIP. */
