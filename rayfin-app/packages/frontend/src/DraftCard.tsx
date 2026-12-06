@@ -7,6 +7,8 @@ import { button, callout, field, iconTile } from '@/ui';
 const CONFIRMATION_MS = 3_000;
 /** The fields of the Data Agent itself: they are pasted in the Data Agent, and the model does not have to be read again. */
 const DATA_AGENT_TARGETS: ReadonlySet<string> = new Set(['Data Agent instructions', 'Data Agent publishing description']);
+/** Typed in Power BI Desktop (the Synonyms box of the Properties pane): Prep data for AI and the service have no synonyms editor, so there is nothing to open from here. */
+const DESKTOP_TARGETS: ReadonlySet<string> = new Set(['Synonyms']);
 
 type Outcome = 'idle' | 'copied' | 'failed';
 
@@ -68,7 +70,7 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel 
   const area = useRef<HTMLTextAreaElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const link = destination(draft.target, settingsUrl, dataAgentUrl);
+  const link = DESKTOP_TARGETS.has(draft.target) ? undefined : destination(draft.target, settingsUrl, dataAgentUrl);
   const steps = DATA_AGENT_TARGETS.has(draft.target) ? draft.steps : [...draft.steps, RELOAD_STEP];
 
   async function copy() {
@@ -116,7 +118,9 @@ export function DraftCard({ draft, settingsUrl, dataAgentUrl = '', headingLevel 
       )}
       {link
         ? <a href={link.href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary underline underline-offset-2 hover:brightness-90">{link.text}<ExternalLink className="size-3.5" aria-hidden /></a>
-        : <p className="text-sm text-slate-600">The link to the settings page is not available.</p>}
+        : DESKTOP_TARGETS.has(draft.target)
+          ? <p className="text-sm text-slate-600">Add them in Power BI Desktop: in Model view, the Synonyms box of the Properties pane. Prep data for AI has no synonyms editor.</p>
+          : <p className="text-sm text-slate-600">The link to the settings page is not available.</p>}
     </section>
   );
 }
