@@ -606,7 +606,7 @@ test('a question about a change, answered with the two figures and a text that s
   assert.deepEqual([silent.verdict, silent.score], ['partial', 0.5], 'the figures are right, the change is left to the reader');
   const why = diagnose({ question, verdict: silent.verdict, status: 'answered', comparison: silent.comparison });
   assert.deepEqual(why.tags, ['missing-columns']);
-  assert.match(why.hint, /returned 104 and 81, which are right, but neither it nor its text gives the change between them \(-23\)/);
+  assert.match(why.hint, /returned 104 and 81, the figures of the two periods, but neither it nor its text gives the change between them \(-23\)/);
   assert.equal(ask('Distinct orders fell by 32.').verdict, 'partial', 'a text that states another change is not believed');
   assert.equal(ask('Distinct orders fell by 23.', table(['Year', 'Distinct Orders'], [2024, 104], [2025, 82])).verdict, 'fail', 'figures that do not give the change are wrong, whatever the text says');
   assert.equal(ask('Distinct orders fell by 23.', figures, { kind: 'answerable', text: 'How many distinct orders were there in 2025?' }).verdict, 'fail', 'only a question about a change');
@@ -625,6 +625,28 @@ test('a question that asks for a percentage, answered with the fraction that the
   assert.deepEqual(why.tags, [], 'no different measure is blamed for the unit');
   assert.equal(ask('Net sales decreased in 2025 compared with 2024.').verdict, 'partial', 'without the percentage in the text, the fraction is still partly right');
   assert.equal(ask('Net sales decreased by 31%.').verdict, 'partial', 'a text that states another percentage is not believed');
+  assert.equal(ask('Net sales increased by 25.52% in 2025.').verdict, 'partial', 'nor one that states it going the other way');
+});
+
+test('a change is believed from the text only in the right direction, from the right periods and the right measure: never a guess', () => {
+  const question = { kind: 'answerable', text: 'How did the number of distinct orders change from 2024 to 2025?', referenceDax: 'EVALUATE ROW("Order count change", CALCULATE([Order Count], \'Date\'[Year] = 2025) - CALCULATE([Order Count], \'Date\'[Year] = 2024))' };
+  const dax = 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], TREATAS({2024, 2025}, \'Date\'[Year]), "Distinct Orders", [Order Count])';
+  const ask = ({ expected = -23, result = table(['Year', 'Distinct Orders'], [2024, 104], [2025, 81]), text, asked = question, query = dax }) =>
+    scoreQuestion({ question: asked, grounds: [table(['Order count change'], [expected])], answer: { status: 'answered', result, text, dax: query } }).verdict;
+  assert.equal(ask({ text: 'Distinct orders fell from 104 in 2024 to 81 in 2025, a decline of 23 orders.' }), 'pass');
+  assert.equal(ask({ text: 'Distinct orders increased by 23, from 81 to 104.' }), 'fail', 'a text that states the change going the wrong way is wrong');
+  assert.equal(ask({ expected: 23, text: 'Orders rose by 23.' }), 'fail', 'figures that show a fall do not give a rise');
+  assert.equal(ask({ result: table(['Year', 'Distinct Orders'], [2024, 81], [2025, 104]), text: 'Orders rose by 23.' }), 'fail', 'the earlier period comes from the result, not from the order that suits');
+  assert.equal(ask({ result: table(['Year', 'Distinct Orders'], [2022, 104], [2023, 81]), text: 'Orders fell by 23.' }), 'fail', 'the periods must be the ones the question names');
+  assert.equal(ask({ query: dax.replace('[Order Count]', '[Line Count]'), text: 'Orders fell by 23.' }), 'fail', 'the figures must be of the measure the change is made of');
+  assert.equal(ask({ query: '', text: 'Orders fell by 23.' }), 'fail', 'an answer without a query proves no figure');
+  assert.equal(ask({ result: table(['Region', 'Distinct Orders'], ['East', 104], ['West', 81]), text: 'Orders fell by 23.' }), 'fail', 'a result that says no period says no direction');
+  const stores = { ...question, text: 'How did the number of stores change from 2024 to 2025?', referenceDax: 'EVALUATE ROW("Change", CALCULATE([Stores], \'Date\'[Year] = 2025) - CALCULATE([Stores], \'Date\'[Year] = 2024))' };
+  const storeQuery = 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], "Stores", [Stores])';
+  assert.equal(ask({ asked: stores, query: storeQuery, expected: 2, result: table(['Year', 'Stores'], [2024, 8], [2025, 10]), text: '8 stores in Q2 2024 and 10 in Q2 2025.' }), 'partial', 'a number inside a word ("Q2") is not the change');
+  assert.equal(ask({ asked: stores, query: storeQuery, expected: 2, result: table(['Year', 'Stores'], [2024, 8], [2025, 10]), text: 'The stores went from 8 to 10: 2 more.' }), 'pass', 'a direction written after the number counts');
+  assert.equal(ask({ result: table(['Orders 2024', 'Orders 2025'], [104, 81]), text: 'Down 23 orders.' }), 'pass', 'one row with a column for each period');
+  assert.equal(ask({ result: table(['Orders 2025', 'Orders 2024'], [81, 104]), text: 'Down 23 orders.' }), 'pass', 'whatever the order of the columns');
 });
 
 test('the same answer, in each form the assistant gave it, gets the same grade every time', () => {

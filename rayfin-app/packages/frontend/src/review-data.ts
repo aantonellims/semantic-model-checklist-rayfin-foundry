@@ -609,7 +609,7 @@ function earnedFrom(earned: unknown, since: unknown, gains: unknown): Pick<Readi
   const usable = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
   const list = Array.isArray(gains)
     ? gains.filter((entry) => isObject(entry) && typeof entry.itemId === 'string' && /^i\d{1,3}$/.test(entry.itemId) && usable(entry.points) && entry.points !== 0)
-      .map((entry) => ({ itemId: (entry as { itemId: string }).itemId, points: (entry as { points: number }).points })).slice(0, 20)
+      .map((entry) => ({ itemId: (entry as { itemId: string }).itemId, points: (entry as { points: number }).points })).slice(0, 100)
     : undefined;
   return {
     ...(usable(earned) && earned >= 0 ? { earned } : {}),

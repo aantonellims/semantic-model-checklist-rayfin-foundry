@@ -81,22 +81,28 @@ function HeldNote({ readiness }: { readiness: Readiness }) {
 
 const signed = (points: number) => `${points > 0 ? '+' : '−'}${scoreText(Math.abs(points))}`;
 
+/** How many checks the card lists by name; the rest are counted in one line, and the total always covers all of them. */
+const GAINS_SHOWN = 12;
+
 /** What each check gained or lost since the review was first complete: what the fixes earned, check by check, even while the score is held. */
 function GainsNote({ readiness, titles }: { readiness: Readiness; titles: Map<string, string> }) {
   const gains = readiness.gains ?? [];
-  const total = Math.round(gains.reduce((sum, entry) => sum + entry.points, 0) * 10) / 10;
+  const sum = (entries: readonly { points: number }[]) => Math.round(entries.reduce((total, entry) => total + entry.points, 0) * 10) / 10;
+  const total = sum(gains);
+  const rest = gains.slice(GAINS_SHOWN);
   const when = readiness.since ? new Date(readiness.since) : undefined;
   const date = when && !Number.isNaN(when.getTime()) ? ` (${when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })})` : '';
   return (
     <div className="space-y-1 text-sm text-slate-600">
       <p>Since the review was first complete{date}, the checks {total >= 0 ? 'gained' : 'lost'} {scoreText(Math.abs(total))} {Math.abs(total) === 1 ? 'point' : 'points'}{readiness.cap ? ', underneath the hold' : ''}:</p>
       <ul aria-label="What each check gained or lost since the review was first complete" className="space-y-0.5 text-xs">
-        {gains.map((entry) => (
+        {gains.slice(0, GAINS_SHOWN).map((entry) => (
           <li key={entry.itemId} className="flex gap-2">
             <span className={`w-10 shrink-0 text-right font-medium tabular-nums ${entry.points > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{signed(entry.points)}</span>
             <span className="min-w-0"><span className="text-slate-500">{entry.itemId}</span> {titles.get(entry.itemId) ?? ''}</span>
           </li>
         ))}
+        {!!rest.length && <li className="pl-12 text-slate-500">and {rest.length} more {rest.length === 1 ? 'check' : 'checks'} ({signed(sum(rest))})</li>}
       </ul>
     </div>
   );
