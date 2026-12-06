@@ -15,6 +15,7 @@ import { fingerprintFiles, fingerprintParts } from '../dist/core/fingerprint.js'
 import { duplicatedProperties, replayOps } from '../dist/core/changeSet.js';
 import { loadSnapshot } from '../dist/review.js';
 import { listProposals, listBackups, loadOperation, saveOperation } from '../dist/improveStore.js';
+import { affectedChecks } from '../dist/recheck.js';
 
 const originalFetch = globalThis.fetch;
 const token = userToken();
@@ -1112,4 +1113,18 @@ test('two selected proposals that describe the same object, or add the same meas
   const again = [op("\tmeasure 'Amount Sum' = SUM( Sales[Amount] )\n\n\tpartition Sales = m\n", '\tpartition Sales = m\n')];
   const withTotal = replayOps(files, total).files;
   assert.equal(secondTime(files, withTotal, replayOps(withTotal, again).files, total, again), 'it adds a measure that another selected proposal already adds');
+});
+
+test('the server marks every check that validates the question set out of date with the check that writes it, as the page runs them again', () => {
+  // The sample sales model on the final build: the guard of Sales Year over Year is named by i70 and i71, so i70 writes a new set; i72 and i74 name nothing
+  // that changed and were left in error ("The question set changed") until the list included them.
+  const guard = { itemId: 'i57', ops: [{ kind: 'dax', object: '[Sales Year over Year]' }] };
+  const finding = (itemId, status, evidence) => ({ itemId, status, headline: 'A finding', evidence, recommendation: '' });
+  const findings = [
+    finding('i57', 'warn', 'Sales Year over Year shows 48,432 for 2024.'), finding('i70', 'pass', 'Ten questions, one about Sales Year over Year.'),
+    finding('i71', 'pass', 'Sales Year over Year returns plausible values.'), finding('i72', 'pass', 'Every question reuses an existing measure.'),
+    finding('i74', 'pass', 'Every query ran in under a second.'), finding('i09', 'pass', 'Every measure has a description.'),
+  ];
+  assert.deepEqual(affectedChecks([guard], findings), ['i57', 'i70', 'i71', 'i72', 'i74']);
+  assert.deepEqual(affectedChecks([{ itemId: 'i57', ops: [{ kind: 'dax', object: '[Order Count]' }] }], findings), ['i57']);
 });
