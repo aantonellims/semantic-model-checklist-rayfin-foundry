@@ -156,7 +156,8 @@ const plainTitle = (text: string) => text.replace(/^(?:\s|\u26A0\uFE0F?|\u{1F6AB
 function tierResult(tier: Readiness['tiers'][keyof Readiness['tiers']]): string {
   if (!tier.applicable) return tier.total ? 'none applies' : tier.skipped ? `skipped by choice (${tier.skipped} ${tier.skipped === 1 ? 'check' : 'checks'})` : 'none';
   const parts = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])];
-  const counted = tier.counted && tier.inPlace !== undefined ? ` (${tier.counted} counted what is in place: ${tier.inPlace} % on average)` : '';
+  const counted = tier.counted && tier.inPlace !== undefined
+    ? ` (already in place: ${tier.inPlace} % ${tier.counted === 1 ? 'in the open check that measures it' : `on average in the ${tier.counted} open checks that measure it`})` : '';
   return `${parts.join(', ')}${counted}`;
 }
 

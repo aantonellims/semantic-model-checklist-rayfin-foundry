@@ -32,6 +32,22 @@ describe('the score of each category', () => {
     const [model] = categoryScores(sections, results, { ...impact, i02: { weight: 0.5, cost: 0.2, gain: 0 } });
     expect(model.earned).toBe(1);
   });
+
+  it('adds up the unrounded shares, so that the categories make the score of the checks where rounded weights would not', () => {
+    // Three checks worth 5 / 9 each in the first category and six in the second: rounded to 0.6, they would add up to 5.4 for 5 points.
+    const many: Section[] = [
+      { id: 'a', title: 'A', scope: 'model', items: ['i01', 'i02', 'i03'].map((id) => ({ id, text: id, critical: false })) },
+      { id: 'b', title: 'B', scope: 'model', items: ['i04', 'i05', 'i06', 'i07', 'i08', 'i09'].map((id) => ({ id, text: id, critical: false })) },
+    ];
+    const share = 5 / 9;
+    const exact = Object.fromEntries(many.flatMap((section) => section.items).map(({ id }, n) => [id, { weight: 0.6, cost: n === 0 ? 0.6 : 0, gain: n === 0 ? 0.6 : 0, share, earns: n === 0 ? 0 : share }]));
+    const all = many.flatMap((section) => section.items).map(({ id }, n) => result(id, n === 0 ? 'fail' : 'pass'));
+    const [a, b] = categoryScores(many, all, exact);
+    expect([a.max, b.max, a.max + b.max]).toEqual([1.7, 3.3, 5]);
+    expect([a.earned, b.earned]).toEqual([1.1, 3.3]);
+    const [olderA, olderB] = categoryScores(many, all, Object.fromEntries(Object.entries(exact).map(([id, { weight, cost, gain }]) => [id, { weight, cost, gain }])));
+    expect([olderA.max, olderB.max], 'a readiness saved before the unrounded shares still adds up its rounded weights').toEqual([1.8, 3.6]);
+  });
 });
 
 describe('the card of the categories', () => {
@@ -42,7 +58,8 @@ describe('the card of the categories', () => {
     expect(tile('s1')).toHaveTextContent('Semantic Model Optimization62 %Medium1 pass · 1 warn · 1 not run0.8 of 1.3 pts');
     expect(tile('s1')).toHaveAttribute('data-band', 'medium');
     expect(tile('s2')).toHaveTextContent('AI Data Schema9 %Low1 pass · 1 fail0.5 of 5.5 pts');
-    expect(tile('s3')).toHaveTextContent('Verified AnswersDoes not apply to this model');
+    expect(tile('s3')).toHaveTextContent('Verified AnswersNot scored: its checks do not apply here, or could not be assessed in this run');
+    expect(within(tile('s3')).getByRole('button', { name: 'Show the checks of Verified Answers' })).toBeVisible();
     expect(tile('s4')).toHaveAttribute('data-band', 'high');
     expect(within(tile('s4')).getByRole('img', { name: 'DAX Best Practices: 5 of 5 points' })).toBeVisible();
   });

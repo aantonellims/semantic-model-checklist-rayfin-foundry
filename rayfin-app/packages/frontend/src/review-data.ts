@@ -119,8 +119,12 @@ export const CLOSE_TITLE = 'Almost ready';
 export const readinessTitle = (readiness: Pick<Readiness, 'verdict' | 'close'>): string => (readiness.close ? CLOSE_TITLE : READINESS_TITLES[readiness.verdict]);
 /** `gain` is what the check would add to the score, in points, if it passed. `decision` is there when the person decided about a showstopper that still warns or fails. */
 export type ShowstopperEntry = { itemId: string; status: string; state: ShowstopperState; why: string; gain: number; decision?: Decision };
-/** What a check weighs in the score, on its scale and with one decimal: its whole share, what its result costs, what is still to earn after a decision. */
-export type CheckImpact = { weight: number; cost: number; gain: number };
+/**
+ * What a check weighs in the score, on its scale and with one decimal: its whole share, what its result costs, what is still to earn after a decision.
+ * `share` and `earns` are the same share and what it earns now, unrounded, so that the checks of a category add up to what the checks earn (absent from a
+ * readiness saved before them).
+ */
+export type CheckImpact = { weight: number; cost: number; gain: number; share?: number; earns?: number };
 /**
  * The checks of a section from the one that costs the score most to the one that costs it least (what their results cost, before any decision, so that a
  * decision never moves a row), then by what they weigh, and in the order of the checklist when they weigh the same. Without the readiness, the checklist order.
@@ -623,8 +627,9 @@ function impactFrom(value: unknown): { impact?: Record<string, CheckImpact> } {
   const usable = (entry: unknown) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
   const entries = Object.entries(value).filter(([, entry]) => isObject(entry) && usable(entry.weight) && usable(entry.cost) && usable(entry.gain))
     .map(([itemId, entry]) => {
-      const { weight, cost, gain } = entry as CheckImpact;
-      return [itemId, { weight, cost, gain }] as const;
+      const { weight, cost, gain, share, earns } = entry as CheckImpact;
+      const exact = usable(share) && usable(earns) && (earns as number) <= (share as number) + 1e-9 ? { share, earns } : {};
+      return [itemId, { weight, cost, gain, ...exact }] as const;
     });
   return entries.length ? { impact: Object.fromEntries(entries) } : {};
 }

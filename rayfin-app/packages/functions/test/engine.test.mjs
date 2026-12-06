@@ -2,7 +2,7 @@ import { after, afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings, shorten } from '../dist/engine.js';
+import { reviewSection, reviewPrompt, proposeFix, skillTools, listSkills, questionCases, searchFiles, createSearchBudget, REVIEW_TOOLS, FIX_TOOLS, IMPROVE_TOOLS, NEEDS_RECOMMENDATION, PROGRESS_COMPLETE, VERDICT_RULES, summarizeFindings, shorten, otherChecksNamed } from '../dist/engine.js';
 import { FOUNDRY_REWRITES, HEAVY_ITEMS, DAX_METADATA_REFERENCE, daxErrorHint, foundryGuidance } from '../dist/foundryGuidance.js';
 import { checklist } from '../dist/runs.js';
 import { guidanceFor } from '../dist/core/prompts.js';
@@ -1043,6 +1043,29 @@ test('a second no_fix after the measure was asked for is accepted, and a recomme
   const plain = await proposeFix(client, proposal({ item: starItem, variant: 'improve', timeoutMs: 190_000 }));
   assert.equal(round, 1, 'nothing to ask for');
   assert.equal(plain.noFix, 'The measure would count rows twice.');
+});
+
+test('a step that names another check the app fixes is left to that check: the task says so, and a proposal of nothing is sent back once', async () => {
+  const keyFirst = {
+    headline: '3 of 12 key measures return wrong or empty results', evidence: '- Sales Previous Year is BLANK for 2025.',
+    recommendation: '- **Mark** `Date[Date]` as the date-table key (i65): the prior-year measure then clears Date filters.\n- **Guard** `Sales Year over Year`: VAR Prior = [Sales Previous Year] RETURN IF(NOT ISBLANK(Prior), [Total Sales] - Prior).\n- **Agree the scope** with the owner (i16).',
+  };
+  const sent = [];
+  let round = 0;
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.stringify(JSON.parse(init.body).input));
+    round += 1;
+    if (round === 1) return respond([tool('no_fix', { reason: 'Mark Date[Date] as the date-table key in Power BI Desktop first.' })]);
+    return round === 2 ? respond([tool('replace_in_model_file', measureEdit), tool('finish_fix', { summary: 'Guards the year-over-year change', warnings: ['Apply the fix of i65 first.'] }, 'finish')]) : respond([]);
+  };
+  const result = await proposeFix(client, proposal({ item: { id: 'i57', text: 'Measures return correct results', critical: true }, finding: keyFirst, timeoutMs: 190_000 }));
+  assert.match(sent[0], /The steps of the recommended actions that name i65 are the fix of that check, which the application proposes on its own: leave them out, make the steps that belong to this check/);
+  assert.doesNotMatch(sent[0], /name i16|name i65 and i16/, 'a check the app cannot fix is not one whose proposal makes the step');
+  assert.match(sent[1], /Not accepted yet\. The steps of the recommended actions that name i65 .*never send the owner to Power BI Desktop for a change that the application proposes for another check\. Make the steps that belong to this check now, then call finish_fix\./);
+  assert.equal(result.noFix, '');
+  assert.equal(result.summary, 'Guards the year-over-year change');
+  assert.deepEqual(otherChecksNamed(keyFirst.recommendation, 'i57'), ['i65']);
+  assert.deepEqual(otherChecksNamed('see i57 and i11, i11 again (i65)', 'i57'), ['i11', 'i65']);
 });
 
 test('the improver can end with no_change, which is what a structural check wants when nothing safe changes the structure', async () => {

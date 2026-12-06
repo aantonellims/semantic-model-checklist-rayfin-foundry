@@ -33,9 +33,15 @@ const markdown = new Marked({
 // in code, where Marked escapes it again: a DAX comparison such as `<=` would read `&lt;=`. A finding saved with source markers is shown without them.
 export const md = (s) => markdown.parse(stripSourceMarkers(s));
 
+/**
+ * What a result without a recommendation says. A check that does not apply is not scored, and its headline says why: that it does not apply, or that it could
+ * not be assessed in this run (verified answers that Power BI would not export). "Nothing to do" would be wrong for the second.
+ */
+const noAction = (r) => (r.status === 'not_applicable' ? '<p>➖ Not scored in this review.</p>' : '<p>✅ Nothing to do.</p>');
+
 export function renderItemHtml(item, r) {
   if (!r) return '<p><i>Not run yet. Use the ▶ button to run this item.</i></p>';
-  return `<p class="head"><b>${esc(r.headline)}</b></p>${r.progressText ? `<p class="progress">${esc(r.progressText)}</p>` : ''}${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}`;
+  return `<p class="head"><b>${esc(r.headline)}</b></p>${r.progressText ? `<p class="progress">${esc(r.progressText)}</p>` : ''}${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : noAction(r)}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}`;
 }
 
 export function renderReportHtml({ sections, results, info, summary }) {
@@ -47,7 +53,7 @@ export function renderReportHtml({ sections, results, info, summary }) {
     if (!r) return `<div class="item pending"><b>⏳ ${esc(itemTitle(i))}</b><div class="head">Not run yet</div></div>`;
     return `<details class="item ${esc(r.status)}" id="${i.id}" ${r.status === 'fail' ? 'open' : ''}>
 <summary><span class="st">${ICON[r.status]}</span> <b>${esc(itemTitle(i))}</b><div class="head">${esc(r.headline)}</div>${r.progressText ? `<div class="head">${esc(r.progressText)}</div>` : ''}</summary>
-${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : '<p>✅ Nothing to do.</p>'}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}</details>`;
+${r.recommendation ? `<h4>What to do</h4>${md(r.recommendation)}` : noAction(r)}${r.evidence ? `<details class="tech"><summary>Technical details</summary>${md(r.evidence)}</details>` : ''}</details>`;
   }).join('') + '</section>').join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Readiness report - ${esc(info.displayName)}</title>

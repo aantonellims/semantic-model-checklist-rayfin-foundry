@@ -112,9 +112,14 @@ function GainsNote({ readiness, titles }: { readiness: Readiness; titles: Map<st
 function tierResult(tier: TierSummary): string {
   if (!tier.applicable) return tier.total ? 'None applies' : tier.skipped ? `Skipped by choice (${tier.skipped} ${tier.skipped === 1 ? 'check' : 'checks'})` : 'None in this review';
   const standing = [`${tier.passed} of ${tier.applicable} pass`, ...(tier.warned ? [`${tier.warned} warn`] : []), ...(tier.failed ? [`${tier.failed} fail`] : []), ...(tier.notAssessed ? [`${tier.notAssessed} not assessed`] : [])].join(', ');
-  const counted = tier.counted && tier.inPlace !== undefined ? `${standing} · ${tier.counted} counted what is in place: ${tier.inPlace} % on average` : standing;
+  const counted = tier.counted && tier.inPlace !== undefined ? `${standing} · ${inPlaceText(tier.counted, tier.inPlace)}` : standing;
   return tier.skipped ? `${counted} · ${tier.skipped} skipped by choice` : counted;
 }
+
+/** "already in place: 32 % on average in the 3 open checks that measure it": how far along the warnings and failures that counted their parts are. */
+const inPlaceText = (counted: number, inPlace: number) => counted === 1
+  ? `already in place: ${inPlace} % in the open check that measures it`
+  : `already in place: ${inPlace} % on average in the ${counted} open checks that measure it`;
 
 const points = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 
