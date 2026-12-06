@@ -312,6 +312,8 @@ export interface OperationRecord {
   actor: string;
   /** What the operation is for, for the change log once it ends. */
   items: string[]; proposalIds: string[]; summary: string;
+  /** For an apply, the other checks whose verdict the change can move (see recheck.ts): marked to be run again with `items` once it has gone through. */
+  recheck?: string[];
   /** The fingerprint the model is expected to have afterwards. */
   expectedFingerprint: string;
   finalized: boolean;
@@ -345,6 +347,7 @@ export async function loadOperation(ctx: StoreContext, runId: string): Promise<O
       operation: value.operation, kind, actor: text(value.actor, 200), items: strings(value.items), proposalIds: strings(value.proposalIds),
       summary: text(value.summary, 500), expectedFingerprint: text(value.expectedFingerprint, 64), finalized: value.finalized === true,
       baseFingerprint: text(value.baseFingerprint, 64),
+      ...(Array.isArray(value.recheck) ? { recheck: strings(value.recheck).filter((entry) => /^i\d{2}$/.test(entry)) } : {}),
       ...(typeof value.restoresBackupId === 'string' && value.restoresBackupId ? { restoresBackupId: text(value.restoresBackupId, 36) } : {}),
       // An empty list is kept: it says that every measure was valid before the change, which is not the same as not knowing.
       ...(Array.isArray(value.invalidMeasuresBefore)
