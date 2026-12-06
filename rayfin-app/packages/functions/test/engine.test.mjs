@@ -300,6 +300,11 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i10').how, /a term that the AI instructions or the object's own description already tie to that exact object is covered .* it is never a gap/);
   assert.match(foundryGuidance('i02').how, /pass = no high-severity violation and at most two medium-severity ones; warn = three or more medium-severity violations or one high-severity one/);
   assert.match(foundryGuidance('i75').how, /quote the line of the AI instructions, the description or the synonym you checked for it/);
+  // A choice that a sensible default settles is no gap, so its fix never makes the assistant ask about it.
+  assert.match(foundryGuidance('i75').how, /A choice that a sensible default settles is answered well without a rule: a growth rate is a percentage unless the question asks for an amount, .* never record it as a gap, and never recommend that the assistant ask about it/);
+  assert.match(foundryGuidance('i75').how, /A business concept that the model names nowhere \(active, churned or high-value customers: no measure, field, description or instruction holds it\) is such a metric, answered well when nothing maps it to a wrong measure .*: never a gap on its own/);
+  // A measure and a column of a dimension that share a meaning are routed by what the question is about, never by asking.
+  assert.match(foundryGuidance('i75').how, /When the candidates are a measure and a column of a dimension that share a meaning .* the fix is a route in their two descriptions: the measure answers the questions about the facts .* the column the questions about the member itself .*; never recommend that the assistant ask about it\./);
   assert.match(foundryGuidance('i77').how, /A term that equals one value of one column resolves, even when it also appears inside longer values of another column/);
   assert.match(foundryGuidance('i24').how, /that is a warn \(they are an optional shortcut, never a failure\)/);
   assert.doesNotMatch(foundryGuidance('i24').how, /None configured = fail/);
@@ -791,6 +796,28 @@ test('a setting the user configures is drafted, never edited: the draft comes ba
   assert.deepEqual(result.files, files);
 });
 
+test('an AI-instructions draft asks only about what changes the answer and nothing settles: a default named by a description is used, and ties of a top N are a default', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('finish_draft', draft)]); };
+  await proposeFix(client, proposal({ item: { id: 'i34', text: 'Add default groupings and analysis preferences', critical: false } }));
+  const clarify = /A rule that tells the assistant what to do with a term \(in a description or in the AI instructions\) asks for clarification only about a choice that changes the answer and that nothing settles: when a description of the model already names the field or the measure for a use .* that is the default for the use, and the other one is named for the questions about it\. Never make the assistant ask about what a sensible default settles: a growth rate is a percentage unless the question asks for an amount, \\"how much did it change\\" asks for an amount, a top N includes the ties at its edge/;
+  assert.match(sent[0], clarify);
+  assert.match(sent[0], /never restate a rule of another theme in other words \(a time-period default, a metric route\): follow it, so that the instructions never say one thing two ways/);
+  assert.doesNotMatch(sent[0], /A rolling window that a line defines/, 'the example of a rolling window belongs to the time-period draft');
+  sent.length = 0;
+  await proposeFix(client, proposal({ item: { id: 'i31', text: 'Specify time period definitions', critical: false } }));
+  assert.match(sent[0], /A rolling window that a line defines and that no measure of the model holds \(the last N days\) comes with one example query of that window under an Example DAX heading: it calls an existing measure and ends on the last date with data/);
+  // A description that says how to use an object follows the same rule; a fix that writes no description is not told about it.
+  sent.length = 0;
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('no_fix', { reason: 'Nothing to change.' })]); };
+  await proposeFix(client, proposal({ item: { id: 'i75', text: 'List questions the model cannot answer well', critical: false }, timeoutMs: 190_000 }));
+  assert.match(sent[0], clarify);
+  assert.match(sent[0], /a rate or a price that both a measure and a column of a dimension hold is the measure for the questions about the facts \(a period, a product, any grouping\) and the column for the questions about the member itself/);
+  sent.length = 0;
+  await proposeFix(client, proposal({ timeoutMs: 190_000 }));
+  assert.doesNotMatch(sent[0], /asks for clarification only about a choice/, 'the default summarization writes no rule for the assistant');
+});
+
 test('the common questions are drafted as trigger phrases of verified answers, never pasted into an example-prompts editor that does not exist', async () => {
   const sent = [];
   globalThis.fetch = async (_url, init) => {
@@ -932,6 +959,16 @@ test('a DAX fix corrects a wrong grain only, and keeps each threshold at the lev
   globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('no_fix', { reason: 'Nothing to change.' })]); };
   await proposeFix(client, proposal({ item: { id: 'i57', text: 'Measures return correct results', critical: true }, timeoutMs: 190_000 }));
   assert.match(sent[0], /a measure that counts or adds up at the wrong grain \(sales lines instead of orders\) is corrected by changing the grain only: every threshold and filter keeps the level the original applies it at .* another business definition is a recommendation for the owner in the warnings, never the fix/);
+});
+
+test('a description that fixes a business term says what to do when a question names the term without its field, and describes the pattern', async () => {
+  const sent = [];
+  globalThis.fetch = async (_url, init) => { sent.push(JSON.stringify(JSON.parse(init.body).input)); return respond([tool('no_fix', { reason: 'Nothing to change.' })]); };
+  await proposeFix(client, proposal({ item: { id: 'i77', text: 'Filter values and business terms resolve', critical: false }, timeoutMs: 190_000 }));
+  assert.match(sent[0], /a description that only says that a value also occurs in another field leaves it unresolved\. In the description of each field that the term can select, say what the field is and what to do when a question names the term without naming the field: use the field that the business context or a description of the model already names for that use .*never one you choose\), and ask which one is meant only when nothing names one\. Describe the pattern .*, never the values found today\./);
+  sent.length = 0;
+  await proposeFix(client, proposal({ item: { id: 'i09', text: 'Add descriptions', critical: true }, timeoutMs: 190_000 }));
+  assert.doesNotMatch(sent[0], /A term resolves when the model says what to do with it/, 'the rule is for the check of business terms only');
 });
 
 const pathFinding = { headline: 'Shipping-date questions use the order date', evidence: '- Sales[ShpDt]–Calendar[Date] is inactive.', recommendation: '- **Add a shipping-date sales measure** (Sales): use `CALCULATE([Total Sales], USERELATIONSHIP(Sales[ShpDt], Calendar[Date]))` rather than activating the second date path.' };

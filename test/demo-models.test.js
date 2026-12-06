@@ -290,7 +290,7 @@ test('the instructions send the questions that were mixed up to a named measure,
     assert.ok(instructions.includes(`${term} = [${measure}]`), `${term} is routed to [${measure}]`);
   }
   assert.match(instructions, /For sales and purchasing, "order date" means Date\[Date\], the day the order was placed\. Stock has no order date: it is "as of" a month-end snapshot, picked with Date\[Date\] or Year Month; the latest snapshot is the default/);
-  assert.match(instructions, /Period measures exist for net sales only: \[Net Sales YTD\], \[Net Sales QTD\], \[Net Sales MTD\] \(YTD, QTD, MTD: year, quarter, month to date, to the latest sales date\), \[Net Sales PY\], \[Net Sales YoY %\], \[Net Sales Last 30 Days\]; filter any other measure by Year, Quarter, Month Name, Year Month or Date/);
+  assert.match(instructions, /Period measures exist for net sales only: \[Net Sales YTD\], \[Net Sales QTD\], \[Net Sales MTD\] \(YTD, QTD, MTD: year, quarter, month to date, to the last selected sales date\), \[Net Sales PY\], \[Net Sales YoY %\], \[Net Sales Last 30 Days\]; filter any other measure by Year, Quarter, Month Name, Year Month or Date/);
   // The default period is the same for every question, and it is the one the verified answers show: all dates, not a window that only some measures have.
   assert.match(instructions, /With no period given, use all dates; "recent" = the last 30 days/);
   assert.equal(/With no period: sales use/.test(instructions), false, 'no measure is singled out for a default window: the verified answers show all dates');

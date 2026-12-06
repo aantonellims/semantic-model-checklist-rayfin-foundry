@@ -914,6 +914,17 @@ test('a change of the AI data schema that changes what the AI can use also marks
   assert.deepEqual(reloaded.items, ['i01', 'i04', 'i09', 'i13', 'i30', 'i78']);
 });
 
+test('AI instructions saved in Prep data for AI also mark the checks whose findings an instruction can settle: the questions answered badly and the date a question picks', async () => {
+  const { ctx, runId, addFinding } = await reviewed();
+  addFinding('i75', 'warn', true, 'A regional question has two answers');
+  addFinding('i72', 'warn', true, 'A question picks a date field by guessing');
+  addFinding('i57', 'pass', false);
+  model.files.set('Copilot/Instructions/instructions.md', 'When a question says region without a field, ask which region is meant.\n');
+  const reloaded = JSON.parse(await improveReload(ctx, runId, token));
+  assert.equal(reloaded.matched, 'prep');
+  assert.deepEqual(reloaded.items, ['i30', 'i72', 'i75', 'i78'], 'a check of the measures is not marked: no instruction settles its finding');
+});
+
 test('a model that Fabric only stored in its own form is adopted without marking any check', async () => {
   const { ctx, runId } = await reviewed();
   model.files.set('definition/tables/Sales.tmdl', `${SALES.replace(/\n/g, '\r\n')}\r\n`);
