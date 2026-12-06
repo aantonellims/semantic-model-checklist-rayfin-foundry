@@ -213,3 +213,20 @@ Review the model again after a significant change (new tables or measures, a new
   **Resume** next to another model brings back the newest review of that model.
 - **Something went wrong?** See [Results and recovery](usage.md#results-and-recovery) and [Troubleshooting](troubleshooting.md).
 - **What the app stores** and what the agents receive: [Data handling](data-handling.md).
+
+## When you show it to someone
+
+Say these limits up front; each one is visible in the pages:
+
+- **The checks are judged by AI agents**, from the model's definition and read-only queries. A borderline check can differ between two reviews of the same
+  model (about one point of 50: in testing, `i77` passed once and warned once on the meaning of *Digital*); **Re-run** settles it.
+- **The score is a guide, not a certificate.** It is held below *High* while a showstopper fails, and the card then says what the fixes earned underneath.
+  Nothing blocks the approval.
+- **Evaluate is a simulation.** A separate agent plays the AI assistant with what the model shows to AI, and a fixed comparison grades its answers
+  against expected answers frozen from DAX: it finds gaps, it is not Copilot, and it scores the version of the model it tested.
+- **Some checks may not be scored in a run.** The verified answers are read through Power BI's MCP endpoint only: when Power BI blocks that export,
+  their checks say *could not be assessed in this run* and count neither way.
+- **Proposals are proposals.** A scope, an AI data schema that leaves a field out (customer names, say) or a default for an ambiguous word is the
+  agent's draft for the owner to confirm, and a change that needs review (DAX, a marked date table) can change numbers in reports.
+- **Some settings stay in Power BI.** Prep data for AI is pasted by you, synonyms are typed in Power BI Desktop, and the two approval settings are
+  turned on in the model's settings page: Power BI cannot report them back, so the app records who confirmed them.

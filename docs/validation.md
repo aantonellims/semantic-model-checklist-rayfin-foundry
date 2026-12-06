@@ -1586,6 +1586,38 @@ Final: **39 pass, 6 warn, 0 fail, 16 not applicable**, and the card **93.3 of 10
 
 **Checked.** Functions 1,593 tests, frontend 1,629, repository 567, typecheck, lint and the validation of the functions; `docs/task-coverage.md` generated again.
 
+### The release pass: real-UI acceptance of the final build, cut short by a locked session (2026-12-06, PRs #63 to #66)
+
+*(The acceptance copy of the sample sales model in the scratch workspace, byte-identical to its cleaned state when the pass began (12 parts, no Prep data for AI); nothing was written to it in this pass, and no original was touched. The two Copilot settings were never turned on.)*
+
+**Before the UI part.**
+
+- **Where synonyms are edited.** Microsoft Learn's *Q&A best practices* say to add them in Power BI Desktop, Model view, the **Synonyms** box of the Properties pane, and Q&A setup (with its Synonyms tab) exists only in Desktop; the *Prep data for AI* page lists the AI data schema, verified answers and AI instructions only, and neither its dialog nor the service's Properties pane has a synonyms box. `i10` said *Prep data for AI* on its badge and Desktop in its text: it now has a route of its own, **You configure in Power BI Desktop** (`desktop-config`), on the badge, the finding, the Improve plan, the draft (target *Synonyms*) and the report, and a test holds every route badge to its text. The vendored Skill (`references/optimize-for-ai.md`, line 41) still lists synonyms under Prep data for AI: it is quoted as it is, followed by the app's note ([Where synonyms are edited](architecture.md)). PR #63.
+- **Why Evaluate read 88, 88 and 94 % on an unchanged model.** The grader gives the same grade to the same answer (re-grading each run twice gave the same grades); the assistant varied the shape of two queries while its text said the same thing: `q11` returned the two yearly counts (104 and 81) instead of their difference, `q14` the year and the quarter in two columns. The grader now reads a label written in two columns as one, a year that every row shares as left out, and a change or a percentage that the answer's text states from the figures of its own query (the right periods, the reference's measures, the right direction; a number inside a word such as "Q2" is never a figure). Re-graded, the three runs read 25, 25 and 25 of 25, with no question differing between runs. The fix of `i11` (default labels) did not steady `q14`: the third run came after it and still split the quarter. A code review of #63 found that a stated change could pass a wrong answer; #64 checks the measures, the periods and the direction, and its own review found that two periods were ordered by their text (February before January, Q1 2025 before Q4 2024) and that a stated margin needed a direction: #65 orders them by time and asks for a direction only of a change or a negative figure. PRs #63 to #65.
+- **The held score.** While a failing showstopper holds the score, the card says so and what the checks earn underneath, with what each check gained since the review was first complete: *Held at 39 of 50 while a showstopper fails (i57). Underneath, the points earned are 42.7 of 50*. PR #63.
+
+**In the deployed app, in Edge with Computer Use** (`22b2df7`, then `d59119c`):
+
+| Step | Seen | Verdict |
+|---|---|---|
+| Version line | *Version 22b2df7*, then *Version d59119c* after the fixes below: each equal to `main` | pass |
+| Review | **Run full checklist**: 61 of 61 in about ten minutes, **35 pass, 8 warn, 2 fail, 16 not applicable, no error**, *Not ready yet*, held at 39 with 42.7 underneath (24.8 + 13.5 + 4.4) | pass, with the category defect below |
+| Every result | all 61 read in the list and in the report downloaded from **Open full report** (Markdown and HTML); the card of every warning, failure and not-applicable result opened (28 cards, with `i07` and `i74`, which the rig could not time). The same verdicts as the audited run, except `i77`: a warning here (*Digital* is a value of four columns, 15,258 against 18,468 and 24,616 of sales), a pass there, worth 0.05 point | pass, with the wording defects below |
+| **Preview fix** | `i11` default labels **Safe**; `i65` marking `Date[Date]` **Needs review** (the prior-year results change); `i77` four descriptions **Safe**: all right. `i57`: *No automatic fix* twice, sending the owner to Power BI Desktop to mark the date table | fail on `22b2df7` |
+
+What the pages got wrong, and what changed (PR #66):
+
+| Seen | Cause | Change |
+|---|---|---|
+| The preview of `i57` proposed nothing and said to mark the date table "in Power BI Desktop", next to an **App can fix** badge | the first step of its recommendation, marking `Date[Date]` (`i65`), is outside what a fix of `i57` may change, and the agent refused the whole proposal | the fix task names the checks whose own proposal makes such a step (`otherChecksNamed`): the agent makes the guard of the year-over-year change and says in its warnings to apply `i65` first, and a proposal of nothing is sent back once. On the rig, with the functions of `main`, the same finding now gives *Guards Sales Year over Year*, **Needs review**, `Sales.tmdl` +4 −1, "Apply the i65 date-table fix first" (a backend test, not a UI step) |
+| **Readiness by category** added up to 43.5 of 51, the card to 42.7 of 50 | each check's share was rounded to a tenth before the categories added them up (15 / 27 is 0.6) | the readiness gives each check's unrounded share and points; the categories add them up and are rounded together |
+| *Verified Answers: Does not apply to this model*, while its seven checks said that Power BI would not export the answers; not-applicable cards said *Nothing to do* | wording | *Not scored: its checks do not apply here, or could not be assessed in this run*, with **Checks**; such a card says *Not scored in this review* |
+| "2 counted what is in place: 0 % on average" | jargon | "already in place: 0 % on average in the 2 open checks that measure it" |
+
+**Where it stopped.** At 18:30 local time the machine's session locked while the review of `d59119c` was resumed, and the person at the machine could not be reached. Computer Use could still press a button of the page and the browser's own captures still worked, but nothing scrolled and no key reached the page, so the Improve plan, below the fold, was out of reach. **Not done in the real UI on the final build**: the categories, the not-applicable wording and the preview of `i57` seen again; Improve (the safe fixes together, `i65`, the guard of `i57`, each with **Re-run the affected checks**); the Prep data for AI round trip with **Reload the model**; Evaluate twice on the same questions; the portal part of the final approval (it also needs the person's go-ahead for the two settings) and whether the verified answers can then be read; the full report against the pages after those steps; the adversarial round; the restore of the first backup. The acceptance copy is as it was at the start (no apply was made), so it is ready as a resettable demo copy; the copy with poor instructions stays as a test fixture.
+
+**Checked.** Functions 1,609 tests, frontend 1,639, repository 567, typecheck and lint; the eight agents unchanged by #65 and #66 (model reviewer 30, DAX reviewer 22, Prep for AI reviewer 22, summarizer 22, fix author 31, improver 32, question writer 25, evaluator 17).
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
