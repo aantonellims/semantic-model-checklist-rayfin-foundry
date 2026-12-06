@@ -21,6 +21,7 @@ import { foundryClient } from './foundry.js';
 import { bundleReportsOf, impactFor, readStoredUsage, saveStoredUsage, scanReportUsage, summaryOf, toStoredUsage } from './improveReports.js';
 import { checkMeasuresAfterApply, invalidMeasures, type Run } from './measureStates.js';
 import { PowerBiQueries } from './powerbi.js';
+import { affectedChecks } from './recheck.js';
 import { invalidateStaleSignoff, requireRunIdentity, saveRunIdentity } from './remediation.js';
 import { resourceDir } from './resources.js';
 import { agentBudget, loadSnapshot, reviewState } from './review.js';
@@ -653,9 +654,15 @@ export async function improveApply(ctx: StoreContext, runId: string, proposalIds
   const operation = definition.newOperation({
     kind: 'apply', workspaceId, modelId, expectedFingerprint: current, targetParts: target as definition.Part[], changedPaths: diffStats(files, replayed).map((stat) => stat.path),
   }) as Record<string, unknown>;
+  // The other checks the change can move (a time-intelligence measure once the date table is marked, a check whose finding names a rewritten measure): they
+  // are marked to be run again with the applied ones, so that no score keeps counting what they said about the model before.
+  const items = chosen.map((proposal) => proposal.itemId);
+  const recheck = affectedChecks(chosen, (await findings(ctx, runId)).map((row) => ({ itemId: row.itemId, status: row.status, headline: row.headline ?? '', evidence: row.evidence ?? '', recommendation: row.recommendation ?? '' })))
+    .filter((itemId) => !items.includes(itemId));
   await saveOperationTarget(ctx, runId, String(operation.id), packParts(target));
   await saveOperation(ctx, runId, {
-    operation: withoutTarget(operation), kind: 'apply', actor: identity.name, items: chosen.map((proposal) => proposal.itemId), proposalIds: chosen.map((proposal) => proposal.id),
+    operation: withoutTarget(operation), kind: 'apply', actor: identity.name, items, proposalIds: chosen.map((proposal) => proposal.id),
+    ...(recheck.length ? { recheck } : {}),
     summary: `Applied ${chosen.length} proposal${chosen.length === 1 ? '' : 's'}${leftOut}`, expectedFingerprint: fingerprintParts(target), finalized: false, baseFingerprint: current,
     ...(invalidBefore ? { invalidMeasuresBefore: invalidBefore } : {}),
   });
@@ -707,12 +714,21 @@ async function rebaseline(ctx: StoreContext, runId: string, identity: UserIdenti
   if (addressed.length) await data.ReviewRun.update({ id: runId }, { status: 'ready' });
 }
 
-/** The items whose findings an operation made out of date: what was applied, or what a restore undid since the backup that it puts back. */
+/**
+ * The items whose findings an operation made out of date. An apply: what was applied, and the other checks it can move. A restore: what it undoes since the
+ * backup that it puts back, and every check that ran since that backup was taken, since each judged a model that the restore undoes (2026-12-06: the
+ * key-measures check, run again once the date table was marked, kept its warning after a restore had unmarked it, and the score went to 88 % "High").
+ */
 async function itemsToRecheck(ctx: StoreContext, runId: string, record: OperationRecord, records: ChangeRecord[]): Promise<string[]> {
-  if (record.kind === 'apply') return record.items;
+  if (record.kind === 'apply') return [...new Set([...record.items, ...(record.recheck ?? [])])];
   const restored = record.restoresBackupId ? (await listBackups(ctx, runId)).find((entry) => entry.id === record.restoresBackupId) : undefined;
   const since = restored ? restored.createdAt : '';
-  return [...new Set(records.filter((entry) => entry.kind === 'apply' && entry.outcome === 'succeeded' && entry.at >= since).flatMap((entry) => itemsOf(entry.detail)))];
+  const undone = records.filter((entry) => entry.kind === 'apply' && entry.outcome === 'succeeded' && entry.at >= since).flatMap((entry) => itemsOf(entry.detail));
+  const after = Date.parse(since);
+  const ranSince = Number.isFinite(after)
+    ? (await findings(ctx, runId)).filter((row) => new Date(row.updatedAt as Date | string).getTime() > after).map((row) => row.itemId)
+    : [];
+  return [...new Set([...undone, ...ranSince])];
 }
 
 /**

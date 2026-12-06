@@ -735,6 +735,29 @@ test('a restore marks the checks of every change it undoes, even when they were 
   assert.equal(body.state.changes.find((entry) => entry.kind === 'restore').detail, 'items:i13');
 });
 
+test('an apply marks the other checks it can move to be run again, and a restore marks every check that ran since its backup', async () => {
+  const { ctx, runId, rows, addFinding } = await reviewed();
+  addFinding('i58', 'warn', true);
+  addFinding('i69', 'pass', false, 'Total Sales adds up under every slicer');
+  addFinding('i71', 'pass', false, 'Every generated query runs');
+  for (const row of rows.ReviewFinding) row.updatedAt = new Date(Date.now() - 60_000);
+  const dax = await proposeEdit(ctx, runId, 'i58', [rewriteDax(), finish('Rewrites the measure')]);
+  powerBiQuery = (query) => (query.includes('INFO.VIEW.MEASURES') ? queryRows([]) : queryError('not asked'));
+  const applied = await drive(ctx, runId, JSON.parse(await improveApply(ctx, runId, [selection(dax)], 'Test model', token)).state.operation.id);
+  assert.equal(applied.state.operation.ok, true);
+  const status = (body, itemId) => body.review.results.find((row) => row.itemId === itemId).status;
+  assert.deepEqual(['i58', 'i69', 'i71'].map((itemId) => status(applied, itemId)), ['error', 'error', 'pass'], 'the pass that names the rewritten measure is to be run again; the other stands');
+  assert.equal(applied.state.changes[0].detail, 'items:i58,i69');
+  // The key-measures check of the sample sales model kept a verdict of the changed model after a restore (2026-12-06): here i71 runs again on the changed
+  // model, so its pass describes a model that the restore undoes, while i01 ran before the backup, on the model the restore puts back.
+  const backupId = applied.state.backups[0].id;
+  Object.assign(rows.ReviewFinding.find((row) => row.itemId === 'i71'), { status: 'pass', headline: 'Every generated query runs', updatedAt: new Date(Date.now() + 1_000) });
+  const restored = await drive(ctx, runId, JSON.parse(await improveRestore(ctx, runId, backupId, 'Test model', token)).state.operation.id);
+  assert.equal(restored.state.operation.ok, true);
+  assert.deepEqual(['i58', 'i69', 'i71', 'i01'].map((itemId) => status(restored, itemId)), ['error', 'error', 'error', 'pass']);
+  assert.equal(restored.state.changes.find((entry) => entry.kind === 'restore').detail, 'items:i58,i69,i71');
+});
+
 test('after an apply the review describes the model as Fabric stored it, so the next proposal, export and reload work without a new review', async () => {
   const { ctx, runId } = await reviewed();
   const proposal = await proposeEdit(ctx, runId, 'i13', [noSum(), finish()]);
