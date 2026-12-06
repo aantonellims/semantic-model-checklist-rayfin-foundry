@@ -171,6 +171,7 @@ test('a warning or a failure that counted what is in place is recorded with it, 
 
   const complete = await recordVerdicts(section, [{ ...finding, progress: [{ what: 'columns', done: 10, of: 10 }, { what: 'tables', done: 3, of: 3 }] }, { ...finding, progress }]);
   assert.equal(complete.outputs[0], PROGRESS_COMPLETE, 'a warning with everything in place is a pass, or something is missing and is not done');
+  assert.match(PROGRESS_COMPLETE, /A point that another check judges \(a description is the description check's, i09\) is a line of the recommendation, never a part of this progress\./, 'what another check counts is never counted again here');
   assert.deepEqual(complete.result.findings.get('i01').progress, progress);
 
   const passing = await recordVerdicts(section, [{ ...finding, status: 'pass', recommendation: '', fixable: false, progress }]);
@@ -266,6 +267,10 @@ test('the rules that decide a status say that a result which looks wrong only be
   assert.match(foundryGuidance('i57').how, /does not line up the same dates in the ordinary cases, even for complete periods/, 'a year-over-year that is wrong in the ordinary case is still a failure');
   assert.match(foundryGuidance('i57').how, /A measure that does what its description says, the limits that the description states included .* is right: never a fail/, 'a documented caveat is not a wrong value');
   assert.match(foundryGuidance('i57').how, /When the data itself cannot give the right value .* no measure can be judged wrong against it/, 'a reference the data cannot establish is a question for the source');
+  // After a right fix of the last wrong measure, an order number reused across customers kept i57 a warning while every measure counted as done: the agent,
+  // refused a complete count, invented a part about descriptions, and the score fell from 45.7 to 43.6 of 50. The question goes to the source and to i09.
+  assert.match(foundryGuidance('i57').how, /an identifier reused across customers or dates, a key with duplicates\), no measure can be judged wrong against it: say so in one line as a question for the owner's source and recommend that the measure's description states it \(that is the description check, i09\); it changes neither the count nor the status here\./);
+  assert.doesNotMatch(foundryGuidance('i57').how, /a warn only when the measure's description does not state it/, 'a question for the source never keeps the measures check a warning');
   // The checks that read the verdicts of the others list them with their owner and never count them a second time.
   for (const id of ['i47', 'i53']) assert.match(foundryGuidance(id).how, /Those checks already count their findings, so this check never warns or fails because of them/, id);
   assert.match(foundryGuidance('i48').how, /A request time above 1 second without executionTimeMs .* says nothing about the model: when the speed of any query could not be established that way, record not_applicable/, 'a limit of the REST API never counts against the model');
