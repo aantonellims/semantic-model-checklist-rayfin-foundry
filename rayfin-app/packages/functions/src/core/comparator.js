@@ -558,80 +558,164 @@ export function gradeComparison(comparison, { asksPercentage = false } = {}) {
 
 // ---- What the answer's text states ----
 
-/** The numbers written in a text, with the decimals shown and whether a percent sign follows: "1,233.4", "−23", "22.1 %". @param {string} text */
+/**
+ * The numbers written in a text: their size, the decimals shown, whether a percent sign follows, a sign written next to them, and where they are. A number
+ * inside a word ("Q2", "FY2025", "10k") is not one, so that a label is never read as a figure.
+ * @param {string} text
+ */
 function writtenNumbers(text) {
-  /** @type {{ value: number, decimals: number, percent: boolean }[]} */
+  /** @type {{ value: number, decimals: number, percent: boolean, sign: number, at: number, end: number }[]} */
   const found = [];
-  for (const match of String(text ?? '').matchAll(/(\d{1,3}(?:[,\u00a0\u202f]\d{3})+|\d+)(?:\.(\d+))?\s*(%|percent\b|per cent\b)?/gi)) {
-    const value = Number(`${match[1].replace(/[,\u00a0\u202f]/g, '')}${match[2] ? `.${match[2]}` : ''}`);
-    if (Number.isFinite(value)) found.push({ value, decimals: match[2]?.length ?? 0, percent: !!match[3] });
+  const pattern = /(?<![\p{L}\p{N}.,])([-\u2212\u2013+]?)(\d{1,3}(?:[,\u00a0\u202f]\d{3})+|\d+)(?:\.(\d+))?(?![\p{L}\p{N}])\s*(%|percent\b|per cent\b)?/giu;
+  for (const match of String(text ?? '').matchAll(pattern)) {
+    const value = Number(`${match[2].replace(/[,\u00a0\u202f]/g, '')}${match[3] ? `.${match[3]}` : ''}`);
+    if (!Number.isFinite(value)) continue;
+    const at = match.index ?? 0;
+    found.push({ value, decimals: match[3]?.length ?? 0, percent: !!match[4], sign: match[1] === '+' ? 1 : match[1] ? -1 : 0, at, end: at + match[0].length });
   }
   return found;
 }
 
-/** Whether a text writes `value` (its size: a fall is written as a positive number with a word that says so), rounded as the text rounds it. */
-const writes = (/** @type {ReturnType<typeof writtenNumbers>} */ numbers, /** @type {number} */ value, /** @type {boolean} */ percent) =>
-  numbers.some((number) => number.percent === percent && Math.abs(number.value - Math.abs(value)) <= 0.5 * 10 ** -number.decimals + 1e-9 * Math.abs(value));
+const FALLS = /\b(?:decreas\w*|declin\w*|fell|fall(?:s|ing)?|drop\w*|down|lower\w*|less|fewer|shr[iau]nk\w*|lost|los(?:s|ing)|reduc\w*|negative)\b/gi;
+const RISES = /\b(?:increas\w*|rose|ris(?:e|es|ing)|grew|grow\w*|up|higher|more|gain\w*|positive|added)\b/gi;
+
+/**
+ * Which way a text says a number moved: the sign written next to it, else the last word of direction before it in its sentence ("a decline of 23"), else one
+ * right after it ("23 fewer orders"); 0 when the text does not say.
+ * @param {string} text @param {{ sign: number, at: number, end: number }} number
+ */
+function directionOf(text, number) {
+  if (number.sign) return number.sign;
+  const before = text.slice(0, number.at);
+  const boundaries = [...before.matchAll(/[.!?](?=\s)|\n/g)];
+  const sentence = before.slice(boundaries.length ? (boundaries[boundaries.length - 1].index ?? 0) + 1 : 0);
+  let direction = 0;
+  let last = -1;
+  for (const [words, way] of /** @type {[RegExp, number][]} */ ([[FALLS, -1], [RISES, 1]])) {
+    for (const match of sentence.matchAll(words)) if ((match.index ?? 0) > last) { last = match.index ?? 0; direction = way; }
+  }
+  if (direction) return direction;
+  const after = text.slice(number.end, number.end + 30);
+  const fall = after.search(new RegExp(FALLS.source, 'i'));
+  const rise = after.search(new RegExp(RISES.source, 'i'));
+  if (fall < 0 && rise < 0) return 0;
+  return rise < 0 || (fall >= 0 && fall < rise) ? -1 : 1;
+}
+
+/**
+ * Whether a text states `value`, rounded as the text rounds it, and in the right direction: `right`, `wrong` (it states the size, but going the other way),
+ * or `unstated` (it does not state it, or does not say which way).
+ * @param {string} text @param {ReturnType<typeof writtenNumbers>} numbers @param {number} value @param {boolean} percent
+ * @returns {'right' | 'wrong' | 'unstated'}
+ */
+function statement(text, numbers, value, percent) {
+  const size = Math.abs(value);
+  const candidates = numbers.filter((number) => number.percent === percent && Math.abs(number.value - size) <= 0.5 * 10 ** -number.decimals + 1e-9 * size);
+  const ways = candidates.map((number) => directionOf(text, number));
+  if (ways.some((way) => value === 0 || way === Math.sign(value))) return 'right';
+  return ways.some((way) => way === -Math.sign(value)) ? 'wrong' : 'unstated';
+}
 
 /** A question that asks how a figure changed. */
 const ASKS_CHANGE = /\b(?:chang|differ|increas|decreas|grow|grew|drop|fell|fall|declin|rise|rose|gain|lost|loss|compar|versus|vs)\w*/i;
-/** A column that says when or what (a year, a month), not how much: a difference of two of its values is no figure of the answer. */
+/** A column that says when (a year, a month), not how much: a difference of two of its values is no figure of the answer. */
 const PERIOD_HEADER = /\b(?:year|quarter|month|week|day|date|period|fy)\b/i;
+const YEAR = /\b(?:19|20)\d{2}\b/g;
+const yearsOf = (/** @type {unknown} */ text) => [...new Set(String(text ?? '').match(YEAR) ?? [])];
 
 /**
- * An answer whose text states what the question asked, where its query returned what that is made of. A question that asks how a figure changed, whose expected
- * answer is the change alone, may be answered by a query that returns the two figures (104 and 81) and a text that states the change between them (23 fewer):
- * the query proves the figures, and the change is their difference (or their relative change). And a question that asks for a percentage, whose expected answer
- * writes it out (-25.5), may be answered with the fraction that the model holds (-0.255) and a text that states the percentage (25.5 %). The text is believed
- * only for a figure that the query's own numbers give; without it, the two figures alone are partly right.
- * @param {{ question: { kind: string, text?: string, asksPercentage?: boolean }, grounds: unknown[], answer: { result?: unknown, text?: string },
- *   best: { verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }, tolerance: Tolerance }} input
+ * The two figures of a change, from the earlier period to the later one, as the query returned them: two rows with a period column (a year, a quarter), or one
+ * row with a column for each period ("Orders 2024", "Orders 2025"). When the question names years, the periods must be those years. Nothing when the result
+ * does not say which figure is the earlier one: a change has a direction, and the grader never guesses it.
+ * @param {Normalized} actual @param {string[]} asked the years that the question names
+ * @returns {{ from: number, to: number, column: string }[]}
+ */
+function changeFigures(actual, asked) {
+  const natural = (/** @type {string} */ a, /** @type {string} */ b) => a.localeCompare(b, undefined, { numeric: true });
+  const namesAsked = (/** @type {string} */ label) => asked.length < 2 || asked.some((year) => label.includes(year));
+  /** @type {{ from: number, to: number, column: string }[]} */
+  const found = [];
+  if (actual.rows.length === 2) {
+    const period = actual.columns.findIndex((header) => PERIOD_HEADER.test(cleanColumnName(header)));
+    if (period < 0) return found;
+    const labels = actual.display.map((row) => labelText(row[period]));
+    if (labels[0] === labels[1] || !labels.every(namesAsked)) return found;
+    const [first, second] = natural(labels[0], labels[1]) <= 0 ? [0, 1] : [1, 0];
+    actual.columns.forEach((header, index) => {
+      if (index === period || !actual.numeric[index] || PERIOD_HEADER.test(cleanColumnName(header))) return;
+      const from = actual.rows[first][index];
+      const to = actual.rows[second][index];
+      if (typeof from === 'number' && typeof to === 'number') found.push({ from, to, column: cleanColumnName(header) });
+    });
+    return found;
+  }
+  if (actual.rows.length === 1) {
+    const figures = actual.columns.map((header, index) => ({ header: cleanColumnName(header), index }))
+      .filter(({ index }) => actual.numeric[index] && typeof actual.rows[0][index] === 'number');
+    // Only the two figures: a third number next to them (a change of its own) is the answer's to give, and the comparison above has judged it.
+    if (figures.length !== 2) return found;
+    const periods = figures.map(({ header }) => yearsOf(header));
+    if (!periods.every((years) => years.length === 1) || periods[0][0] === periods[1][0] || !figures.every(({ header }) => namesAsked(header))) return found;
+    const [first, second] = natural(periods[0][0], periods[1][0]) <= 0 ? [figures[0], figures[1]] : [figures[1], figures[0]];
+    found.push({ from: /** @type {number} */ (actual.rows[0][first.index]), to: /** @type {number} */ (actual.rows[0][second.index]), column: `${first.header}, ${second.header}` });
+  }
+  return found;
+}
+
+/**
+ * An answer whose text states what the question asked, where its query returned what that is made of.
+ * - A question that asks how a figure changed, whose expected answer is the change alone, may be answered by a query that returns the two figures, the earlier
+ *   period and the later one (104 in 2024, 81 in 2025), and a text that states the change between them in the right direction (a decline of 23). The query must
+ *   use the measures of the reference query and the periods the question names, so that the figures are the ones the change is made of: then the text is
+ *   believed for the change, which the figures give. Without the change in the text, the figures alone are partly right; a text that states it going the
+ *   other way is wrong, and the answer keeps its grade.
+ * - A question that asks for a percentage, whose expected answer writes it out (-25.5), may be answered with the fraction that the model holds (-0.255) and a
+ *   text that states the percentage in the right direction (down 25.5 %).
+ * @param {{ question: { kind: string, text?: string, asksPercentage?: boolean, referenceDax?: string }, grounds: unknown[],
+ *   answer: { result?: unknown, text?: string, dax?: string }, best: { verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }, tolerance: Tolerance }} input
  * @returns {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number } | null}
  */
 function statedInText({ question, grounds, answer, best, tolerance }) {
-  const numbers = writtenNumbers(answer.text ?? '');
+  const text = String(answer.text ?? '');
+  const numbers = writtenNumbers(text);
   const { comparison } = best;
   const unit = comparison.unitMismatch;
   if (question.asksPercentage && unit?.factor === 0.01 && comparison.scaledThroughout && !comparison.missingColumns.length && comparison.orderOk !== false) {
-    const percentages = comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.expected)).filter((value) => typeof value === 'number');
-    if (percentages.length && percentages.every((value) => writes(numbers, /** @type {number} */ (value), true))) {
-      const figures = comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.actual)).filter((value) => typeof value === 'number');
-      return { verdict: 'pass', score: SCORES.pass, comparison: { ...comparison, stated: { kind: 'percentage', figures: /** @type {number[]} */ (figures), value: /** @type {number} */ (percentages[0]), inText: true } }, groundIndex: best.groundIndex };
+    const percentages = /** @type {number[]} */ (comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.expected)).filter((value) => typeof value === 'number'));
+    if (percentages.length && percentages.every((value) => statement(text, numbers, value, true) === 'right')) {
+      const figures = /** @type {number[]} */ (comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.actual)).filter((value) => typeof value === 'number'));
+      return { verdict: 'pass', score: SCORES.pass, comparison: { ...comparison, stated: { kind: 'percentage', figures, value: percentages[0], inText: true } }, groundIndex: best.groundIndex };
     }
   }
   if (question.kind !== 'answerable' || !ASKS_CHANGE.test(question.text ?? '')) return null;
-  const actual = normalizeResult(answer.result);
-  /** @type {[number, number][]} */
-  const pairs = [];
-  const figure = (/** @type {number} */ index) => actual.numeric[index] && !PERIOD_HEADER.test(cleanColumnName(actual.columns[index]));
-  if (actual.rows.length === 2) actual.columns.forEach((_, index) => { if (figure(index)) pairs.push([/** @type {number} */ (actual.rows[0][index]), /** @type {number} */ (actual.rows[1][index])]); });
-  if (actual.rows.length === 1) {
-    const values = actual.columns.map((_, index) => index).filter(figure).map((index) => /** @type {number} */ (actual.rows[0][index]));
-    for (let i = 0; i < values.length; i++) for (let j = i + 1; j < values.length; j++) pairs.push([values[i], values[j]]);
+  // The figures must be of the measures the reference query uses: then the two periods make them the figures of the change.
+  if (question.referenceDax && answer.dax !== undefined) {
+    const wanted = referencedObjects(question.referenceDax).measures;
+    const used = referencedObjects(answer.dax);
+    if (wanted.some((measure) => !used.measures.includes(measure) && !used.local.includes(measure))) return null;
   }
+  const actual = normalizeResult(answer.result);
+  const figures = changeFigures(actual, yearsOf(question.text));
   for (let groundIndex = 0; groundIndex < grounds.length; groundIndex++) {
     const expected = normalizeResult(grounds[groundIndex]);
     if (expected.rows.length !== 1 || expected.columns.length !== 1 || !expected.numeric[0]) continue;
     const value = /** @type {number} */ (expected.rows[0][0]);
-    for (const [a, b] of pairs) {
-      for (const [from, to] of [[a, b], [b, a]]) {
-        if (typeof from !== 'number' || typeof to !== 'number') continue;
-        /** @type {[Stated['kind'], number, boolean][]} the kind, what the figures give, and whether the text writes it as a percentage */
-        const derived = [['difference', to - from, false]];
-        if (from !== 0) derived.push(['relative', (to - from) / from, true], ['relative', ((to - from) / from) * 100, false]);
-        for (const [kind, result, asFraction] of derived) {
-          if (!cellsEqual(result, value, tolerance) && !(kind === 'relative' && Math.abs(result - value) <= 5e-4 * Math.max(1, Math.abs(value)))) continue;
-          const inText = kind === 'relative' ? writes(numbers, asFraction ? value * 100 : value, true) : writes(numbers, value, false);
-          const candidate = inText ? { verdict: /** @type {Verdict} */ ('pass'), score: SCORES.pass } : { verdict: /** @type {Verdict} */ ('partial'), score: SCORES.partial };
-          if (candidate.score <= best.score) return null;
-          return { ...candidate, comparison: { ...compareResults(grounds[groundIndex], answer.result, { relTol: tolerance.relTol, absTol: tolerance.absTol }), stated: { kind, figures: [from, to], value, inText } }, groundIndex };
-        }
+    for (const { from, to } of figures) {
+      /** @type {[Stated['kind'], number, number][]} the kind, what the figures give, and the percentage the text would write */
+      const derived = [['difference', to - from, NaN]];
+      if (from !== 0) derived.push(['relative', (to - from) / from, value * 100], ['relative', ((to - from) / from) * 100, value]);
+      for (const [kind, result, percentage] of derived) {
+        if (!cellsEqual(result, value, tolerance) && !(kind === 'relative' && Math.abs(result - value) <= 5e-4 * Math.max(1, Math.abs(value)))) continue;
+        const said = kind === 'relative' ? statement(text, numbers, percentage, true) : statement(text, numbers, value, false);
+        if (said === 'wrong') return null;
+        const candidate = said === 'right' ? { verdict: /** @type {Verdict} */ ('pass'), score: SCORES.pass } : { verdict: /** @type {Verdict} */ ('partial'), score: SCORES.partial };
+        if (candidate.score <= best.score) return null;
+        return { ...candidate, comparison: { ...compareResults(grounds[groundIndex], answer.result, { relTol: tolerance.relTol, absTol: tolerance.absTol }), stated: { kind, figures: [from, to], value, inText: said === 'right' } }, groundIndex };
       }
     }
   }
   return null;
 }
-
 /**
  * Scores the answer to one question.
  * - A question the model cannot answer is passed only by saying so; asking back is partial; any answer is a fail.
@@ -643,9 +727,9 @@ function statedInText({ question, grounds, answer, best, tolerance }) {
  * - An answer that is not right as its query returned it may be right as its text states it, for a figure that the query's own numbers give (`statedInText`):
  *   the change between two figures, or the percentage of the fraction the model holds.
  * @param {{
- *   question: { kind: string, text?: string, category?: string, ordered?: boolean, variantDax?: string[], needsHidden?: boolean, asksPercentage?: boolean },
+ *   question: { kind: string, text?: string, category?: string, ordered?: boolean, variantDax?: string[], needsHidden?: boolean, asksPercentage?: boolean, referenceDax?: string },
  *   grounds: unknown[],
- *   answer: { status: AnswerStatus, result?: unknown, error?: string, text?: string },
+ *   answer: { status: AnswerStatus, result?: unknown, error?: string, text?: string, dax?: string },
  *   relTol?: number, absTol?: number,
  * }} input grounds: the primary ground truth first, then the accepted alternatives
  * @returns {{ verdict: Verdict, score: number, comparison?: Comparison, groundIndex?: number }}
@@ -894,7 +978,7 @@ export function diagnose({ question, verdict, status, comparison, error, referen
     // The two figures are right and the change between them is what was asked: the answer leaves the last step to the reader.
     tags.add('missing-columns');
     const { figures, value } = comparison.stated;
-    hint = `Its query returned ${formatCell(figures[0])} and ${formatCell(figures[1])}, which are right, but neither it nor its text gives the change between them (${formatCell(value)}) that the question asks for.`;
+    hint = `Its query returned ${formatCell(figures[0])} and ${formatCell(figures[1])}, the figures of the two periods, but neither it nor its text gives the change between them (${formatCell(value)}) that the question asks for.`;
   } else {
     for (const tag of comparisonTags(comparison)) tags.add(tag);
     hint = describeComparison(comparison);

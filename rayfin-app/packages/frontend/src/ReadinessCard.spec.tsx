@@ -213,6 +213,15 @@ describe('the readiness card', () => {
     expect(gains.map((row) => row.textContent)).toEqual(['+0.3i01 Use star schema with clear fact and dimension tables', '−0.1i70 Write 8-10 realistic business questions']);
   });
 
+  it('totals every check that moved, and names twelve of them with one line for the rest', () => {
+    const gains = Array.from({ length: 15 }, (_, index) => ({ itemId: `i${String(index + 10).padStart(2, '0')}`, points: 0.2 }));
+    const { card } = setup(readinessOf({ since: '2026-12-06T10:00:00.000Z', gains }));
+    expect(card.getByText(/^Since the review was first complete \(.+\), the checks gained 3 points:$/)).toBeVisible();
+    const rows = within(card.getByRole('list', { name: 'What each check gained or lost since the review was first complete' })).getAllByRole('listitem');
+    expect(rows).toHaveLength(13);
+    expect(rows[12]).toHaveTextContent('and 3 more checks (+0.6)');
+  });
+
   it('says what the fixes earned without speaking of a hold when nothing holds the score', () => {
     const { card } = setup(readinessOf({ since: '2026-12-06T10:00:00.000Z', gains: [{ itemId: 'i57', points: 6 }] }));
     expect(card.getByText(/^Since the review was first complete \(.+\), the checks gained 6 points:$/)).toBeVisible();
