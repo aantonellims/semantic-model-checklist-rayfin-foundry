@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type Plugin } from 'vite';
 
 import { resolve } from 'path';
+import { buildStamp } from './build-stamp';
 
 const frontend = import.meta.dirname;
 const source = resolve(frontend, 'src');
@@ -28,6 +29,8 @@ const signInStubs = (): Plugin => ({
 
 export default defineConfig({
   root: frontend,
+  // The version line of the header, as in the deployed build (vite.config.ts): the page cannot render without it.
+  define: { __APP_BUILD__: JSON.stringify(buildStamp(frontend)) },
   // None of the VITE_* values of a deployment: the page reads /rayfin.config.json, which the rig serves.
   envDir: resolve(frontend, 'e2e'),
   plugins: [signInStubs(), react(), tailwindcss()],
