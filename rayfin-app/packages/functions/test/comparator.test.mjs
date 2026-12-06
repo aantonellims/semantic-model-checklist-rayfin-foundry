@@ -131,7 +131,7 @@ const CASES = [
   ['two of four rows', sales(regions), sales(regions.slice(0, 2)), {}, 'partial', 0.5],
   ['one of four rows', sales(regions), sales(regions.slice(0, 1)), {}, 'fail', 0],
   ['no rows at all', table(['[Total]'], [1]), table(['[Total]']), {}, 'fail', 0],
-  ['one wrong value among four', sales(regions), sales([['East', 10], ['West', 20], ['North', 31], ['South', 40]]), {}, 'partial', 0.5],
+  ['one wrong value among four', sales(regions), sales([['East', 10], ['West', 20], ['North', 31], ['South', 40]]), {}, 'fail', 0],
   ['other names, with a row missing', sales(regions), sales(regions.slice(0, 3), ['Area', 'Revenue']), {}, 'partial', 0.5],
   // units: the numbers are right up to a factor of 100, which is what the model leaves unsaid
   ['a fraction given as a percentage', table(['[Margin]'], [0.25]), table(['[Margin]'], [25]), {}, 'partial', 0.5],
@@ -178,7 +178,7 @@ test('a comparison reports what matched, what is missing and what is extra', () 
   assert.deepEqual(result.missingRows, [1, 2, 3]);
   assert.deepEqual(result.extraRows, [1, 2]);
   assert.equal(result.orderOk, true);
-  assert.deepEqual(result.valueMismatches, [{ row: 'West', column: 'Sales', expected: 20, actual: 99 }]);
+  assert.deepEqual(result.valueMismatches, [{ row: 'West', column: 'Sales', expected: 20, actual: 99, wrongNumber: true }]);
   assert.deepEqual([result.columnCoverage, result.missingColumns, result.extraColumns, result.unitMismatch], [1, [], [], null]);
   assert.equal(compareResults(sales(regions), sales(regions)).orderOk, null, 'order is only judged when it matters');
 });
@@ -625,7 +625,10 @@ test('a question that asks for a percentage, answered with the fraction that the
   assert.deepEqual(why.tags, [], 'no different measure is blamed for the unit');
   assert.equal(ask('Net sales decreased in 2025 compared with 2024.').verdict, 'partial', 'without the percentage in the text, the fraction is still partly right');
   assert.equal(ask('Net sales decreased by 31%.').verdict, 'partial', 'a text that states another percentage is not believed');
-  assert.equal(ask('Net sales increased by 25.52% in 2025.').verdict, 'partial', 'nor one that states it going the other way');
+  const backwards = ask('Net sales increased by 25.52% in 2025.');
+  assert.equal(backwards.verdict, 'fail', 'a text that states it going the other way tells the reader the opposite of what happened');
+  const told = diagnose({ question, verdict: backwards.verdict, status: 'answered', comparison: backwards.comparison });
+  assert.match(told.hint, /Its text says that the figure went up, where the expected answer is a fall of 25\.5\d* %: a reader is told the opposite of what happened\./);
 });
 
 test('the order of two periods is the order of time, never of their text: months by name, a quarter across a new year, a month and its year', () => {
@@ -654,6 +657,90 @@ test('a share or a margin that the text states passes without a direction; a cha
   assert.equal(ask('The gross margin for 2025 is 25.5%.', [-25.5], [-0.255]), 'partial', 'a value below zero must say so');
   assert.equal(ask('The margin was -25.5% in 2025.', [-25.5], [-0.255]), 'pass');
   assert.equal(ask('Net sales changed by 25.5%.', [-25.5], [-0.255], 'What was the percentage change in net sales in 2025?'), 'partial', 'a change must say which way');
+});
+
+// ---- known-wrong answers: every one of them fails ----
+// The questions, reference results and right answers are those of question set R on the sample sales model (the stored runs of 2026-12-06); each wrong
+// answer is what an assistant could plausibly return. A grader that gives any of them credit would let a high score hide wrong answers.
+
+const setR = {
+  q01: { kind: 'answerable', category: 'total', text: 'What were total net sales in 2025?', referenceDax: 'EVALUATE SUMMARIZECOLUMNS(TREATAS({2025}, \'Date\'[Year]), "Total Sales", [Total Sales])' },
+  q06: { kind: 'answerable', category: 'group-by', text: 'What was the total discount amount by customer segment in 2025?' },
+  q07: { kind: 'answerable', category: 'group-by', text: 'What was the gross margin by store region in 2024?' },
+  q11: { kind: 'answerable', category: 'comparison', text: 'How did the number of distinct orders change from 2024 to 2025?', referenceDax: 'EVALUATE ROW("Order count change", CALCULATE([Order Count], DATESBETWEEN(\'Date\'[Date], DATE(2025,1,1), DATE(2025,12,31))) - CALCULATE([Order Count], DATESBETWEEN(\'Date\'[Date], DATE(2024,1,1), DATE(2024,12,31))))' },
+  q12: { kind: 'answerable', category: 'ranking', ordered: true, text: 'Which 5 products sold the most units in 2025?' },
+  q13: { kind: 'answerable', category: 'ranking', ordered: true, text: 'Which 5 brands had the highest average selling price per unit in 2024?' },
+  q15: { kind: 'answerable', category: 'time', text: 'What were net sales for the same period last year for April through June 2025?' },
+  q17: { kind: 'answerable', category: 'ratio', asksPercentage: true, text: 'What was the percentage change in net sales in 2025 compared with 2024?' },
+};
+const expectedR = {
+  q01: table(['Total Sales'], [36074.0085]),
+  q06: table(['Segment', 'Total Discount'], ['Consumer', 1209.553], ['Corporate', 896.2045], ['Small Business', 721.294]),
+  q07: table(['Region', 'Gross Margin'], ['Northeast', 0.44730780854691], ['Midwest', 0.449485867351975], ['West', 0.456156520067886], ['Digital', 0.462295998080704]),
+  q11: table(['Order count change'], [-23]),
+  q12: table(['Product', 'Units sold'], ['Everyday Training Tee', 68], ['Hydration Bottle', 62], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56], ['Apex Running Shoe', 55]),
+  q13: table(['Brand', 'Average selling price'], ['Nova', 146.197572992701], ['Urban', 69.9138888888889], ['Summit', 59.6928311258278], ['Motion', 58.3913256880734], ['Apex', 33.4131586206897]),
+  q15: table(['Previous-year net sales'], [10356.318]),
+  q17: table(['Year-over-year sales change %'], [-25.516435381873492]),
+};
+const answerR = (id, result, text = '', dax = undefined, status = 'answered') => scoreQuestion({ question: setR[id], grounds: [expectedR[id]], answer: { status, result, text, dax } });
+
+test('known-wrong answers fail: the wrong measure, the wrong period, the wrong direction, the wrong top N or ties, a wrong total, and asking back for no reason', () => {
+  const wrong = [
+    // the wrong measure
+    ['q01 answered with the cost', answerR('q01', table(['Total Cost'], [19723.4]), 'Total net sales in 2025 were $19,723.40.', 'EVALUATE SUMMARIZECOLUMNS(TREATAS({2025}, \'Date\'[Year]), "Total Cost", [Total Cost])')],
+    ['q11 from units, whose text states the expected change', answerR('q11', table(['Year', 'Units'], [2024, 600], [2025, 577]), 'Orders fell by 23 from 2024 to 2025.', 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], "Units", [Total Quantity])')],
+    // the wrong period
+    ['q01 answered with 2024', answerR('q01', table(['Total Sales'], [48432.1725]), 'Total net sales in 2025 were $48,432.17.')],
+    ['q15 answered with April to June 2025 itself', answerR('q15', table(['Net Sales'], [8113.3]), 'Net sales for April to June 2025 were $8,113.30.')],
+    ['q11 from 2023 and 2024, whose difference happens to be the change', answerR('q11', table(['Year', 'Orders'], [2023, 127], [2024, 104]), 'Orders fell by 23.', 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], "Orders", [Order Count])')],
+    // the wrong direction of a change
+    ['q11 figures with a text that says they rose', answerR('q11', table(['Year', 'Orders'], [2024, 104], [2025, 81]), 'Distinct orders rose by 23 from 2024 to 2025.', 'EVALUATE SUMMARIZECOLUMNS(\'Date\'[Year], "Orders", [Order Count])')],
+    ['q11 with the right change and a text that says it rose', answerR('q11', table(['Order count change'], [-23]), 'Distinct orders increased by 23 from 2024 to 2025.')],
+    ['q17 as a fraction with a text that says sales rose', answerR('q17', table(['Change'], [-0.25516435381873492]), 'Net sales increased by 25.52% in 2025 compared with 2024.')],
+    ['q17 with the right percentage and a text that says sales rose', answerR('q17', table(['Change %'], [-25.516435381873492]), 'Net sales grew 25.52% in 2025.')],
+    ['q17 with the sign turned', answerR('q17', table(['Change %'], [25.516435381873492]), 'Net sales increased by 25.52%.')],
+    // the wrong top N, or ties
+    ['q12 with a wrong fifth product', answerR('q12', table(['Product', 'Units'], ['Everyday Training Tee', 68], ['Hydration Bottle', 62], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56], ['Weekend Duffel Bag', 54]))],
+    ['q12 with four products', answerR('q12', table(['Product', 'Units'], ['Everyday Training Tee', 68], ['Hydration Bottle', 62], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56]))],
+    ['q12 with six products', answerR('q12', table(['Product', 'Units'], ['Everyday Training Tee', 68], ['Hydration Bottle', 62], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56], ['Apex Running Shoe', 55], ['Weekend Duffel Bag', 54]))],
+    ['q12 in the wrong order', answerR('q12', table(['Product', 'Units'], ['Hydration Bottle', 62], ['Everyday Training Tee', 68], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56], ['Apex Running Shoe', 55]))],
+    ['q13 with a tie at the fifth place left out', scoreQuestion({
+      question: setR.q13, grounds: [table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Apex', 33.41], ['Pulse', 33.41])],
+      answer: { status: 'answered', result: table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Apex', 33.41]) },
+    })],
+    // a wrong total
+    ['q01 off by 100', answerR('q01', table(['Total Sales'], [36174.0085]), 'Total net sales in 2025 were $36,174.01.')],
+    ['q06 with one segment wrong', answerR('q06', table(['Segment', 'Total Discount'], ['Consumer', 1209.553], ['Corporate', 986.2045], ['Small Business', 721.294]))],
+    ['q07 with one region wrong', answerR('q07', table(['Region', 'Gross Margin'], ['Northeast', 0.44730780854691], ['Midwest', 0.449485867351975], ['West', 0.4661], ['Digital', 0.462295998080704]))],
+    ['q06 as one total', answerR('q06', table(['Total Discount'], [2827.0515]))],
+    // asking back when the question says enough
+    ['q01 asked back', answerR('q01', undefined, 'Do you mean gross or net sales?', undefined, 'needs_clarification')],
+    ['q12 asked back', answerR('q12', undefined, 'Do you want the top products by units or by revenue?', undefined, 'needs_clarification')],
+  ];
+  const lenient = wrong.filter(([, graded]) => graded.verdict !== 'fail').map(([name, graded]) => `${name}: ${graded.verdict}`);
+  assert.deepEqual(lenient, [], 'every known-wrong answer fails');
+});
+
+test('the right answers of the same questions still pass, in the layouts an assistant really used', () => {
+  const right = [
+    ['q01', answerR('q01', table(['Net Sales'], [36074.0085]), 'Total net sales in 2025 were $36,074.01.')],
+    ['q11 as two figures and the change in the text', answerR('q11', table(['Year', 'Distinct Orders'], [2024, 104], [2025, 81]), 'Distinct orders decreased from 104 in 2024 to 81 in 2025—a decline of 23 orders, or 22.1%.', "EVALUATE SUMMARIZECOLUMNS('Date'[Year], TREATAS({2024, 2025}, 'Date'[Year]), \"Distinct Orders\", [Order Count]) ORDER BY 'Date'[Year]")],
+    ['q11 with the change and a text that says it fell', answerR('q11', table(['Orders 2024', 'Orders 2025', 'Change', 'Change %'], [104, 81, -23, -0.22115384615384615]), 'Distinct orders decreased from 104 in 2024 to 81 in 2025—a decline of 23 orders (22.1%).')],
+    ['q12', answerR('q12', table(['Product', 'Units Sold'], ['Everyday Training Tee', 68], ['Hydration Bottle', 62], ['Smart Fitness Watch', 60], ['City Commuter Backpack', 56], ['Apex Running Shoe', 55]))],
+    ['q13 with both brands tied at the fifth place', scoreQuestion({
+      question: setR.q13, grounds: [table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Apex', 33.41])],
+      answer: { status: 'answered', result: table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Apex', 33.41], ['Pulse', 33.41]) },
+    })],
+    ['q13 with the other brand tied at the fifth place', scoreQuestion({
+      question: setR.q13, grounds: [table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Apex', 33.41])],
+      answer: { status: 'answered', result: table(['Brand', 'ASP'], ['Nova', 146.2], ['Urban', 69.91], ['Summit', 59.69], ['Motion', 58.39], ['Pulse', 33.41]) },
+    })],
+    ['q17 as a fraction with a text that says sales fell', answerR('q17', table(['Percentage Change'], [-0.25516435381873465]), 'Net sales decreased by **25.52%** in 2025 compared with 2024.')],
+    ['q17 with the percentage and a text that says sales fell', answerR('q17', table(['Change %'], [-25.516435381873492]), 'Net sales fell 25.52% in 2025.')],
+  ];
+  const refused = right.filter(([, graded]) => graded.verdict !== 'pass').map(([name, graded]) => `${name}: ${graded.verdict}`);
+  assert.deepEqual(refused, [], 'every right answer passes');
 });
 
 test('a change is believed from the text only in the right direction, from the right periods and the right measure: never a guess', () => {

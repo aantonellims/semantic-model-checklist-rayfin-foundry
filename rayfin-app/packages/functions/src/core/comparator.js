@@ -33,12 +33,12 @@ const MAX_FIX = 3;
  * @typedef {{ normalized: true, columns: string[], rows: Cell[][], display: unknown[][], numeric: boolean[], rowCount: number, truncated: boolean }} Normalized
  * @typedef {{ relTol: number, absTol: number }} Tolerance
  * @typedef {{ expected: string, actual: string, by: 'header' | 'values' | 'scaled' | 'guess' }} Mapped
- * @typedef {{ row: string, column: string, expected: unknown, actual: unknown }} ValueMismatch
+ * @typedef {{ row: string, column: string, expected: unknown, actual: unknown, wrongNumber?: boolean }} ValueMismatch
  * @typedef {{
  *   mapping: Mapped[], columnCoverage: number, missingColumns: string[], missingNumeric: string[], matchedNumeric: number, extraColumns: string[], ambiguousExtras: boolean,
  *   expectedRows: number, actualRows: number, matchedRows: number, recall: number, precision: number, orderOk: boolean | null,
  *   missingRows: number[], extraRows: number[], valueMismatches: ValueMismatch[], unitMismatch: { factor: number } | null, scaledThroughout: boolean, reshaped: boolean,
- *   relabelled: string, stated?: Stated,
+ *   relabelled: string, untiedRows: number, stated?: Stated, topN?: number, contradicted?: { value: number, percent: boolean },
  * }} Comparison
  * @typedef {{ kind: 'difference' | 'relative' | 'percentage', figures: number[], value: number, inText: boolean }} Stated
  * @typedef {'answered' | 'needs_clarification' | 'cannot_answer' | 'none'} AnswerStatus
@@ -302,11 +302,14 @@ function findMismatches(expected, actual, pairs, missing, extra, tolerance) {
     if (best < 0 || (bestEqual < 1 && !alone)) continue;
     free.delete(best);
     paired += 1;
+    // The same row (every label of it is the one expected) with another number: a wrong number, not a row that is missing.
+    const labels = pairs.filter((pair) => !expected.numeric[pair.e]);
+    const sameLabels = labels.length > 0 && labels.every((pair) => cellsEqual(expected.rows[e][pair.e], actual.rows[best][pair.a], tolerance));
     for (const pair of pairs) {
       if (cellsEqual(expected.rows[e][pair.e], actual.rows[best][pair.a], tolerance)) continue;
       mismatches.push({
         row: labelColumn === undefined ? '' : formatCell(expected.display[e][labelColumn]), column: cleanColumnName(expected.columns[pair.e]),
-        expected: expected.display[e][pair.e], actual: actual.display[best][pair.a],
+        expected: expected.display[e][pair.e], actual: actual.display[best][pair.a], wrongNumber: sameLabels && expected.numeric[pair.e],
       });
     }
   }
@@ -509,6 +512,12 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
   const sharesWords = (/** @type {number} */ e, /** @type {number} */ a) => { const wanted = headerWords(expected.columns[e]); return [...headerWords(actual.columns[a])].some((word) => wanted.has(word)); };
   const ambiguousExtras = actual.columns.some((_, a) => !mappedActual.has(a) && actual.numeric[a])
     && pairs.some(({ e, a, by }) => by !== 'header' && expected.numeric[e] && !isDistinctive(expected, e) && !sharesWords(e, a));
+  // The rows that differ other than by a tie: a missing row that no extra row ties with (the same numbers), and an extra row that ties with no expected row.
+  // In a ranking, rows that tie at its edge may take each other's place, so they are no difference.
+  const numericPairs = pairs.filter(({ e }) => expected.numeric[e]);
+  const ties = (/** @type {Cell[]} */ wanted, /** @type {Cell[]} */ got) => numericPairs.length > 0 && numericPairs.every(({ e, a }) => cellsEqual(wanted[e], got[a], tolerance));
+  const untiedRows = missingRows.filter((e) => !extraRows.some((a) => ties(expected.rows[e], actual.rows[a]))).length
+    + extraRows.filter((a) => !expected.rows.some((row) => ties(row, actual.rows[a]))).length;
   return {
     mapping: pairs.map(({ e, a, by }) => ({ expected: cleanColumnName(expected.columns[e]), actual: cleanColumnName(actual.columns[a]), by })),
     columnCoverage: expected.columns.length ? pairs.length / expected.columns.length : 1,
@@ -521,7 +530,7 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
     recall: expected.rows.length ? matchedRows / expected.rows.length : 1,
     precision: actual.rows.length ? matchedRows / actual.rows.length : (expected.rows.length ? 0 : 1),
     orderOk: ordered ? orderIsRight(expected, actual, pairs, matchOf, tolerance) : null,
-    missingRows, extraRows, valueMismatches: mismatches, unitMismatch, scaledThroughout, reshaped: false, relabelled,
+    missingRows, extraRows, valueMismatches: mismatches, unitMismatch, scaledThroughout, reshaped: false, relabelled, untiedRows,
   };
 }
 
@@ -535,12 +544,14 @@ export function compareResults(expectedInput, actualInput, { ordered = false, re
  * model leaves unsaid; but when the question asks for a percentage (`asksPercentage`), a figure that is 100 times the fraction that the model holds is
  * the percentage that was asked for, and passes. A missing number or a wrong number is a fail, except that an answer which gives some of the expected
  * numbers and gets all of them right is only incomplete: the expected result may carry columns the question never asked for, such as a sort key or a
- * difference next to a percentage.
+ * difference next to a percentage. A number that came back for a row that is there (its labels are the expected ones) and is not the expected number is a
+ * wrong number, and fails whatever else is right. A question that asks for a ranking of a given size (`topN`: "which 5 products sold the most") fails
+ * unless its list is the expected one, where only rows that tie may take each other's place, in order when the order is asked; then it passes.
  * @param {Comparison} comparison
- * @param {{ asksPercentage?: boolean }} [options]
+ * @param {{ asksPercentage?: boolean, topN?: number }} [options]
  * @returns {{ verdict: Verdict, score: number }}
  */
-export function gradeComparison(comparison, { asksPercentage = false } = {}) {
+export function gradeComparison(comparison, { asksPercentage = false, topN = 0 } = {}) {
   const { missingColumns, missingNumeric, matchedNumeric, ambiguousExtras, recall, precision, orderOk, unitMismatch, scaledThroughout, valueMismatches } = comparison;
   const fail = { verdict: /** @type {Verdict} */ ('fail'), score: SCORES.fail };
   const onlyIncomplete = matchedNumeric > 0 && recall === 1 && !valueMismatches.length;
@@ -549,11 +560,35 @@ export function gradeComparison(comparison, { asksPercentage = false } = {}) {
     const asked = asksPercentage && unitMismatch.factor === 100 && scaledThroughout && !missingColumns.length && orderOk !== false;
     return asked ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.partial };
   }
+  if (valueMismatches.some((mismatch) => mismatch.wrongNumber)) return fail;
   const inOrder = orderOk !== false;
+  if (topN > 0) {
+    if (comparison.untiedRows || !inOrder || missingColumns.length) return fail;
+    return ambiguousExtras ? { verdict: 'partial', score: SCORES.surplus } : { verdict: 'pass', score: SCORES.pass };
+  }
   if (!missingColumns.length && recall === 1 && inOrder) {
     return precision === 1 && !ambiguousExtras ? { verdict: 'pass', score: SCORES.pass } : { verdict: 'partial', score: SCORES.surplus };
   }
   return recall >= 0.5 ? { verdict: 'partial', score: SCORES.partial } : fail;
+}
+
+/** How many a word or a numeral names. */
+const COUNT_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, twelve: 12, fifteen: 15, twenty: 20 };
+const RANKING_WORDS = /\b(?:top|bottom|most|least|highest|lowest|largest|smallest|biggest|best|worst|leading)\b/i;
+const ASKED_COUNT = /\b(?:top|bottom|first|last|which|what|the|list|name|show)\s+(\d{1,3}|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\b(?!\s*(?:%|percent|per cent))/i;
+
+/**
+ * The size of the ranking a question asks for ("Which 5 products sold the most units?", "the top ten brands"), or 0 when it asks for none: then the members of
+ * its answer are graded as any breakdown is.
+ * @param {{ text?: string, category?: string }} question
+ */
+export function askedCount(question) {
+  const text = String(question.text ?? '');
+  if (question.category !== 'ranking' && !RANKING_WORDS.test(text)) return 0;
+  const match = ASKED_COUNT.exec(text);
+  if (!match) return 0;
+  const count = /^\d+$/.test(match[1]) ? Number(match[1]) : COUNT_WORDS[/** @type {keyof typeof COUNT_WORDS} */ (match[1].toLowerCase())];
+  return count > 0 ? count : 0;
 }
 
 // ---- What the answer's text states ----
@@ -684,6 +719,38 @@ function changeFigures(actual, asked) {
 }
 
 /**
+ * An answer whose text states the figure that was asked going the other way ("rose by 23" where orders fell by 23): the reader is told the opposite of what
+ * happened, so it fails, whatever its query returned.
+ * @param {{ comparison: Comparison, groundIndex: number }} best @param {number} value @param {boolean} percent
+ * @returns {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }}
+ */
+const contradiction = (best, value, percent) => ({ verdict: 'fail', score: SCORES.fail, comparison: { ...best.comparison, contradicted: { value, percent } }, groundIndex: best.groundIndex });
+
+/**
+ * A right result whose text contradicts it: a question about a change, whose expected answer is that one figure, and a text that states its size going the
+ * other way. A text that also states it going the right way, or that does not state it, leaves the result as it was graded.
+ * @param {{ question: { kind: string, text?: string, asksPercentage?: boolean }, grounds: unknown[], answer: { text?: string },
+ *   found: { verdict: Verdict, score: number, comparison: Comparison, groundIndex: number } }} input
+ */
+function contradictedText({ question, grounds, answer, found }) {
+  if (question.kind !== 'answerable' || !ASKS_CHANGE.test(question.text ?? '')) return null;
+  const expected = normalizeResult(grounds[found.groundIndex]);
+  if (expected.rows.length !== 1 || expected.columns.length !== 1 || !expected.numeric[0]) return null;
+  const value = expected.rows[0][0];
+  if (typeof value !== 'number' || value === 0) return null;
+  const text = String(answer.text ?? '');
+  const numbers = writtenNumbers(text);
+  const percent = question.asksPercentage === true;
+  /** @type {[number, boolean][]} */
+  const readings = [[value, percent]];
+  if (percent && Math.abs(value) <= 1.5) readings.push([value * 100, true]);
+  const said = readings.map(([figure, asPercent]) => statement(text, numbers, figure, asPercent));
+  if (said.includes('right') || !said.includes('wrong')) return null;
+  const [figure, asPercent] = readings[said.indexOf('wrong')];
+  return contradiction(found, figure, asPercent);
+}
+
+/**
  * An answer whose text states what the question asked, where its query returned what that is made of.
  * - A question that asks how a figure changed, whose expected answer is the change alone, may be answered by a query that returns the two figures, the earlier
  *   period and the later one (104 in 2024, 81 in 2025), and a text that states the change between them in the right direction (a decline of 23). The query must
@@ -706,7 +773,9 @@ function statedInText({ question, grounds, answer, best, tolerance }) {
     // A share or a margin has no direction: only a change, or a value below zero, has to be stated going the right way.
     const directed = ASKS_CHANGE.test(question.text ?? '');
     const said = (/** @type {number} */ value) => statement(text, numbers, value, true, directed || value < 0);
-    if (percentages.length && percentages.every((value) => said(value) === 'right')) {
+    const verdicts = percentages.map(said);
+    if (verdicts.includes('wrong')) return contradiction(best, percentages[verdicts.indexOf('wrong')], true);
+    if (percentages.length && verdicts.every((verdict) => verdict === 'right')) {
       const figures = /** @type {number[]} */ (comparison.valueMismatches.map((mismatch) => normalizeCell(mismatch.actual)).filter((value) => typeof value === 'number'));
       return { verdict: 'pass', score: SCORES.pass, comparison: { ...comparison, stated: { kind: 'percentage', figures, value: percentages[0], inText: true } }, groundIndex: best.groundIndex };
     }
@@ -731,7 +800,7 @@ function statedInText({ question, grounds, answer, best, tolerance }) {
       for (const [kind, result, percentage] of derived) {
         if (!cellsEqual(result, value, tolerance) && !(kind === 'relative' && Math.abs(result - value) <= 5e-4 * Math.max(1, Math.abs(value)))) continue;
         const said = kind === 'relative' ? statement(text, numbers, percentage, true) : statement(text, numbers, value, false);
-        if (said === 'wrong') return null;
+        if (said === 'wrong') return contradiction(best, kind === 'relative' ? percentage : value, kind === 'relative');
         const candidate = said === 'right' ? { verdict: /** @type {Verdict} */ ('pass'), score: SCORES.pass } : { verdict: /** @type {Verdict} */ ('partial'), score: SCORES.partial };
         if (candidate.score <= best.score) return null;
         return { ...candidate, comparison: { ...compareResults(grounds[groundIndex], answer.result, { relTol: tolerance.relTol, absTol: tolerance.absTol }), stated: { kind, figures: [from, to], value, inText: said === 'right' } }, groundIndex };
@@ -772,15 +841,16 @@ export function scoreQuestion({ question, grounds, answer, relTol, absTol }) {
   }
   if (status === 'cannot_answer') return question.needsHidden === true ? outcome('abstained', SCORES.abstained) : outcome('fail', 0);
   if (answer.error || answer.result === undefined || answer.result === null || !grounds.length) return outcome('error', 0);
+  const topN = askedCount(question);
   let best;
   grounds.forEach((ground, groundIndex) => {
-    const comparison = compareResults(ground, answer.result, { ordered: question.ordered === true, relTol, absTol });
-    const grade = gradeComparison(comparison, { asksPercentage: question.asksPercentage === true });
+    const comparison = { ...compareResults(ground, answer.result, { ordered: question.ordered === true, relTol, absTol }), ...(topN ? { topN } : {}) };
+    const grade = gradeComparison(comparison, { asksPercentage: question.asksPercentage === true, topN });
     const better = !best || grade.score > best.score || (grade.score === best.score && comparison.recall + comparison.precision > best.comparison.recall + best.comparison.precision);
     if (better) best = { ...grade, comparison, groundIndex };
   });
   const found = /** @type {{ verdict: Verdict, score: number, comparison: Comparison, groundIndex: number }} */ (best);
-  if (found.verdict === 'pass') return found;
+  if (found.verdict === 'pass') return contradictedText({ question, grounds, answer, found }) ?? found;
   return statedInText({ question, grounds, answer, best: found, tolerance: { relTol: relTol ?? DEFAULT_REL_TOL, absTol: absTol ?? DEFAULT_ABS_TOL } }) ?? found;
 }
 
@@ -904,6 +974,7 @@ function describeComparison(c) {
     if (c.extraRows.length) parts.push(`${plural(c.extraRows.length, 'row')} came back that ${c.extraRows.length === 1 ? 'was' : 'were'} not asked for.`);
   }
   if (c.orderOk === false) parts.push('The rows are in a different order than expected.');
+  if (c.topN && (c.untiedRows || c.orderOk === false)) parts.push(`The question asks for the top ${c.topN}: the list must be the expected one, in its order, and only rows that tie may take each other's place.`);
   if (!parts.length && c.extraColumns.length) parts.push(`The answer is right but also includes ${listNames(c.extraColumns)}, which was not asked for.`);
   return parts.join(' ');
 }
@@ -998,6 +1069,11 @@ export function diagnose({ question, verdict, status, comparison, error, referen
   } else if (!comparison) {
     tags.add('no-answer');
     hint = 'The assistant did not return a result.';
+  } else if (comparison.contradicted) {
+    // Its text says the opposite of what happened: whatever its query returned, that is what a reader takes away.
+    tags.add('value-mismatch');
+    const { value, percent } = comparison.contradicted;
+    hint = `Its text says that the figure went ${value < 0 ? 'up' : 'down'}, where the expected answer is ${value < 0 ? 'a fall' : 'a rise'} of ${formatCell(Math.abs(value))}${percent ? ' %' : ''}: a reader is told the opposite of what happened.`;
   } else if (comparison.stated && !comparison.stated.inText) {
     // The two figures are right and the change between them is what was asked: the answer leaves the last step to the reader.
     tags.add('missing-columns');
