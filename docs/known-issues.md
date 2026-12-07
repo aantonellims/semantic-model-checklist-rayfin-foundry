@@ -1,0 +1,15 @@
+# Known issues
+
+What is known about version 1.0.0 and not fixed in it. None of it makes a result, a fix or a score wrong in a way the page hides: each one is
+visible in the pages, and each one was seen in the release acceptance on the deployed app ([Validation](validation.md)). The limits that a
+presenter states up front are in [Getting started](getting-started.md#when-you-show-it-to-someone); the limits of the platform are in the
+[README](../README.md#known-limits).
+
+| Issue | What you see | Why it is not fixed | What to do |
+|---|---|---|---|
+| A borderline check can change between two reviews of the same model | `i77` (business terms resolve) warned on one review of the sample sales model and passed on the next, on the meaning of *Digital*, a value of four columns | The agents judge a borderline case one way or the other; the difference is worth about 0.05 point of 50 | Select the check and **Run selected**; [How steady the score is](readiness.md#how-steady-the-score-is-between-two-runs) |
+| The share of a check already in place can move between two runs | `i57` (measures return correct results) counted 11 of 12 measures in one run and 10 of 12 in another on the same model, on whether reused order numbers make two order measures doubtful: 45.7 against 45.3 of 50 | The agent's count of a borderline case; the rules that decide it are in the check's guidance, and the two causes found in this release that moved it by more were fixed (#70, #71) | Select the check and **Run selected** |
+| The same fix, proposed twice, can be written differently | The guard of the year-over-year change of `i57` was proposed twice on the same model: once as `IF(NOT ISBLANK(prior), sales - prior)`, once also telling a first year with no history from a prior year with no sales. Both are right, valid in Fabric and **Needs review** | The fix author is an agent: the app checks that the change is valid, shows the exact diff and what changes, and does not choose between two right versions | Read the diff before ticking **Include this change**; **Discard** and **Propose** again for another version |
+| Two drafts can disagree, and the review says so | On the sample sales model the example query of the time-period draft (`i31`) found the last sales date through `Sales[Date Key]`, which the AI data schema draft (`i17`) leaves out: once both were saved, `i37` warned and gave a replacement on `Date[Date]` that returns the same values | Each draft is written for its own check; the checks that read what was saved compare them | Apply the replacement that `i37` gives, then **Reload the model** and run the check again |
+| Verified answers may not be readable | Their seven checks say *could not be assessed in this run* and are not scored | Power BI exports verified answers only through its MCP endpoint, and refuses the export when it blocks the account or when the endpoint is unavailable | Run the Verified Answers section again later (**Run section**) |
+| A recommendation written by an agent can have a small typo | For example a missing space after a field name | Agent text | None: the meaning is not affected |

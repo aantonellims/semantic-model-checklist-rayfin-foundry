@@ -223,10 +223,13 @@ Say these limits up front; each one is visible in the pages:
 - **The score is a guide, not a certificate.** It is held below *High* while a showstopper fails, and the card then says what the fixes earned underneath.
   Nothing blocks the approval.
 - **Evaluate is a simulation.** A separate agent plays the AI assistant with what the model shows to AI, and a fixed comparison grades its answers
-  against expected answers frozen from DAX: it finds gaps, it is not Copilot, and it scores the version of the model it tested.
+  against expected answers frozen from DAX: it finds gaps, it is not Copilot, and it scores the version of the model it tested. The comparison is
+  strict: a wrong number, period or direction of a change, a wrong top N, or a question asked back when the model had what it needed earns nothing.
 - **Some checks may not be scored in a run.** The verified answers are read through Power BI's MCP endpoint only: when Power BI blocks that export,
   their checks say *could not be assessed in this run* and count neither way.
 - **Proposals are proposals.** A scope, an AI data schema that leaves a field out (customer names, say) or a default for an ambiguous word is the
   agent's draft for the owner to confirm, and a change that needs review (DAX, a marked date table) can change numbers in reports.
 - **Some settings stay in Power BI.** Prep data for AI is pasted by you, synonyms are typed in Power BI Desktop, and the two approval settings are
   turned on in the model's settings page: Power BI cannot report them back, so the app records who confirmed them.
+- **What is known and not fixed** in this version (a borderline check that can change between two reviews, a fix that an agent can write two
+  ways) is listed in [Known issues](known-issues.md), with what you see and what to do.

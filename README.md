@@ -301,6 +301,8 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | [docs/data-handling.md](docs/data-handling.md) | What the app stores, what the agents receive, where it is processed, who can read it, how to delete it |
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
+| [docs/known-issues.md](docs/known-issues.md) | What is known about this version and not fixed in it, what you see, and what to do |
+| [docs/acceptance-checklist.md](docs/acceptance-checklist.md) | The UI steps left from the 1.0.0 acceptance, click by click, with what each should show |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
 | [docs/demo-models.md](docs/demo-models.md) | The two demo semantic models of Aurora Retail (one generic, one prepared for AI), their data, what each is meant to show, the report and verified answers of the second, and how to rebuild them |
 
@@ -371,7 +373,8 @@ To run checks against a deployed environment from your machine without the brows
   received unsaved results in the current browser tab, but an extended outage or closing the tab can still require checks to be re-run.
 - Deployed and exercised from Windows. The tests of the scripts run in CI on Node.js 20, 22 and 24 on Linux and Windows, and on 24 on macOS, but a live deployment from
   macOS or Linux has not been run.
-- The complete list of what was and was not verified live is in [docs/validation.md](docs/validation.md#not-verified).
+- The complete list of what was and was not verified live is in [docs/validation.md](docs/validation.md#not-verified), and what is known about this version and
+  not fixed in it (a borderline check that can change between two reviews, a fix that an agent can write two ways) is in [docs/known-issues.md](docs/known-issues.md).
 
 ## License and third-party material
 
