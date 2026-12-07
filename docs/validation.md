@@ -1618,6 +1618,76 @@ What the pages got wrong, and what changed (PR #66):
 
 **Checked.** Functions 1,609 tests, frontend 1,639, repository 567, typecheck and lint; the eight agents unchanged by #65 and #66 (model reviewer 30, DAX reviewer 22, Prep for AI reviewer 22, summarizer 22, fix author 31, improver 32, question writer 25, evaluator 17).
 
+### The release: the grader proved strict, the real-UI acceptance of the final build, and v1.0.0 (2026-12-06, PRs #68 to #71)
+
+*(The acceptance copy of the sample sales model in the scratch workspace, from its cleaned state (12 parts, no Prep data for AI): every change of this
+pass was made there, and no original was touched. Its restore and the two Copilot settings are among the steps left for a person, below.)*
+
+**Before the UI part: is the grader lenient?** The three stored runs of the 25 questions read 25 of 25 after #63 to #65.
+
+- `q11`, `q14`, `q17` and `q20` pass in all three runs because each answer is right: the reference DAX, run again on the live model through the REST
+  query API, returns the frozen expected results exactly, and each answer states those numbers for the periods asked (12 of 12).
+- 21 known-wrong answers, written from the real values of the set: the wrong measure, the wrong period, the wrong direction of a change, a wrong
+  top N (a member missing, four or six rows, the wrong order, a tie dropped), a wrong total, one wrong number in a breakdown, and a question asked back
+  when the model gave enough context. On `main` 10 of them earned credit: 2 passed (the right change, with a text that says the opposite
+  direction) and 8 were partial. **That was a P1.** The comparison now fails a labelled value with a different number, a top N whose untied members,
+  count or order differ (ties may swap), and a change whose text states the opposite direction; the 21 cases are a test, next to 8 right answers to
+  the same questions that still pass. Re-graded, the three stored runs still read 25 of 25, and the app's own question set 23 and 2. PR #68.
+
+**In the deployed app, in Edge with Computer Use** (`5aab4f3`, then each build below as it was deployed; the session locked four times, and the steps
+went on where they stopped):
+
+| Step | Expected | Seen | Verdict |
+|---|---|---|---|
+| Version line | equals `main` | *Version 5aab4f3*, *8a4f31c*, *78bd580*, *5451bdc*, *0d134b6*, each seen in the page after its deploy | pass |
+| Review | 61 of 61; categories add up; the #66 wording; the guard of `i57` proposed | 61 of 61, **36 pass, 7 warn, 2 fail, 16 not applicable, no error**, *Not ready yet*, held at 39 with 42.9 underneath; the categories add up to the card (15.3, 7.7, 13.3, 0.5, 4.6, 1.5 = 42.9 of 50); Verified Answers *Not scored: its checks do not apply here, or could not be assessed in this run*; **Preview fix** of `i57`: *Guards Sales Year over Year*, **Needs review**, "Apply the i65 date-table fix first" | pass |
+| Improve: the safe fix (`i11`) | applied with a backup and the reports check; the score moves | four default labels, *no report in this workspace is connected to this model*, 4 files changed and 8 identical to the backup (the first backup); **Re-run the affected checks**: 37 pass, held at 39, 43.1 underneath | pass |
+| Improve: `i65` | alone, then re-run | *Marks Date[Date] as the date key*, **Needs review**; 1 file changed; `i57` fail → warn, `i65` → pass: the hold released, **45.7 of 50, High** | pass |
+| Improve: the guard of `i57` | alone, then re-run | 1 file changed, valid in Fabric (2024 and its quarters BLANK, 2025 −12,358.16 and −25.52 %, the total 36,074.01). Three defects, below: the re-run left `i72` and `i74` in error (#69), then the score fell after the right fix (#70, #71). On `0d134b6`: `i57` **pass**, *All 12 key measures return correct results*, **46.1 of 50**, +3.3 since the review was first complete (`i57` +2.8, `i65` +0.3, `i11` +0.2) | pass after #69 to #71 |
+| Prep data for AI | the drafts pasted and applied in the real dialog, read back and judged on their quality | the AI instructions (the scope quoted by `i16`, the time periods of `i31`, the groupings of `i34`, 2,922 characters, copied with the drafts' **Copy**) and the AI data schema (the five hidden columns the measures use added, the keys left out), each **Apply**; **Reload the model**: *The review now reads what you saved in Prep data for AI … Power BI also wrote its own markers in 8 other files … 58 checks that read them need to be run again*; re-run: **44 pass, 2 warn, 0 fail, 15 not applicable, no error**, **49.6 of 50**, showstoppers 30 of 30. Judged on what was saved: `i16` (users, scope, exclusions, security), `i17` (7 tables, 29 columns and 12 measures reach AI, 16 keys left out), `i18`, `i31`, `i34`, `i72`, `i75` pass; `i37` warns that the example query of the `i31` draft uses `Sales[Date Key]`, which the saved schema leaves out, and gives a replacement on `Date[Date]` that returns the same 3,442.7475 | pass |
+| Evaluate twice | the same questions; no question regresses or asks back | the 25 questions of the stored runs (23 with a reference query, `q22` with an accepted alternative, six whose order of rows matters, `q23` and `q24` unanswerable by design), entered with **Add my own question**; **Run evaluation**: **100 %, High, 25 of 25 passed completely**, *The reviewed model definition matches this run*; **Run the evaluation again**: 100 %, 25 of 25, *No change since the run*. Question by question against the three stored runs (90, 90 and 96 % as recorded by the old grader; 25 of 25 each once re-graded): every question passes in both runs, none regresses, none asks back (the two answers *cannot answer* are the two questions unanswerable by design) | pass |
+| Final approval | the settings on in the portal, confirmed in the app; the verified answers | not run: the session stayed locked from 22:32 UTC; [Acceptance checklist](acceptance-checklist.md), step 3 | pending |
+| Full report | HTML and Markdown match the pages | not run; [Acceptance checklist](acceptance-checklist.md), step 4 | pending |
+| Adversarial round | refresh during an operation, Resume, an earlier review | a restore refreshed in the middle: Edge asked *Reload site?* (the app warns while an operation runs), the page reloaded, **Resume last review**: the restore had finished once, the live model byte-identical to the backup (12 of 12 files), the nine checks run since it marked out of date, a backup *Before restoring a backup* added. An earlier review reopened: not run; [Acceptance checklist](acceptance-checklist.md), step 5 | refresh: pass; earlier review: pending |
+| Restore | byte-identical to the first backup, Prep data for AI included; every later check out of date; the settings off | not run; [Acceptance checklist](acceptance-checklist.md), step 6 (the restore of an intermediate backup above was byte-identical, 12 of 12 files) | pending |
+
+What the pages got wrong, and what changed:
+
+| Seen | Cause | Change |
+|---|---|---|
+| **Re-run the affected checks** after the guard of `i57` left `i72` and `i74` in error (*The question set changed. Run this validation again.*), and the card said *Finish the review* | the re-run named the checks whose finding names the changed measure; `i70`, which writes the question set, was among them, and the checks that validate the set but did not name the measure were not | when `i70` is run again, every check that validates its set (`i71` to `i75`) runs with it, in the page and on the server. PR #69; on `78bd580` the same re-run took 9 steps and ended with no error |
+| After the right guard, `i57` read *measures 12 of 12, order metric descriptions 0 of 2* (50 %) and the score **fell from 45.7 to 43.6** | the guidance made a reused order number a warning while it counts every key measure as done; the engine refuses a warning whose count is complete, so the agent invented a part about descriptions, which the average of the parts weighs as much as the twelve measures | a reused identifier is one line, a question for the source with a recommendation for the description (`i09`), and changes neither the count nor the status; a point that another check judges is never a part of the progress. PR #70 |
+| Run again on `5451bdc`, `i57` warned *2025 sales through December 29 are compared with all of 2024*, 9 of 12 | the data ends on 29 December under a calendar that ends on the 31st; the guidance said both that days without facts at the end of a covered period do not make it incomplete and that a period is unfinished when "the last fact date falls inside it" | an unfinished period is one the Date table ends inside, or whose facts stop weeks before its end, never only because its last days have no facts. PR #71; on `0d134b6`, `i57` **pass** |
+
+**The score, step by step** (of 50 from the checks, then of 100 with the evaluation):
+
+| Step | Score | Why it moved |
+|---|---|---|
+| Review of the acceptance copy | **39** held, 42.9 underneath, *Not ready yet* | `i57` fails (a showstopper): the first year's change shows the whole year's sales |
+| `i11` default labels (safe) | 39 held, 43.1 underneath | `i11` +0.2; the hold stays while `i57` fails |
+| `i65` date table marked | **45.7**, *High*, *Can be enabled, with caveats* | the time-intelligence measures return the prior year again: `i57` fail → warn (11 of 12 measures, 92 %), the hold released; +2.8 since the review was first complete |
+| the guard of `i57` (on `78bd580`, before #70 and #71) | 44.2 provisional, then 45.3; after a restore and the guard again, 43.6 | the defects #69 (two checks in error) and #70 (a count part invented about descriptions, 50 %) |
+| `i57` run again on `0d134b6` | **46.1** | `i57` pass, every key measure right; +3.3 (`i57` +2.8, `i65` +0.3, `i11` +0.2) |
+| Prep data for AI saved and read back | **49.6**, showstoppers 30 of 30 | `i17` +2.5 (the AI data schema saved), `i16` +0.5 (the scope), `i31` +0.3 and `i34` +0.2 (the instructions), `i18` +0.1, `i10` +0.1; +7.0 since the review was first complete; `i37` warns on the example query |
+| Evaluate, twice | 100 % on the 25 questions, twice | the score of 100 on the card was not read before the lock: [Acceptance checklist](acceptance-checklist.md), step 2 |
+**Known issues** that this pass recorded rather than changed (none of them makes a result wrong in a way the page hides) are in
+[Known issues](known-issues.md).
+
+**Where it stopped.** The Windows session of the machine locked four times during the pass; the steps went on after each unlock, until the
+last lock at 22:32 UTC, right after the second evaluation, which lasted more than the two hours that the pass allowed. The steps that need a person
+at the screen are left in the [Acceptance checklist](acceptance-checklist.md), click by click, with what each should show: the version line of
+the final deploy, the card with the evaluation, the final approval in the portal and the verified answers, the full report, an earlier review, the
+restore of the first backup and the two settings off. The acceptance copy is not restored yet (it holds the three fixes and the Prep data for AI of
+this pass); the copy with poor instructions stays as a test fixture.
+
+**The demo film** was cut again from the recording of this pass: *SemanticModelChecklist-SampleSales-demo-v1.0.0-1080p.mp4* (5 min 34 s, chapters
+and subtitles), narrated, the agents' work sped up under a labelled badge. It follows the review and its score, the failing showstopper and its
+preview, the three fixes with their re-runs (the guard applied on `78bd580`, its check passing on `0d134b6`), Prep data for AI saved in Power BI
+and read back, the two evaluations, and a recap of the measured improvement. The defects of this pass are not in it.
+**Checked.** Functions 1,612 tests, frontend 1,640, repository 567, typecheck and lint; the eight agents unchanged (model reviewer 30, DAX reviewer 22,
+Prep for AI reviewer 22, summarizer 22, fix author 31, improver 32, question writer 25, evaluator 17). Released as `v1.0.0`: the tag is on the merge
+of this record, from which the app and the agents were deployed.
+
 ## Following the README as written
 
 The README is the only thing a person deploying this app has to follow, so it is tested as a script. [`scripts/acceptance.mjs`](../scripts/acceptance.mjs) does not carry a copy of
