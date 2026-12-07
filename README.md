@@ -302,7 +302,7 @@ the code replays the edits an agent recorded, and writes only when the deploymen
 | [infra/ci/README.md](infra/ci/README.md) | The CI/CD kit that an Improve export carries: backup, verify, apply and restore with GitHub Actions or Azure Pipelines |
 | [docs/validation.md](docs/validation.md) | How it is tested, what was verified live, and what was not |
 | [docs/known-issues.md](docs/known-issues.md) | What is known about this version and not fixed in it, what you see, and what to do |
-| [docs/acceptance-checklist.md](docs/acceptance-checklist.md) | The UI steps left from the 1.0.0 acceptance, click by click, with what each should show |
+| [docs/acceptance-checklist.md](docs/acceptance-checklist.md) | Reset and re-check the demo copy, click by click: the six UI steps of the 1.0.0 acceptance, done for 1.0.1, with what each should show |
 | [docs/task-coverage.md](docs/task-coverage.md) | How each check is verified, with which evidence, and the limit its finding states (generated, tested) |
 | [docs/demo-models.md](docs/demo-models.md) | The two demo semantic models of Aurora Retail (one generic, one prepared for AI), their data, what each is meant to show, the report and verified answers of the second, and how to rebuild them |
 

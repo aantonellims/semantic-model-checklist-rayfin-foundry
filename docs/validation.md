@@ -1678,7 +1678,8 @@ last lock at 22:32 UTC, right after the second evaluation, which lasted more tha
 at the screen are left in the [Acceptance checklist](acceptance-checklist.md), click by click, with what each should show: the version line of
 the final deploy, the card with the evaluation, the final approval in the portal and the verified answers, the full report, an earlier review, the
 restore of the first backup and the two settings off. The acceptance copy is not restored yet (it holds the three fixes and the Prep data for AI of
-this pass); the copy with poor instructions stays as a test fixture.
+this pass); the copy with poor instructions stays as a test fixture. *(All of these steps passed on 7 December 2026, with a person at the
+machine: see the next section.)*
 
 **The demo film** was cut again from the recording of this pass: *SemanticModelChecklist-SampleSales-demo-v1.0.0-1080p.mp4* (5 min 34 s, chapters
 and subtitles), narrated, the agents' work sped up under a labelled badge. It follows the review and its score, the failing showstopper and its
@@ -1687,6 +1688,52 @@ and read back, the two evaluations, and a recap of the measured improvement. The
 **Checked.** Functions 1,612 tests, frontend 1,640, repository 567, typecheck and lint; the eight agents unchanged (model reviewer 30, DAX reviewer 22,
 Prep for AI reviewer 22, summarizer 22, fix author 31, improver 32, question writer 25, evaluator 17). Released as `v1.0.0`: the tag is on the merge
 of this record, from which the app and the agents were deployed.
+
+### The acceptance completed with a person at the machine, and v1.0.1 (2026-12-07, PRs #73 and #74)
+
+*(The same acceptance copy, as the 1.0.0 pass left it: the three fixes and the Prep data for AI applied, the evaluation at 100 % twice. The person
+at the machine kept the Windows session unlocked; the deployed app was driven in Edge with Computer Use, and nothing counted that did not happen in
+its pages. No original model was touched.)*
+
+The six steps of the [Acceptance checklist](acceptance-checklist.md), in its order:
+
+| Step | Expected | Seen | Verdict |
+|---|---|---|---|
+| 1. Version line | the commit tagged `v1.0.0` | *Version fcac1f5*, page built 2026-12-07 00:41 UTC, *Microsoft Foundry agents ready · 8 agents* | pass |
+| 2. The score with the evaluation | out of 100; the row Evaluation with its points | 61 of 61 (44 pass, 2 warn, 15 not applicable, no error); **Ready to enable, 99.6 %, High**: showstoppers 6 of 6 (30 of 30), Evaluation *100 % on the current model* (50 of 50), important checks 27 of 28 (14.7 of 15), nice to have 11 of 12 (4.9 of 5); +7.0 since the review was first complete (`i57` +2.8, `i17` +2.5, `i16` +0.5, `i31` +0.3, `i65` +0.3, `i11` +0.2, `i34` +0.2, `i10` +0.1, `i18` +0.1). Recorded for the film | pass |
+| 3. Final approval | both settings on in the portal and confirmed in the app; the notes; the verified answers judged or *could not be assessed* | the panel: *Every check has a result and no showstopper fails. Copilot readiness: 99.6 % (high), ready to enable* and *Evaluation: 100 % (high) on the current model*; no list of what is worth knowing, since nothing was left to warn about (the checklist expected it to name `i37` and `i10`: corrected). **Approved for Copilot** ticked and applied in the model settings; **Copilot and Microsoft's MCP tools** was already on. **I enabled this setting** for each: *Confirmed manually by System Administrator · attested · Manual*, 09:05:45 and 09:06:13. **Run section** on Verified Answers: the seven checks *could not be read in this run* (*Power BI's verified-answer export was blocked by the upstream service*), never a verdict | pass |
+| 4. Full report | Markdown and HTML match the pages | both: pass 44, warn 2 (`i10`, `i37`), fail 0, not applicable 15; *Ready to enable: 99.6 % (high)*, the same points and the same +7.0; remediation 0 of 2; both settings *attested (manual) 2026-12-07*; the evaluation 100 % on the current model | pass |
+| 5. Another review | its own findings and score; nothing applied from it | the app keeps one review per model, its newest ([Getting started](getting-started.md)): the start page offers **Resume last review** and the newest review of each other model, so the checklist's "earlier review of the same model" could not be offered (the step is corrected). The review of *Sample Sales*, the original, opened read-only: its own 94.3 %, *Can be enabled, with caveats*, its own proposal, backups and change log of 4 and 5 December. After a reload, **Last review** was still the acceptance copy: 99.6 %, both settings confirmed, its own backups and change log unchanged | pass |
+| 6. Restore, settings off | the restore verified; the copy as the first backup, Prep data for AI included; every later check out of date; both settings off | **Restore this backup** on the first backup (6 December, 19:12 UTC, `20b981d278db`), the model's name typed: *The model was restored from the backup and checked*, a backup of the state before kept (13 files); the change log *Restored the backup … Checks affected* (58 checks). Read with `getDefinition`: 12 files, each byte-identical to the first backup (SHA-256); the Prep data for AI part `cultures/en-US.tmdl`, the lineage tags and the culture reference gone. **3 of 61 assessed** and **Resume remaining checks**: the 58 checks run since the backup read *The model changed. Run this check again*; the three kept (`i06`, `i14`, `i79`) ran before the backup, on the definition that is back. Evaluate *100 % · out of date*. In the portal both settings unticked and applied, still off after a reload (Explore on, as before) | pass, after #73 |
+
+**The defect of this pass.** After the restore, the card said *Since the review was first complete (6 Dec 2026, 19:37), the checks **lost 30.9
+points**: −3.7 i08 Use clear, business-friendly names…, −3.7 i09…, −3.7 i70…*, and the downloaded report said the same. Those 58 checks had no
+result yet, not a worse one, and the card itself said that the score was provisional. The same list showed for a few seconds after every apply,
+until **Re-run the affected checks** finished. `assessReadiness` now leaves a check that has no result out of what was gained or lost; a check
+that ran keeps its real gain or loss, and a test pins both (it fails without the change). PR #73, deployed as `2e051f4`: on the page, the card of
+the restored copy reads *Finish the review: 58 checks have no result yet, so the score is provisional* and lists no loss, and the downloaded report
+says *Finish the review: 0.4 of 50 from the checks alone (low)* with no gained or lost line.
+
+**CI was red on `main` since #72.** The repository's neutrality test found the lab capacity's name in `docs/acceptance-checklist.md`, and #72
+had been merged with its CI failing. #73 replaced the name by "the Fabric capacity of the two workspaces", and every job of #73 passed.
+
+**The score, from the first review to 100:** 39 of 50 held by the failing showstopper `i57` (42.9 underneath) → 43.1 underneath (`i11`, the
+default labels) → **45.7**, *High* (`i65`, the date table marked: `i57` warns, the hold released) → **46.1** (`i57` passes with the guard) →
+**49.6 of 50**, every showstopper passing (Prep data for AI saved and read back) → **99.6 of 100**, *Ready to enable* (the evaluation, 100 % twice,
+counts 50 of 50). Step 3 changed nothing: the two settings and the verified answers are not scored.
+
+**Known issues** found in this pass and recorded rather than changed: after a reset the approval panel keeps the two earlier confirmations (the app
+cannot read the settings back), and it calls the checks that must run again *could not finish* ([Known issues](known-issues.md)).
+
+**The demo film** now ends on the card of 100 recorded in step 2, with the recap laid over it as a panel:
+*SemanticModelChecklist-SampleSales-demo-v1.0.1-1080p.mp4* (5 min 37 s, chapters and subtitles; up to the evaluation it is the 1.0.0 film,
+unchanged). The 1.0.0 film is kept.
+
+**Checked.** Functions 1,613 tests, frontend 1,640, repository 567, typecheck and lint; CI green on #73 and #74. The app and the eight agents were
+deployed from the merge of this record (agents unchanged: model reviewer 30, DAX reviewer 22, Prep for AI reviewer 22, summarizer 22, fix author 31,
+improver 32, question writer 25, evaluator 17) and its version line read in the page; released as `v1.0.1`, tagged on that merge. The acceptance
+copy is restored with both settings off, the demo copy that the [Acceptance checklist](acceptance-checklist.md) resets; the copy with poor
+instructions stays as a test fixture.
 
 ## Following the README as written
 
