@@ -439,6 +439,17 @@ test('while a showstopper holds the score, the points earned underneath are said
   assert.deepEqual(released.gains, [{ itemId: 'i57', points: 6 }, { itemId: 'i02', points: 1.9 }]);
 });
 
+test('a check with no result now neither gained nor lost since the review was first complete: the score is provisional until it runs again', () => {
+  const first = assessWide({ i57: 'fail', i02: 'warn', i05: 'warn' });
+  const baseline = { at: '2026-12-06T10:00:00.000Z', credits: Object.fromEntries(Object.entries(first.impact).map(([id, impact]) => [id, impact.credit])) };
+  // After a restore or an apply, the checks that the change touched run again: until they do, they have no result, which is not a loss.
+  const rerunning = assessWide({ i01: 'not run', i05: 'error', i57: 'error', i02: 'pass' }, { baseline });
+  assert.deepEqual([rerunning.verdict, rerunning.missing, rerunning.errored], ['incomplete', 1, 2]);
+  assert.deepEqual(rerunning.gains, [{ itemId: 'i02', points: 1.9 }], 'only the check that has a result is said to have gained or lost');
+  // Once they ran again, a real loss shows.
+  assert.deepEqual(assessWide({ i57: 'fail', i02: 'pass', i05: 'fail' }, { baseline }).gains, [{ itemId: 'i02', points: 1.9 }, { itemId: 'i05', points: -1.9 }]);
+});
+
 test('the verdicts have a title each, and the readiness is plain data that survives a round trip through JSON', () => {
   assert.deepEqual(Object.keys(VERDICT_TITLES).sort(), ['blocked', 'conditional', 'incomplete', 'ready']);
   const readiness = assessWide({ i01: 'fail', i05: 'warn' }, { evaluation: evaluated(0.9) });

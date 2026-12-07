@@ -4,8 +4,8 @@ The release acceptance of 1.0.0 ran in the deployed app, in Edge, on the copy **
 **SMC Scratch AI** ([Validation](validation.md)). The Windows session of the machine that drove it locked before the last steps, so these are
 left for a person at the screen. They take under 30 minutes, most of it waiting. Work only on that copy, never on an original model.
 
-**Before you start.** Resume the capacity **msfabric001** in the Azure portal (it is suspended after the acceptance and every night at about
-23:36 UTC), sign in to Fabric in Edge, and open the app: workspace **SMC Checklist Feature AI** > **semantic-model-checklist-foundry**.
+**Before you start.** Resume the Fabric capacity of the two workspaces in the Azure portal (in the maintainers' lab it is suspended after each
+acceptance and every night), sign in to Fabric in Edge, and open the app: workspace **SMC Checklist Feature AI** > **semantic-model-checklist-foundry**.
 
 ## 1. The version line
 
@@ -62,4 +62,4 @@ Expected: the change log says *Restored the backup … Checks affected: …*; th
 backup; the copy is then the cleaned demo copy again (no Prep data for AI: the file `cultures/en-US.tmdl` is gone), ready for the next
 demonstration.
 
-When you are done, suspend **msfabric001** again.
+When you are done, suspend the capacity again.

@@ -284,6 +284,8 @@ export function assessReadiness(input: ReadinessInput): Readiness {
   /** What each check earned of its share, 0 to 1, and what its result alone earned (before any decision of the person). */
   const earnedBy = new Map<string, number>();
   const evidenceBy = new Map<string, { tier: Tier; credit: number }>();
+  /** The checks that apply but have no result now (not run yet, or to run again after the model changed). */
+  const unassessed = new Set<string>();
   const tiers: Record<Tier, TierSummary> = {
     showstopper: emptyTier('showstopper', POINTS.foundation), important: emptyTier('important', POINTS.quality), nice: emptyTier('nice', POINTS.polish),
   };
@@ -318,6 +320,7 @@ export function assessReadiness(input: ReadinessInput): Readiness {
         summary.notAssessed += 1;
         if (status === undefined) missing += 1; else errored += 1;
         state = 'not_assessed';
+        unassessed.add(item.id);
       }
       if (decision) { decisionCount[decision] += 1; byDecision[tier] += earned - evidence; }
       if (progress && (status === 'warn' || status === 'fail')) { inPlace[tier].checks += 1; inPlace[tier].percent += progressPercent(progress); }
@@ -361,10 +364,11 @@ export function assessReadiness(input: ReadinessInput): Readiness {
     share: millionth(shareOf(tier)), earns: millionth(shareOf(tier) * (earnedBy.get(itemId) ?? 0)),
   }]));
   // What each check gained or lost since the review was first complete, on today's scale: the result alone, so that a decision of the person is not counted as a fix.
+  // A check with no result now (to run again after the model changed) neither gained nor lost anything: the score says it is provisional until it runs.
   const baseline = input.baseline;
   const gains = baseline ? [...evidenceBy].flatMap(([itemId, { tier, credit: now }]) => {
     const before = baseline.credits[itemId];
-    if (typeof before !== 'number' || !Number.isFinite(before)) return [];
+    if (unassessed.has(itemId) || typeof before !== 'number' || !Number.isFinite(before)) return [];
     const points = tenth(shareOf(tier) * (now - before));
     return Math.abs(points) >= 0.1 ? [{ itemId, points }] : [];
   }).sort((a, b) => Math.abs(b.points) - Math.abs(a.points) || a.itemId.localeCompare(b.itemId)) : undefined;
