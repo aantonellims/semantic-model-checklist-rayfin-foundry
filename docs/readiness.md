@@ -118,7 +118,9 @@ score the model would have once they pass is shown. The showstoppers are listed 
 "Held at 39 of 50 while a showstopper fails (i57). Underneath, the points earned are 43.2 of 50". The first time a review has a result for every check, the app keeps what each check earned then,
 and from then on the card lists **what each check gained or lost since**, on the scale of the score ("+0.2 i11", "+0.3 i65"), with the total. So a series of fixes that leaves the number at
 39, 39 and 39 reads as 42.7, 42.9 and 43.2 underneath, check by check, until the showstopper is put right and the score shows them. A fix that made another check worse shows as a loss. A decision
-(*Done* or *Keep as is*) is not a fix: it is counted by its own line ("Your decisions count as handled…"), never as a gain. The exported report says the same under *Copilot readiness*.
+(*Done* or *Keep as is*) is not a fix: it is counted by its own line ("Your decisions count as handled…"), never as a gain. A check that has no result now (it runs again after an apply, a
+restore or a reload changed the model) neither gained nor lost anything: it is left out of the list until it has a result, and the card says that the score is provisional meanwhile. The
+exported report says the same under *Copilot readiness*.
 
 Two examples, for a review of 61 checks without a Data Agent (six of the eight showstoppers apply: a model without verified answers or a Data Agent has nothing for `i22` and `i25` to compare):
 
